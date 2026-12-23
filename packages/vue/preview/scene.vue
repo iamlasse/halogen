@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { registerCatalog, type TableLayout } from '@halogenhq/core';
+import { registerCatalog, type FilterValue, type TableLayout } from '@halogenhq/core';
 import { ref } from 'vue';
 import english from '@halogenhq/core/lang/en.json';
 import views from './views.json';
+import filters from './filters.json';
 import '@/css/app.css';
+import FiltersTrigger from '@/components/filters/filters-trigger.vue';
+import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import ListSearch from '@/components/tables/list-search.vue';
 import SavedViewsMenu from '@/components/tables/saved-views-menu.vue';
 import { useTranslator } from '@/lib/i18n';
 
-// The fixture: the panel's messages and the saved views that the menu shows, in their states on the wire
-// (`views.json`). The frozen conformance scenes and the docs' frame join when their machinery ports.
+// The fixture: the panel's messages, the saved views that the menu shows and the filters that the form holds, in
+// their states on the wire (`views.json`, `filters.json`). The frozen conformance scenes and the docs' frame join
+// when their machinery ports.
 const catalogUrl = '/admin/lang/en.js';
 registerCatalog(catalogUrl, english);
 
@@ -20,6 +24,17 @@ const layout: TableLayout = {
     columnVisibility: {},
     columnSizing: {},
 };
+
+// The JSON's strings widen, so the wire's literals come back by the cast.
+const table = {
+    filtersFormSchema: undefined,
+    filtersFormMaxHeight: undefined,
+    ...filters.table,
+} as unknown as FiltersProps['table'];
+
+const values = ref<Record<string, FilterValue>>({ status: 'published' });
+const apply = (next: Record<string, FilterValue>) => (values.value = next);
+const reset = () => (values.value = {});
 
 const search = ref('');
 const t = useTranslator();
@@ -40,6 +55,16 @@ const t = useTranslator();
             has-shortcut
             @update:value="(value) => (search = value)"
             @clear="search = ''"
+        />
+        <FiltersTrigger
+            :table="table"
+            layout="dropdown"
+            :values="values"
+            :labels="{}"
+            options-url="/admin/posts"
+            :sheet="false"
+            @apply="apply"
+            @reset="reset"
         />
         <span class="text-sm text-muted-foreground" data-halogen-results>{{
             t('controls.results', { count: 12 })

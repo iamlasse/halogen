@@ -1,0 +1,20 @@
+{
+    "table": {
+        "filters": [
+            {
+                "component": "SelectFilter",
+                "name": "status",
+                "label": "Status",
+                "options": { "published": "Published", "scheduled": "Scheduled", "draft": "Draft" }
+            },
+            {
+                "component": "TernaryFilter",
+                "name": "featured",
+                "label": "Featured"
+            }
+        ],
+        "filtersFormColumns": 2,
+        "filtersFormWidth": "md",
+        "deferFilters": false
+    }
+}
