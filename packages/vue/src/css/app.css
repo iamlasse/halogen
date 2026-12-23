@@ -1,0 +1,181 @@
+@import '@ui-sdk/core/layer.css';
+
+/*
+ * The Vue renderer's stylesheet, which the panel loads as `app.css`, and which `@halogenhq/vue/app.css` exports to a
+ * host's theme (`Panel::theme`, `make:halogen-theme`). The theme imports it, adds its own components' files as sources
+ * and replaces `app.css` in the page, so that Tailwind compiles every utility in one pass and orders a variant, such as
+ * `data-checked:border-4`, after its base, such as `border`, whichever component uses them. The Tailwind theme, the
+ * tokens and the patterns' utilities are `@halogenhq/core`'s, which every renderer shares. The sources are the
+ * renderer's components, relative to this file, which Tailwind scans wherever the package is installed. The fonts are a
+ * stylesheet of their own (`@halogenhq/core/fonts.css`), which the panel loads beside this one or the theme.
+ *
+ * UI SDK adds the CSS its components need, such as keeping a closed popup hidden, in a cascade layer named `ui-sdk`.
+ * Its `layer.css`, imported first, above Tailwind's, declares that layer under every other layer, so that Halogen's and
+ * a theme's classes win over it wherever the page loads it, and holds the rules that the page needs before the
+ * renderer runs, such as a closed popup kept hidden and a mirrored icon in a right-to-left page. That is why a theme
+ * imports this file before anything else.
+ */
+@import 'tailwindcss' source(none);
+@import '@halogenhq/core/preset.css';
+@import '@halogenhq/core/tokens.css';
+@source '..';
+
+/*
+ * Targets (D45). The registry's controls keep their own sizes, and the renderer meets D45's targets through the
+ * `data-slot` that UI SDK gives every part, its documented hook for styling a part from outside. Every button takes
+ * core's `hit-area`, which reaches `--hit` around it, 24 px with a mouse and 44 px on a coarse pointer, without moving
+ * anything; a component's own position, such as `absolute`, stays, since this sits under the utilities.
+ */
+@layer components {
+    :where(
+        [data-slot='button'],
+        [data-slot='toggle'],
+        [data-slot='toolbar-button'],
+        button[data-slot$='-trigger'],
+        a[data-slot$='-trigger'],
+        button[data-slot$='-close']
+    ) {
+        @apply relative hit-area;
+    }
+
+    /*
+     * The registry fills a ghost or an outline button under the pointer or open with `--muted`, the inset's tone, which
+     * can't be told from the surface behind the button. There it reads the accent, as a menu's item does.
+     */
+    :where(
+        [data-slot='button'],
+        [data-slot='toggle'],
+        [data-slot='toolbar-button'],
+        button[data-slot$='-trigger'],
+        a[data-slot$='-trigger'],
+        button[data-slot$='-close'],
+        [data-slot='calendar'] button
+    ):where(:hover, [aria-expanded='true']) {
+        --muted: var(--accent);
+    }
+}
+
+/* A link in the text, which draws no focus of its own as a button, a menu's item or a stretched link does. */
+@layer base {
+    a:focus-visible,
+    summary:focus-visible {
+        @apply rounded-sm outline-2 outline-offset-2 outline-ring;
+    }
+}
+
+/* What the registry's own utilities set apart from the design system. Each rule weighs what the utility does. */
+@layer utilities {
+    /* Text is 12 or 14 px and never between. */
+    .text-\[0\.8rem\] {
+        @apply text-sm;
+    }
+
+    [data-slot='dialog-title'],
+    [data-slot='alert-dialog-title'],
+    [data-slot='card-title'] {
+        @apply text-section-title leading-6 font-semibold;
+    }
+
+    /* The ring alone shows the focus. Forced colors drop it and draw this outline. */
+    .focus-visible\:outline-1:focus-visible {
+        outline-color: transparent;
+    }
+
+    /* The registry shades the page behind an overlay with a fixed black. */
+    [data-slot$='-backdrop'] {
+        background-color: var(--overlay);
+    }
+
+    /* The registry halves the fill in dark mode. */
+    @media (hover: hover) {
+        .dark\:hover\:bg-muted\/50:is(.dark *):hover {
+            background-color: var(--accent);
+        }
+    }
+}
+
+/*
+ * On a coarse pointer the fields, the tabs, the items of a menu or a list and the sidebar's links grow to the density's
+ * control height, 44 px, and a checkbox's, a radio's or a switch's own hit area, which the registry sizes for a mouse,
+ * grows to `--hit`. These rules stay outside the layers, so that they win over the registry's own minimums and insets,
+ * which are utilities.
+ */
+@media (pointer: coarse) {
+    :where(
+        [data-slot='input'],
+        [data-slot='select-trigger'],
+        [data-slot='input-group'],
+        [data-slot='password-input'],
+        [data-slot='combobox-chips'],
+        [role='group']:has(> [role='spinbutton']),
+        [data-slot='tabs-tab'],
+        [role='menuitem'],
+        [role='menuitemcheckbox'],
+        [role='menuitemradio'],
+        [role='option'],
+        [data-sidebar='menu-button'],
+        [data-sidebar='menu-sub-button']
+    ) {
+        min-height: var(--control-h);
+    }
+
+    /*
+     * A tab with a short label is as wide as it is high, and its list holds the taller tabs. The registry's tab grows
+     * from a basis of 0 and keeps its label in through its automatic minimum width, which this minimum replaces, so the
+     * tab starts from its label instead and never shrinks below it: a list too narrow for its tabs scrolls rather than
+     * laying them over one another.
+     */
+    :where([data-slot='tabs-tab']) {
+        min-width: var(--control-h);
+        flex-basis: auto;
+        flex-shrink: 0;
+    }
+
+    :where([data-slot='tabs-list']) {
+        min-height: fit-content;
+    }
+
+    :is([data-slot='checkbox'], [data-slot='radio'], [data-slot='switch'])::after {
+        inset: min(0px, calc((100% - var(--hit)) / 2));
+    }
+
+    /* The buttons of a group touch, so no hit area reaches past them sideways: each is as wide as one itself. */
+    :where([data-slot='button-group'] > [data-slot='button']) {
+        min-width: var(--hit);
+    }
+
+    /* A sidebar item's badge stays in the middle of its taller item, where the registry places it for a mouse's. */
+    :where([data-sidebar='menu-badge']) {
+        top: 50%;
+        translate: 0 -50%;
+    }
+}
+
+/*
+ * A list of options sizes itself to the room beside its trigger, `--available-height`, which UI SDK measures after it
+ * has placed it, so in a strip of room it shrank instead of flipping. It keeps 12 rem there, overflows, and UI SDK
+ * flips it to the side with more room; a list that fits stays as short as its options. Outside the layers, over the
+ * registry's maximums, and not for a list drawn as a sheet, which sizes itself.
+ */
+:is([data-slot='select-content'], [data-slot='combobox-content']):not([data-presentation='sheet']) {
+    max-height: max(var(--available-height), 12rem);
+}
+
+[data-slot='combobox-content']:not([data-presentation='sheet']) [data-slot='combobox-list'] {
+    max-height: min(15.75rem, max(var(--available-height), 12rem) - 2.25rem);
+}
+
+/* The registry shows this message by a `data-empty` of the popup, which UI SDK sets on the message alone. */
+[data-slot='combobox-empty'][data-empty] {
+    display: flex;
+}
+
+/*
+ * A sheet slides in through a transition of its `translate`; under reduced motion a popup's content only fades. Outside
+ * the layers, over the registry's `transition`.
+ */
+@media (prefers-reduced-motion: reduce) {
+    [data-slot$='-content'][data-side] {
+        transition-property: opacity;
+    }
+}

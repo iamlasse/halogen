@@ -21,5 +21,5 @@
         "fallthroughAttributes": true,
         "dataAttributes": ["data-*"]
     },
-    "include": ["src"]
+    "include": ["src", "preview", "vite.preview.config.ts"]
 }
