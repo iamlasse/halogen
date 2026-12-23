@@ -129,6 +129,8 @@ export {
     defaultLayout,
     readLayout,
     orderedColumns,
+    sameLayout,
+    withOrder,
     withVisibility,
     withWidth,
     withPinned,
