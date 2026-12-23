@@ -91,6 +91,9 @@ export function changedFilters(applied: Record<string, FilterValue>, draft: Reco
 // `part` is `null` for the filters that no part names.
 export type FiltersFormPart = { part: FiltersFormComponent | null; filters: Filter[] };
 
+// By filter name, then by value.
+export type FilterLabels = Record<string, Record<string, string>>;
+
 // The filters that no part names come last, in the table's order. A part without a filter to show is left out.
 export function filtersFormParts(filters: Filter[], schema: FiltersFormComponent[] | undefined): FiltersFormPart[] {
     const named = new Set<string>();

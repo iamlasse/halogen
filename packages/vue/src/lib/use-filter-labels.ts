@@ -5,14 +5,12 @@ import {
     selectOptions,
     ternaryOptions,
     toList,
+    type FilterLabels,
     type FilterOption,
 } from '@halogenhq/core/filters';
 import { computed, ref, toValue, watch, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 import { getJson } from '@/lib/http';
 import { useTranslator } from '@/lib/i18n';
-
-// By filter name, then by value.
-export type FilterLabels = Record<string, Record<string, string>>;
 
 // The page carries an option's label, and the filter-options endpoint under `optionsUrl` gives those of the related
 // records that a filter searching the server has chosen.
