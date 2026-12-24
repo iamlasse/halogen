@@ -2,9 +2,11 @@
 import {
     registerCatalog,
     type Column,
+    type EntryComponent,
     type FilterValue,
     type SortLevel,
     type TableLayout as Layout,
+    type TextEntry,
 } from '@halogenhq/core';
 import { ref } from 'vue';
 import english from '@halogenhq/core/lang/en.json';
@@ -19,6 +21,8 @@ import DropdownMenuItem from '@/components/ui/dropdown-menu/dropdown-menu-item.v
 import FiltersTrigger from '@/components/filters/filters-trigger.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
+import EntryView from '@/components/entries/entry.vue';
+import Toaster from '@/components/toaster.vue';
 import TextItem from '@/components/columns/text-item.vue';
 import type { TextFormat } from '@/components/columns/text-format';
 import ListSearch from '@/components/tables/list-search.vue';
@@ -84,6 +88,62 @@ const shownValues: { label: string; format: TextFormat; item: unknown }[] = [
 const search = ref('');
 const t = useTranslator();
 
+// The entries of a View page's text path: the shapes a TextEntry takes, with the copy button, the icon and the
+// placeholder of an empty value.
+const entries: { label: string; component: EntryComponent; value: unknown; url?: string }[] = [
+    {
+        label: 'Name',
+        // shortcut: no icon in the harness — a name that no response carried loads in the browser, which needs the
+        // panel's resolver; the entry's icon slot is icon.vue's, which the slices before this one carried.
+        component: { component: 'TextEntry', name: 'name', label: 'Name', copyable: true } as TextEntry,
+        value: 'Lasse Larsen',
+    },
+    {
+        label: 'Tags',
+        component: { component: 'TextEntry', name: 'tags', label: 'Tags', badge: true } as TextEntry,
+        value: ['draft', 'sent', 'review'],
+    },
+    {
+        label: 'Steps',
+        component: {
+            component: 'TextEntry',
+            name: 'steps',
+            label: 'Steps',
+            list: true,
+            limitList: 2,
+            expandableLimitedList: true,
+        } as TextEntry,
+        value: ['Draft the post', 'Review it', 'Publish it', 'Announce it'],
+    },
+    {
+        label: 'Created',
+        component: {
+            component: 'TextEntry',
+            name: 'created',
+            label: 'Created',
+            format: 'dateTime',
+            dateTooltip: 'dateTime',
+        } as TextEntry,
+        value: '2026-12-24T10:00:00Z',
+    },
+    {
+        label: 'Empty',
+        component: { component: 'TextEntry', name: 'empty', label: 'Empty', placeholder: 'Nothing yet' } as TextEntry,
+        value: null,
+    },
+    {
+        label: 'Site',
+        component: {
+            component: 'TextEntry',
+            name: 'site',
+            label: 'Site',
+            tooltip: 'Opens the record’s website',
+        } as TextEntry,
+        value: 'halogen.dev',
+        url: 'https://halogen.dev',
+    },
+] as { label: string; component: EntryComponent; value: unknown; url?: string }[];
+
 // The badges that a status column shows, one per tone, and the row's actions, which fold into the kebab as the row
 // runs out of room.
 const badges: { label: string; color: 'gray' | 'info' | 'success' | 'warning' | 'danger' }[] = [
@@ -143,6 +203,17 @@ const runFake = (name: string) => console.log(`row action: ${name}`);
     <div data-halogen-text-items="" class="mt-2 flex items-center gap-3">
         <TextItem v-for="shown in shownValues" :key="shown.label" :format="shown.format" :item="shown.item" last />
     </div>
+    <div data-halogen-entries="" class="mt-4 grid w-96 gap-4">
+        <EntryView
+            v-for="entry in entries"
+            :key="entry.label"
+            :component="entry.component"
+            :value="entry.value"
+            :url="entry.url"
+        />
+    </div>
+    <!-- The host mounts the panel's `Toaster`; the harness draws it, so a copy's confirmation shows. -->
+    <Toaster />
     <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
         <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
             {{ badge.label }}
