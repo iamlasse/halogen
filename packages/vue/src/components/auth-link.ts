@@ -1,0 +1,7 @@
+// In a sentence the underline tells the link from its words, which its colour alone doesn't (WCAG 1.4.1).
+export const AUTH_LINK =
+    'rounded-sm text-primary-text underline underline-offset-4 outline-ring hover:no-underline focus-visible:outline-2 focus-visible:outline-offset-2';
+
+// On a line of its own under the form, a secondary way on stays quiet until pointed at.
+export const AUTH_LINK_SECONDARY =
+    'self-center rounded-sm text-sm text-muted-foreground underline-offset-4 outline-ring hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2';
