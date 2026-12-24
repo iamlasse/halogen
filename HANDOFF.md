@@ -11,21 +11,20 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
-7c, 7d, 8, 9 all CLOSED (collected by the lead, 2026-12-24; the contract's
-RecordNavigation type and the resource's withoutRecordNavigation join on the
-contract sync). 10 WALKED, AWAITING COLLECTION (@Coder6, 2026-12-24): the failure
-surfaces — PartLoadError graduated core-ward (with tests + the catalog's failure
-words), lib/loading + suspense.vue/browser-suspense.vue (whose fallback counts as
-loading, which whenLoaded reads), error-boundary.vue (resetKey, passing errors up)
-+ part-boundary + failed-notice, page-failed on the new empty-state pattern, and
-the submit button's pending state (aria-disabled, focus kept), which the port
-already had. Walked at wide + narrow — ../tsumiki-packages-rust-port/
-failures-{wide,narrow}.png: the part whose code never arrives says so with its
-try-again, the slow part holds the boundary's fallback then draws, the failed
-page's empty state stands with reload/retry, and the save holds pending
-mid-flight. WITH THIS P2's ROWS ARE ALL LANDED. NEXT: the lead collects 10 and
-sends the P3 scope (activity + auth pages in the fork); then we reassess the
-rotation.
+P2 CLOSED (7a-10 collected by the lead, 2026-12-24; the contract's RecordNavigation
+type and the resource's withoutRecordNavigation join on the contract sync). P3
+BEGUN (@Coder6, 2026-12-24). P3.1 the activity TIMELINE WALKED, AWAITING
+COLLECTION: activity-timeline.vue (+ activity-changes, activity-value,
+activity-item, the naming helpers) — the section loads its entries once the
+page's `activity` prop arrives (WhenShown eager), pages with InfiniteScroll, and
+draws each change as the View page draws the field, masked and toggled. The
+harness page carries `activity` and page-level `scrollProps` now (Inertia's
+InfiniteScroll reads the latter). Walked at wide + narrow —
+../tsumiki-packages-rust-port/activity-{wide,narrow}.png. THE LOG'S INDEX PAGE
+awaits the table slice (its rows expand into these changes — DataTable isn't
+ported). NEXT: P3.2 the auth set (login, register, password resets, email
+verification, confirm-password, multi-factor + recovery-codes-dialog, auth-link,
+account-deletion), then we reassess the rotation.
 
 7c cuts (each waits for its slice, disclosed in the commits): the section's own save
 and its header/footer actions (form-side), a section's record action and an entry's
