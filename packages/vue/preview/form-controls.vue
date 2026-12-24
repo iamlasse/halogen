@@ -8,11 +8,13 @@ import {
     type Component,
     type FieldSnapshot,
     type FormField,
+    type Textarea,
     type TextInput,
 } from '@halogenhq/core';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
 import TextInputField from '@/components/fields/text-input.vue';
+import TextareaField from '@/components/fields/textarea.vue';
 import { FORM_STORE } from '@/components/fields/form-actions';
 import { hasHelperText, hasHint } from '@/components/fields/field-heading';
 import { useFormField, useFormStore } from '@/lib/use-form-store';
@@ -65,6 +67,14 @@ const components = [
         label: 'Locale',
         datalist: ['en', 'fr', 'de'],
     },
+    {
+        component: 'Textarea',
+        name: 'body',
+        label: 'Body',
+        placeholder: 'What the post says',
+        autosize: true,
+        helperText: 'Markdown is welcome.',
+    },
 ] as unknown as TextInput[];
 
 const store = useFormStore(() => ({
@@ -89,7 +99,21 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <TextareaField
+                v-if="(entry.component as { component?: string }).component === 'Textarea'"
+                :component="entry.component as unknown as Textarea"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <TextInputField
+                v-else
                 :component="entry.component"
                 :value="entry.field.value.value ?? null"
                 :change="
