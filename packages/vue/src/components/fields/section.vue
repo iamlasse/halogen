@@ -8,8 +8,8 @@ export function sectionId(heading: string) {
 </script>
 
 <script setup lang="ts">
-import { readJson, writeJson, type Section } from '@halogenhq/core';
-import { watch, type HTMLAttributes } from 'vue';
+import { readJson, writeJson, type EntryAction, type Section } from '@halogenhq/core';
+import { computed, watch, type HTMLAttributes, type VNode } from 'vue';
 import Icon from '@/components/icon.vue';
 import SectionPattern from '@/components/patterns/section.vue';
 import { useBrowserState } from '@/lib/use-hydrated';
@@ -19,6 +19,7 @@ const {
     component,
     invalid = false,
     nested,
+    renderRecordAction,
     class: className,
 } = defineProps<{
     component: Section;
@@ -26,6 +27,8 @@ const {
     invalid?: boolean;
     // Whether the section is inside another card, which then draws it flat, its title one level down.
     nested?: boolean;
+    // Renders a record action of an infolist section's header on the record, which only a record's View page runs.
+    renderRecordAction?: (action: EntryAction) => VNode | null;
     class?: HTMLAttributes['class'];
 }>();
 
@@ -50,6 +53,14 @@ const toggle = (next: boolean) => {
     open.value = next;
     if (remembered.value) writeJson(remembered.value, next ? 'open' : 'collapsed', 'text');
 };
+
+// The record actions of the section's header, which the View page runs; the form's header actions come with the
+// form's slice.
+const headerRecordActions = computed(() =>
+    renderRecordAction
+        ? (component.headerActions ?? []).filter((action): action is EntryAction => 'action' in action)
+        : [],
+);
 </script>
 
 <template>
@@ -71,6 +82,13 @@ const toggle = (next: boolean) => {
     >
         <template v-if="component.icon" #icon>
             <Icon :name="component.icon" aria-hidden="true" class="size-4 shrink-0" />
+        </template>
+        <template v-if="headerRecordActions.length > 0" #actions>
+            <component
+                :is="renderRecordAction?.(action)"
+                v-for="action in headerRecordActions"
+                :key="action.action.name"
+            />
         </template>
         <slot />
     </SectionPattern>

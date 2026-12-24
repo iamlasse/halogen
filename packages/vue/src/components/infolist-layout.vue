@@ -44,7 +44,12 @@ const tabOf = (set: TabsComponent, tab: Tab) =>
 </script>
 
 <template>
-    <SectionLayout v-if="component.component === 'Section'" :component="component" :nested="context.nested">
+    <SectionLayout
+        v-if="component.component === 'Section'"
+        :component="component"
+        :nested="context.nested"
+        :render-record-action="context.renderHeaderAction"
+    >
         <InfolistLazySection
             v-if="component.lazy"
             :section="component.lazy"

@@ -14,6 +14,8 @@ const {
     record,
     entryUrls,
     lazyEntries = {},
+    renderSuffixAction,
+    renderHeaderAction,
     fillsPage = false,
 } = defineProps<{
     infolist: Infolist;
@@ -22,13 +24,23 @@ const {
     entryUrls: Record<string, string>;
     // The states of each lazy section that has loaded, by the section's key.
     lazyEntries?: Context['lazyEntries'];
+    // Only a record's View page runs an entry's suffix action or a section's record action.
+    renderSuffixAction?: Context['renderSuffixAction'];
+    renderHeaderAction?: Context['renderHeaderAction'];
     // A page's infolist shows its entries in cards: its sections are cards, and the entries between them sit in a
     // card of their own.
     fillsPage?: boolean;
 }>();
 
 const columns = computed(() => gridColumns(infolist.columns));
-const context = computed((): Context => ({ values: record, urls: entryUrls, lazyEntries, columns: columns.value }));
+const context = computed((): Context => ({
+    values: record,
+    urls: entryUrls,
+    lazyEntries,
+    columns: columns.value,
+    renderSuffixAction,
+    renderHeaderAction,
+}));
 
 // The page's cards (core's `pageCards`): each run of entries between the sections sits in a card of its own. An
 // unframed card's entries sit in the card that the page draws, so the section inside draws flat.

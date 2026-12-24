@@ -4,6 +4,7 @@ import { computed } from 'vue';
 import CopyButton from '@/components/entries/copy-button.vue';
 import EntryContent from '@/components/entries/entry-content.vue';
 import type { RenderSchema } from '@/components/entries/render-schema';
+import type { RenderSuffixAction } from '@/components/entries/render-suffix-action';
 import { ENTRY_LABEL } from '@/components/entries/entry-label';
 import EntryValue from '@/components/entries/entry-value.vue';
 import Field from '@/components/ui/field/field.vue';
@@ -11,8 +12,9 @@ import FieldDescription from '@/components/ui/field/field-description.vue';
 import FieldTitle from '@/components/ui/field/field-title.vue';
 import { cn } from '@/lib/cn';
 
-// shortcut: the record's suffix action and a translatable entry's fallback locale come with the slices after this one.
-const { component, value, url, inForm, renderSchema } = defineProps<{
+// shortcut: the record's suffix action draws where the View page hands the renderer down, and a translatable entry's
+// fallback locale comes with the slices after this one.
+const { component, value, url, inForm, renderSchema, renderSuffixAction } = defineProps<{
     component: EntryComponent;
     value: unknown;
     // As the server gave the entry on this record.
@@ -21,6 +23,8 @@ const { component, value, url, inForm, renderSchema } = defineProps<{
     inForm?: boolean;
     // Only an infolist renders a repeatable entry's children.
     renderSchema?: RenderSchema;
+    // Only a record's View page runs a suffix action.
+    renderSuffixAction?: RenderSuffixAction;
 }>();
 
 // A value lies in a flex box, which `items-*` aligns, and its text lines, which `text-*` aligns.
@@ -34,6 +38,7 @@ const ALIGNMENTS: Record<Alignment, string> = {
 // values of an infolist's inline entries in line.
 const labelId = `${component.name}-label`;
 const copyable = 'copyable' in component && !!component.copyable;
+const suffix = component.suffixAction?.state ? (renderSuffixAction?.(component.suffixAction) ?? null) : null;
 const titleClass = computed(() =>
     cn(
         inForm ? 'min-h-5 leading-snug' : ENTRY_LABEL,
@@ -59,13 +64,14 @@ const valueClass = computed(() =>
             {{ component.label }}
         </FieldTitle>
         <div :class="valueClass">
-            <div v-if="copyable" class="flex min-w-0 items-start gap-1">
+            <div v-if="copyable || suffix" class="flex min-w-0 items-start gap-1">
                 <div class="min-w-0">
                     <EntryValue :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
                         <EntryContent :component :value :render-schema />
                     </EntryValue>
                 </div>
-                <CopyButton :label="component.label" :value />
+                <CopyButton v-if="copyable" :label="component.label" :value />
+                <component :is="suffix" v-if="suffix" />
             </div>
             <EntryValue v-else :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
                 <EntryContent :component :value :render-schema />

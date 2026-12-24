@@ -132,6 +132,7 @@ const shown = computed<ShownItem[]>(() =>
             :value="item.value"
             :url="item.url"
             :render-schema="item.schema"
+            :render-suffix-action="context.renderSuffixAction"
         />
         <!-- shortcut: a custom entry's host component draws it, whose registry the slices after this one fill — a
              name that no asset module registers draws the notice. -->
