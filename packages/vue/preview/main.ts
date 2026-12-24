@@ -15,9 +15,10 @@ import { panelPage } from './page';
  */
 
 function appearance(theme: string | null | undefined) {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.classList.toggle('dark', theme !== 'light');
 }
 
+// Dark is the demo admin's default, and the walk screenshots read like it; `?appearance=light` goes light.
 appearance(new URLSearchParams(location.search).get('appearance'));
 
 // No visit leaves the fixture: the harness has no server.

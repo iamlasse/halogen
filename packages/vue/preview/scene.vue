@@ -26,6 +26,7 @@ import FiltersTrigger from '@/components/filters/filters-trigger.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
 import EntryView from '@/components/entries/entry.vue';
+import Shell from './shell.vue';
 import type { RenderSchema } from '@/components/entries/render-schema';
 import FieldValue from '@/components/entries/field-value.vue';
 import Toaster from '@/components/toaster.vue';
@@ -312,90 +313,99 @@ const runFake = (name: string) => console.log(`row action: ${name}`);
 </script>
 
 <template>
-    <div data-halogen-scene="" class="flex min-h-control min-w-0 items-center gap-2">
-        <SavedViewsMenu
-            :views="views"
-            :shown="undefined"
-            url="/admin/posts?filter[status]=published"
-            base="/admin/posts"
-            :layout="layout"
-        />
-        <ListSearch
-            :value="search"
-            :placeholder="t('table.search')"
-            has-shortcut
-            @update:value="(value) => (search = value)"
-            @clear="search = ''"
-        />
-        <FiltersTrigger
-            :table="wireTable"
-            layout="dropdown"
-            :values="values"
-            :labels="{}"
-            options-url="/admin/posts"
-            :sheet="false"
-            @apply="apply"
-            @reset="reset"
-        />
-        <DisplayPopover
-            :table="displayTable"
-            :columns="columns"
-            :sort="sort"
-            :group="null"
-            :sheet="false"
-            :column-manager="{
-                layout: tableLayout,
-                measure: () => undefined,
-                onChange: (next) => (tableLayout = next),
-            }"
-            @sort="(next) => (sort = next ? [{ name: next.replace(/^-/, ''), descending: next.startsWith('-') }] : [])"
-            @group="(next) => (sort = next ? [next] : [])"
-        />
-        <span class="text-sm text-muted-foreground" data-halogen-results>{{
-            t('controls.results', { count: 12 })
-        }}</span>
-    </div>
-    <div data-halogen-text-items="" class="mt-2 flex items-center gap-3">
-        <TextItem v-for="shown in shownValues" :key="shown.label" :format="shown.format" :item="shown.item" last />
-    </div>
-    <div data-halogen-entries="" class="mt-4 grid w-96 gap-4">
-        <EntryView
-            v-for="entry in entries"
-            :key="entry.label"
-            :component="entry.component"
-            :value="entry.value"
-            :url="entry.url"
-            :render-schema="renderSchema"
-        />
-    </div>
-    <div data-halogen-fields="" class="mt-4 grid w-96 gap-4">
-        <FieldValue
-            v-for="field in fields"
-            :key="field.component.name"
-            :component="field.component"
-            :value="field.value"
-        />
-    </div>
-    <!-- The host mounts the panel's `Toaster`; the harness draws it, so a copy's confirmation shows. -->
-    <Toaster />
-    <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
-        <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
-            {{ badge.label }}
-        </StatusBadge>
-    </div>
-    <div data-halogen-row="" class="mt-2 flex max-w-96 items-center">
-        <Toolbar
-            :items="
-                rowActions.map((name) => ({
-                    key: name,
-                    control: () =>
-                        h(Button, { variant: 'outline', size: 'sm', onClick: () => runFake(name) }, () => name),
-                    menuItem: () => h(DropdownMenuItem, { onSelect: () => runFake(name) }, () => name),
-                }))
-            "
-            :menu-end="
-                () => h(DropdownMenuItem, { variant: 'destructive', onSelect: () => runFake('Delete') }, () => 'Delete')
-            "
-        />
-    </div>
+    <Shell>
+        <div data-halogen-scene="" class="flex min-h-control min-w-0 items-center gap-2">
+            <SavedViewsMenu
+                :views="views"
+                :shown="undefined"
+                url="/admin/posts?filter[status]=published"
+                base="/admin/posts"
+                :layout="layout"
+            />
+            <ListSearch
+                :value="search"
+                :placeholder="t('table.search')"
+                has-shortcut
+                @update:value="(value) => (search = value)"
+                @clear="search = ''"
+            />
+            <FiltersTrigger
+                :table="wireTable"
+                layout="dropdown"
+                :values="values"
+                :labels="{}"
+                options-url="/admin/posts"
+                :sheet="false"
+                @apply="apply"
+                @reset="reset"
+            />
+            <DisplayPopover
+                :table="displayTable"
+                :columns="columns"
+                :sort="sort"
+                :group="null"
+                :sheet="false"
+                :column-manager="{
+                    layout: tableLayout,
+                    measure: () => undefined,
+                    onChange: (next) => (tableLayout = next),
+                }"
+                @sort="
+                    (next) => (sort = next ? [{ name: next.replace(/^-/, ''), descending: next.startsWith('-') }] : [])
+                "
+                @group="(next) => (sort = next ? [next] : [])"
+            />
+            <span class="text-sm text-muted-foreground" data-halogen-results>{{
+                t('controls.results', { count: 12 })
+            }}</span>
+        </div>
+        <div data-halogen-text-items="" class="mt-2 flex items-center gap-3">
+            <TextItem v-for="shown in shownValues" :key="shown.label" :format="shown.format" :item="shown.item" last />
+        </div>
+        <div data-halogen-entries="" class="mt-4 grid w-96 gap-4">
+            <EntryView
+                v-for="entry in entries"
+                :key="entry.label"
+                :component="entry.component"
+                :value="entry.value"
+                :url="entry.url"
+                :render-schema="renderSchema"
+            />
+        </div>
+        <div data-halogen-fields="" class="mt-4 grid w-96 gap-4">
+            <FieldValue
+                v-for="field in fields"
+                :key="field.component.name"
+                :component="field.component"
+                :value="field.value"
+            />
+        </div>
+        <!-- The host mounts the panel's `Toaster`; the harness draws it, so a copy's confirmation shows. -->
+        <Toaster />
+        <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
+            <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
+                {{ badge.label }}
+            </StatusBadge>
+        </div>
+        <div data-halogen-row="" class="mt-2 flex max-w-96 items-center">
+            <Toolbar
+                :items="
+                    rowActions.map((name) => ({
+                        key: name,
+                        control: () =>
+                            h(Button, { variant: 'outline', size: 'sm', onClick: () => runFake(name) }, () => name),
+                        menuItem: () => h(DropdownMenuItem, { onSelect: () => runFake(name) }, () => name),
+                    }))
+                "
+                :menu-end="
+                    () =>
+                        h(
+                            DropdownMenuItem,
+                            { variant: 'destructive', onSelect: () => runFake('Delete') },
+                            () => 'Delete',
+                        )
+                "
+            />
+        </div>
+    </Shell>
 </template>
