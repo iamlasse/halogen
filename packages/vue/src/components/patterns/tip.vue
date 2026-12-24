@@ -5,8 +5,9 @@ import TooltipContent from '@/components/ui/tooltip/tooltip-content.vue';
 import TooltipTrigger from '@/components/ui/tooltip/tooltip-trigger.vue';
 import { cn } from '@/lib/cn';
 
-// shortcut: the standalone tip ports, whose trigger is a focusable span, for the values that name themselves through
-// it; the table's shared tooltip and popover, and the disabled action's reason, come with the tables' slice.
+// A tooltip over a trigger: the trigger that shows it comes in the `trigger` slot, which receives the trigger's own
+// props to bind — a button without one — or else the text stands for a value that names itself through a focusable
+// span. The table's shared tooltip comes with the tables' slice.
 const {
     text,
     type = 'description',
@@ -23,9 +24,11 @@ const {
     <Tooltip :type="type">
         <TooltipTrigger>
             <template #render="{ props }">
-                <span v-bind="props" tabindex="0" :class="cn('inline-flex cursor-default rounded-sm', className)">
-                    <slot />
-                </span>
+                <slot name="trigger" :props="props">
+                    <span v-bind="props" tabindex="0" :class="cn('inline-flex cursor-default rounded-sm', className)">
+                        <slot />
+                    </span>
+                </slot>
             </template>
         </TooltipTrigger>
         <TooltipContent>{{ text }}</TooltipContent>
