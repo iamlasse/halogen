@@ -3,7 +3,14 @@ import { usePage } from '@inertiajs/vue3';
 import { computed, inject, type App, type ComputedRef, type InjectionKey } from 'vue';
 import { useKept } from '@/lib/use-kept';
 
-export type Locale = { t: Translator; timeZone: string; formattingLocale: string; direction: 'ltr' | 'rtl' };
+export type Locale = {
+    t: Translator;
+    timeZone: string;
+    formattingLocale: string;
+    // The messages' own, in which a country, a currency or a language is named.
+    language: string;
+    direction: 'ltr' | 'rtl';
+};
 
 export type PanelContext = {
     panel: ComputedRef<Panel>;
@@ -44,6 +51,7 @@ export function localeOf(
         t,
         timeZone: panel.timezone ?? '',
         formattingLocale: panel.formattingLocale ?? '',
+        language: (panel.formattingLocale ?? '').split('-')[0],
         direction: directionOf(t),
     };
 }

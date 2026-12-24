@@ -19,6 +19,8 @@ import DropdownMenuItem from '@/components/ui/dropdown-menu/dropdown-menu-item.v
 import FiltersTrigger from '@/components/filters/filters-trigger.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
+import TextItem from '@/components/columns/text-item.vue';
+import type { TextFormat } from '@/components/columns/text-format';
 import ListSearch from '@/components/tables/list-search.vue';
 import SavedViewsMenu from '@/components/tables/saved-views-menu.vue';
 import { useTranslator } from '@/lib/i18n';
@@ -62,6 +64,22 @@ const displayTable = {
 const values = ref<Record<string, FilterValue>>({ status: 'published' });
 const apply = (next: Record<string, FilterValue>) => (values.value = next);
 const reset = () => (values.value = {});
+
+const shownValues: { label: string; format: TextFormat; item: unknown }[] = [
+    {
+        label: 'status',
+        format: {
+            badge: true,
+            colors: [
+                { value: 'draft', color: 'gray' },
+                { value: 'sent', color: 'success' },
+            ],
+        } as TextFormat,
+        item: 'sent',
+    },
+    { label: 'published', format: { format: 'date' } as TextFormat, item: '2026-12-24T10:00:00Z' },
+    { label: 'views', format: { numeric: { notation: 'standard' } } as TextFormat, item: 1231 },
+];
 
 const search = ref('');
 const t = useTranslator();
@@ -121,6 +139,9 @@ const runFake = (name: string) => console.log(`row action: ${name}`);
         <span class="text-sm text-muted-foreground" data-halogen-results>{{
             t('controls.results', { count: 12 })
         }}</span>
+    </div>
+    <div data-halogen-text-items="" class="mt-2 flex items-center gap-3">
+        <TextItem v-for="shown in shownValues" :key="shown.label" :format="shown.format" :item="shown.item" last />
     </div>
     <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
         <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">

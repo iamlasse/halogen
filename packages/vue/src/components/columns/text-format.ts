@@ -1,0 +1,36 @@
+import type { CSSProperties } from 'vue';
+import type { FontFamily, FontWeight, TextFormat as WireTextFormat, TextSize } from '@halogenhq/core';
+
+// The type styles that a text column and a text entry share.
+export const TEXT_SIZES: Record<TextSize, string> = { xs: 'text-xs', sm: 'text-sm', md: 'text-base', lg: 'text-lg' };
+
+export const FONT_WEIGHTS: Record<FontWeight, string> = {
+    thin: 'font-thin',
+    extralight: 'font-extralight',
+    light: 'font-light',
+    normal: 'font-normal',
+    medium: 'font-medium',
+    semibold: 'font-semibold',
+    bold: 'font-bold',
+    extrabold: 'font-extrabold',
+    black: 'font-black',
+};
+
+export const FONT_FAMILIES: Record<FontFamily, string> = { sans: 'font-sans', serif: 'font-serif', mono: 'font-mono' };
+
+// Cuts a text after the lines that the style of `lines` sets.
+export const LINE_CLAMP = 'line-clamp-(--lines)';
+
+export const lines = (count: number): CSSProperties => ({ '--lines': count });
+
+export function valueText(value: unknown) {
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+// How a text column or a text entry shows each of its values.
+export type TextFormat = WireTextFormat & {
+    // The codes that `nameOf` names beside the value's, whose name one of them may share.
+    codes?: string[];
+    // Whether a link or a button holds the value, where a phone number can't be a link of its own.
+    linked?: boolean;
+};

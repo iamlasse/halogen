@@ -15,3 +15,8 @@ export function useDirection(): ComputedRef<'ltr' | 'rtl'> {
     const locale = useLocale();
     return computed(() => locale.value.direction);
 }
+
+// The messages' own, in which a country, a currency or a language is named.
+export function useLanguage(): string {
+    return useLocale().value.language;
+}
