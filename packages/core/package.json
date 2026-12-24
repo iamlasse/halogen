@@ -108,6 +108,11 @@
             "types": "./dist/grid.d.ts",
             "import": "./dist/grid.js"
         },
+        "./part-load-error": {
+            "@halogenhq/source": "./src/part-load-error.ts",
+            "types": "./dist/part-load-error.d.ts",
+            "import": "./dist/part-load-error.js"
+        },
         "./record-navigation": {
             "@halogenhq/source": "./src/record-navigation.ts",
             "types": "./dist/record-navigation.d.ts",

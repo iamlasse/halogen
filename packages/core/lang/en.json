@@ -369,6 +369,8 @@
     "errors.load_failed": "This page didn't load",
     "errors.expired": "The page expired, so nothing was saved. Try again.",
     "errors.session_ended": "Your session has ended",
+    "errors.descriptions.part_failed": "This part didn't load. Try it again, or reload the page.",
+    "errors.descriptions.page_failed": "Something on it failed. The rest of the panel still works. Try the page again, or reload it.",
     "errors.descriptions.forbidden": "You don't have access to this page. Ask an admin if you need it.",
     "errors.descriptions.not_found": "This page doesn't exist, or what it showed was removed.",
     "errors.descriptions.gone": "What this link led to has expired.",
@@ -387,7 +389,9 @@
     "errors.actions.back": "Go back",
     "errors.actions.go_to": "Go to :label",
     "errors.actions.login": "Log in",
+    "errors.page_failed": "This page stopped working",
     "errors.actions.reload": "Reload",
+    "errors.actions.retry": "Try again",
 
     "actions.cancel": "Cancel",
     "actions.clear": "Clear",
