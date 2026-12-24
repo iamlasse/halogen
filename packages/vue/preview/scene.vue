@@ -3,6 +3,7 @@ import {
     registerCatalog,
     type Column,
     type EntryComponent,
+    type PresentedField,
     type FilterValue,
     type SortLevel,
     type TableLayout as Layout,
@@ -22,6 +23,7 @@ import FiltersTrigger from '@/components/filters/filters-trigger.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
 import EntryView from '@/components/entries/entry.vue';
+import FieldValue from '@/components/entries/field-value.vue';
 import Toaster from '@/components/toaster.vue';
 import TextItem from '@/components/columns/text-item.vue';
 import type { TextFormat } from '@/components/columns/text-format';
@@ -144,6 +146,30 @@ const entries: { label: string; component: EntryComponent; value: unknown; url?:
     },
 ] as { label: string; component: EntryComponent; value: unknown; url?: string }[];
 
+// The View page's field values: a read-only text box, the empty dash, a select's options named, the tag badges, and a
+// timestamp.
+const fields: { component: PresentedField; value: unknown }[] = [
+    {
+        component: { component: 'TextInput', name: 'title', label: 'Title', inlineLabel: true },
+        value: 'Quarterly report',
+    },
+    { component: { component: 'Textarea', name: 'body', label: 'Body' }, value: null },
+    {
+        component: {
+            component: 'Select',
+            name: 'status',
+            label: 'Status',
+            options: [
+                { value: '1', label: 'Draft' },
+                { value: '2', label: 'Sent' },
+            ],
+        },
+        value: '2',
+    },
+    { component: { component: 'TagsInput', name: 'tags', label: 'Tags' }, value: ['alpha', 'beta'] },
+    { component: { component: 'DateTimePicker', name: 'when', label: 'When' }, value: '2026-12-24T10:00:00Z' },
+] as { component: PresentedField; value: unknown }[];
+
 // The badges that a status column shows, one per tone, and the row's actions, which fold into the kebab as the row
 // runs out of room.
 const badges: { label: string; color: 'gray' | 'info' | 'success' | 'warning' | 'danger' }[] = [
@@ -210,6 +236,14 @@ const runFake = (name: string) => console.log(`row action: ${name}`);
             :component="entry.component"
             :value="entry.value"
             :url="entry.url"
+        />
+    </div>
+    <div data-halogen-fields="" class="mt-4 grid w-96 gap-4">
+        <FieldValue
+            v-for="field in fields"
+            :key="field.component.name"
+            :component="field.component"
+            :value="field.value"
         />
     </div>
     <!-- The host mounts the panel's `Toaster`; the harness draws it, so a copy's confirmation shows. -->
