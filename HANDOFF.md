@@ -11,9 +11,21 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
-NEXT: 7c — infolist-renderer + layouts (section/fieldset/flex/tabs per the lead's
-order), then 7d record-view + peek, 8 navigation, 9 standalone trio, 10 failure
-surfaces.
+7c WALKED, AWAITING COLLECTION (2026-12-24, @Coder6): the infolist renderer and its
+layouts (patterns/section + SectionBody, fields/section trimmed to the infolist's
+shape, fieldset, flex, tabs, custom-layout, lazy section + skeleton) are landed and
+walked on the harness at wide + narrow — screenshots at
+../tsumiki-packages-rust-port/infolist-{wide,narrow}.png. flexItem and the flex row's
+class tables GRADUATED core-ward (packages/core/src/flex.ts, react re-exports; the
+upstream-PR candidate of this session). progress.ts row = walked, coverage rerun.
+NEXT: the lead collects 7c from the pushed tip, then 7d record-view + peek, 8
+navigation, 9 standalone trio, 10 failure surfaces.
+
+7c cuts (each waits for its slice, disclosed in the commits): the section's own save
+and its header/footer actions (form-side), a section's record action and an entry's
+suffix action (7d), an entry's fallback locale (already a disclosed shortcut in
+entry.vue). The lazy section's WhenVisible path is unwalkable on the harness — the
+fixture carries the loaded states; the skeleton + writing paths draw.
 
 7c brief (@Coder5's scoping, 2026-12-24 — react files read, nothing ported yet):
 - The spine is components/infolist-renderer.tsx (345 lines): InfolistRenderer →
@@ -97,3 +109,19 @@ surfaces.
    statuses with EVERY landing, and rerun `node preview/counts.mjs` when files
    port. Deferred by design: SharedTips/Reason (tables), LazyPlaceholder (lazy
    columns), CodeMirror code entry (needs the dep's approval).
+
+## Session-earned lessons (@Coder6, 2026-12-24, 7c)
+
+8. A STRING ref on a component inside another component's forwarded slots
+   (`<template v-for="(_, slot) in $slots" #[slot]>`, the ui wrappers' house
+   pattern) warns "ref cannot be used on hoisted vnodes" and never fires. A
+   FUNCTION ref through the same path works — use `:ref="(i) => (x = i)"`.
+9. The h() closures a renderer needs (renderSchema, a tab's columns) are house
+   style — scene.vue and repeatable-entry.vue both already do it; a self-import
+   (`infolist-items.vue` importing itself) works for the recursion.
+10. The playwright-mcp profile is one-per-machine and another session may hold
+    it; browser-use's own Chromium drives the harness fine (set the viewport
+    with Emulation.setDeviceMetricsOverride, save evidence shots from
+    capture_screenshot()).
+11. WhenVisible needs a real partial-reload page; on the harness, hand the lazy
+    section its loaded states instead of walking the ask.
