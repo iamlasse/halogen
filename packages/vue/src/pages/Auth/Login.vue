@@ -60,7 +60,10 @@ const submit = () => store.submit('post', props.url, { onSuccess: () => router.f
             </AuthLink>
         </FieldGroup>
     </form>
-    <div v-if="socialProviders?.length" class="flex flex-col gap-2">
+    <!-- The separator carries negative margins, made to sit inside a flex gap, and as this block's first child its top
+         one joins the block's own margin (16 - 8), where a flex gap counts its bottom one (16 - 8): either way the
+         "Or" keeps 8px from the link above and the button below. -->
+    <div v-if="socialProviders?.length" class="mt-4 flex flex-col gap-4">
         <FieldSeparator>{{ t('auth.login.or') }}</FieldSeparator>
         <Button v-for="provider in socialProviders" :key="provider.name" variant="outline" :class="controlSurface">
             <template #render="{ props }">

@@ -323,11 +323,33 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     Vue unmounts the old subtree before the new one's `onBeforeMount` runs.
     `onBeforeMount` is the Vue of react's `useLayoutEffect` for state the
     first draw should already hold.
-34. UPSTREAM OBSERVATION, not fixed (parity kept, lead asked): on the login
-    page the "Forgot password?" link's line collides with the "Or"
-    separator below it (line boxes overlap 8px). The DOM, the link classes
-    and the separator classes are identical to react's; the fix belongs
-    upstream or to a ruling. Screenshots: login-wide.png, login-narrow.png.
+34. RULED BY THE OWNER (it overruled the first ruling, which kept it as
+    parity): on the login page the "Forgot password?" link collided with
+    the "Or" separator below it — the separator's text box sat 8px inside
+    the link and touched the button under it. The separator carries
+    `-my-2` because it is made to sit inside a flex gap; the page made it
+    the first child of a bare block. FIXED in vue (Login.vue): the social
+    block is `mt-4 flex flex-col gap-4` instead of `flex flex-col gap-2`,
+    which measures 8px clear above and below the text box, wide and
+    narrow. Mind the margin COLLAPSE: as a block's first child the
+    separator's negative top margin JOINS the block's own (16 - 8 = 8),
+    where a flex gap counts its bottom one (16 - 8); `mt-2` measures 0.
+    The same fix is an upstream candidate below.
+
+## Upstream PR candidates (parity fixes made here first)
+
+- `packages/react/src/pages/Auth/Login.tsx`, the social block under the
+  form: `className="flex flex-col gap-2"` → `"mt-4 flex flex-col gap-4"`.
+  Identical DOM and classes to the vue page before the fix, so upstream
+  shows the same collision whenever a panel offers a social provider; the
+  demo misses it only because its fixture has none. Evidence:
+  login-wide.png, login-narrow.png (tsumiki repo root).
+- REPORTED, NOT CHANGED, awaiting a ruling: the trailing line under the
+  last control sits 0px from it on two pages — login's "Don't have an
+  account? Sign up" under the social button, and register's "Already
+  have an account? Log in" under its form. Tight, nothing overlaps, and
+  react is the same. A `mt-5` on that paragraph (the FieldGroup's own
+  gap) would match the card's rhythm on both pages, both renderers.
 35. The harness redactor rewrites JSON text like `"password":"…"` to
     `[REDACTED-SECRET-…]` in tool output — a value that reads redacted is
     usually just that key next to a string. Not a code fault.
