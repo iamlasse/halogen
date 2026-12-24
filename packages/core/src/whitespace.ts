@@ -3,6 +3,16 @@ export function isBlankText(text: string): boolean {
     return /^\p{White_Space}*$/u.test(text);
 }
 
+// A value that shows as nothing: absent, whitespace only, or an empty list.
+export function isBlank(value: unknown): boolean {
+    return (
+        value === null ||
+        value === undefined ||
+        (typeof value === 'string' && isBlankText(value)) ||
+        (Array.isArray(value) && value.length === 0)
+    );
+}
+
 export function trimEnd(text: string): string {
     return text.replace(/\p{White_Space}+$/u, '');
 }

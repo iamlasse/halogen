@@ -1,4 +1,4 @@
-import { isBlankText } from '@halogenhq/core';
+import { isBlank } from '@halogenhq/core';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useTranslator } from '@/lib/i18n';
 
@@ -23,11 +23,4 @@ export function LazyPlaceholder({ label }: { label: string }) {
     );
 }
 
-export function isBlank(value: unknown) {
-    return (
-        value === null ||
-        value === undefined ||
-        (typeof value === 'string' && isBlankText(value)) ||
-        (Array.isArray(value) && value.length === 0)
-    );
-}
+export { isBlank };

@@ -77,7 +77,7 @@ export {
     shownFields,
 } from './components';
 export { resourceCacheTag, recordCacheTag, linkCacheTags } from './cache-tags';
-export { isBlankText, trim, trimEnd } from './whitespace';
+export { isBlank, isBlankText, trim, trimEnd } from './whitespace';
 export { initials, slug } from './derive';
 export { describeError, errorDescription, errorsUnder, keepPageOnRefusal, refusalToast } from './errors';
 export { type FieldState, fieldState } from './expr';
