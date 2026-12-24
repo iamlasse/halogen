@@ -478,6 +478,7 @@ import SubmitButton from '@/components/submit-button.vue';
 import FailingPart from './failing-part.vue';
 import SlowPart from './slow-part.vue';
 import FormControls from './form-controls.vue';
+import LoginPage from './login-page.vue';
 </script>
 
 <template>
@@ -616,6 +617,10 @@ import FormControls from './form-controls.vue';
             >
                 <AccountDeletion :state="{ url: '/admin/profile', denial: undefined }" />
             </AuthLayout>
+        </div>
+        <!-- The login page: the plain form the server drew, which the page takes over as the bundle arrives. -->
+        <div data-halogen-login="" class="mt-4 max-w-3xl">
+            <LoginPage />
         </div>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->

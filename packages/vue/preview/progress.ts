@@ -156,9 +156,14 @@ export const BATCHES: Batch[] = [
             { name: 'File family, editors', status: 'queued', note: 'the audit’s heavy defer' },
             { name: 'Resource form + create/edit pages', status: 'queued', note: 'after the renderer' },
             {
-                name: 'Auth form pages (login first, then register, resets, confirm, multi-factor)',
+                name: 'Login page (the proving ground)',
+                status: 'walked',
+                note: 'takes the plain form the server drew: its typed values, its ticked box and its focus, then removes it; walked wide and narrow. The post itself is the one thing the harness cannot serve',
+            },
+            {
+                name: 'Register, resets, confirm-password, multi-factor pages',
                 status: 'queued',
-                note: 'login is the proving ground',
+                note: 'multi-factor waits for its challenge and setup pages; each is a small form on the auth card',
             },
         ],
     },

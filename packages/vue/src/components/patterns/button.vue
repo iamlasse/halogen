@@ -78,6 +78,11 @@ const height = computed(() =>
         :focusable-when-disabled="pending"
         :aria-busy="pending || undefined"
     >
+        <!-- A `render` slot draws the button as another element, such as a link that leaves the application, with the
+             button's own look and attributes handed to it. -->
+        <template v-if="$slots.render" #render="scope">
+            <slot name="render" v-bind="scope ?? {}" />
+        </template>
         <!-- The label stays in place under the spinner, unseen, so the button keeps its width and its accessible
         name. -->
         <template v-if="pending === undefined">

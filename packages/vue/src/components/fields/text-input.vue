@@ -191,11 +191,20 @@ const passwordAttrs = computed(() => {
             >
                 <!-- A disabled group is inactive as a whole, its prefix and suffix included. -->
                 <template #render="{ props }">
-                    <InputGroup v-bind="props" :aria-disabled="disabled || undefined" :class="box">
+                    <!-- The primitive's props land on the group, whose own slot name wins them, as a render prop's
+                         element would. -->
+                    <InputGroup
+                        v-bind="props"
+                        data-slot="input-group"
+                        :aria-disabled="disabled || undefined"
+                        :class="box"
+                    >
                         <PasswordInputControl>
                             <template #render="{ props: control }">
+                                <!-- The field's own attributes win over the primitive's, so the input keeps the id its
+                                     label names and a saved focus finds. -->
                                 <input
-                                    v-bind="{ ...passwordAttrs, ...control }"
+                                    v-bind="{ ...control, ...passwordAttrs }"
                                     :class="cn(GROUP_INPUT, groupControlState({ disabled }))"
                                     data-slot="input-group-control"
                                 />
