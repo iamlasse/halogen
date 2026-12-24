@@ -9,7 +9,6 @@ import {
     type FieldSnapshot,
     type FormField,
     type Checkbox as CheckboxType,
-    type DateRangePicker,
     type DateTimePicker,
     type ColorPicker,
     type KeyValue,
@@ -45,6 +44,7 @@ import TextInputField from '@/components/fields/text-input.vue';
 import TextareaField from '@/components/fields/textarea.vue';
 import { FORM_STORE } from '@/components/fields/form-actions';
 import { hasHelperText, hasHint } from '@/components/fields/field-heading';
+import type { FormContext } from '@/components/form/form-context';
 import { useFormField, useFormStore } from '@/lib/use-form-store';
 
 // The text family's fixture, as an edit page's fields would be: the store of a form on the wire's shapes, each
@@ -327,22 +327,31 @@ const store = useFormStore(() => ({
 }));
 provide(FORM_STORE, store);
 
-const fields = components.map((component) => ({ component, field: useFormField(store, component.name) }));
-
-// The ends of the range picker, which the renderer wires from the form's own fields. The fixture wires them by name.
-const endProps = (name: string) => {
-    const entry = fields.find((candidate) => candidate.component.name === name)!;
-    return {
-        component: entry.component as unknown as DateTimePicker,
-        value: entry.field.value.value ?? null,
-        change: (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next),
-        blur: () => leaveField(store, entry.component as unknown as FormField, 'create'),
-        id: entry.component.name,
-        ariaDescribedBy: undefined,
-        error: entry.field.value.error,
-        disabled: entry.field.value.state.disabled === true,
-    };
+// The renderer's context in miniature, which the fields that need the form's URLs read.
+const formContext: FormContext = {
+    store,
+    operation: 'create',
+    resourceUrl: '/admin/posts',
+    optionsUrl: '/admin/posts',
+    optionLabels: {},
+    entryUrls: {},
+    columns: {
+        default: 1,
+        sm: 1,
+        md: 2,
+        lg: 2,
+        xl: 2,
+        '2xl': 2,
+        '3xl': 2,
+        '4xl': 2,
+        '5xl': 2,
+        '6xl': 2,
+        '7xl': 2,
+    } as never,
+    renderItems: () => [],
 };
+
+const fields = components.map((component) => ({ component, field: useFormField(store, component.name) }));
 
 const describedBy = (component: TextInput, field: FieldSnapshot) =>
     [
@@ -359,9 +368,8 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
         <template v-for="entry in fields" :key="entry.component.name">
             <DateRangePickerField
                 v-if="(entry.component as { component?: string }).component === 'DateRangePicker'"
-                :component="entry.component as unknown as DateRangePicker"
-                :start="endProps('starts_at')"
-                :end="endProps('ends_at')"
+                :component="entry.component as never"
+                :context="formContext"
             />
             <ColorPickerField
                 v-else-if="(entry.component as { component?: string }).component === 'ColorPicker'"
