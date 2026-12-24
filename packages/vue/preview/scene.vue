@@ -7,6 +7,8 @@ import {
     type FilterValue,
     type SortLevel,
     type TableLayout as Layout,
+    type CodeEntry,
+    type ImageEntry,
     type TextEntry,
 } from '@halogenhq/core';
 import { ref } from 'vue';
@@ -155,6 +157,32 @@ const entries: { label: string; component: EntryComponent; value: unknown; url?:
             labels: [{ value: 'draft', label: 'Drafting' }],
         } as TextEntry,
         value: 'draft',
+    },
+    {
+        label: 'Avatar',
+        component: { component: 'ImageEntry', name: 'avatar', label: 'Avatar', circular: true, size: 32 } as ImageEntry,
+        value: 'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2732%27 height=%2732%27%3E%3Crect width=%2732%27 height=%2732%27 fill=%27%237c3aed%27/%3E%3C/svg%3E',
+    },
+    {
+        label: 'Pages',
+        component: {
+            component: 'ImageEntry',
+            name: 'pages',
+            label: 'Pages',
+            stacked: true,
+            size: 32,
+            limit: 2,
+        } as ImageEntry,
+        value: [
+            'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2732%27 height=%2732%27%3E%3Crect width=%2732%27 height=%2732%27 fill=%27%237c3aed%27/%3E%3C/svg%3E',
+            'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2732%27 height=%2732%27%3E%3Crect width=%2732%27 height=%2732%27 fill=%27%23059669%27/%3E%3C/svg%3E',
+            'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2732%27 height=%2732%27%3E%3Crect width=%2732%27 height=%2732%27 fill=%27%237c3aed%27/%3E%3C/svg%3E',
+        ],
+    },
+    {
+        label: 'Config',
+        component: { component: 'CodeEntry', name: 'config', label: 'Config', language: 'json' } as CodeEntry,
+        value: { region: 'fra', replicas: 3 },
     },
     {
         label: 'Color',
