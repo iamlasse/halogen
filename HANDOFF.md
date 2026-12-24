@@ -50,3 +50,18 @@ the standalone trio (9), failure surfaces (10).
   by the import block — restore on the next contract sync.
 - Check the branch tip before collecting: the predecessor's last vitest run may
   have stalled mid-push.
+
+## Session-earned lessons (@Coder4's sign-off, 2026-12-24)
+
+1. The react reference files for 7a's remainder were ALREADY READ — re-read
+   entry.tsx (232 lines), text-entry.tsx (179), field-value.tsx (197) first;
+   don't guess.
+2. THE JSX-LEAK TRAP: porting react→Vue late in a long session leaks JSX into
+   computed and template code. Write ONE file at a time and typecheck between
+   files. If you catch a JSX reflex, DELETE rather than fix forward.
+3. Emits can't return values — callback data (server field errors) goes through
+   a function prop named AWAY from the onXxx convention (saved-view-name-dialog's
+   `save` prop is the house example).
+4. Wrapper components (grid, toolbar, any slot-passer): check the slot actually
+   RENDERS before walking further — that bug class passes every static check;
+   only the headed walk catches it.
