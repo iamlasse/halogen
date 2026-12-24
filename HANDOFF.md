@@ -231,4 +231,11 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
 20. The select's number field narrows itself by design (`fieldWidth` →
     max-w-field-number): a narrow Seats group in the fixture is correct, not
     the wrapper-chain trap.
+21. Trim ledger for the select slice: react's `virtualFocus` on the plain
+    select has no vue primitive equivalent — the list draws open and
+    focus-free as the vue primitive gives it (lead-accepted). The
+    relationship, tree and table selects stand in as the searchable variant
+    over their local options until their slice brings the optionsUrl search.
+    The ui combobox-chip gained a `removeLabel` prop so a chip's remove names
+    what it takes out, as react's ChipRemove did.
 
