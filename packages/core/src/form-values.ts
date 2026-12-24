@@ -16,6 +16,7 @@ import type {
     Operation,
     OptionLabel,
     RecordActionState,
+    SelectOption,
     TextInput,
     Textarea,
 } from './contract.gen';
@@ -263,6 +264,20 @@ export function chosenOptionLabel(
     if (!inItems || !Array.isArray(label) || Array.isArray(value)) return label;
     const key = optionKey(value);
     return label.find((option) => option.value === key)?.label;
+}
+
+// What a select-like field chose, with each value named by the field's own options, where the page's `optionLabel`
+// doesn't carry the labels that a relationship chose.
+export function chosenOptions(
+    component: { options?: SelectOption[]; optionGroups?: { options: SelectOption[] }[] },
+    value: unknown,
+    label?: OptionLabel,
+): unknown {
+    if (typeof label === 'string') return label;
+    if (Array.isArray(label)) return label.map((option) => option.label);
+    const options = [...(component.options ?? []), ...(component.optionGroups ?? []).flatMap((group) => group.options)];
+    const named = (item: unknown) => options.find((option) => option.value === String(item))?.label ?? item;
+    return Array.isArray(value) ? value.map(named) : named(value);
 }
 
 // The options that the other items of a list chose, from each item's value, which may be a list: every one that isn't

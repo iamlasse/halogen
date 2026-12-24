@@ -3,6 +3,7 @@ import type { FieldComponent } from './components';
 import type { FieldBase } from './contract.gen';
 import {
     chosenOptionLabel,
+    chosenOptions,
     copyNotification,
     derivedValues,
     fieldFocus,
@@ -225,5 +226,25 @@ describe('copyNotification', () => {
         const t = translator({});
         expect(copyNotification(t, true)).toEqual({ status: 'success', title: 'forms.actions.copied' });
         expect(copyNotification(t, false)).toEqual({ status: 'danger', title: 'forms.actions.copy_failed' });
+    });
+});
+
+describe('chosenOptions', () => {
+    const field = {
+        options: [
+            { value: '1', label: 'Draft' },
+            { value: '2', label: 'Sent' },
+        ],
+    };
+
+    it('names the values that the field owns by its options, one or a list', () => {
+        expect(chosenOptions(field, '2')).toBe('Sent');
+        expect(chosenOptions(field, ['1', '2'])).toEqual(['Draft', 'Sent']);
+        expect(chosenOptions(field, '9')).toBe('9');
+    });
+
+    it('takes the labels that the page carries for the ones a relationship chose', () => {
+        expect(chosenOptions(field, '2', 'Paginated')).toBe('Paginated');
+        expect(chosenOptions(field, '2', [{ value: '2', label: 'Posted' }])).toEqual(['Posted']);
     });
 });

@@ -101,6 +101,7 @@ export {
     initialValues,
     textValue,
     chosenOptionLabel,
+    chosenOptions,
     siblingChoices,
 } from './form-values';
 export { iconNode, keepIconNodes, keepPageIconNodes } from './icon-nodes';

@@ -1,3 +1,4 @@
+import { chosenOptions } from '@halogenhq/core';
 import type {
     CodeEntry,
     ColorEntry,
@@ -5,7 +6,6 @@ import type {
     KeyValueEntry,
     OptionLabel,
     PresentedField,
-    SelectOption,
     TextEntry,
 } from '@halogenhq/core';
 import { BrowserSuspense } from '@/components/suspense';
@@ -43,10 +43,10 @@ export function FieldValue({
         case 'Radio':
         case 'ToggleButtons':
         case 'CheckboxList':
-            return text({ list: Array.isArray(value) }, chosen(component, value, optionLabel));
+            return text({ list: Array.isArray(value) }, chosenOptions(component, value, optionLabel));
         // A tree's records come from the server, which names the chosen one.
         case 'TreeSelect':
-            return text({}, chosen({}, value, optionLabel));
+            return text({}, chosenOptions({}, value, optionLabel));
         case 'Toggle':
         case 'Checkbox':
             return text({});
@@ -143,16 +143,4 @@ function ReadOnlyText({
             </div>
         </div>
     );
-}
-
-function chosen(
-    component: { options?: SelectOption[]; optionGroups?: { options: SelectOption[] }[] },
-    value: unknown,
-    optionLabel?: OptionLabel,
-): unknown {
-    if (typeof optionLabel === 'string') return optionLabel;
-    if (Array.isArray(optionLabel)) return optionLabel.map((option) => option.label);
-    const options = [...(component.options ?? []), ...(component.optionGroups ?? []).flatMap((group) => group.options)];
-    const label = (item: unknown) => options.find((option) => option.value === String(item))?.label ?? item;
-    return Array.isArray(value) ? value.map(label) : label(value);
 }
