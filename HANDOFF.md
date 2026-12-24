@@ -11,21 +11,17 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
-7c CLOSED (collected by the lead, 2026-12-24). 7d WALKED, AWAITING COLLECTION
-(@Coder6, 2026-12-24): the record view + the view modal (record-view.vue,
-view-modal.vue, record-view-modal.vue) with the actions machinery beneath it
-(builtin name/label/icon, action-button, tip's trigger slot + the reason popover,
-action-trigger, record-actions, use-action-runner, action-chunks, action key
-bindings) and the suffix/header-action threading through the infolist renderer.
-Walked on the harness at wide + narrow — ../tsumiki-packages-rust-port/
-recordview-{wide,narrow}.png: the modal draws the record's infolist flat, the
-deploy hook's suffix action and the Security section's header action draw on the
-record, the tab set switches inside the modal, and a run's visit is the harness's
-blocked one. coverage 16/75 lib, 52/289 components. Board row = walked.
-NOTE: the fork's contract v1 carries no `peek`/`peek-card` wire fields — the lead's
-parity naming maps onto the view modal here; they land on the next contract sync
-(like promotedFilters). NEXT: the lead collects 7d, then 8 record-navigation, 9
-standalone trio, 10 failure surfaces close P2.
+7c CLOSED (collected by the lead, 2026-12-24). 7d CLOSED (collected by the lead,
+2026-12-24). 8 WALKED, AWAITING COLLECTION (@Coder6, 2026-12-24): record-navigation
++ neighbours — core's record-navigation.ts graduated from upstream main (listOf/
+withList/withParameter + tests + the catalog's navigation words), the vue WhenShown
+(eager deferred prop, asks once after writes), record-navigation.vue +
+record-neighbours.vue (position + the two links that carry the list's query,
+prefetch on click with cache tags, j/k bindings). The contract's RecordNavigation
+type and the resource's withoutRecordNavigation join on the contract sync
+(promotedFilters precedent). Walked at wide + narrow — ../tsumiki-packages-rust-port/
+recordnav-{wide,narrow}.png; the fixture page opens from ?list=/admin/posts.
+NEXT: the lead collects 8, then 9 standalone trio, 10 failure surfaces close P2.
 
 7c cuts (each waits for its slice, disclosed in the commits): the section's own save
 and its header/footer actions (form-side), a section's record action and an entry's
@@ -143,3 +139,7 @@ fixture carries the loaded states; the skeleton + writing paths draw.
     "locateUnresolvedAsyncRoot" crash — guard the slot before it reaches :is.
 15. A half-patched scene in HMR poisons the console with errors the reload
     won't repeat: judge console output after a clean load.
+16. Slice 8 taught two gate habits: the package's newer catalog keys go in core's
+    en.json with a "fork predates" commit (the list's keys did it first), and a
+    failed heredoc compound can silently drop an earlier step — re-verify the
+    file, not the intent.
