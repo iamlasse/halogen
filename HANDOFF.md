@@ -244,5 +244,10 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     relationship, tree and table selects stand in as the searchable variant
     over their local options until their slice brings the optionsUrl search.
     The ui combobox-chip gained a `removeLabel` prop so a chip's remove names
-    what it takes out, as react's ChipRemove did.
+    what it takes out, as react's ChipRemove did. Beside the trims: any
+    control walk that types into the fixture form arms the leave-prompt
+    fixture — the next navigation opens a beforeunload dialog that freezes
+    the page. Accept it (Page.handleJavaScriptDialog accept=true) or clear
+    the dirty field before navigating, and close open popups before a
+    screenshot.
 
