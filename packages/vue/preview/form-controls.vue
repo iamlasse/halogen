@@ -9,6 +9,7 @@ import {
     type FieldSnapshot,
     type FormField,
     type Checkbox as CheckboxType,
+    type DateRangePicker,
     type DateTimePicker,
     type ColorPicker,
     type KeyValue,
@@ -28,6 +29,7 @@ import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
 import CheckboxField from '@/components/fields/checkbox.vue';
 import CheckboxListField from '@/components/fields/checkbox-list.vue';
+import DateRangePickerField from '@/components/fields/date-range-picker.vue';
 import DateTimePickerField from '@/components/fields/date-time-picker.vue';
 import ColorPickerField from '@/components/fields/color-picker.vue';
 import KeyValueField from '@/components/fields/key-value.vue';
@@ -275,6 +277,30 @@ const components = [
         swatches: ['#7c3aed', '#059669', '#dc2626', '#f59e0b'],
     },
     {
+        component: 'DateTimePicker',
+        name: 'starts_at',
+        label: 'From',
+        minutesStep: 30,
+        withoutTime: true,
+    },
+    {
+        component: 'DateTimePicker',
+        name: 'ends_at',
+        label: 'To',
+        minutesStep: 30,
+        withoutTime: true,
+    },
+    {
+        component: 'DateRangePicker',
+        name: 'stay',
+        label: 'Stay',
+        children: [
+            { component: 'DateTimePicker', name: 'starts_at', label: 'From' },
+            { component: 'DateTimePicker', name: 'ends_at', label: 'To' },
+        ],
+        helperText: 'Whole days.',
+    },
+    {
         component: 'Select',
         name: 'kind',
         label: 'Kind',
@@ -303,6 +329,21 @@ provide(FORM_STORE, store);
 
 const fields = components.map((component) => ({ component, field: useFormField(store, component.name) }));
 
+// The ends of the range picker, which the renderer wires from the form's own fields. The fixture wires them by name.
+const endProps = (name: string) => {
+    const entry = fields.find((candidate) => candidate.component.name === name)!;
+    return {
+        component: entry.component as unknown as DateTimePicker,
+        value: entry.field.value.value ?? null,
+        change: (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next),
+        blur: () => leaveField(store, entry.component as unknown as FormField, 'create'),
+        id: entry.component.name,
+        ariaDescribedBy: undefined,
+        error: entry.field.value.error,
+        disabled: entry.field.value.state.disabled === true,
+    };
+};
+
 const describedBy = (component: TextInput, field: FieldSnapshot) =>
     [
         hasHelperText(component) && descriptionId(component.name),
@@ -316,8 +357,14 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <DateRangePickerField
+                v-if="(entry.component as { component?: string }).component === 'DateRangePicker'"
+                :component="entry.component as unknown as DateRangePicker"
+                :start="endProps('starts_at')"
+                :end="endProps('ends_at')"
+            />
             <ColorPickerField
-                v-if="(entry.component as { component?: string }).component === 'ColorPicker'"
+                v-else-if="(entry.component as { component?: string }).component === 'ColorPicker'"
                 :component="entry.component as unknown as ColorPicker"
                 :value="entry.field.value.value ?? null"
                 :change="
