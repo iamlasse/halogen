@@ -9,6 +9,8 @@ import {
     type FieldSnapshot,
     type FormField,
     type Checkbox as CheckboxType,
+    type Radio as RadioType,
+    type Toggle as ToggleType,
     type OneTimeCodeInput,
     type Select,
     type Textarea,
@@ -17,6 +19,8 @@ import {
 import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
 import CheckboxField from '@/components/fields/checkbox.vue';
+import RadioField from '@/components/fields/radio.vue';
+import ToggleField from '@/components/fields/toggle.vue';
 import OneTimeCodeField from '@/components/fields/one-time-code-input.vue';
 import SelectField from '@/components/fields/select.vue';
 import TextInputField from '@/components/fields/text-input.vue';
@@ -153,6 +157,25 @@ const components = [
         helperText: 'The six digits the app shows.',
     },
     {
+        component: 'Radio',
+        name: 'visibility',
+        label: 'Visibility',
+        inline: true,
+        options: [
+            { value: 'public', label: 'Public' },
+            { value: 'members', label: 'Members' },
+        ],
+        descriptions: { members: 'Only signed-in members read it.' },
+        disabledOptions: ['members'],
+    },
+    {
+        component: 'Toggle',
+        name: 'notify',
+        label: 'Notify me',
+        onIcon: 'bell',
+        onColor: 'info',
+    },
+    {
         component: 'Select',
         name: 'kind',
         label: 'Kind',
@@ -188,8 +211,34 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <RadioField
+                v-if="(entry.component as { component?: string }).component === 'Radio'"
+                :component="entry.component as unknown as RadioType"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+            <ToggleField
+                v-else-if="(entry.component as { component?: string }).component === 'Toggle'"
+                :component="entry.component as unknown as ToggleType"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <CheckboxField
-                v-if="(entry.component as { component?: string }).component === 'Checkbox'"
+                v-else-if="(entry.component as { component?: string }).component === 'Checkbox'"
                 :component="entry.component as unknown as CheckboxType"
                 :value="entry.field.value.value ?? null"
                 :change="
