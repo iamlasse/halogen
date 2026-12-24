@@ -1,4 +1,18 @@
-import { readJson, removeStorage, SINGLE_KEYS, writeJson } from '@halogenhq/core';
+import {
+    isSafeUrl,
+    isPanelUrl,
+    pathOf,
+    readJson,
+    removeStorage,
+    SINGLE_KEYS,
+    writeJson,
+    type Action,
+    type RecordActionState,
+} from '@halogenhq/core';
+import { router } from '@inertiajs/vue3';
+import { actionLabel, builtinName } from '@/components/actions/builtin-actions';
+import { usePanel } from '@/lib/panel-context';
+import { useTranslator } from '@/lib/i18n';
 import { shortcuts } from '@ui-sdk/vue/shortcuts';
 import {
     computed,
@@ -125,4 +139,58 @@ export function availableKeys(keys: string) {
         .split(' ')
         .filter((binding) => !isSingleKey(binding))
         .join(' ');
+}
+
+// The actions whose shortcuts a page binds, as its triggers draw them.
+export type ActionRun = {
+    // By the action's name. One without a state isn't shown.
+    states: Record<string, RecordActionState>;
+    run: (action: Action, trigger: HTMLElement | null) => void;
+    running: string | undefined;
+};
+
+// Each action's shortcut runs once, though several of a page's lists may declare it.
+export function useActionKeyBindings(actions: MaybeRefOrGetter<Action[]>, shown: () => ActionRun) {
+    const bindingOf = useActionBinding(shown);
+    useKeyBindings(
+        computed(() =>
+            toValue(actions)
+                .filter((action) => shown().states[action.name] && action.keyBindings)
+                .map(bindingOf),
+        ),
+    );
+}
+
+// An action runs as its trigger would, opening its modal first or following its URL.
+function useActionBinding(shown: () => ActionRun | null): (action: Action) => KeyBinding {
+    const panel = usePanel();
+    const t = useTranslator();
+    return (action) => ({
+        id: action.name,
+        label: actionLabel(action, t),
+        keys: action.keyBindings ?? '',
+        isEnabled: () => {
+            const on = shown();
+            const state = on?.states[action.name];
+            return !!state && !state.disabled && on?.running !== action.name;
+        },
+        run: () => {
+            const on = shown();
+            const url = on?.states[action.name]?.url;
+            if (url && !action.inModal) follow(action, url, panel.value.path);
+            else on?.run(action, focused());
+        },
+    });
+}
+
+function follow(action: Action, url: string, panelPath: string) {
+    if (!isSafeUrl(url)) return;
+    if (action.openUrlInNewTab) window.open(url, '_blank', 'noopener,noreferrer');
+    else if (builtinName(action) || isPanelUrl(url, panelPath)) router.visit(pathOf(url));
+    else window.location.assign(url);
+}
+
+// The focus returns to it once a modal that a shortcut opened closes.
+function focused(): HTMLElement | null {
+    return document.activeElement instanceof HTMLElement ? document.activeElement : null;
 }
