@@ -83,3 +83,10 @@ export function chartColor(color: Color | null | undefined, index: number): stri
 export function forValue<T extends { value: unknown }>(entries: T[] | undefined, value: unknown): T | undefined {
     return entries?.find((entry) => sameJson(entry.value, value));
 }
+
+// The colors that a color column or entry holds: the value's strings, or each item's of a list.
+export function colorsOf(value: unknown): string[] {
+    return (Array.isArray(value) ? value : [value]).filter(
+        (color): color is string => typeof color === 'string' && color !== '',
+    );
+}

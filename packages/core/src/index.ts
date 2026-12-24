@@ -33,7 +33,7 @@ export { RECORDS_CHANGED, COLLABORATION_UPDATED } from './broadcast-events';
 export { formatNumber, formatKilobytes, limitWords, splitList } from './format';
 export { loadCatalog, registerCatalog } from './catalog';
 export { type MessageKey, type Translator, translator, directionOf, localeName } from './i18n';
-export { isColor, colorClass, chartColor, forValue } from './color-map';
+export { isColor, colorClass, chartColor, colorsOf, forValue } from './color-map';
 export {
     userStorageKey,
     storageOwnerKey,

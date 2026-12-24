@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Color } from './contract.gen';
-import { CHART_PALETTE, chartColor, colorClass, isColor, isCustomColor, forValue } from './color-map';
+import { CHART_PALETTE, chartColor, colorClass, colorsOf, isColor, isCustomColor, forValue } from './color-map';
 import { stylesheet } from '../test/stylesheet';
 
 const BUILTIN = ['primary', 'gray', 'success', 'warning', 'danger', 'info'] as const;
@@ -104,4 +104,10 @@ it('finds the entry whose value the cell holds', () => {
     expect(forValue(entries, 'sent')?.color).toBe('success');
     expect(forValue(entries, 'lost')).toBeUndefined();
     expect(forValue(undefined, 'draft')).toBeUndefined();
+});
+
+it('holds the strings of a value or a list as its colors', () => {
+    expect(colorsOf('#ff0000')).toEqual(['#ff0000']);
+    expect(colorsOf(['#ff0000', '', 3, null])).toEqual(['#ff0000']);
+    expect(colorsOf(null)).toEqual([]);
 });
