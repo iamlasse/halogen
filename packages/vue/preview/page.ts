@@ -1,7 +1,8 @@
 // The fixture's page props: the panel at `/admin`, in `en`, with what the ported components read. The frozen
 // conformance scenes join when their machinery ports.
 export const panelPage: { url: string; props: Record<string, unknown> } = {
-    url: '/admin',
+    // The record's page, opened from the posts list, whose query the navigation's neighbours follow.
+    url: '/admin?list=/admin/posts',
     props: {
         panel: {
             path: '/admin',
@@ -15,5 +16,7 @@ export const panelPage: { url: string; props: Record<string, unknown> } = {
             sidebar: {},
         },
         auth: { user: null },
+        // The record's neighbours in the list that led to the page, which the navigation draws.
+        recordNavigation: { previous: '1', next: '3', position: 2, total: 12 },
     },
 };

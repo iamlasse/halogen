@@ -453,6 +453,9 @@ const fixtureView = {
     lazyEntries,
 } as unknown as RecordView;
 const viewOpen = ref(false);
+
+// The record's neighbours in the list that led here, which the page's URL names; the walk opens `?list=/admin/posts`.
+import RecordNavigation from '@/components/record-navigation.vue';
 </script>
 
 <template>
@@ -547,6 +550,10 @@ const viewOpen = ref(false);
             :on-closed="() => undefined"
             @update:open="(next) => (viewOpen = next)"
         />
+        <!-- The record's neighbours in the list that led here, which end the header's actions. -->
+        <div data-halogen-navigation="" class="mt-2 flex max-w-3xl items-center">
+            <RecordNavigation :resource="fixtureResource" page="view" />
+        </div>
         <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
             <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
                 {{ badge.label }}

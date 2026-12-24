@@ -52,7 +52,7 @@ export const BATCHES: Batch[] = [
                 status: 'walked',
                 note: 'the view modal reads the record-view endpoint; suffix + section header actions run on the record',
             },
-            { name: 'Record navigation', status: 'queued', note: 'prev/next/neighbours' },
+            { name: 'Record navigation', status: 'walked', note: 'prev/next in the list’s query, j/k, prefetch; collected with 8' },
             {
                 name: 'Banner, sub-navigation, leave-prompt',
                 status: 'queued',
