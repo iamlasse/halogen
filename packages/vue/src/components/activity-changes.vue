@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { isPresented, type ActivityChange } from '@halogenhq/core';
 import { ArrowRightIcon } from '@lucide/vue';
-import { computed, type HTMLAttributes } from 'vue';
+import { reactive, type HTMLAttributes } from 'vue';
 import ActivityValue from '@/components/activity-value.vue';
 import Collapsible from '@/components/ui/collapsible/collapsible.vue';
 import CollapsibleContent from '@/components/ui/collapsible/collapsible-content.vue';
@@ -17,6 +17,9 @@ const { changes, class: className } = defineProps<{
 }>();
 
 const t = useTranslator();
+
+// The toggles the rows opened, which the collapsible holds from outside.
+const shown = reactive(new Set<string>());
 
 // In characters. A longer value shows behind a toggle.
 const LONG_TEXT = 120;
@@ -41,7 +44,14 @@ const isLong = (change: ActivityChange): boolean => {
             <dt class="text-xs font-medium text-muted-foreground">{{ change.label }}</dt>
             <dd class="min-w-0">
                 <span v-if="change.masked" class="text-muted-foreground italic">{{ t('activity.changed') }}</span>
-                <Collapsible v-else-if="isLong(change)">
+                <Collapsible
+                    v-else-if="isLong(change)"
+                    :open="shown.has(change.field)"
+                    @update:open="
+                        (next) =>
+                            shown.has(change.field) ? next || shown.delete(change.field) : shown.add(change.field)
+                    "
+                >
                     <CollapsibleTrigger class="text-sm text-primary-text link-underline">
                         {{ t('activity.show_change') }}
                     </CollapsibleTrigger>

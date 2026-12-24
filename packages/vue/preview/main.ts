@@ -36,6 +36,7 @@ await createInertiaApp({
         flash: {},
         rescuedProps: [],
         rememberedState: {},
+        scrollProps: panelPage.scrollProps,
     },
     // Inertia's resolver takes the component, whose SFC type misses the resolver's index signature. `/progress`
     // reads the parity board; everything else is the fixture.

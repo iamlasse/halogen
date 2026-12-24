@@ -468,6 +468,7 @@ import RecordChangedBanner from '@/components/record-changed-banner.vue';
 import SubNavigation from '@/components/sub-navigation.vue';
 import LeavePrompt from '@/components/leave-prompt.vue';
 import DirtyForm from './dirty-form.vue';
+import ActivityTimeline from '@/components/activity-timeline.vue';
 import PartBoundary from '@/components/part-boundary.vue';
 import PageFailed from '@/components/page-failed.vue';
 import Suspense from '@/components/suspense.vue';
@@ -588,7 +589,7 @@ import SlowPart from './slow-part.vue';
                 :items="
                     [
                         { label: 'Overview', url: '/admin/posts/overview', isActive: true },
-                        { label: 'Comments', url: '/admin/posts/comments', icon: 'chat-bubble' },
+                        { label: 'Comments', url: '/admin/posts/comments', icon: 'message-circle' },
                         { label: 'Meta', url: '/admin/posts/meta' },
                     ] as never
                 "
@@ -600,6 +601,10 @@ import SlowPart from './slow-part.vue';
             <DirtyForm />
         </div>
         <LeavePrompt />
+        <!-- The record's activity timeline, which the View page holds under its sections. -->
+        <div data-halogen-activity="" class="mt-4 max-w-3xl">
+            <ActivityTimeline url="/admin/activity" />
+        </div>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
         <div data-halogen-failures="" class="mt-4 flex max-w-3xl flex-col gap-3">
