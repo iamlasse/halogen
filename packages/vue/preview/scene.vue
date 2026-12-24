@@ -134,6 +134,28 @@ const entries: { label: string; component: EntryComponent; value: unknown; url?:
         value: null,
     },
     {
+        label: 'Color',
+        component: {
+            component: 'ColorEntry',
+            name: 'color',
+            label: 'Color',
+            wrap: true,
+            copyable: true,
+        } as TextEntry,
+        value: ['#7c3aed', '#059669'],
+    },
+    {
+        label: 'Meta',
+        component: {
+            component: 'KeyValueEntry',
+            name: 'meta',
+            label: 'Meta',
+            keyLabel: 'Field',
+            valueLabel: 'Reading',
+        } as TextEntry,
+        value: { Env: 'production', Replicas: 3, Note: null },
+    },
+    {
         label: 'Site',
         component: {
             component: 'TextEntry',

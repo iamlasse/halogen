@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import type { Alignment, EntryComponent, TextEntry } from '@halogenhq/core';
+import type { Alignment, EntryComponent } from '@halogenhq/core';
 import { computed } from 'vue';
 import CopyButton from '@/components/entries/copy-button.vue';
+import EntryContent from '@/components/entries/entry-content.vue';
 import { ENTRY_LABEL } from '@/components/entries/entry-label';
 import EntryValue from '@/components/entries/entry-value.vue';
 import Field from '@/components/ui/field/field.vue';
@@ -9,9 +10,8 @@ import FieldDescription from '@/components/ui/field/field-description.vue';
 import FieldTitle from '@/components/ui/field/field-title.vue';
 import { cn } from '@/lib/cn';
 
-// shortcut: EntryView only renders a text entry, a link of it, and its copy button for now; the other entry kinds, a
-// custom entry's host component, a repeatable entry's schema and the record's suffix action come with the slices after
-// this one. A translatable entry's fallback locale comes with the View page.
+// shortcut: EntryView draws the entry kinds that have landed; a repeatable entry's schema, the record's suffix action
+// and a translatable entry's fallback locale come with the slices after this one.
 const { component, value, url, inForm } = defineProps<{
     component: EntryComponent;
     value: unknown;
@@ -32,7 +32,6 @@ const ALIGNMENTS: Record<Alignment, string> = {
 // values of an infolist's inline entries in line.
 const labelId = `${component.name}-label`;
 const copyable = 'copyable' in component && !!component.copyable;
-const textComponent = computed(() => (component.component === 'TextEntry' ? (component as TextEntry) : undefined));
 const titleClass = computed(() =>
     cn(
         inForm ? 'min-h-5 leading-snug' : ENTRY_LABEL,
@@ -60,11 +59,15 @@ const valueClass = computed(() =>
         <div :class="valueClass">
             <div v-if="copyable" class="flex min-w-0 items-start gap-1">
                 <div class="min-w-0">
-                    <EntryValue v-if="textComponent" :component="textComponent" :value :url />
+                    <EntryValue :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
+                        <EntryContent :component :value />
+                    </EntryValue>
                 </div>
                 <CopyButton :label="component.label" :value />
             </div>
-            <EntryValue v-else-if="textComponent" :component="textComponent" :value :url />
+            <EntryValue v-else :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
+                <EntryContent :component :value />
+            </EntryValue>
             <FieldDescription v-if="component.helperText">{{ component.helperText }}</FieldDescription>
         </div>
     </Field>
