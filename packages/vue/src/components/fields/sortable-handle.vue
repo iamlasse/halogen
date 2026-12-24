@@ -35,8 +35,10 @@ const t = useTranslator();
         :title="t('forms.fields.sortable.handle', { label })"
         :class="cn('cursor-grab touch-none active:cursor-grabbing', className)"
     >
-        <template #render="{ props }">
-            <Button variant="ghost" :size v-bind="props" />
+        <template #render="{ props, children }">
+            <Button variant="ghost" :size v-bind="props">
+                <component :is="children" />
+            </Button>
         </template>
         <GripVerticalIcon aria-hidden="true" />
     </parts.Handle>

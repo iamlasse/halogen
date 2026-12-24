@@ -1,37 +1,27 @@
 <script setup lang="ts">
 import { sortableMessage, type SortableOptions } from '@halogenhq/core/sortable';
-import type { HTMLAttributes } from 'vue';
 import { parts } from '@/components/fields/sortable';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
-const {
-    keys,
-    orientation,
-    class: className,
-} = defineProps<{
+const { keys, orientation } = defineProps<{
     // The keys of the items, in order.
     keys: string[];
-    // Runs once a move drops.
-    change: (keys: string[]) => void;
     orientation?: SortableOptions['orientation'];
-    class?: HTMLAttributes['class'];
 }>();
 
+// Runs once a move drops, with the keys in their new order.
 const emit = defineEmits<{ reorder: [keys: string[]] }>();
 
 const t = useTranslator();
 </script>
 
-<!-- Core's `sortable` primitive, whose keys `SortableInstructions` describe to screen readers. `render` draws the list
-     as another element, such as a table's body. -->
+<!-- Core's `sortable` primitive, whose keys the instructions describe to screen readers. The slot hands down the
+     order a move shows while an item is up; the root's class and attributes fall through, as a grid's `contents`. -->
 <template>
     <parts.Root
-        v-bind="$attrs"
         :value="keys"
         :orientation="orientation"
         :message="sortableMessage(t)"
-        :class="className"
         @update:value="(next: string[]) => emit('reorder', next)"
     >
         <template #default="{ state }">

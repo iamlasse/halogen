@@ -1,21 +1,21 @@
 <script setup lang="ts">
 import { isBlankText, trim, colorClass, errorId, type SplitKey, type TagsInput } from '@halogenhq/core';
 import type { FormDataConvertible } from '@inertiajs/core';
-import {
-    Combobox,
-    ComboboxChips,
-    ComboboxContent,
-    ComboboxInput,
-    ComboboxItem,
-    ComboboxList,
-    ComboboxValue,
-} from '@ui-sdk/vue/combobox';
-import { computed, ref } from 'vue';
+import { Combobox, ComboboxContent, ComboboxItem, ComboboxList, ComboboxValue } from '@ui-sdk/vue/combobox';
+import { ArrowLeftIcon, ArrowRightIcon } from '@lucide/vue';
+import { computed, h, ref, useId } from 'vue';
 import { chipsBox, controlState } from '@/components/fields/control-state';
 import FieldHeading from '@/components/fields/field-heading.vue';
 import FieldHelperText from '@/components/fields/field-helper-text.vue';
 import Field from '@/components/ui/field/field.vue';
 import FieldError from '@/components/ui/field/field-error.vue';
+import SortableHandle from '@/components/fields/sortable-handle.vue';
+import SortableInstructions from '@/components/fields/sortable-instructions.vue';
+import SortableItem from '@/components/fields/sortable-item.vue';
+import SortableList from '@/components/fields/sortable-list.vue';
+import Button from '@/components/ui/button.vue';
+import ComboboxChips from '@/components/ui/combobox/combobox-chips.vue';
+import ComboboxChipsInput from '@/components/ui/combobox/combobox-chips-input.vue';
 import ComboboxChipPart from '@/components/ui/combobox/combobox-chip.vue';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
@@ -41,6 +41,72 @@ const tags = computed(() => (Array.isArray(value) ? value.map(String) : []));
 const query = ref('');
 const editable = computed(() => !disabled && !readOnly);
 const sortable = computed(() => editable.value && !!component.reorderable);
+// Every handle of the list points at the instructions by this id, for screen readers alone.
+const instructions = useId();
+
+const move = (chosen: string[], index: number, to: number) => {
+    const next = [...chosen];
+    next.splice(to, 0, ...next.splice(index, 1));
+    change(next);
+};
+
+// A chip of one tag: its handle in a list that reorders, the tag between its prefix and suffix, the buttons that move
+// it when the field asks for them, and its remove while the user can change the list.
+const chip = (tag: string, chosen: string[]) => {
+    const index = chosen.indexOf(tag);
+    const withButtons = sortable.value && !!component.reorderableWithButtons;
+    const body = h(
+        ComboboxChipPart,
+        {
+            value: tag,
+            showRemove: editable.value,
+            removeLabel: t('forms.fields.tags.remove', { label: tag }),
+            class: cn(
+                component.color ? colorClass(component.color, 'subtle') : 'bg-secondary',
+                sortable.value && 'ps-0',
+                // The registry dims and locks a chip that holds a disabled button, as a disabled field's chips do; a
+                // move button disabled at either end of the list leaves its chip as it is.
+                withButtons && 'has-disabled:pointer-events-auto has-disabled:cursor-auto has-disabled:opacity-100',
+            ),
+        },
+        () => [
+            sortable.value ? h(SortableHandle, { value: tag, label: tag, instructions, size: 'icon-xs' }) : null,
+            tagPrefix,
+            tag,
+            tagSuffix,
+            withButtons
+                ? [
+                      h(
+                          Button,
+                          {
+                              type: 'button',
+                              variant: 'ghost',
+                              size: 'icon-xs',
+                              disabled: index === 0,
+                              'aria-label': t('forms.fields.tags.move_back', { label: tag }),
+                              onClick: () => move(chosen, index, index - 1),
+                          },
+                          () => h(ArrowLeftIcon, { ariaHidden: 'true', class: 'rtl:rotate-180' }),
+                      ),
+                      h(
+                          Button,
+                          {
+                              type: 'button',
+                              variant: 'ghost',
+                              size: 'icon-xs',
+                              disabled: index === chosen.length - 1,
+                              'aria-label': t('forms.fields.tags.move_forward', { label: tag }),
+                              onClick: () => move(chosen, index, index + 1),
+                          },
+                          () => h(ArrowRightIcon, { ariaHidden: 'true', class: 'rtl:rotate-180' }),
+                      ),
+                  ]
+                : null,
+        ],
+    );
+    // The list draws its items in the order a move shows while an item is up, so a chip finds its place by its tag.
+    return sortable.value ? h(SortableItem, { key: tag, value: tag }, () => body) : body;
+};
 
 // Splits `typed` at the separator, and keeps `rest` in the input.
 const add = (typed: string, rest = '') => {
@@ -87,26 +153,31 @@ const split = (event: globalThis.KeyboardEvent) => {
             <ComboboxChips :class="cn(chipsBox, controlState({ readOnly, disabled }))">
                 <ComboboxValue>
                     <template #default="{ value: chosen }">
-                        <!-- The chips' order the sortable slice reorders; without it a chip holds its place, and its
-                             remove still takes it out. -->
-                        <ComboboxChipPart
-                            v-for="tag in chosen as string[]"
-                            :key="tag"
-                            :value="tag"
-                            :show-remove="editable"
-                            :remove-label="t('forms.fields.tags.remove', { label: tag })"
-                            :class="
-                                cn(
-                                    component.color ? colorClass(component.color, 'subtle') : 'bg-secondary',
-                                    sortable && 'ps-0',
-                                )
-                            "
+                        <SortableList
+                            v-if="sortable"
+                            :keys="chosen as string[]"
+                            orientation="grid"
+                            class="contents"
+                            @reorder="(keys: string[]) => change(keys)"
                         >
-                            {{ tagPrefix }}{{ tag }}{{ tagSuffix }}
-                        </ComboboxChipPart>
+                            <template #default="{ order }">
+                                <component
+                                    :is="chip(tag, chosen as string[])"
+                                    v-for="tag in order as string[]"
+                                    :key="tag"
+                                />
+                            </template>
+                        </SortableList>
+                        <template v-else>
+                            <component
+                                :is="chip(tag, chosen as string[])"
+                                v-for="tag in chosen as string[]"
+                                :key="tag"
+                            />
+                        </template>
                     </template>
                 </ComboboxValue>
-                <ComboboxInput
+                <ComboboxChipsInput
                     :id
                     :placeholder="editable ? (placeholder ?? t('forms.fields.tags.placeholder')) : undefined"
                     enterkeyhint="enter"
@@ -125,6 +196,7 @@ const split = (event: globalThis.KeyboardEvent) => {
                 </ComboboxList>
             </ComboboxContent>
         </Combobox>
+        <SortableInstructions v-if="sortable" :id="instructions" />
         <FieldHelperText :component :id :value />
         <FieldError :id="errorId(id)">{{ error }}</FieldError>
     </Field>
