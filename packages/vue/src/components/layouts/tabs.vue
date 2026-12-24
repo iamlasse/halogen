@@ -71,7 +71,7 @@ const holdPanel = (tab: Tab, instance: ComponentPublicInstance | null) => {
         <!-- The builder takes no label for its tabs, so they are named as Filament names an unlabeled set. The selected
              tab's bar hangs under it, which the scrolling list keeps room for rather than clip. -->
         <TabsList
-            ref="row"
+            :ref="(instance) => (row = instance as ComponentPublicInstance | null)"
             variant="line"
             :aria-label="t('forms.layouts.tabs')"
             :class="
@@ -92,7 +92,7 @@ const holdPanel = (tab: Tab, instance: ComponentPublicInstance | null) => {
             >
                 <Icon v-if="entry.tab.icon" :name="entry.tab.icon" />
                 <!-- The flex layout drops the space, so the badge carries one of its own, apart from the label. -->
-                {{ ' '
+                {{ entry.tab.label + ' '
                 }}<span
                     v-if="badgeOf(entry) !== undefined && entry.errors === 0"
                     data-halogen-badge=""
