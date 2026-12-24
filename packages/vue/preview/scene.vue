@@ -456,6 +456,10 @@ const viewOpen = ref(false);
 
 // The record's neighbours in the list that led here, which the page's URL names; the walk opens `?list=/admin/posts`.
 import RecordNavigation from '@/components/record-navigation.vue';
+import RecordChangedBanner from '@/components/record-changed-banner.vue';
+import SubNavigation from '@/components/sub-navigation.vue';
+import LeavePrompt from '@/components/leave-prompt.vue';
+import DirtyForm from './dirty-form.vue';
 </script>
 
 <template>
@@ -554,6 +558,34 @@ import RecordNavigation from '@/components/record-navigation.vue';
         <div data-halogen-navigation="" class="mt-2 flex max-w-3xl items-center">
             <RecordNavigation :resource="fixtureResource" page="view" />
         </div>
+        <!-- The standalone trio: the changed record's banners, the page's sub-navigation, and the leaving prompt
+             over the stand-in form. -->
+        <div data-halogen-banners="" class="mt-4 flex max-w-3xl flex-col gap-2">
+            <RecordChangedBanner
+                :change="{ deleted: false, by: { name: 'Ada Lovelace' } } as never"
+                :conflicts="2"
+                @review="() => undefined"
+            />
+            <RecordChangedBanner :change="{ deleted: true, by: { name: 'Grace Hopper' } } as never" :conflicts="0" />
+            <RecordChangedBanner :change="{ deleted: false, by: { name: 'Ada Lovelace' } } as never" :conflicts="0" />
+        </div>
+        <div data-halogen-sub-nav="" class="mt-4 max-w-3xl">
+            <SubNavigation
+                :items="
+                    [
+                        { label: 'Overview', url: '/admin/posts/overview', isActive: true },
+                        { label: 'Comments', url: '/admin/posts/comments', icon: 'chat-bubble' },
+                        { label: 'Meta', url: '/admin/posts/meta' },
+                    ] as never
+                "
+            >
+                <div class="rounded-lg border p-4 text-sm text-muted-foreground">The page's body.</div>
+            </SubNavigation>
+        </div>
+        <div data-halogen-leave="" class="mt-4 max-w-3xl">
+            <DirtyForm />
+        </div>
+        <LeavePrompt />
         <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
             <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
                 {{ badge.label }}

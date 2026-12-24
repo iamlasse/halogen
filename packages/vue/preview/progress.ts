@@ -59,8 +59,8 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Banner, sub-navigation, leave-prompt',
-                status: 'queued',
-                note: 'record-changed, sub-nav, unsaved changes',
+                status: 'walked',
+                note: 'record-changed banner + Banner pattern, sub-navigation row/column, the leaving dialog',
             },
             { name: 'Failure surfaces', status: 'queued', note: 'suspense, error boundary, page-failed' },
         ],

@@ -14,9 +14,11 @@ export const panelPage: { url: string; props: Record<string, unknown> } = {
             loginField: 'email',
             navigation: [],
             sidebar: {},
+            unsavedChangesAlerts: true,
         },
         auth: { user: null },
         // The record's neighbours in the list that led to the page, which the navigation draws.
         recordNavigation: { previous: '1', next: '3', position: 2, total: 12 },
+        subNavigationBadges: { '/admin/posts/comments': { label: '3', color: 'info', tooltip: '3 waiting' } },
     },
 };
