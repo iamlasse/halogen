@@ -255,4 +255,48 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     the page. Accept it (Page.handleJavaScriptDialog accept=true) or clear
     the dirty field before navigating, and close open popups before a
     screenshot.
+21a. Renderer trims (lead-collected as disclosed): a tab set, a wizard, a
+    fused group and a related record's form stack their components
+    without chrome; the table of contents, the locale switcher, field
+    suggestions, the repeater and builder lists, the content components
+    and the host (custom) fields wait for their slices. The registry's
+    end addon carries `-0.3rem` so its button sits ~3px inside the
+    border — the addon box, not the content, is the 4px the form reports
+    past its edge; same classes in react, by design.
 
+22. A `defineProps()` default may reference NEITHER a local constant
+    (`columns = FORM_COLUMNS` → a compile error) NOR another prop
+    (`optionsUrl = resourceUrl` → "resourceUrl is not defined" at
+    mount). vue-tsc AND the lint pass both; only the browser build
+    refuses, and the scene then fails to mount with an EMPTY app root and
+    no overlay for the second kind. Inline literals; a computed for
+    "defaults to" (`optionsUrl ?? resourceUrl`).
+23. When the harness shows an empty page: install a console.error +
+    error + unhandledrejection hook, then re-import `main.ts` through
+    `/@fs/<abs path>/preview/main.ts?t=<now>` and read the non-warn
+    entries. The infolist renderer's "Slot default invoked outside of the
+    render function" warnings are pre-existing noise.
+24. A control brings its OWN heading, helper text and error (ported whole
+    from react). The dispatcher must draw it bare: wrapping it in a
+    second `Field` with a heading doubled every label, and the DOM counts
+    (54 labels) looked plausible — only the screenshot showed it. Count
+    labels against the fixture's field list, and read every screenshot.
+25. A composable called inside a `.map()` that runs at setup reads every
+    `const` above it: moving `zone` below `ends` was a temporal dead zone
+    crash. Re-walk a component after it moves onto a new context, even
+    when the typecheck is green.
+26. Fixture icon names must exist in the installed lucide: upstream
+    renames them (`circle-help` → `circle-question-mark`,
+    `paper-airplane` → `send`), and a missing one is only an unhandled
+    rejection — the icon silently never draws. Check with
+    `ls node_modules/@lucide/vue/dist/esm/icons/<name>.mjs`.
+27. A `#render` slot hands `{ props, children }`: draw BOTH. A handle
+    whose button took `props` but not `children` was a 0-width button
+    that still dragged.
+28. The board (progress.ts) is the owner's surface and oxfmt reflows its
+    lines: a scripted string replace misses silently. Edit it with the
+    Edit tool against the file's current text, and grep the statuses back
+    before committing. (Five slices sat at "queued" after collection
+    until this was caught.)
+29. `cd packages/vue && … ; cd ..` lands in `packages/`, not the repo
+    root. Use absolute paths in every compound shell command in this repo.
