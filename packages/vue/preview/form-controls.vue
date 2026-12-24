@@ -8,11 +8,13 @@ import {
     type Component,
     type FieldSnapshot,
     type FormField,
+    type Select,
     type Textarea,
     type TextInput,
 } from '@halogenhq/core';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
+import SelectField from '@/components/fields/select.vue';
 import TextInputField from '@/components/fields/text-input.vue';
 import TextareaField from '@/components/fields/textarea.vue';
 import { FORM_STORE } from '@/components/fields/form-actions';
@@ -75,12 +77,82 @@ const components = [
         autosize: true,
         helperText: 'Markdown is welcome.',
     },
+    {
+        component: 'Select',
+        name: 'status',
+        label: 'Status',
+        nullable: true,
+        options: [
+            { value: 'draft', label: 'Draft' },
+            { value: 'review', label: 'In review', description: 'Waiting for a second pair of eyes' },
+            { value: 'sent', label: 'Sent', icon: 'paper-airplane' },
+        ],
+        disabledOptions: ['review'],
+        prefixIcon: 'flag',
+    },
+    {
+        component: 'Select',
+        name: 'channel',
+        label: 'Channel',
+        optionGroups: [
+            {
+                label: 'Owned',
+                options: [
+                    { value: 'site', label: 'Site' },
+                    { value: 'blog', label: 'Blog' },
+                ],
+            },
+            {
+                label: 'Rented',
+                options: [
+                    { value: 'social', label: 'Social' },
+                    { value: 'email', label: 'Email' },
+                ],
+            },
+        ],
+        placeholder: 'Where it goes out',
+    },
+    {
+        component: 'Select',
+        name: 'publish',
+        label: 'Publish',
+        boolean: true,
+        searchable: true,
+        placeholder: 'Search the choice',
+    },
+    {
+        component: 'Select',
+        name: 'tags',
+        label: 'Tags',
+        searchable: true,
+        multiple: true,
+        maxItems: 3,
+        options: [
+            { value: 'alpha', label: 'Alpha' },
+            { value: 'beta', label: 'Beta' },
+            { value: 'gamma', label: 'Gamma' },
+            { value: 'delta', label: 'Delta' },
+            { value: 'epsilon', label: 'Epsilon' },
+        ],
+    },
+    {
+        component: 'Select',
+        name: 'kind',
+        label: 'Kind',
+        multiple: true,
+        reorderable: true,
+        options: [
+            { value: 'post', label: 'Post' },
+            { value: 'page', label: 'Page' },
+            { value: 'note', label: 'Note' },
+        ],
+    },
 ] as unknown as TextInput[];
 
 const store = useFormStore(() => ({
     components: components as unknown as Component[],
     operation: 'create',
-    record: { domain: 'halogen' },
+    record: { domain: 'halogen', kind: ['note', 'post'] },
 }));
 provide(FORM_STORE, store);
 
@@ -99,8 +171,21 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <SelectField
+                v-if="(entry.component as { component?: string }).component === 'Select'"
+                :component="entry.component as unknown as Select"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <TextareaField
-                v-if="(entry.component as { component?: string }).component === 'Textarea'"
+                v-else-if="(entry.component as { component?: string }).component === 'Textarea'"
                 :component="entry.component as unknown as Textarea"
                 :value="entry.field.value.value ?? null"
                 :change="

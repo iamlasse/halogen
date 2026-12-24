@@ -108,7 +108,7 @@ export const BATCHES: Batch[] = [
                 note: 'typing, arrow stepping, reveal, copy, datalist on the fixture form',
             },
             { name: 'Textarea', status: 'walked', note: 'autosize, helper text, store round-trip on the fixture form' },
-            { name: 'Select family', status: 'queued', note: 'select, select-parts, relationship, tree, table' },
+            { name: 'Select family', status: 'walked', note: 'local paths: plain single/multiple (groups, disabled options, clear), searchable single/multiple (chips, filter, maxItems), boolean, reorder; relationship/tree/table selects await the remote slice' },
             {
                 name: 'FormRenderer flat path + FormField text branches',
                 status: 'queued',

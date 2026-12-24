@@ -12,10 +12,13 @@ import { useTranslator } from '@/lib/i18n';
 const {
     value,
     showRemove = true,
+    // What the remove says of itself, which names what it takes out of the choice.
+    removeLabel,
     class: className,
 } = defineProps<{
     value: unknown;
     showRemove?: boolean;
+    removeLabel?: string;
     class?: HTMLAttributes['class'];
 }>();
 const t = useTranslator();
@@ -32,7 +35,11 @@ const iconClasses = 'pointer-events-none';
             <slot name="render" v-bind="scope" />
         </template>
         <slot />
-        <ComboboxChipRemovePrimitive v-if="showRemove" :class="removeClasses" :aria-label="t('notifications.remove')">
+        <ComboboxChipRemovePrimitive
+            v-if="showRemove"
+            :class="removeClasses"
+            :aria-label="removeLabel ?? t('notifications.remove')"
+        >
             <template #render="{ props, children }">
                 <Button variant="ghost" size="icon-xs" v-bind="props"><component :is="children" /></Button>
             </template>

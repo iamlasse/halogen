@@ -19,3 +19,7 @@ export function controlState({ readOnly, disabled }: { readOnly?: boolean | null
 export function groupControlState({ disabled }: { disabled?: boolean }) {
     return disabled ? 'text-foreground opacity-100!' : 'text-foreground';
 }
+
+// A box of chips is one control high while its chips fit a line: the registry's inset would make it taller than a
+// compact control.
+export const chipsBox = 'min-h-control py-0.5';
