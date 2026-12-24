@@ -10,7 +10,11 @@ import { cn } from '@/lib/cn';
 // warning or a danger banner is an alert, which a screen reader reads as it appears; the others are a status.
 export type BannerTone = 'info' | 'success' | 'warning' | 'danger';
 
-const { tone = 'info', title, class: className } = defineProps<{
+const {
+    tone = 'info',
+    title,
+    class: className,
+} = defineProps<{
     tone?: BannerTone;
     title?: string;
     class?: HTMLAttributes['class'];
