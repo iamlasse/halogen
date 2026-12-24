@@ -210,3 +210,25 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     en.json with a "fork predates" commit (the list's keys did it first), and a
     failed heredoc compound can silently drop an earlier step — re-verify the
     file, not the intent.
+
+## Session-earned lessons (@Coder7, 2026-12-24, the form slice)
+
+17. LAW (lead's restatement): a control's VALUE prop is typed `unknown` — the
+    entries' convention — never FormDataConvertible. The latter compiles the
+    prop to a null-ARRAY type, and Vue's boolean casting then turns an
+    empty-string binding into TRUE: the store held '' and every input showed
+    the word "true". `unknown` compiles to type null and no cast happens.
+    Every remaining control and the renderer's field wiring follows this.
+18. ui-sdk primitives that ElementPart-wrap a styled component compose through
+    the `#render="{ props, children }"` slot — bind `v-bind="props"` on the
+    styled component and render `children` inside it (combobox-chip.vue's
+    remove button is the house example). State comes through `#default`.
+19. A composable (onMounted-subscribing, like useSnapshot) called inside a
+    computed throws at runtime — call it at setup's top level and bridge with
+    a computed. The computed must TOUCH the snapshot ref (`void form.value`)
+    when its reads go through the store's methods: the methods aren't
+    reactive; only the snapshot's identity is.
+20. The select's number field narrows itself by design (`fieldWidth` →
+    max-w-field-number): a narrow Seats group in the fixture is correct, not
+    the wrapper-chain trap.
+
