@@ -4,6 +4,7 @@ import { followPage, trackVisits } from '@halogenhq/core';
 import { createInertiaApp, router } from '@inertiajs/vue3';
 import { createSSRApp, h, type DefineComponent } from 'vue';
 import { providePanel } from '@/lib/panel-context';
+import Progress from './progress.vue';
 import Scene from './scene.vue';
 import { panelPage } from './page';
 
@@ -36,8 +37,9 @@ await createInertiaApp({
         rescuedProps: [],
         rememberedState: {},
     },
-    // Inertia's resolver takes the component, whose SFC type misses the resolver's index signature.
-    resolve: () => Scene as unknown as DefineComponent,
+    // Inertia's resolver takes the component, whose SFC type misses the resolver's index signature. `/progress`
+    // reads the parity board; everything else is the fixture.
+    resolve: () => (location.pathname.endsWith('/progress') ? Progress : Scene) as unknown as DefineComponent,
     setup({ el, App, props, plugin }) {
         const app = createSSRApp({ render: () => h(App, props) }).use(plugin);
         providePanel(app);
