@@ -121,7 +121,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Date/time family, one-time-code, checkbox/radio/toggle',
                 status: 'queued',
-                note: 'one-time-code + checkbox + radio + toggle + checkbox-list + toggle-buttons walked (a4be910775..76e7bcb74b); the date/time family remains',
+                note: 'one-time-code + checkbox + radio + toggle + checkbox-list + toggle-buttons walked (a4be910775..76e7bcb74b); date-time (designed + native), time-picker and both sliders walked (datetime-wide.png); date-range-picker remains',
             },
             { name: 'Tags, key-value, repeater/item-list/sortable', status: 'queued', note: '' },
             { name: 'File family, editors, builder', status: 'queued', note: 'the audit’s heavy defer' },

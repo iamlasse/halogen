@@ -9,6 +9,9 @@ import {
     type FieldSnapshot,
     type FormField,
     type Checkbox as CheckboxType,
+    type DateTimePicker,
+    type Slider,
+    type TimePicker,
     type CheckboxList,
     type ToggleButtons as ToggleButtonsType,
     type Radio as RadioType,
@@ -22,6 +25,9 @@ import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
 import CheckboxField from '@/components/fields/checkbox.vue';
 import CheckboxListField from '@/components/fields/checkbox-list.vue';
+import DateTimePickerField from '@/components/fields/date-time-picker.vue';
+import SliderField from '@/components/fields/slider.vue';
+import TimePickerField from '@/components/fields/time-picker.vue';
 import RadioField from '@/components/fields/radio.vue';
 import ToggleButtonsField from '@/components/fields/toggle-buttons.vue';
 import ToggleField from '@/components/fields/toggle.vue';
@@ -201,6 +207,44 @@ const components = [
         tooltips: { true: 'Friendly', false: 'Formal' },
     },
     {
+        component: 'DateTimePicker',
+        name: 'when',
+        label: 'When',
+        minutesStep: 15,
+        helperText: 'The panel zone shows beside it.',
+    },
+    {
+        component: 'DateTimePicker',
+        name: 'archived_at',
+        label: 'Archived at',
+        native: true,
+        withoutSeconds: true,
+    },
+    {
+        component: 'TimePicker',
+        name: 'doors',
+        label: 'Doors',
+        hoursStep: 1,
+        minutesStep: 30,
+    },
+    {
+        component: 'Slider',
+        name: 'volume',
+        label: 'Volume',
+        minValue: 0,
+        maxValue: 100,
+        step: 5,
+    },
+    {
+        component: 'Slider',
+        name: 'range',
+        label: 'Price range',
+        minValue: 0,
+        maxValue: 500,
+        step: 10,
+        range: true,
+    },
+    {
         component: 'Select',
         name: 'kind',
         label: 'Kind',
@@ -236,8 +280,47 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <DateTimePickerField
+                v-if="(entry.component as { component?: string }).component === 'DateTimePicker'"
+                :component="entry.component as unknown as DateTimePicker"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+            <TimePickerField
+                v-else-if="(entry.component as { component?: string }).component === 'TimePicker'"
+                :component="entry.component as unknown as TimePicker"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+            <SliderField
+                v-else-if="(entry.component as { component?: string }).component === 'Slider'"
+                :component="entry.component as unknown as Slider"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <CheckboxListField
-                v-if="(entry.component as { component?: string }).component === 'CheckboxList'"
+                v-else-if="(entry.component as { component?: string }).component === 'CheckboxList'"
                 :component="entry.component as unknown as CheckboxList"
                 :value="entry.field.value.value ?? null"
                 :change="
