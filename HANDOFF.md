@@ -92,6 +92,67 @@ fixture carries the loaded states; the skeleton + writing paths draw.
 - Check the branch tip before collecting: the predecessor's last vitest run may
   have stalled mid-push.
 
+## The form-slice brief (the mandate's biggest batch — @Coder6's sign-off, 2026-12-24)
+
+The lead approved opening it as its own batch. Everything below was scoped with the
+files open; sizes are line counts of the react reference.
+
+SIZING:
+- packages/react/src/components/form (port whole, no tests): form-renderer.tsx 746,
+  form-field.tsx 517, resource-form.tsx 383, conflict-dialog.tsx 131,
+  locale-switcher.tsx 101, suggestions.tsx 144, form-actions-bar.tsx 51,
+  field-placeholder.tsx 32, form-chunks.ts 57, form-actions.tsx.
+- packages/react/src/components/fields: the 37 field/layout controls, ~11.4k lines
+  — text-input, textarea, select(-parts/-relationship/tree-select/table-select),
+  checkbox(-list), radio, toggle(-buttons), slider, tags-input, key-value,
+  one-time-code-input, date-time-picker, date-range-picker, time-picker,
+  color-picker, code-editor, markdown-editor (+ editor-toolbar), file-upload
+  (+ file-drop-zone, file-items), image-editor, repeater, item-list, sortable,
+  option-form, builder, form-actions(+trigger), field-label, grid, section,
+  tree.
+- ALREADY IN PLACE on the vue side: lib/use-form-store.ts (wraps core's FormSession
+  — useFormStore/useFormSelector/useFormField), use-field-focus, use-focus-first-error,
+  use-kept, form-width; core carries the whole logic layer (form-store, form-session,
+  form-values, form-merge, form-item, form-patches, form-locales, field-text, expr,
+  mask, width) — the controls wrap CORE, per the core-first rule; graduated pieces go
+  core-ward with fork commits + upstream-PR candidates.
+
+ORDER (control-first, the auth pages as the proving ground):
+1. field-label + the text family first (text-input, textarea, select), one control
+   per commit with vue-tsc + check + a headed walk each. The auth forms carry text
+   fields alone, so login.vue lands as soon as they do — IT IS THE PROVING GROUND:
+   the frame-draft takeover (login's plain-form handover, useEffectEvent → a
+   layout-equivalent in Vue), the pipeline the harness can't serve (disclose; the
+   tsumiki bridge's walked login/reset pages are the behavioral references —
+   tsumiki-packages-rust-port/packages/shadcn/vue/src/components/tsumiki/:
+   login-form, register-form(-2), forgot-password-form, reset-password-form,
+   confirm-password-form, form-dialog, profile-form, entity-settings-form — the
+   fields' collected-and-walked counterparts).
+2. Then the auth pages in the lead's order: register, request-password-reset,
+   reset-password, confirm-password — each a small form + AuthLayout, which is
+   landed and walked.
+3. Then the heavy controls in value order: select family, date/time family,
+   one-time-code-input (multi-factor needs it), checkbox/radio/toggle family,
+   tags-input, key-value, repeater/item-list/sortable, file family (the audit's
+   heavy defer), color/code/markdown/image editors, builder. The multi-factor set
+   (multi-factor-authentication.tsx 652 + recovery-codes-dialog 67 + the challenge
+   and setup pages) opens once one-time-code-input lands.
+4. form-renderer + form-field port alongside step 3's consumers: renderer's layout
+   walk (sections/tabs/wizard/callout/content/fused-group/table-of-contents) is the
+   infolist renderer's shape with the form store behind it — reuse infolist-items/
+   infolist-layout patterns; the field-side half (form-field's BuiltinField/List/
+   Range/Host branches) grows one branch per control that lands.
+5. resource-form (383) lands with the create/edit pages, after the renderer.
+
+TRAPS THE SESSION EARNED FOR THIS BATCH:
+- Uncontrolled collapsibles (and likely other ui-sdk parts) don't bind through the
+  renderer's wrapper chain — control state from outside (lesson in 9's walk).
+- The harness fakes page props: full SharedProps can't be typed at a tag — pages
+  under the harness walk as their bodies, disclosed (the email prompt did).
+- Gate = tsc AND check on ONE exit code; check before commit (twice landed a
+  formatter pass late).
+- InfiniteScroll needs page-level scrollProps; WhenShown is landed and walked.
+
 ## Session-earned lessons (@Coder4's sign-off, 2026-12-24)
 
 1. The react reference files for 7a's remainder were ALREADY READ — re-read
