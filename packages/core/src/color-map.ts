@@ -1,4 +1,5 @@
 import type { Color } from './contract.gen';
+import { sameJson } from './json';
 
 // The roles a schema `Color` plays. Each reads the `--tone` variables, which `.color-{name}` in `css/tokens.css` binds
 // to a built-in colour's tokens and the panel's nonced style binds to a registered colour's under
@@ -76,4 +77,9 @@ export const CHART_PALETTE = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3
 
 export function chartColor(color: Color | null | undefined, index: number): string {
     return color ? colorClass(color, 'chart') : CHART_PALETTE[index % CHART_PALETTE.length];
+}
+
+// The one of a control's entries whose value the cell or the entry holds, as a column's or an entry's per-value tone.
+export function forValue<T extends { value: unknown }>(entries: T[] | undefined, value: unknown): T | undefined {
+    return entries?.find((entry) => sameJson(entry.value, value));
 }
