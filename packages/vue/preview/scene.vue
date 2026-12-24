@@ -454,12 +454,26 @@ const fixtureView = {
 } as unknown as RecordView;
 const viewOpen = ref(false);
 
+// The submit button's pending state, which holds the form's button while the save runs.
+const submitPending = ref(false);
+const save = async () => {
+    submitPending.value = true;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    submitPending.value = false;
+};
+
 // The record's neighbours in the list that led here, which the page's URL names; the walk opens `?list=/admin/posts`.
 import RecordNavigation from '@/components/record-navigation.vue';
 import RecordChangedBanner from '@/components/record-changed-banner.vue';
 import SubNavigation from '@/components/sub-navigation.vue';
 import LeavePrompt from '@/components/leave-prompt.vue';
 import DirtyForm from './dirty-form.vue';
+import PartBoundary from '@/components/part-boundary.vue';
+import PageFailed from '@/components/page-failed.vue';
+import Suspense from '@/components/suspense.vue';
+import SubmitButton from '@/components/submit-button.vue';
+import FailingPart from './failing-part.vue';
+import SlowPart from './slow-part.vue';
 </script>
 
 <template>
@@ -586,6 +600,23 @@ import DirtyForm from './dirty-form.vue';
             <DirtyForm />
         </div>
         <LeavePrompt />
+        <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
+             boundary's fallback, and a page whose content threw says so in the empty state. -->
+        <div data-halogen-failures="" class="mt-4 flex max-w-3xl flex-col gap-3">
+            <PartBoundary>
+                <FailingPart />
+            </PartBoundary>
+            <Suspense>
+                <SlowPart />
+                <template #fallback>
+                    <span class="text-sm text-muted-foreground">The slow part loads…</span>
+                </template>
+            </Suspense>
+            <PageFailed @retry="() => undefined" />
+            <form class="flex items-center gap-2" @submit.prevent="save">
+                <SubmitButton :pending="submitPending">Save</SubmitButton>
+            </form>
+        </div>
         <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
             <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
                 {{ badge.label }}

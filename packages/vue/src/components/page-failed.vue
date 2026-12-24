@@ -7,6 +7,8 @@ import { useTranslator } from '@/lib/i18n';
 // In the place of a page's content that threw as it drew. The panel around it goes on.
 const t = useTranslator();
 
+const emit = defineEmits<{ retry: [] }>();
+
 const reload = () => window.location.reload();
 </script>
 
@@ -18,7 +20,7 @@ const reload = () => window.location.reload();
                 <Button variant="outline" @click="reload">
                     {{ t('errors.actions.reload') }}
                 </Button>
-                <Button @click="$emit('retry')">{{ t('errors.actions.retry') }}</Button>
+                <Button @click="emit('retry')">{{ t('errors.actions.retry') }}</Button>
             </template>
         </EmptyState>
     </div>
