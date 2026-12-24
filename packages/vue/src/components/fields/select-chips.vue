@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { ComboboxChips, ComboboxInput, ComboboxValue } from '@ui-sdk/vue/combobox';
+import { ComboboxValue } from '@ui-sdk/vue/combobox';
 import type { ComponentPublicInstance, VNode, HTMLAttributes } from 'vue';
 import { computed } from 'vue';
 import { chipsBox, controlState } from '@/components/fields/control-state';
 import { isLocked, type Choice } from '@/components/fields/select';
 import ComboboxChip from '@/components/ui/combobox/combobox-chip.vue';
+import ComboboxChips from '@/components/ui/combobox/combobox-chips.vue';
+import ComboboxChipsInput from '@/components/ui/combobox/combobox-chips-input.vue';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
@@ -53,7 +55,7 @@ const showsPlaceholder = computed(() =>
                 </ComboboxChip>
             </template>
         </ComboboxValue>
-        <ComboboxInput
+        <ComboboxChipsInput
             :id="choice.id"
             :disabled="choice.disabled"
             :aria-invalid="choice.invalid"

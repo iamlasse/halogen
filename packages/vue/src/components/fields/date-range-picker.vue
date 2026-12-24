@@ -8,7 +8,6 @@ import {
     type FieldComponent,
 } from '@halogenhq/core';
 import { zoneNote, type Parts } from '@halogenhq/core/date-time';
-import type { FormDataConvertible } from '@inertiajs/core';
 import {
     createDatePickerController,
     DatePicker,
@@ -36,7 +35,7 @@ import InputGroupInput from '@/components/ui/input-group/input-group-input.vue';
 import type { FormContext } from '@/components/form/form-context';
 import { isControlDisabled } from '@/components/form/form-context';
 import { cn } from '@/lib/cn';
-import { useFormattingLocale, useTimeZone } from '@/lib/format';
+import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
 import { useFormField } from '@/lib/use-form-store';
 
@@ -58,39 +57,38 @@ const setRow = (el: Element | ComponentPublicInstance | null) => {
 
 // The ends are whole fields of the store, each following its own snapshot, with parts that hold its date and time
 // apart. What one end shows: its picker as its page requires it, its id under the range's prefixes, its own error.
-const ends = component.children
-    .filter(
-        (child): child is Extract<FieldComponent, { component: 'DateTimePicker' }> =>
-            typeof child === 'object' &&
-            child !== null &&
-            'component' in child &&
-            (child as { component?: string }).component === 'DateTimePicker',
-    )
-    .map((picker, position) => {
-        const field = useFormField(context.store, picker.name);
-        const required = picker.required || (picker.requiredOn ?? []).includes(context.operation);
-        const shown = required === picker.required ? picker : { ...picker, required };
-        const side = usePickerParts(
-            shown,
-            () => field.value.value,
-            (next) => changeField(context.store, picker, next),
-            zone,
-        );
-        return {
-            picker: shown,
-            side,
-            id: (context.idPrefix ?? '') + picker.name,
-            change: (next: FormDataConvertible) => changeField(context.store, picker, next),
-            blur: () => leaveField(context.store, picker, context.operation),
-            error: computed(() => field.value.error),
-            disabled: computed(() => isControlDisabled(picker, field.value.state, context.operation, false)),
-            isEnd: position === 1,
-        };
-    });
+const pickers = component.children.filter(
+    (child): child is Extract<FieldComponent, { component: 'DateTimePicker' }> =>
+        typeof child === 'object' &&
+        child !== null &&
+        'component' in child &&
+        (child as { component?: string }).component === 'DateTimePicker',
+);
 
-const panelZone = useTimeZone();
-// The ends share the start's zone, which the picker reads before the first access.
-const zone = computed(() => (ends[0]?.picker.timezone ?? panelZone.value) as string);
+// Both ends show their times in the start's zone.
+const zone = usePickerZone(pickers[0]);
+
+const ends = pickers.map((picker, position) => {
+    const field = useFormField(context.store, picker.name);
+    const required = picker.required || (picker.requiredOn ?? []).includes(context.operation);
+    const shown = required === picker.required ? picker : { ...picker, required };
+    const side = usePickerParts(
+        shown,
+        () => field.value.value,
+        (next) => changeField(context.store, picker, next),
+        zone,
+    );
+    return {
+        picker: shown,
+        side,
+        id: (context.idPrefix ?? '') + picker.name,
+        blur: () => leaveField(context.store, picker, context.operation),
+        error: computed(() => field.value.error),
+        disabled: computed(() => isControlDisabled(picker, field.value.state, context.operation, false)),
+        isEnd: position === 1,
+    };
+});
+
 const start = ends[0];
 const offset = computed(() => zoneNote(start.picker, start.side.parts.value, zone.value, locale.value));
 const zoneId = computed(() => (offset.value ? `${start.id}-time-zone` : undefined));

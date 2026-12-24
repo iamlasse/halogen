@@ -99,85 +99,69 @@ const parentLabel = computed(() => {
 </script>
 
 <template>
-    <Field :data-invalid="!!field.error">
+    <!-- On a View page without an infolist, the field's value shows as an entry would, with no control. -->
+    <Field v-if="presented" :data-invalid="!!field.error">
         <FieldHeading :component :id="id" />
-        <!-- On a View page without an infolist, the field's value shows as an entry would, with no control. -->
         <FieldValue
-            v-if="presented"
             :component="component as never"
             :value="fieldValue"
             :option-label="chosenOptionLabel(optionLabel as never, fieldValue, context.fieldPath !== undefined)"
         />
-        <template v-else>
-            <TextInputField v-if="component.component === 'TextInput'" v-bind="base" :component="component as never" />
-            <TextareaField
-                v-else-if="component.component === 'Textarea'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <SelectField
-                v-else-if="component.component === 'Select'"
-                v-bind="base"
-                :component="component as never"
-                :path="path"
-                :options-url="context.optionsUrl"
-                :option-label="optionLabel as never"
-                :parent-value="optionsFrom ? (typeof optionsFrom === 'string' ? parents?.[0] : parents) : undefined"
-                :parent-label="parentLabel"
-                :record-key="context.recordKey"
-            />
-            <ToggleField v-else-if="component.component === 'Toggle'" v-bind="base" :component="component as never" />
-            <DateTimePickerField
-                v-else-if="component.component === 'DateTimePicker'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <TimePickerField
-                v-else-if="component.component === 'TimePicker'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <CheckboxField
-                v-else-if="component.component === 'Checkbox'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <CheckboxListField
-                v-else-if="component.component === 'CheckboxList'"
-                v-bind="base"
-                :component="component as never"
-                :options-url="context.optionsUrl"
-                :record-key="context.recordKey"
-            />
-            <RadioField v-else-if="component.component === 'Radio'" v-bind="base" :component="component as never" />
-            <ToggleButtonsField
-                v-else-if="component.component === 'ToggleButtons'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <TagsInputField
-                v-else-if="component.component === 'TagsInput'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <KeyValueField
-                v-else-if="component.component === 'KeyValue'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <ColorPickerField
-                v-else-if="component.component === 'ColorPicker'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <OneTimeCodeField
-                v-else-if="component.component === 'OneTimeCodeInput'"
-                v-bind="base"
-                :component="component as never"
-            />
-            <SliderField v-else-if="component.component === 'Slider'" v-bind="base" :component="component as never" />
-        </template>
-        <FieldHelperText v-if="!presented" :component :id="id" :value="fieldValue" />
-        <FieldError v-if="!presented" :id="errorId(id)">{{ field.error }}</FieldError>
+        <FieldHelperText :component :id="id" :value="fieldValue" />
+        <FieldError :id="errorId(id)">{{ field.error }}</FieldError>
     </Field>
+    <!-- Each control draws its own field: its heading, itself, its helper text and its error. -->
+    <template v-else>
+        <TextInputField v-if="component.component === 'TextInput'" v-bind="base" :component="component as never" />
+        <TextareaField v-else-if="component.component === 'Textarea'" v-bind="base" :component="component as never" />
+        <SelectField
+            v-else-if="component.component === 'Select'"
+            v-bind="base"
+            :component="component as never"
+            :path="path"
+            :options-url="context.optionsUrl"
+            :option-label="optionLabel as never"
+            :parent-value="optionsFrom ? (typeof optionsFrom === 'string' ? parents?.[0] : parents) : undefined"
+            :parent-label="parentLabel"
+            :record-key="context.recordKey"
+        />
+        <ToggleField v-else-if="component.component === 'Toggle'" v-bind="base" :component="component as never" />
+        <DateTimePickerField
+            v-else-if="component.component === 'DateTimePicker'"
+            v-bind="base"
+            :component="component as never"
+        />
+        <TimePickerField
+            v-else-if="component.component === 'TimePicker'"
+            v-bind="base"
+            :component="component as never"
+        />
+        <CheckboxField v-else-if="component.component === 'Checkbox'" v-bind="base" :component="component as never" />
+        <CheckboxListField
+            v-else-if="component.component === 'CheckboxList'"
+            v-bind="base"
+            :component="component as never"
+            :options-url="context.optionsUrl"
+            :record-key="context.recordKey"
+        />
+        <RadioField v-else-if="component.component === 'Radio'" v-bind="base" :component="component as never" />
+        <ToggleButtonsField
+            v-else-if="component.component === 'ToggleButtons'"
+            v-bind="base"
+            :component="component as never"
+        />
+        <TagsInputField v-else-if="component.component === 'TagsInput'" v-bind="base" :component="component as never" />
+        <KeyValueField v-else-if="component.component === 'KeyValue'" v-bind="base" :component="component as never" />
+        <ColorPickerField
+            v-else-if="component.component === 'ColorPicker'"
+            v-bind="base"
+            :component="component as never"
+        />
+        <OneTimeCodeField
+            v-else-if="component.component === 'OneTimeCodeInput'"
+            v-bind="base"
+            :component="component as never"
+        />
+        <SliderField v-else-if="component.component === 'Slider'" v-bind="base" :component="component as never" />
+    </template>
 </template>

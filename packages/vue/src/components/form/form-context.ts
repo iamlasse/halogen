@@ -1,18 +1,20 @@
-import type {
-    Component,
-    FieldComponent,
-    FieldSnapshot,
-    FileUrls,
-    FormStore,
-    Operation,
-    OptionLabels,
+import {
+    isDisabled,
+    type Component,
+    type FieldComponent,
+    type FieldSnapshot,
+    type FileUrls,
+    type FormStore,
+    type Operation,
+    type OptionLabels,
+    type UploadTarget,
 } from '@halogenhq/core';
 import type { PerSize } from '@halogenhq/core/grid';
 import type { VNode } from 'vue';
 
 // `target` is what the file fields upload for: a resource's form or a schema page's, or an action's modal. `urls` show
 // the record's files and `downloadUrls` download them, by field path.
-export type FormFiles = { target: string; urls?: FileUrls; downloadUrls?: FileUrls };
+export type FormFiles = { target: UploadTarget; urls?: FileUrls; downloadUrls?: FileUrls };
 
 // In a grid of their own `columns`, one column each.
 export type RenderItems = (components: Component[], columns: PerSize<number>, context: FormContext) => VNode[];
@@ -60,15 +62,9 @@ export function isControlDisabled(
         operation === 'view' ||
         state.hidden ||
         state.disabled ||
-        isDisabledOf(component, operation) ||
+        isDisabled(component, operation) ||
         (!!component.readOnly && disablesReadOnly)
     );
-}
-
-import { isDisabled } from '@halogenhq/core';
-
-function isDisabledOf(component: FieldComponent, operation: Operation) {
-    return isDisabled(component, operation);
 }
 
 // Whether the field's control shows a read-only value itself, as a text input does.
@@ -93,15 +89,3 @@ export function showsReadOnly(component: FieldComponent) {
             return false;
     }
 }
-
-// The props every control takes from its field, which `controlProps` of the
-// dispatcher builds once per component.
-export type ControlBase = {
-    value: unknown;
-    change: (value: never) => void;
-    blur?: () => void;
-    id: string;
-    ariaDescribedBy?: string;
-    error?: string;
-    disabled: boolean;
-};

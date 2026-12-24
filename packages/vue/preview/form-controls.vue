@@ -1,54 +1,10 @@
 <script setup lang="ts">
-import {
-    changeField,
-    descriptionId,
-    errorId,
-    hintId,
-    leaveField,
-    type Component,
-    type FieldSnapshot,
-    type FormField,
-    type Checkbox as CheckboxType,
-    type DateTimePicker,
-    type ColorPicker,
-    type KeyValue,
-    type TagsInput,
-    type Slider,
-    type TimePicker,
-    type CheckboxList,
-    type ToggleButtons as ToggleButtonsType,
-    type Radio as RadioType,
-    type Toggle as ToggleType,
-    type OneTimeCodeInput,
-    type Select,
-    type Textarea,
-    type TextInput,
-} from '@halogenhq/core';
-import type { FormDataConvertible } from '@inertiajs/core';
-import { provide } from 'vue';
-import CheckboxField from '@/components/fields/checkbox.vue';
-import CheckboxListField from '@/components/fields/checkbox-list.vue';
-import DateRangePickerField from '@/components/fields/date-range-picker.vue';
-import DateTimePickerField from '@/components/fields/date-time-picker.vue';
-import ColorPickerField from '@/components/fields/color-picker.vue';
-import KeyValueField from '@/components/fields/key-value.vue';
-import SliderField from '@/components/fields/slider.vue';
-import TagsInputField from '@/components/fields/tags-input.vue';
-import TimePickerField from '@/components/fields/time-picker.vue';
-import RadioField from '@/components/fields/radio.vue';
-import ToggleButtonsField from '@/components/fields/toggle-buttons.vue';
-import ToggleField from '@/components/fields/toggle.vue';
-import OneTimeCodeField from '@/components/fields/one-time-code-input.vue';
-import SelectField from '@/components/fields/select.vue';
-import TextInputField from '@/components/fields/text-input.vue';
-import TextareaField from '@/components/fields/textarea.vue';
-import { FORM_STORE } from '@/components/fields/form-actions';
-import { hasHelperText, hasHint } from '@/components/fields/field-heading';
-import type { FormContext } from '@/components/form/form-context';
-import { useFormField, useFormStore } from '@/lib/use-form-store';
+import type { Component } from '@halogenhq/core';
+import FormRenderer from '@/components/form/form-renderer.vue';
+import { useFormStore } from '@/lib/use-form-store';
 
-// The text family's fixture, as an edit page's fields would be: the store of a form on the wire's shapes, each
-// control following its own field of the store.
+// A form's fixture, on the wire's shapes: the store of a form the renderer draws, its fields alone, in sections, in a
+// fieldset and in a flex's row.
 const components = [
     {
         component: 'TextInput',
@@ -57,7 +13,7 @@ const components = [
         required: true,
         placeholder: 'A title',
         hint: 'What the post is called',
-        hintIcon: 'circle-help',
+        hintIcon: 'info',
         hintIconTooltip: 'The name the table lists it under',
         maxLength: 40,
         helperText: 'Shown everywhere the post appears.',
@@ -111,7 +67,7 @@ const components = [
         options: [
             { value: 'draft', label: 'Draft' },
             { value: 'review', label: 'In review', description: 'Waiting for a second pair of eyes' },
-            { value: 'sent', label: 'Sent', icon: 'paper-airplane' },
+            { value: 'sent', label: 'Sent', icon: 'send' },
         ],
         disabledOptions: ['review'],
         prefixIcon: 'flag',
@@ -261,6 +217,8 @@ const components = [
         splitKeys: [',', 'Enter'],
         suggestions: ['Drafting', 'Publishing', 'Analytics'],
         maxItems: 5,
+        reorderable: true,
+        reorderableWithButtons: true,
     },
     {
         component: 'KeyValue',
@@ -275,20 +233,6 @@ const components = [
         label: 'Accent',
         nullable: true,
         swatches: ['#7c3aed', '#059669', '#dc2626', '#f59e0b'],
-    },
-    {
-        component: 'DateTimePicker',
-        name: 'starts_at',
-        label: 'From',
-        minutesStep: 30,
-        withoutTime: true,
-    },
-    {
-        component: 'DateTimePicker',
-        name: 'ends_at',
-        label: 'To',
-        minutesStep: 30,
-        withoutTime: true,
     },
     {
         component: 'DateRangePicker',
@@ -312,10 +256,40 @@ const components = [
             { value: 'note', label: 'Note' },
         ],
     },
-] as unknown as TextInput[];
+] as unknown as Component[];
+
+// The groups the form's layouts draw: a section as a card, a fieldset, and a flex whose row shows from `lg`.
+const field = (name: string) => components.find((candidate) => (candidate as { name: string }).name === name);
+const section = (heading: string, names: string[]) => ({
+    component: 'Section',
+    heading,
+    children: names.map(field),
+});
+const group = (component: string, extra: object, names: string[]) => ({
+    component,
+    ...extra,
+    children: names.map(field),
+});
+const form = [
+    section('Writing', ['title', 'seats', 'secret', 'domain', 'locale', 'body']),
+    section('Audience', [
+        'status',
+        'channel',
+        'publish',
+        'tags',
+        'featured',
+        'visibility',
+        'notify',
+        'channels',
+        'tone',
+    ]),
+    group('Fieldset', { label: 'Timing', columns: { md: 2 } }, ['when', 'archived_at', 'doors']),
+    group('Flex', { from: 'lg' }, ['volume', 'range']),
+    section('Extras', ['topics', 'meta', 'accent', 'code', 'kind', 'stay']),
+] as unknown as Component[];
 
 const store = useFormStore(() => ({
-    components: components as unknown as Component[],
+    components: form,
     operation: 'create',
     record: {
         domain: 'halogen',
@@ -325,247 +299,8 @@ const store = useFormStore(() => ({
         accent: '#7c3aed',
     },
 }));
-provide(FORM_STORE, store);
-
-// The renderer's context in miniature, which the fields that need the form's URLs read.
-const formContext: FormContext = {
-    store,
-    operation: 'create',
-    resourceUrl: '/admin/posts',
-    optionsUrl: '/admin/posts',
-    optionLabels: {},
-    entryUrls: {},
-    columns: {
-        default: 1,
-        sm: 1,
-        md: 2,
-        lg: 2,
-        xl: 2,
-        '2xl': 2,
-        '3xl': 2,
-        '4xl': 2,
-        '5xl': 2,
-        '6xl': 2,
-        '7xl': 2,
-    } as never,
-    renderItems: () => [],
-};
-
-const fields = components.map((component) => ({ component, field: useFormField(store, component.name) }));
-
-const describedBy = (component: TextInput, field: FieldSnapshot) =>
-    [
-        hasHelperText(component) && descriptionId(component.name),
-        hasHint(component) && hintId(component.name),
-        field.error && errorId(component.name),
-    ]
-        .filter(Boolean)
-        .join(' ') || undefined;
 </script>
 
 <template>
-    <div class="grid max-w-xl gap-4">
-        <template v-for="entry in fields" :key="entry.component.name">
-            <DateRangePickerField
-                v-if="(entry.component as { component?: string }).component === 'DateRangePicker'"
-                :component="entry.component as never"
-                :context="formContext"
-            />
-            <ColorPickerField
-                v-else-if="(entry.component as { component?: string }).component === 'ColorPicker'"
-                :component="entry.component as unknown as ColorPicker"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <TagsInputField
-                v-else-if="(entry.component as { component?: string }).component === 'TagsInput'"
-                :component="entry.component as unknown as TagsInput"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <KeyValueField
-                v-else-if="(entry.component as { component?: string }).component === 'KeyValue'"
-                :component="entry.component as unknown as KeyValue"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <DateTimePickerField
-                v-else-if="(entry.component as { component?: string }).component === 'DateTimePicker'"
-                :component="entry.component as unknown as DateTimePicker"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <TimePickerField
-                v-else-if="(entry.component as { component?: string }).component === 'TimePicker'"
-                :component="entry.component as unknown as TimePicker"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <SliderField
-                v-else-if="(entry.component as { component?: string }).component === 'Slider'"
-                :component="entry.component as unknown as Slider"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <CheckboxListField
-                v-else-if="(entry.component as { component?: string }).component === 'CheckboxList'"
-                :component="entry.component as unknown as CheckboxList"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <ToggleButtonsField
-                v-else-if="(entry.component as { component?: string }).component === 'ToggleButtons'"
-                :component="entry.component as unknown as ToggleButtonsType"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <RadioField
-                v-else-if="(entry.component as { component?: string }).component === 'Radio'"
-                :component="entry.component as unknown as RadioType"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <ToggleField
-                v-else-if="(entry.component as { component?: string }).component === 'Toggle'"
-                :component="entry.component as unknown as ToggleType"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <CheckboxField
-                v-else-if="(entry.component as { component?: string }).component === 'Checkbox'"
-                :component="entry.component as unknown as CheckboxType"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <OneTimeCodeField
-                v-else-if="(entry.component as { component?: string }).component === 'OneTimeCodeInput'"
-                :component="entry.component as unknown as OneTimeCodeInput"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <SelectField
-                v-else-if="(entry.component as { component?: string }).component === 'Select'"
-                :component="entry.component as unknown as Select"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <TextareaField
-                v-else-if="(entry.component as { component?: string }).component === 'Textarea'"
-                :component="entry.component as unknown as Textarea"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-            <TextInputField
-                v-else
-                :component="entry.component"
-                :value="entry.field.value.value ?? null"
-                :change="
-                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
-                "
-                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
-                :id="entry.component.name"
-                :aria-described-by="describedBy(entry.component, entry.field.value)"
-                :error="entry.field.value.error"
-                :disabled="entry.field.value.state.disabled === true"
-            />
-        </template>
-    </div>
+    <FormRenderer :store="store" resource-url="/admin/posts" class="max-w-3xl" />
 </template>
