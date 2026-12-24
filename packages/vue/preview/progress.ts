@@ -157,13 +157,18 @@ export const BATCHES: Batch[] = [
             { name: 'Resource form + create/edit pages', status: 'queued', note: 'after the renderer' },
             {
                 name: 'Login page (the proving ground)',
-                status: 'walked',
+                status: 'collected',
                 note: 'takes the plain form the server drew: its typed values, its ticked box and its focus, then removes it; walked wide and narrow. The post itself is the one thing the harness cannot serve',
             },
             {
-                name: 'Register, resets, confirm-password, multi-factor pages',
+                name: 'Register, request reset, reset password',
+                status: 'walked',
+                note: 'three small forms on the auth card, each over its own store; the reset wraps the emailed link’s token and address beside the new password, and an expired link offers a new one. Walked wide and narrow',
+            },
+            {
+                name: 'Confirm password, multi-factor pages',
                 status: 'queued',
-                note: 'multi-factor waits for its challenge and setup pages; each is a small form on the auth card',
+                note: 'confirm-password needs the multi-factor code and recovery fields; its challenge and setup pages follow',
             },
         ],
     },

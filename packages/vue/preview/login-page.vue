@@ -2,7 +2,7 @@
 import type { AuthLoginProps } from '@halogenhq/core';
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import AuthLayout from '@/layouts/auth-layout.vue';
-import Login from '@/pages/Auth/login.vue';
+import Login from '@/pages/Auth/Login.vue';
 
 // The page's props, as the server gives them: the panel's login form, a registration, a reset and one social login.
 const props = {

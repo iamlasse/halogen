@@ -479,6 +479,7 @@ import FailingPart from './failing-part.vue';
 import SlowPart from './slow-part.vue';
 import FormControls from './form-controls.vue';
 import LoginPage from './login-page.vue';
+import AuthPages from './auth-pages.vue';
 </script>
 
 <template>
@@ -621,6 +622,11 @@ import LoginPage from './login-page.vue';
         <!-- The login page: the plain form the server drew, which the page takes over as the bundle arrives. -->
         <div data-halogen-login="" class="mt-4 max-w-3xl">
             <LoginPage />
+        </div>
+        <!-- The auth card's other small forms: a sign-up, the request for a reset link, and the reset, whole and
+             expired. -->
+        <div class="mt-4 max-w-5xl">
+            <AuthPages />
         </div>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
