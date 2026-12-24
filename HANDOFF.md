@@ -219,6 +219,13 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     empty-string binding into TRUE: the store held '' and every input showed
     the word "true". `unknown` compiles to type null and no cast happens.
     Every remaining control and the renderer's field wiring follows this.
+17a. LAW (promoted after three strikes, lead's word): an OPTIONAL prop typed
+    with a giant union (Icon's lucide-name union is the repeat offender)
+    always explodes — TS2590, the union too complex to represent, at the
+    defineProps. The house pattern: ride the unions inside ONE object prop
+    (`look?: SwitchLook` on toggle-switch.vue, the `component` object on
+    field-note.vue, `part: FieldSlot` on field-slot.vue) — an object type
+    holds them fine; a direct optional union prop never does.
 18. ui-sdk primitives that ElementPart-wrap a styled component compose through
     the `#render="{ props, children }"` slot — bind `v-bind="props"` on the
     styled component and render `children` inside it (combobox-chip.vue's
