@@ -39,8 +39,8 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Entry kinds (icon/image/color/key-value/code/repeatable)',
-                status: 'walked',
-                note: 'code is a plain-text skeleton until CodeMirror joins; last slice awaiting collection',
+                status: 'collected',
+                note: 'code is a plain-text skeleton until CodeMirror joins the vue package',
             },
             {
                 name: 'Infolist renderer + layouts (section/fieldset/flex/tabs)',
