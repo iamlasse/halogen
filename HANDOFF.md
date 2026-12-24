@@ -11,19 +11,21 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
-7c CLOSED (collected by the lead, 2026-12-24). 7d CLOSED (collected by the lead,
-2026-12-24). 8 CLOSED (collected by the lead, 2026-12-24; the contract's
+7c, 7d, 8, 9 all CLOSED (collected by the lead, 2026-12-24; the contract's
 RecordNavigation type and the resource's withoutRecordNavigation join on the
-contract sync). 9 WALKED, AWAITING COLLECTION (@Coder6, 2026-12-24): the standalone
-trio — Banner + record-changed-banner, the leaving prompt (lib/leaving,
-discard-dialog, locale-scope, leave-prompt; useUnsavedChanges asks it instead of
-the browser's confirm), and the sub-navigation chain (panel-link, render-hook,
-nav-badge, sub-navigation with manual-activation tabs). Walked at wide + narrow —
-../tsumiki-packages-rust-port/trio-{wide,narrow}.png: both banner tones with the
-review action, the absent no-conflict one, the sub-nav column with its active
-underline and badge, and the dialog's keep/discard cycle (discard's visit is the
-harness's blocked one). NEXT: the lead collects 9, then 10 failure surfaces
-(suspense/error-boundary/page-failed + submit-button states) close P2.
+contract sync). 10 WALKED, AWAITING COLLECTION (@Coder6, 2026-12-24): the failure
+surfaces — PartLoadError graduated core-ward (with tests + the catalog's failure
+words), lib/loading + suspense.vue/browser-suspense.vue (whose fallback counts as
+loading, which whenLoaded reads), error-boundary.vue (resetKey, passing errors up)
++ part-boundary + failed-notice, page-failed on the new empty-state pattern, and
+the submit button's pending state (aria-disabled, focus kept), which the port
+already had. Walked at wide + narrow — ../tsumiki-packages-rust-port/
+failures-{wide,narrow}.png: the part whose code never arrives says so with its
+try-again, the slow part holds the boundary's fallback then draws, the failed
+page's empty state stands with reload/retry, and the save holds pending
+mid-flight. WITH THIS P2's ROWS ARE ALL LANDED. NEXT: the lead collects 10 and
+sends the P3 scope (activity + auth pages in the fork); then we reassess the
+rotation.
 
 7c cuts (each waits for its slice, disclosed in the commits): the section's own save
 and its header/footer actions (form-side), a section's record action and an entry's
