@@ -414,6 +414,40 @@ const entryUrls = { deploy_hook: 'https://hooks.halogen.dev/deploy/1' };
 const lazyEntries = {
     security: { values: { two_factor: true, recovery_codes_left: 8 }, urls: {} },
 };
+
+// The View page's pieces that run on the record: the deploy hook's suffix action, and the Security section's header
+// action. A visit leaves the fixture never, so their triggers draw and spin where a page would run them.
+const infolistWithActions = structuredClone(infolist) as typeof infolist;
+const metaSection = infolistWithActions.components.find(
+    (component) => (component as { heading?: string }).heading === 'Security',
+) as {
+    headerActions?: unknown[];
+};
+metaSection.headerActions = [
+    { action: { name: 'rotate', label: 'Rotate keys' }, state: { url: '/admin/posts/1/rotate' } },
+];
+const hookEntry = infolistWithActions.components
+    .flatMap((component) => (component as { children?: unknown[] }).children ?? [])
+    .find((child) => (child as { name?: string }).name === 'deploy_hook') as { suffixAction?: unknown };
+hookEntry.suffixAction = { action: { name: 'ping', label: 'Ping' }, state: { url: '/admin/posts/1/ping' } };
+
+// The modal's fixture: the same record's view, which the `record-view` endpoint would answer.
+import RecordViewModal from '@/components/actions/record-view-modal.vue';
+import type { RecordView, Resource } from '@halogenhq/core';
+
+const fixtureResource = {
+    slug: 'posts',
+    modelLabel: 'Post',
+    recordRouteKeyName: 'id',
+    infolist: infolistWithActions,
+} as unknown as Resource;
+const fixtureView = {
+    resource: fixtureResource,
+    record: { id: 1, ...infolistRecord },
+    entryUrls,
+    lazyEntries,
+} as unknown as RecordView;
+const viewOpen = ref(false);
 </script>
 
 <template>
@@ -490,13 +524,24 @@ const lazyEntries = {
              its items with the renderer's own renderSchema. -->
         <div data-halogen-infolist="" class="mt-4 max-w-3xl">
             <InfolistRenderer
-                :infolist
+                :infolist="infolistWithActions"
                 :record="infolistRecord"
                 :entry-urls="entryUrls"
                 :lazy-entries="lazyEntries"
                 fills-page
             />
         </div>
+        <!-- The record's view modal over the same infolist, which the `record-view` endpoint would answer: the
+             fixture holds its states already. -->
+        <div class="mt-2">
+            <Button variant="outline" size="sm" @click="viewOpen = true">Open view modal</Button>
+        </div>
+        <RecordViewModal
+            :view="viewOpen ? fixtureView : undefined"
+            :open="viewOpen"
+            :on-closed="() => undefined"
+            @update:open="(next) => (viewOpen = next)"
+        />
         <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
             <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
                 {{ badge.label }}
