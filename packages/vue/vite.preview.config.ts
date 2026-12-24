@@ -17,6 +17,12 @@ export default defineConfig({
             { find: '@', replacement: fileURLToPath(new URL('./src', import.meta.url)) },
             // The registry's components import the package's `cn`, and take the panel's.
             { find: /^cn$/, replacement: fileURLToPath(new URL('./src/lib/cn.ts', import.meta.url)) },
+            // The panel's icon drawings ride each response, so `icon.vue` loads lucide's in the browser; the dev
+            // server can't resolve a bare specifier there, and the alias makes it a folder of the harness's own.
+            {
+                find: /^@lucide\/vue\/dist\/esm\/icons\//,
+                replacement: fileURLToPath(new URL('../../node_modules/@lucide/vue/dist/esm/icons/', import.meta.url)),
+            },
         ],
         conditions: ['@halogenhq/source', ...defaultClientConditions],
     },

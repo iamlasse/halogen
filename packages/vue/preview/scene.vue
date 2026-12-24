@@ -134,6 +134,29 @@ const entries: { label: string; component: EntryComponent; value: unknown; url?:
         value: null,
     },
     {
+        label: 'Kind',
+        component: {
+            component: 'IconEntry',
+            name: 'kind',
+            label: 'Kind',
+            boolean: true,
+            trueIcon: 'circle-check',
+            falseIcon: 'circle-x',
+        } as TextEntry,
+        value: true,
+    },
+    {
+        label: 'State',
+        component: {
+            component: 'IconEntry',
+            name: 'state',
+            label: 'State',
+            icons: [{ value: 'draft', icon: 'pencil' }],
+            labels: [{ value: 'draft', label: 'Drafting' }],
+        } as TextEntry,
+        value: 'draft',
+    },
+    {
         label: 'Color',
         component: {
             component: 'ColorEntry',
