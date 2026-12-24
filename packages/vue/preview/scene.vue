@@ -11,6 +11,11 @@ import english from '@halogenhq/core/lang/en.json';
 import filters from './filters.json';
 import views from './views.json';
 import '@/css/app.css';
+import { h } from 'vue';
+import Button from '@/components/patterns/button.vue';
+import StatusBadge from '@/components/patterns/status-badge.vue';
+import Toolbar from '@/components/patterns/toolbar.vue';
+import DropdownMenuItem from '@/components/ui/dropdown-menu/dropdown-menu-item.vue';
 import FiltersTrigger from '@/components/filters/filters-trigger.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
@@ -60,6 +65,17 @@ const reset = () => (values.value = {});
 
 const search = ref('');
 const t = useTranslator();
+
+// The badges that a status column shows, one per tone, and the row's actions, which fold into the kebab as the row
+// runs out of room.
+const badges: { label: string; color: 'gray' | 'info' | 'success' | 'warning' | 'danger' }[] = [
+    { label: 'Draft', color: 'gray' },
+    { label: 'Scheduled', color: 'info' },
+    { label: 'Sent', color: 'success' },
+    { label: 'Failed', color: 'danger' },
+];
+const rowActions = ['Edit', 'Duplicate', 'View', 'Archive'];
+const runFake = (name: string) => console.log(`row action: ${name}`);
 </script>
 
 <template>
@@ -105,5 +121,25 @@ const t = useTranslator();
         <span class="text-sm text-muted-foreground" data-halogen-results>{{
             t('controls.results', { count: 12 })
         }}</span>
+    </div>
+    <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
+        <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
+            {{ badge.label }}
+        </StatusBadge>
+    </div>
+    <div data-halogen-row="" class="mt-2 flex max-w-96 items-center">
+        <Toolbar
+            :items="
+                rowActions.map((name) => ({
+                    key: name,
+                    control: () =>
+                        h(Button, { variant: 'outline', size: 'sm', onClick: () => runFake(name) }, () => name),
+                    menuItem: () => h(DropdownMenuItem, { onSelect: () => runFake(name) }, () => name),
+                }))
+            "
+            :menu-end="
+                () => h(DropdownMenuItem, { variant: 'destructive', onSelect: () => runFake('Delete') }, () => 'Delete')
+            "
+        />
     </div>
 </template>
