@@ -72,11 +72,20 @@ export const BATCHES: Batch[] = [
     {
         name: 'P3 · Activity + auth',
         areas: [
-            { name: 'Activity page + timeline', status: 'queued', note: 'the audit’s feed' },
             {
-                name: 'Remaining auth pages',
+                name: 'Activity timeline (the record’s)',
+                status: 'collected',
+                note: 'the log’s index page is the table slice’s — its rows expand into these changes',
+            },
+            {
+                name: 'Auth frame + non-form pages',
+                status: 'walked',
+                note: 'auth card, brand, auth links, email verification, account deletion',
+            },
+            {
+                name: 'Form auth pages (login, register, resets, confirm, multi-factor)',
                 status: 'queued',
-                note: 'register, resets, verification, multi-factor, confirm, deletion',
+                note: 'awaits the form slice: field controls + FormRenderer + store wiring',
             },
         ],
     },

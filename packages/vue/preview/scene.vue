@@ -469,6 +469,8 @@ import SubNavigation from '@/components/sub-navigation.vue';
 import LeavePrompt from '@/components/leave-prompt.vue';
 import DirtyForm from './dirty-form.vue';
 import ActivityTimeline from '@/components/activity-timeline.vue';
+import AuthLayout from '@/layouts/auth-layout.vue';
+import AccountDeletion from '@/components/account-deletion.vue';
 import PartBoundary from '@/components/part-boundary.vue';
 import PageFailed from '@/components/page-failed.vue';
 import Suspense from '@/components/suspense.vue';
@@ -604,6 +606,15 @@ import SlowPart from './slow-part.vue';
         <!-- The record's activity timeline, which the View page holds under its sections. -->
         <div data-halogen-activity="" class="mt-4 max-w-3xl">
             <ActivityTimeline url="/admin/activity" />
+        </div>
+        <!-- The auth card, with the profile's deletion section in it, and the verification prompt's own actions. -->
+        <div data-halogen-auth="" class="mt-4 max-w-xl">
+            <AuthLayout
+                title="Delete account"
+                description="Delete your account for good. It logs you out everywhere, and your access tokens and passkeys stop working."
+            >
+                <AccountDeletion :state="{ url: '/admin/profile', denial: undefined }" />
+            </AuthLayout>
         </div>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
