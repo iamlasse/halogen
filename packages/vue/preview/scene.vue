@@ -426,10 +426,15 @@ const metaSection = infolistWithActions.components.find(
 metaSection.headerActions = [
     { action: { name: 'rotate', label: 'Rotate keys' }, state: { url: '/admin/posts/1/rotate' } },
 ];
-const hookEntry = infolistWithActions.components
-    .flatMap((component) => (component as { children?: unknown[] }).children ?? [])
-    .find((child) => (child as { name?: string }).name === 'deploy_hook') as { suffixAction?: unknown };
-hookEntry.suffixAction = { action: { name: 'ping', label: 'Ping' }, state: { url: '/admin/posts/1/ping' } };
+const tabs = infolistWithActions.components.find(
+    (component) => (component as { component?: string }).component === 'Tabs',
+) as {
+    children?: { key?: string; children?: { name?: string; suffixAction?: unknown }[] }[];
+};
+const hookEntry = tabs.children
+    ?.find((tab) => tab.key === 'meta')
+    ?.children?.find((child) => child.name === 'deploy_hook');
+hookEntry!.suffixAction = { action: { name: 'ping', label: 'Ping' }, state: { url: '/admin/posts/1/ping' } };
 
 // The modal's fixture: the same record's view, which the `record-view` endpoint would answer.
 import RecordViewModal from '@/components/actions/record-view-modal.vue';

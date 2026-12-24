@@ -2,6 +2,6 @@
 // relative path (.ts ↔ .ts, .tsx ↔ .vue or a .ts helper, tests aside). Regenerate after a landing:
 // `node preview/counts.mjs`.
 export const COVERAGE = {
-    lib: { done: 15, of: 75 },
-    components: { done: 45, of: 289 },
+    lib: { done: 16, of: 75 },
+    components: { done: 52, of: 289 },
 };

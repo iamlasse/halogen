@@ -47,7 +47,11 @@ export const BATCHES: Batch[] = [
                 status: 'collected',
                 note: 'the lazy section draws loaded; suffix/record actions wait for the record view',
             },
-            { name: 'Record view + peek', status: 'queued', note: 'peek/peek-card modal; suffix action lands here' },
+            {
+                name: 'Record view + peek',
+                status: 'walked',
+                note: 'the view modal reads the record-view endpoint; suffix + section header actions run on the record',
+            },
             { name: 'Record navigation', status: 'queued', note: 'prev/next/neighbours' },
             {
                 name: 'Banner, sub-navigation, leave-prompt',
