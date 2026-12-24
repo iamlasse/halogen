@@ -10,6 +10,8 @@ import {
     type FormField,
     type Checkbox as CheckboxType,
     type DateTimePicker,
+    type KeyValue,
+    type TagsInput,
     type Slider,
     type TimePicker,
     type CheckboxList,
@@ -26,7 +28,9 @@ import { provide } from 'vue';
 import CheckboxField from '@/components/fields/checkbox.vue';
 import CheckboxListField from '@/components/fields/checkbox-list.vue';
 import DateTimePickerField from '@/components/fields/date-time-picker.vue';
+import KeyValueField from '@/components/fields/key-value.vue';
 import SliderField from '@/components/fields/slider.vue';
+import TagsInputField from '@/components/fields/tags-input.vue';
 import TimePickerField from '@/components/fields/time-picker.vue';
 import RadioField from '@/components/fields/radio.vue';
 import ToggleButtonsField from '@/components/fields/toggle-buttons.vue';
@@ -245,6 +249,23 @@ const components = [
         range: true,
     },
     {
+        component: 'TagsInput',
+        name: 'topics',
+        label: 'Topics',
+        placeholder: 'Add one',
+        separator: ',',
+        splitKeys: [',', 'Enter'],
+        suggestions: ['Drafting', 'Publishing', 'Analytics'],
+        maxItems: 5,
+    },
+    {
+        component: 'KeyValue',
+        name: 'meta',
+        label: 'Meta',
+        keyPlaceholder: 'Name',
+        valuePlaceholder: 'Value',
+    },
+    {
         component: 'Select',
         name: 'kind',
         label: 'Kind',
@@ -261,7 +282,7 @@ const components = [
 const store = useFormStore(() => ({
     components: components as unknown as Component[],
     operation: 'create',
-    record: { domain: 'halogen', kind: ['note', 'post'], featured: true },
+    record: { domain: 'halogen', kind: ['note', 'post'], featured: true, topics: ['Drafting', 'Publishing'] },
 }));
 provide(FORM_STORE, store);
 
@@ -280,8 +301,34 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <TagsInputField
+                v-if="(entry.component as { component?: string }).component === 'TagsInput'"
+                :component="entry.component as unknown as TagsInput"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+            <KeyValueField
+                v-else-if="(entry.component as { component?: string }).component === 'KeyValue'"
+                :component="entry.component as unknown as KeyValue"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <DateTimePickerField
-                v-if="(entry.component as { component?: string }).component === 'DateTimePicker'"
+                v-else-if="(entry.component as { component?: string }).component === 'DateTimePicker'"
                 :component="entry.component as unknown as DateTimePicker"
                 :value="entry.field.value.value ?? null"
                 :change="
