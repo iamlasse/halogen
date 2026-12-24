@@ -108,6 +108,11 @@
             "types": "./dist/grid.d.ts",
             "import": "./dist/grid.js"
         },
+        "./record-navigation": {
+            "@halogenhq/source": "./src/record-navigation.ts",
+            "types": "./dist/record-navigation.d.ts",
+            "import": "./dist/record-navigation.js"
+        },
         "./flex": {
             "@halogenhq/source": "./src/flex.ts",
             "types": "./dist/flex.d.ts",
