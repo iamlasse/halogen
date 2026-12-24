@@ -9,14 +9,35 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
 ## Where we are
 
-P1 CLOSED (six collected slices: search, Views menu, preview harness, Filters
-button + panel, Display control, badge tones + row kebab). P2 slice 7a IN FLIGHT:
-part 1 collected (core forValue + vue text-item — per-value tones, dates, numbers);
-REMAINING 7a: entry.vue (EntryView wrapper trimmed to the text path), text-entry.vue
-(TextEntryContent + CopyButton per react's text-entry.tsx — ALREADY READ by the
-predecessor), then field-value.tsx and the entry kinds (7b), then
-infolist-renderer + layouts (7c), record-view + peek (7d), record-navigation (8),
-the standalone trio (9), failure surfaces (10).
+P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
+repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
+NEXT: 7c — infolist-renderer + layouts (section/fieldset/flex/tabs per the lead's
+order), then 7d record-view + peek, 8 navigation, 9 standalone trio, 10 failure
+surfaces.
+
+7c brief (@Coder5's scoping, 2026-12-24 — react files read, nothing ported yet):
+- The spine is components/infolist-renderer.tsx (345 lines): InfolistRenderer →
+  Items (per-component grid items via core gridItem/placement/shownComponents) →
+  Layout (switch over section/grid/group/flex/fused/fieldset/tabs/wizard). Port it
+  as infolist-renderer.vue with a Context object (values/urls/lazyEntries/columns/
+  nested) passed down; renderSchema for repeatable threads back into Items — the
+  entry side already accepts it (entry.vue → entry-content.vue → repeatable-entry.vue).
+- PREREQUISITE primitives NOT yet in vue (port these first, one per commit):
+  patterns/section.tsx (Section: card/compact/flat variants, collapsible via
+  ui/collapsible — check the vue wrapper supports keepMounted + #render trigger;
+  header/footer/aside/secondary) and SectionBody; fields/section.tsx
+  (SectionLayout: persistCollapsed via useRememberedKey, useBrowserState open state,
+  an `invalid` capture listener that expands). FOR THE INFOLIST TRIM: onSave/saving/
+  footerActions/headerFormActions are form-side (fields) — cut them; renderRecordAction
+  waits for 7d. Then layouts/fieldset.tsx (22 lines), flex.tsx (72, exports flexItem —
+  check if it graduates core-ward), tabs.tsx (133, Tabs + Tab wire shapes).
+- Also check: vue fields/ has no section.vue yet; ui/collapsible API vs react's
+  render-prop trigger; `section-card`/`--section-inset`/`text-section-title` classes
+  come from the panel stylesheet (harness already loads it).
+- Walk: extend the scene with an infolist fixture (sections incl. a lazy one, a
+  fieldset, a flex row, tabs) — renderSchema for repeatable is now real: pass the
+  renderer's own. LazySection uses inertia's WhenVisible (vue3 has it) + useIsWriting
+  (lib/writes.ts ✓ ported).
 
 ## The porting rules (owner rulings, carry forever)
 
@@ -64,4 +85,15 @@ the standalone trio (9), failure surfaces (10).
    `save` prop is the house example).
 4. Wrapper components (grid, toolbar, any slot-passer): check the slot actually
    RENDERS before walking further — that bug class passes every static check;
-   only the headed walk catches it.
+   only the headed walk catches it. (Hit twice more in 7a/7b: the scene once
+   didn't pass renderSchema to its fixture EntryViews.)
+5. Commit messages: backticks inside a double-quoted -m EXECUTE as command
+   substitution (one word was eaten in 62718d9630, already pushed — left as-is,
+   no force-push). Quote the message or use a heredoc.
+6. The browser viewport persists across navigations — confirm the size before
+   every screenshot; two got mislabeled by trusting the last resize.
+7. Harness gotchas: gap-x-* utilities don't compile in the preview build (use
+   gap-3); /progress is the owner's at-a-glance surface — update progress.ts
+   statuses with EVERY landing, and rerun `node preview/counts.mjs` when files
+   port. Deferred by design: SharedTips/Reason (tables), LazyPlaceholder (lazy
+   columns), CodeMirror code entry (needs the dep's approval).
