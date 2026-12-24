@@ -238,6 +238,11 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
 20. The select's number field narrows itself by design (`fieldWidth` →
     max-w-field-number): a narrow Seats group in the fixture is correct, not
     the wrapper-chain trap.
+20a. Fixture ids must be unique across the WHOLE scene, or scope every walk
+    query to its fieldset (`[data-halogen-field=…]`): the range picker's
+    "calendar closes after one pick" reading was the STANDALONE end field —
+    getElementById returns the first of the duplicated ids. The
+    `[data-halogen-field=…]` attributes exist for exactly this.
 21. Trim ledger for the select slice: react's `virtualFocus` on the plain
     select has no vue primitive equivalent — the list draws open and
     focus-free as the vue primitive gives it (lead-accepted). The
