@@ -300,3 +300,36 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     until this was caught.)
 29. `cd packages/vue && … ; cd ..` lands in `packages/`, not the repo
     root. Use absolute paths in every compound shell command in this repo.
+    And with LITERAL paths for `git add/commit/push`: the secret-box guard
+    refuses a commit whose repo path hides behind a variable.
+30. THE GATE NOW HAS FIVE LEGS (lead-adopted): `types:check`, `check`,
+    `build:preview`, core tests on node 26, and the headed walk. The build
+    is the only leg that catches lesson 22.
+31. Prop precedence is the reverse of react's render prop. React's
+    `render={<X/>}` lets X's own props win; in Vue an object `v-bind` on a
+    component FALLS THROUGH and overrides its root. When a primitive's
+    render-slot `props` go onto a wrapper, restate the wrapper's identity
+    after the bind (`v-bind="props" data-slot="input-group"`), and bind the
+    primitive's `control` BEFORE the field's attributes on a raw `<input>`
+    (`{ ...control, ...fieldAttrs }`). The password's id was the symptom.
+32. patterns/button.vue forwards a `render` slot only when one is given
+    (it used to drop it silently — hand-off lesson 4's class, third time).
+    Before relying on a slot through a wrapper, grep the wrapper for
+    `#[name]`/`$slots`.
+33. A page that takes over server-drawn HTML can be WALKED: the fixture
+    appends the plain shell to `document.body` in `onMounted` (outside the
+    app, built with createElement — insertAdjacentHTML trips the security
+    hook), focuses it, then mounts the page. A `v-if` swap cannot do it:
+    Vue unmounts the old subtree before the new one's `onBeforeMount` runs.
+    `onBeforeMount` is the Vue of react's `useLayoutEffect` for state the
+    first draw should already hold.
+34. UPSTREAM OBSERVATION, not fixed (parity kept, lead asked): on the login
+    page the "Forgot password?" link's line collides with the "Or"
+    separator below it (line boxes overlap 8px). The DOM, the link classes
+    and the separator classes are identical to react's; the fix belongs
+    upstream or to a ruling. Screenshots: login-wide.png, login-narrow.png.
+35. The harness redactor rewrites JSON text like `"password":"…"` to
+    `[REDACTED-SECRET-…]` in tool output — a value that reads redacted is
+    usually just that key next to a string. Not a code fault.
+36. After `goto_url`, the scroll resets: scroll to the subject in the SAME
+    call as `capture_screenshot`, and check the viewport width there too.
