@@ -11,15 +11,21 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
-7c WALKED, AWAITING COLLECTION (2026-12-24, @Coder6): the infolist renderer and its
-layouts (patterns/section + SectionBody, fields/section trimmed to the infolist's
-shape, fieldset, flex, tabs, custom-layout, lazy section + skeleton) are landed and
-walked on the harness at wide + narrow — screenshots at
-../tsumiki-packages-rust-port/infolist-{wide,narrow}.png. flexItem and the flex row's
-class tables GRADUATED core-ward (packages/core/src/flex.ts, react re-exports; the
-upstream-PR candidate of this session). progress.ts row = walked, coverage rerun.
-NEXT: the lead collects 7c from the pushed tip, then 7d record-view + peek, 8
-navigation, 9 standalone trio, 10 failure surfaces.
+7c CLOSED (collected by the lead, 2026-12-24). 7d WALKED, AWAITING COLLECTION
+(@Coder6, 2026-12-24): the record view + the view modal (record-view.vue,
+view-modal.vue, record-view-modal.vue) with the actions machinery beneath it
+(builtin name/label/icon, action-button, tip's trigger slot + the reason popover,
+action-trigger, record-actions, use-action-runner, action-chunks, action key
+bindings) and the suffix/header-action threading through the infolist renderer.
+Walked on the harness at wide + narrow — ../tsumiki-packages-rust-port/
+recordview-{wide,narrow}.png: the modal draws the record's infolist flat, the
+deploy hook's suffix action and the Security section's header action draw on the
+record, the tab set switches inside the modal, and a run's visit is the harness's
+blocked one. coverage 16/75 lib, 52/289 components. Board row = walked.
+NOTE: the fork's contract v1 carries no `peek`/`peek-card` wire fields — the lead's
+parity naming maps onto the view modal here; they land on the next contract sync
+(like promotedFilters). NEXT: the lead collects 7d, then 8 record-navigation, 9
+standalone trio, 10 failure surfaces close P2.
 
 7c cuts (each waits for its slice, disclosed in the commits): the section's own save
 and its header/footer actions (form-side), a section's record action and an entry's
@@ -125,3 +131,15 @@ fixture carries the loaded states; the skeleton + writing paths draw.
     capture_screenshot()).
 11. WhenVisible needs a real partial-reload page; on the harness, hand the lazy
     section its loaded states instead of walking the ask.
+
+## Session-earned lessons (@Coder6, 2026-12-24, 7d)
+
+12. The gate must FAIL the chain: a `;` after `npm run check > /dev/null 2>&1`
+    let a red typecheck through to the commit once — the check's exit decides,
+    and `set -e`-style chaining doesn't survive an `echo OK=$?` tail.
+13. The actions render as LINKS in the link view — query `a` as well as
+    `button` when the walk looks for a trigger.
+14. `<component :is>` takes a component or a vnode fine, but a NULL is the
+    "locateUnresolvedAsyncRoot" crash — guard the slot before it reaches :is.
+15. A half-patched scene in HMR poisons the console with errors the reload
+    won't repeat: judge console output after a clean load.
