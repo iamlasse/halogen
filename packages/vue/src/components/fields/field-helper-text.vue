@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { descriptionId, type FieldBase } from '@halogenhq/core';
-import type { FormDataConvertible } from '@inertiajs/core';
 import FieldCharacterCount from '@/components/fields/field-character-count.vue';
 import FieldSlotPart, { HTML_TEXT_CLASS } from '@/components/fields/field-slot.vue';
 import FieldDescription from '@/components/ui/field/field-description.vue';
@@ -9,7 +8,7 @@ import FieldDescription from '@/components/ui/field/field-description.vue';
 const { component, id, value } = defineProps<{
     component: FieldBase & { maxLength?: number | null };
     id: string;
-    value?: FormDataConvertible;
+    value?: unknown;
 }>();
 </script>
 

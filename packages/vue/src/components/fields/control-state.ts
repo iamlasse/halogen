@@ -5,3 +5,17 @@ export const fieldSurface = 'bg-card dark:bg-transparent';
 export const controlSurface = 'bg-card text-foreground dark:bg-transparent';
 
 export const disclosureToggle = 'aria-expanded:bg-transparent aria-expanded:hover:bg-muted';
+
+// An editable control keeps the foreground for its value where the registry's invalid field colours it. A field that
+// the user can't change, read-only or disabled, has one look: its value in the foreground behind a dashed edge, at
+// full opacity where the registry fades the control. It wins over the registry's states as important utilities.
+export function controlState({ readOnly, disabled }: { readOnly?: boolean | null; disabled?: boolean }) {
+    return readOnly || disabled
+        ? 'border-dashed bg-transparent! text-foreground opacity-100!'
+        : `text-foreground ${fieldSurface}`;
+}
+
+// The control inside an input group, whose group draws the state.
+export function groupControlState({ disabled }: { disabled?: boolean }) {
+    return disabled ? 'text-foreground opacity-100!' : 'text-foreground';
+}

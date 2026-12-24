@@ -25,6 +25,17 @@ export function useIsViewPage(): Readonly<Ref<boolean>> {
     return useFormHolds((form) => form.operation === 'view');
 }
 
+// The input then has a box.
+export function useHasAffixActions(...actions: (FormAction[] | null | undefined)[]): Readonly<Ref<boolean>> {
+    const store = inject(FORM_STORE, null);
+    if (!store) return ref(false);
+    const form = useSnapshot(store, (form) => form);
+    return computed(() => {
+        void form.value;
+        return actions.some((list) => list?.some((action) => store.actionState(action)));
+    });
+}
+
 // Those of `actions` that the form shows, each with its state. The state reads the store, so the computed follows
 // the form's snapshot, which changes only when the store says so, and the actions, whose list may follow props.
 export function useShownActions(store: FormStore, actions: () => FormAction[]): ComputedRef<ShownAction[]> {

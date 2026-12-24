@@ -85,8 +85,39 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Form auth pages (login, register, resets, confirm, multi-factor)',
                 status: 'queued',
-                note: 'awaits the form slice: field controls + FormRenderer + store wiring',
+                note: 'the form slice: field-heading + form-actions + text-input landed; textarea, select family, FormRenderer’s flat path next',
             },
+        ],
+    },
+    {
+        name: 'P3F · The form slice (controls first)',
+        areas: [
+            {
+                name: 'Form-actions spine (store context, trigger, places)',
+                status: 'walked',
+                note: 'hint/affix/row places, lazy trigger, confirmation dialog',
+            },
+            {
+                name: 'Field heading + helper text + presence',
+                status: 'walked',
+                note: 'label, mark, hint, slots, live indicators, character count',
+            },
+            {
+                name: 'Text input (number/password/money/affix/datalist)',
+                status: 'walked',
+                note: 'typing, arrow stepping, reveal, copy, datalist on the fixture form',
+            },
+            { name: 'Textarea', status: 'queued', note: '' },
+            { name: 'Select family', status: 'queued', note: 'select, select-parts, relationship, tree, table' },
+            {
+                name: 'FormRenderer flat path + FormField text branches',
+                status: 'queued',
+                note: 'login.vue is the proving ground',
+            },
+            { name: 'Date/time family, one-time-code, checkbox/radio/toggle', status: 'queued', note: '' },
+            { name: 'Tags, key-value, repeater/item-list/sortable', status: 'queued', note: '' },
+            { name: 'File family, editors, builder', status: 'queued', note: 'the audit’s heavy defer' },
+            { name: 'Resource form + create/edit pages', status: 'queued', note: 'after the renderer' },
         ],
     },
     {

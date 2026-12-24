@@ -1,0 +1,106 @@
+<script setup lang="ts">
+import {
+    changeField,
+    descriptionId,
+    errorId,
+    hintId,
+    leaveField,
+    type Component,
+    type FieldSnapshot,
+    type FormField,
+    type TextInput,
+} from '@halogenhq/core';
+import type { FormDataConvertible } from '@inertiajs/core';
+import { provide } from 'vue';
+import TextInputField from '@/components/fields/text-input.vue';
+import { FORM_STORE } from '@/components/fields/form-actions';
+import { hasHelperText, hasHint } from '@/components/fields/field-heading';
+import { useFormField, useFormStore } from '@/lib/use-form-store';
+
+// The text family's fixture, as an edit page's fields would be: the store of a form on the wire's shapes, each
+// control following its own field of the store.
+const components = [
+    {
+        component: 'TextInput',
+        name: 'title',
+        label: 'Title',
+        required: true,
+        placeholder: 'A title',
+        hint: 'What the post is called',
+        hintIcon: 'circle-help',
+        hintIconTooltip: 'The name the table lists it under',
+        maxLength: 40,
+        helperText: 'Shown everywhere the post appears.',
+        belowContent: [{ type: 'characterCount' }],
+    },
+    {
+        component: 'TextInput',
+        name: 'seats',
+        label: 'Seats',
+        type: 'number',
+        minValue: 1,
+        maxValue: 10,
+        step: 1,
+        prefixIcon: 'users',
+        suffix: 'seats',
+    },
+    {
+        component: 'TextInput',
+        name: 'secret',
+        label: 'API key',
+        type: 'password',
+        revealable: true,
+        autocomplete: 'new-password',
+    },
+    {
+        component: 'TextInput',
+        name: 'domain',
+        label: 'Domain',
+        copyable: true,
+        suffix: '.dev',
+    },
+    {
+        component: 'TextInput',
+        name: 'locale',
+        label: 'Locale',
+        datalist: ['en', 'fr', 'de'],
+    },
+] as unknown as TextInput[];
+
+const store = useFormStore(() => ({
+    components: components as unknown as Component[],
+    operation: 'create',
+    record: { domain: 'halogen' },
+}));
+provide(FORM_STORE, store);
+
+const fields = components.map((component) => ({ component, field: useFormField(store, component.name) }));
+
+const describedBy = (component: TextInput, field: FieldSnapshot) =>
+    [
+        hasHelperText(component) && descriptionId(component.name),
+        hasHint(component) && hintId(component.name),
+        field.error && errorId(component.name),
+    ]
+        .filter(Boolean)
+        .join(' ') || undefined;
+</script>
+
+<template>
+    <div class="grid max-w-xl gap-4">
+        <template v-for="entry in fields" :key="entry.component.name">
+            <TextInputField
+                :component="entry.component"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+        </template>
+    </div>
+</template>

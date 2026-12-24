@@ -477,6 +477,7 @@ import Suspense from '@/components/suspense.vue';
 import SubmitButton from '@/components/submit-button.vue';
 import FailingPart from './failing-part.vue';
 import SlowPart from './slow-part.vue';
+import FormControls from './form-controls.vue';
 </script>
 
 <template>
@@ -632,6 +633,11 @@ import SlowPart from './slow-part.vue';
             <form class="flex items-center gap-2" @submit.prevent="save">
                 <SubmitButton :pending="submitPending">Save</SubmitButton>
             </form>
+        </div>
+        <!-- The form slice's controls on an edit form's store: each control follows its own field of the fixture's
+             store, as the renderer wires it. -->
+        <div data-halogen-form-controls="" class="mt-4 max-w-xl">
+            <FormControls />
         </div>
         <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
             <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
