@@ -8,12 +8,16 @@ import {
     type Component,
     type FieldSnapshot,
     type FormField,
+    type Checkbox as CheckboxType,
+    type OneTimeCodeInput,
     type Select,
     type Textarea,
     type TextInput,
 } from '@halogenhq/core';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
+import CheckboxField from '@/components/fields/checkbox.vue';
+import OneTimeCodeField from '@/components/fields/one-time-code-input.vue';
 import SelectField from '@/components/fields/select.vue';
 import TextInputField from '@/components/fields/text-input.vue';
 import TextareaField from '@/components/fields/textarea.vue';
@@ -136,6 +140,19 @@ const components = [
         ],
     },
     {
+        component: 'Checkbox',
+        name: 'featured',
+        label: 'Feature on the site',
+        description: 'Shows the post on the front page.',
+    },
+    {
+        component: 'OneTimeCodeInput',
+        name: 'code',
+        label: 'Confirmation code',
+        length: 6,
+        helperText: 'The six digits the app shows.',
+    },
+    {
         component: 'Select',
         name: 'kind',
         label: 'Kind',
@@ -152,7 +169,7 @@ const components = [
 const store = useFormStore(() => ({
     components: components as unknown as Component[],
     operation: 'create',
-    record: { domain: 'halogen', kind: ['note', 'post'] },
+    record: { domain: 'halogen', kind: ['note', 'post'], featured: true },
 }));
 provide(FORM_STORE, store);
 
@@ -171,8 +188,34 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <CheckboxField
+                v-if="(entry.component as { component?: string }).component === 'Checkbox'"
+                :component="entry.component as unknown as CheckboxType"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+            <OneTimeCodeField
+                v-else-if="(entry.component as { component?: string }).component === 'OneTimeCodeInput'"
+                :component="entry.component as unknown as OneTimeCodeInput"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <SelectField
-                v-if="(entry.component as { component?: string }).component === 'Select'"
+                v-else-if="(entry.component as { component?: string }).component === 'Select'"
                 :component="entry.component as unknown as Select"
                 :value="entry.field.value.value ?? null"
                 :change="
