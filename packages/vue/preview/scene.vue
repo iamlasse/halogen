@@ -310,6 +310,110 @@ const badges: { label: string; color: 'gray' | 'info' | 'success' | 'warning' | 
 ];
 const rowActions = ['Edit', 'Duplicate', 'View', 'Archive'];
 const runFake = (name: string) => console.log(`row action: ${name}`);
+
+// The View page's infolist: a card section, a fieldset, a flex row with an aside, a lazy section (which the fixture
+// has already loaded, so its entries draw), and a tab set. The renderer's own renderSchema draws the repeatable's
+// items, so the fixture passes the renderer's own instead of the miniature one.
+import InfolistRenderer from '@/components/infolist-renderer.vue';
+import type { Infolist } from '@halogenhq/core';
+
+const text = (name: string, label: string, extra: object = {}) =>
+    ({ component: 'TextEntry', name, label, ...extra }) as unknown as EntryComponent;
+
+const infolistRecord = {
+    name: 'Lasse Larsen',
+    status: 'sent',
+    created: '2026-12-24T10:00:00Z',
+    region: 'fra',
+    replicas: 3,
+    summary: 'The quarterly report went out to every subscriber on the list.',
+    notes: 'Filed with the December batch',
+    crew: [
+        { urls: {}, values: { name: 'Ada Lovelace', role: 'Lead' } },
+        { urls: {}, values: { name: 'Grace Hopper', role: 'Ops' } },
+    ],
+    two_factor: true,
+    recovery_codes_left: 8,
+    environment: 'production',
+    deploy_hook: 'https://hooks.halogen.dev/deploy/1',
+} as Record<string, unknown>;
+
+const infolist = {
+    columns: { md: 2 },
+    components: [
+        {
+            component: 'Section',
+            heading: 'Profile',
+            description: 'Who the record belongs to',
+            children: [
+                text('name', 'Name', { copyable: true }),
+                text('status', 'Status', { badge: true }),
+                {
+                    component: 'RepeatableEntry',
+                    name: 'crew',
+                    label: 'Crew',
+                    children: [
+                        { component: 'TextEntry', name: 'name', label: 'Name' },
+                        { component: 'TextEntry', name: 'role', label: 'Role' },
+                    ],
+                    grid: { md: 2 },
+                    placeholder: 'Nobody yet',
+                } as unknown as EntryComponent,
+            ],
+        },
+        {
+            component: 'Fieldset',
+            label: 'Server',
+            columns: { md: 2 },
+            children: [text('region', 'Region'), text('replicas', 'Replicas', { format: 'number' })],
+        },
+        {
+            component: 'Flex',
+            from: 'lg',
+            children: [text('summary', 'Summary'), { ...text('notes', 'Notes'), grow: false }],
+        },
+        {
+            component: 'Section',
+            heading: 'Security',
+            collapsible: true,
+            persistCollapsed: true,
+            lazy: 'security',
+            children: [
+                text('two_factor', 'Two factor', { boolean: true }),
+                text('recovery_codes_left', 'Recovery codes left'),
+            ],
+        },
+        {
+            component: 'Tabs',
+            activeTab: 'details',
+            children: [
+                {
+                    component: 'Tab',
+                    key: 'details',
+                    label: 'Details',
+                    children: [text('created', 'Created', { format: 'dateTime' })],
+                },
+                {
+                    component: 'Tab',
+                    key: 'meta',
+                    label: 'Meta',
+                    badge: '2',
+                    badgeColor: 'info',
+                    children: [
+                        text('environment', 'Environment'),
+                        text('deploy_hook', 'Deploy hook', { copyable: true }),
+                    ],
+                },
+            ],
+        },
+    ],
+} as unknown as Infolist;
+
+const entryUrls = { deploy_hook: 'https://hooks.halogen.dev/deploy/1' };
+// The lazy section's states, as the page's partial reload would have brought them.
+const lazyEntries = {
+    security: { values: { two_factor: true, recovery_codes_left: 8 }, urls: {} },
+};
 </script>
 
 <template>
@@ -382,6 +486,17 @@ const runFake = (name: string) => console.log(`row action: ${name}`);
         </div>
         <!-- The host mounts the panel's `Toaster`; the harness draws it, so a copy's confirmation shows. -->
         <Toaster />
+        <!-- The View page's infolist among the page's cards: its sections draw as cards, and the repeatable draws
+             its items with the renderer's own renderSchema. -->
+        <div data-halogen-infolist="" class="mt-4 max-w-3xl">
+            <InfolistRenderer
+                :infolist
+                :record="infolistRecord"
+                :entry-urls="entryUrls"
+                :lazy-entries="lazyEntries"
+                fills-page
+            />
+        </div>
         <div data-halogen-badges="" class="mt-2 flex items-center gap-2">
             <StatusBadge v-for="badge in badges" :key="badge.label" :color="badge.color">
                 {{ badge.label }}
