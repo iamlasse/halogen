@@ -12,19 +12,22 @@ valid; the spike-specific ones apply only when the spike's bundle pivots here).
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
 P2 CLOSED (7a-10 collected by the lead, 2026-12-24; the contract's RecordNavigation
-type and the resource's withoutRecordNavigation join on the contract sync). P3
-BEGUN (@Coder6, 2026-12-24). P3.1 the activity TIMELINE WALKED, AWAITING
-COLLECTION: activity-timeline.vue (+ activity-changes, activity-value,
-activity-item, the naming helpers) — the section loads its entries once the
-page's `activity` prop arrives (WhenShown eager), pages with InfiniteScroll, and
-draws each change as the View page draws the field, masked and toggled. The
-harness page carries `activity` and page-level `scrollProps` now (Inertia's
-InfiniteScroll reads the latter). Walked at wide + narrow —
-../tsumiki-packages-rust-port/activity-{wide,narrow}.png. THE LOG'S INDEX PAGE
-awaits the table slice (its rows expand into these changes — DataTable isn't
-ported). NEXT: P3.2 the auth set (login, register, password resets, email
-verification, confirm-password, multi-factor + recovery-codes-dialog, auth-link,
-account-deletion), then we reassess the rotation.
+type and the resource's withoutRecordNavigation join on the contract sync). P3:
+3.1 the activity TIMELINE collected (the log's index page is the table slice's).
+3.2a THE AUTH FRAME WALKED, AWAITING COLLECTION (@Coder6, 2026-12-24): auth-layout
+(the card every auth page draws in, brand logo/monogram), auth-link + the quiet
+button, the email-verification prompt (Inertia Form; code-reviewed — its page
+props can't be faked in the harness), and account-deletion (the dialog re-opens
+when the confirm page returns with ?delete_account, the URL cleaned in place).
+AccountDeletionState is renderer-side until the contract sync; its catalog words
+joined en.json. Walked at wide + narrow — ../tsumiki-packages-rust-port/
+auth-{wide,narrow}.png: the card with brand monogram, the tinted danger button,
+the dialog's cancel. **THE FORM AUTH PAGES (login, register, resets,
+confirm-password, the multi-factor set) AWAIT THE FORM SLICE** — every one builds
+on FormRenderer + the field controls (form-renderer 746 lines, form-field 517,
+the ~30 controls), which the vue package lacks; the entry-side FieldValue was
+never the form-side control layer. THE FORM SLICE IS THE NEXT BATCH to propose,
+and the biggest left in the mandate.
 
 7c cuts (each waits for its slice, disclosed in the commits): the section's own save
 and its header/footer actions (form-side), a section's record action and an entry's
