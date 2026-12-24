@@ -44,8 +44,8 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Infolist renderer + layouts (section/fieldset/flex/tabs)',
-                status: 'queued',
-                note: 'gives repeatable its real renderSchema',
+                status: 'walked',
+                note: 'the lazy section draws loaded; suffix/record actions wait for the record view',
             },
             { name: 'Record view + peek', status: 'queued', note: 'peek/peek-card modal; suffix action lands here' },
             { name: 'Record navigation', status: 'queued', note: 'prev/next/neighbours' },
