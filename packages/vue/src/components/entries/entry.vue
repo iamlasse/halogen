@@ -3,6 +3,7 @@ import type { Alignment, EntryComponent } from '@halogenhq/core';
 import { computed } from 'vue';
 import CopyButton from '@/components/entries/copy-button.vue';
 import EntryContent from '@/components/entries/entry-content.vue';
+import type { RenderSchema } from '@/components/entries/render-schema';
 import { ENTRY_LABEL } from '@/components/entries/entry-label';
 import EntryValue from '@/components/entries/entry-value.vue';
 import Field from '@/components/ui/field/field.vue';
@@ -10,15 +11,16 @@ import FieldDescription from '@/components/ui/field/field-description.vue';
 import FieldTitle from '@/components/ui/field/field-title.vue';
 import { cn } from '@/lib/cn';
 
-// shortcut: EntryView draws the entry kinds that have landed; a repeatable entry's schema, the record's suffix action
-// and a translatable entry's fallback locale come with the slices after this one.
-const { component, value, url, inForm } = defineProps<{
+// shortcut: the record's suffix action and a translatable entry's fallback locale come with the slices after this one.
+const { component, value, url, inForm, renderSchema } = defineProps<{
     component: EntryComponent;
     value: unknown;
     // As the server gave the entry on this record.
     url?: string;
     // Whether the entry sits among the fields of a form that isn't a View page, whose labels its own matches.
     inForm?: boolean;
+    // Only an infolist renders a repeatable entry's children.
+    renderSchema?: RenderSchema;
 }>();
 
 // A value lies in a flex box, which `items-*` aligns, and its text lines, which `text-*` aligns.
@@ -60,13 +62,13 @@ const valueClass = computed(() =>
             <div v-if="copyable" class="flex min-w-0 items-start gap-1">
                 <div class="min-w-0">
                     <EntryValue :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
-                        <EntryContent :component :value />
+                        <EntryContent :component :value :render-schema />
                     </EntryValue>
                 </div>
                 <CopyButton :label="component.label" :value />
             </div>
             <EntryValue v-else :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
-                <EntryContent :component :value />
+                <EntryContent :component :value :render-schema />
             </EntryValue>
             <FieldDescription v-if="component.helperText">{{ component.helperText }}</FieldDescription>
         </div>

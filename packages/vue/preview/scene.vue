@@ -9,6 +9,7 @@ import {
     type TableLayout as Layout,
     type CodeEntry,
     type ImageEntry,
+    type RepeatableEntry,
     type TextEntry,
 } from '@halogenhq/core';
 import { ref } from 'vue';
@@ -25,6 +26,7 @@ import FiltersTrigger from '@/components/filters/filters-trigger.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
 import EntryView from '@/components/entries/entry.vue';
+import type { RenderSchema } from '@/components/entries/render-schema';
 import FieldValue from '@/components/entries/field-value.vue';
 import Toaster from '@/components/toaster.vue';
 import TextItem from '@/components/columns/text-item.vue';
@@ -88,6 +90,34 @@ const shownValues: { label: string; format: TextFormat; item: unknown }[] = [
     { label: 'published', format: { format: 'date' } as TextFormat, item: '2026-12-24T10:00:00Z' },
     { label: 'views', format: { numeric: { notation: 'standard' } } as TextFormat, item: 1231 },
 ];
+
+// The infolist's own renderer, in miniature: it draws each item's children with its values. The real one comes with
+// the infolist's slice.
+const renderSchema: RenderSchema = (components, _columns, states) =>
+    h(
+        'div',
+        { class: 'grid gap-3' },
+        components.map((child) => {
+            const entry = child as EntryComponent;
+            return h(EntryView, {
+                component: entry,
+                value: states.values[entry.name],
+                url: states.urls[entry.name],
+            });
+        }),
+    );
+
+const crew = {
+    component: 'RepeatableEntry',
+    name: 'crew',
+    label: 'Crew',
+    children: [
+        { component: 'TextEntry', name: 'name', label: 'Name' },
+        { component: 'TextEntry', name: 'role', label: 'Role' },
+    ],
+    table: [{ label: 'Name' }, { label: 'Role' }],
+    placeholder: 'Nobody yet',
+};
 
 const search = ref('');
 const t = useTranslator();
@@ -183,6 +213,32 @@ const entries: { label: string; component: EntryComponent; value: unknown; url?:
         label: 'Config',
         component: { component: 'CodeEntry', name: 'config', label: 'Config', language: 'json' } as CodeEntry,
         value: { region: 'fra', replicas: 3 },
+    },
+    {
+        label: 'Crew',
+        component: crew as TextEntry,
+        value: [
+            { urls: {}, values: { name: 'Ada Lovelace', role: 'Lead' } },
+            { urls: {}, values: { name: 'Grace Hopper', role: 'Ops' } },
+        ],
+    },
+    {
+        label: 'Reviewers',
+        component: {
+            component: 'RepeatableEntry',
+            name: 'reviewers',
+            label: 'Reviewers',
+            children: [
+                { component: 'TextEntry', name: 'name', label: 'Name' },
+                { component: 'TextEntry', name: 'role', label: 'Role' },
+            ],
+            grid: { md: 2 },
+            placeholder: 'Nobody yet',
+        } as TextEntry,
+        value: [
+            { urls: {}, values: { name: 'Ada Lovelace', role: 'Review' } },
+            { urls: {}, values: { name: 'Grace Hopper', role: 'Review' } },
+        ],
     },
     {
         label: 'Color',
@@ -309,6 +365,7 @@ const runFake = (name: string) => console.log(`row action: ${name}`);
             :component="entry.component"
             :value="entry.value"
             :url="entry.url"
+            :render-schema="renderSchema"
         />
     </div>
     <div data-halogen-fields="" class="mt-4 grid w-96 gap-4">
