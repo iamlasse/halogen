@@ -118,7 +118,11 @@ export const BATCHES: Batch[] = [
                 status: 'queued',
                 note: 'login.vue is the proving ground',
             },
-            { name: 'Date/time family, one-time-code, checkbox/radio/toggle', status: 'queued', note: 'one-time-code + checkbox + radio + toggle walked (a4be910775, d35aabf1eb); date/time, checkbox-list, toggle-buttons remain' },
+            {
+                name: 'Date/time family, one-time-code, checkbox/radio/toggle',
+                status: 'queued',
+                note: 'one-time-code + checkbox + radio + toggle + checkbox-list + toggle-buttons walked (a4be910775..76e7bcb74b); the date/time family remains',
+            },
             { name: 'Tags, key-value, repeater/item-list/sortable', status: 'queued', note: '' },
             { name: 'File family, editors, builder', status: 'queued', note: 'the audit’s heavy defer' },
             { name: 'Resource form + create/edit pages', status: 'queued', note: 'after the renderer' },

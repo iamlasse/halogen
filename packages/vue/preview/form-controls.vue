@@ -9,6 +9,8 @@ import {
     type FieldSnapshot,
     type FormField,
     type Checkbox as CheckboxType,
+    type CheckboxList,
+    type ToggleButtons as ToggleButtonsType,
     type Radio as RadioType,
     type Toggle as ToggleType,
     type OneTimeCodeInput,
@@ -19,7 +21,9 @@ import {
 import type { FormDataConvertible } from '@inertiajs/core';
 import { provide } from 'vue';
 import CheckboxField from '@/components/fields/checkbox.vue';
+import CheckboxListField from '@/components/fields/checkbox-list.vue';
 import RadioField from '@/components/fields/radio.vue';
+import ToggleButtonsField from '@/components/fields/toggle-buttons.vue';
 import ToggleField from '@/components/fields/toggle.vue';
 import OneTimeCodeField from '@/components/fields/one-time-code-input.vue';
 import SelectField from '@/components/fields/select.vue';
@@ -176,6 +180,27 @@ const components = [
         onColor: 'info',
     },
     {
+        component: 'CheckboxList',
+        name: 'channels',
+        label: 'Channels',
+        bulkToggleable: true,
+        searchable: true,
+        options: [
+            { value: 'site', label: 'Site', description: 'The public one' },
+            { value: 'blog', label: 'Blog' },
+            { value: 'social', label: 'Social' },
+            { value: 'email', label: 'Email', description: 'The newsletter' },
+        ],
+    },
+    {
+        component: 'ToggleButtons',
+        name: 'tone',
+        label: 'Tone',
+        boolean: true,
+        size: 'sm',
+        tooltips: { true: 'Friendly', false: 'Formal' },
+    },
+    {
         component: 'Select',
         name: 'kind',
         label: 'Kind',
@@ -211,8 +236,34 @@ const describedBy = (component: TextInput, field: FieldSnapshot) =>
 <template>
     <div class="grid max-w-xl gap-4">
         <template v-for="entry in fields" :key="entry.component.name">
+            <CheckboxListField
+                v-if="(entry.component as { component?: string }).component === 'CheckboxList'"
+                :component="entry.component as unknown as CheckboxList"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
+            <ToggleButtonsField
+                v-else-if="(entry.component as { component?: string }).component === 'ToggleButtons'"
+                :component="entry.component as unknown as ToggleButtonsType"
+                :value="entry.field.value.value ?? null"
+                :change="
+                    (next: FormDataConvertible) => changeField(store, entry.component as unknown as FormField, next)
+                "
+                :blur="() => leaveField(store, entry.component as unknown as FormField, 'create')"
+                :id="entry.component.name"
+                :aria-described-by="describedBy(entry.component, entry.field.value)"
+                :error="entry.field.value.error"
+                :disabled="entry.field.value.state.disabled === true"
+            />
             <RadioField
-                v-if="(entry.component as { component?: string }).component === 'Radio'"
+                v-else-if="(entry.component as { component?: string }).component === 'Radio'"
                 :component="entry.component as unknown as RadioType"
                 :value="entry.field.value.value ?? null"
                 :change="
