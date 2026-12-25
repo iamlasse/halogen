@@ -7,27 +7,34 @@ docs/plans/2026-12-23-halogen-vue-parity-inventory.md (P1-P8) and
 docs/plans/2026-12-23-halogen-vue-polish-handoff.md (runbook traps — still mostly
 valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
-## Where we are
+## Where we are (2026-12-25, @Coder7's sign-off — supersedes the lines below)
+
+P1 and P2 CLOSED and collected. P3: the activity timeline, the auth frame,
+THE FORM BATCH (the renderer and every control it draws), the login page
+and register / request-reset / reset / confirm-password are LANDED, and all
+but the last few are collected by the lead. The FROZEN-SCENE FRAME is in and
+collected (the harness draws the conformance corpus; see its section below).
+
+WHAT IS OPEN, in the order to take it:
+1. **THE MULTI-FACTOR SET — written, typechecked, committed as WIP, NOT
+   WALKED** (tip `wip(vue): the multi-factor settings and their two pages`).
+   The walk plan is under "The multi-factor continuation" below. Walking
+   and landing it CLOSES P3.
+2. **The sweep as a repeatable script** — the successor's first tooling
+   task (under "The parity sweep as a tool").
+3. **The drift measurement**: the fork's react (8135) against upstream's
+   (8133), same upstream corpus — what the contract sync must carry.
+4. Then P4 (global search + notifications), which the lead sends.
+
+The older status lines that follow are kept for the record of 7a-7c.
 
 P1 CLOSED. P2 7a CLOSED (collected), 7b CLOSED (all seven entry kinds; slice 4 =
 repeatable, collected), harness upgraded (panel chrome + /progress board, collected).
 P2 CLOSED (7a-10 collected by the lead, 2026-12-24; the contract's RecordNavigation
 type and the resource's withoutRecordNavigation join on the contract sync). P3:
 3.1 the activity TIMELINE collected (the log's index page is the table slice's).
-3.2a THE AUTH FRAME WALKED, AWAITING COLLECTION (@Coder6, 2026-12-24): auth-layout
-(the card every auth page draws in, brand logo/monogram), auth-link + the quiet
-button, the email-verification prompt (Inertia Form; code-reviewed — its page
-props can't be faked in the harness), and account-deletion (the dialog re-opens
-when the confirm page returns with ?delete_account, the URL cleaned in place).
-AccountDeletionState is renderer-side until the contract sync; its catalog words
-joined en.json. Walked at wide + narrow — ../tsumiki-packages-rust-port/
-auth-{wide,narrow}.png: the card with brand monogram, the tinted danger button,
-the dialog's cancel. **THE FORM AUTH PAGES (login, register, resets,
-confirm-password, the multi-factor set) AWAIT THE FORM SLICE** — every one builds
-on FormRenderer + the field controls (form-renderer 746 lines, form-field 517,
-the ~30 controls), which the vue package lacks; the entry-side FieldValue was
-never the form-side control layer. THE FORM SLICE IS THE NEXT BATCH to propose,
-and the biggest left in the mandate.
+3.2a the auth frame walked and collected (@Coder6, 2026-12-24). The form auth
+pages that waited on the form slice have landed since (see above).
 
 7c cuts (each waits for its slice, disclosed in the commits): the section's own save
 and its header/footer actions (form-side), a section's record action and an entry's
@@ -483,6 +490,99 @@ image, for the others.
     an error hook, reload, and read `window.__errs`. A probe installed
     that way stays on ITS TAB: open a fresh tab for clean walks.
 
+## The multi-factor continuation (first task — walk, then land)
+
+The pieces are in the tree (see the `wip(vue)` commit's list) and the
+harness fixture mounts them at `admin?list=/admin/posts`, under
+`[data-halogen-multi-factor]`: four sections, `profile-factors` (wide),
+`set-up-required`, `challenge-code`, `challenge-passkey`. The fixture
+answers the two URLs the dialogs fetch (`…/app/create` with a secret,
+`…/passkeys/create` with a ceremony request) through `http.setClient`,
+so the set-up and add-passkey dialogs can be walked LOADED. Evidence of
+the untouched state: multi-factor-wip-wide.png (tsumiki repo root).
+
+55. Inertia keeps the flash on the PAGE, beside its props
+    (`usePage().flash`), not under `props.flash`. Reading it from the
+    props threw inside a computed and blanked the WHOLE harness scene —
+    an unwalked piece in the shared scene is a loaded gun. Mount a new
+    fixture, then load the scene once before anything else.
+
+What was NOT checked by hand, and how to check it (wide + narrow each):
+- `profile-factors`, the four rows. Badges read On/Off against the
+  fixture; "3 recovery codes left" under the app row; the passkey list
+  shows "Added on … · Last used on …" for one key and only the added day
+  for the other. UNVERIFIED: the dates format in the panel's zone.
+- "Turn off" and "New recovery codes" open `multi-factor-confirm-dialog`
+  (the second DANGER-tinted): cancel closes; the action posts to
+  `${base}/app` and `…/app/recovery-codes` (the harness blocks visits).
+- "Set up" (the required page, app off) opens the set-up dialog: a
+  heading, a QR (`multi-factor-qr-code.vue`, core's `qrCode`), the
+  secret in a read-only input with a copy button, the six-slot code and
+  "Turn on". UNVERIFIED: that the QR draws; that the code's slots fill;
+  the load-failed branch (point the fixture's client at a throw).
+- "Turn on" in the email row opens its dialog AND posts `…/email/codes`.
+- "Add a passkey" opens the add-passkey dialog: the name field takes
+  the focus, the submit stays disabled until a name, and the ceremony
+  fails in the harness (walk it by making `navigator.credentials.create`
+  reject, lesson 41's twin) — expect the danger toast and the button to
+  clear its pending state. "Remove" on a key opens the danger dialog
+  with the key's name in its heading.
+- The host provider's "Set up" runs an action (a spinning trigger, then
+  nothing — the action modal is the disclosed trim).
+- `challenge-code`: the six-slot code, "Verify", "Use a recovery code"
+  (switches the field, the focus and the page's description),
+  "Other ways" → the email factor (`?provider=email`, a Link with
+  `replace`), "Back to login".
+- `challenge-passkey`: "Use passkey" (refusal → toast, as lesson 41),
+  "Use a recovery code", "Other ways", and "Log out" because the
+  session is logged in.
+- `recovery-codes-dialog.vue` is NOT in the fixture (it needs the flash
+  `recoveryCodes`): set `usePage().flash.recoveryCodes` by hand in the
+  console, confirm the dialog cannot be dismissed from outside, copy
+  and download work, and "I have saved them" closes it.
+- After the walk: delete nothing in the react tree; move the pieces
+  from WIP to landed with ONE `feat`/`fix` commit that names what the
+  walk found. If the fork's react frame has a scene for the profile
+  (`users-and-access/profile/profile-page`), run the sweep on it too.
+
+## The parity sweep as a tool (the successor's first tooling task)
+
+The lead's ruling: the 182-scene comparison becomes a REPEATABLE script
+run after every major slice. It was manual this time; nothing of it is
+in the fork. What it did, so it can be rebuilt as a script
+(`packages/vue/scripts/parity-sweep.mjs` or a node script under
+`preview/`), driving two frames:
+- Frames: the vue harness (8130, `HALOGEN_CONFORMANCE` unset or
+  `&corpus=fork` for the fork's corpus) and the FORK's react
+  (`npx vite --config vite.preview.config.ts --port 8135` from
+  `packages/react`). Headless: `agent-browser` or Playwright, one
+  context per frame, viewport 1100×900, `?scene=<region>&appearance=dark`.
+- Scenes: every file under `conformance/previews/{forms,infolists}` —
+  and add `layouts/**` files that hold a `form` — whose components are
+  all in the ported set (the list is in the classification step of the
+  session; a scene with `Tabs`, `Repeater`, `TreeSelect`, an editor or
+  `FileUpload` is skipped and REPORTED as skipped).
+- Per scene, on both frames: wait for a stable DOM (poll a hash of the
+  profile twice, not a fixed sleep — react draws fields as chunks
+  land), then profile: every element under `body` as
+  `[data-slot]|tag + semantic attributes (no id/for/aria-describedby/
+  class/data-filled/data-v-*) + classes as a SORTED set`.
+- Normalise the UI SDK edition's own differences before diffing: a
+  `*-form-input` line loses its `value=` and the text node after it; a
+  `#text` right after a `[textarea]` is dropped; `[tooltip-content]`,
+  `[tooltip-arrow]` and the text after the content are dropped.
+- Verdicts: SAME / KNOWN (a short list of scene→reason: the four
+  slot-name scenes, `layouts/compose/7`, `infolists/code-entry/1`) /
+  DIFF. Print counts and the first differing lines per DIFF; write
+  `/tmp/parity-results.json`. Exit non-zero on any DIFF.
+- The session's record, to reproduce first: 182 scenes, 176 SAME,
+  6 KNOWN, 0 DIFF at tip 78fb736b9d (before the multi-factor WIP).
+- Then the same script with the OTHER corpus on both sides gives the
+  drift measurement: the fork's react with `HALOGEN_CONFORMANCE` is not
+  wired (its `main.tsx` globs its own corpus only) — point a copy of
+  the frame at upstream's corpus, or compare the lead's
+  `/tmp/react-scenes` against a vue capture on the same corpus.
+
 ## Upstream PR candidates (rhythm fixes made in vue first)
 
 The owner ruled these bugs rather than quirks to keep: each is fixed in the
@@ -499,6 +599,9 @@ classes, so each one-liner belongs upstream too.
   the control; `mt-5` is the FieldGroup's own gap.
 - `ConfirmPassword.tsx`, the list of other ways to confirm:
   `className="flex flex-col gap-2"` → `"flex flex-col gap-4"`, so the
-  "Other ways" separator keeps 8px from the button under it.
+  "Other ways" separator keeps 8px from the button under it. The same
+  list in `MultiFactorChallenge.tsx` has the same classes and the same
+  collision; the vue page already takes `gap-4` there, unmeasured —
+  measure it in the multi-factor walk before adding it to the PR.
 - Evidence: login-{wide,narrow}.png, register-{wide,narrow}.png,
   auth-pages-{wide,narrow}.png (tsumiki repo root).
