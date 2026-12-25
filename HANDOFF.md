@@ -7,6 +7,35 @@ docs/plans/2026-12-23-halogen-vue-parity-inventory.md (P1-P8) and
 docs/plans/2026-12-23-halogen-vue-polish-handoff.md (runbook traps — still mostly
 valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
+## Where we are (2026-12-25, after the multi-factor walk — supersedes the lines below)
+
+P1 and P2 CLOSED and collected. **P3 CLOSED on this branch**: the
+multi-factor set is WALKED and LANDED at tip `7ddf46b0a5` (three
+commits, pushed; the lead has not collected them yet):
+
+- `d5f5f57a2a` fix — a dialog that mounts already open is a sheet on a
+  phone (the shared `ResponsiveDialog` pattern).
+- `f79568a595` feat — the multi-factor set walked; the fixture's email
+  challenge; a host provider's action hands over its trigger; the board.
+- `7ddf46b0a5` fix — a multi-factor confirmation closes after its action.
+
+The walk's record and its lessons are under "The multi-factor walk".
+Gate at that tip: types:check, check, build:preview, core tests on node
+26 (105 files, 1452 tests), walked at 1440 and 390.
+
+WHAT IS OPEN, in the order to take it:
+1. **The sweep as a repeatable script** (@Coder8, started 2026-12-25 —
+   under "The parity sweep as a tool").
+2. **The drift measurement**: the fork's react (8135) against
+   upstream's (8133), same upstream corpus.
+3. **P4** (global search + notifications), which the lead sends.
+4. Smaller, from the walk: the filters popup's SHEET branch
+   (`filters-popup.vue`, `v-if="sheet"`) could not be walked — nothing
+   outside the filters folder mounts its trigger yet. Walk it the day
+   the list toolbar lands (`sheet={narrow}` in react's `list-toolbar`).
+
+NOTE FOR @CODER8: we share this worktree. Stage by explicit path.
+
 ## Where we are (2026-12-25, @Coder7's sign-off — supersedes the lines below)
 
 P1 and P2 CLOSED and collected. P3: the activity timeline, the auth frame,
@@ -545,6 +574,71 @@ What was NOT checked by hand, and how to check it (wide + narrow each):
   walk found. If the fork's react frame has a scene for the profile
   (`users-and-access/profile/profile-page`), run the sweep on it too.
 
+## The multi-factor walk (2026-12-25, @Coder7) — the plan above, carried out
+
+Everything in the plan above was walked at 1440 and 390 and holds,
+except the two defects below. Evidence: multi-factor-{profile,confirm,
+set-up,add-passkey,recovery,challenge}-{wide,narrow}.png (tsumiki repo
+root). No corpus scene covers multi-factor, so react parity is by
+source, line for line.
+
+What it found:
+- **A dialog that MOUNTS ALREADY OPEN presented as a wide window's
+  dialog on a phone.** `useIsBelow` reads the window on mount (by
+  design, for hydration) and the UI SDK's dialog takes its presentation
+  in the tick it opens. The recovery codes dialog is exactly that case
+  — it mounts when the flash arrives — so at 390 it floated mid-screen.
+  Fixed in `patterns/responsive-dialog.vue`: none opens before its
+  mount. Table of the measurement is in the fix commit.
+- **Each confirmation stayed open after its action.** React's closes
+  itself; `multi-factor-confirm-dialog.vue` counted on the action
+  button, which dismisses nothing. With `preserveState` visits that is
+  "Turn off" succeeding with its confirm still up. Fixed: confirm, then
+  close.
+
+56. An alert dialog's action button dismisses NOTHING by itself in vue.
+    Whoever writes one closes it too: `confirm-dialog.vue` emits
+    `close`, the form action trigger clears its own state, the
+    multi-factor confirm calls `close()` after `confirm()`. React reads
+    the same way in its multi-factor ConfirmDialog, so do not assume
+    its other usages prove the button closes.
+
+57. Identify a live dialog the way its owner does: `[role=dialog]
+    [data-open]`, the topmost one. `[role=dialog]` with `width > 0`
+    matches a dialog mid-exit and the BOTTOM of a stack, so a "Close"
+    aimed at the first match closes the wrong dialog and the next read
+    says the right one "vanished". I lost the better part of an hour to
+    a dialog that was never gone. When a reading contradicts a trap on
+    the owning ref, audit the probe.
+
+58. A dialog's presentation is decided EACH TIME IT OPENS, not on each
+    render: a sheet left open while the window widens stays a sheet.
+    That is react's documented behaviour too. So anything that mounts a
+    dialog `open` must already know the breakpoint at that tick.
+
+59. The harness refuses every visit in `before`, and Inertia calls NO
+    callback for a refused visit (no `onCancel`, no `onFinish` — its
+    `router.visit` returns). Inertia's own `<Form>` recovers, so every
+    submit button here clears. Core's `postRun` waits for `onFinish`, so
+    a host provider's action button stays disabled for good ON THE
+    HARNESS. Same code in react. Not a vue defect; a host that refuses
+    a visit in `before` would see it too — the lead's call, core's file.
+
+60. Inertia 3 puts nothing but `href` on a Link: no `data-replace`, no
+    `data-method`. Read the visit itself: `router.on('before', (e) =>
+    e.detail.visit)` carries `replace`, `method`, `data`. Its `url` is a
+    `URL` object — `String()` it before `.replace`.
+
+61. `router.flash({})` is a no-op by Inertia's design; clear a key with
+    `router.flash('key', null)`. A fixture that mounts a component twice
+    (the profile section AND the set-up-required page both hold
+    `MultiFactorAuthentication`) answers one flash twice — two identical
+    recovery dialogs stacked. A fixture property, not a defect.
+
+62. `resendUrl` is sent only for a provider that SENDS its codes. An
+   authenticator-app challenge rightly has no "Send a new code"; the
+   fixture carries `challenge-email` for that case.
+
 ## The parity sweep as a tool (the successor's first tooling task)
 
 The lead's ruling: the 182-scene comparison becomes a REPEATABLE script
@@ -601,7 +695,11 @@ classes, so each one-liner belongs upstream too.
   `className="flex flex-col gap-2"` → `"flex flex-col gap-4"`, so the
   "Other ways" separator keeps 8px from the button under it. The same
   list in `MultiFactorChallenge.tsx` has the same classes and the same
-  collision; the vue page already takes `gap-4` there, unmeasured —
-  measure it in the multi-factor walk before adding it to the PR.
+  collision; the vue page already takes `gap-4` there. MEASURED in the
+  multi-factor walk, on the vue page at `gap-4`: the line sits 26px
+  under the links and 17px over the first button. React's `gap-2` is
+  8px tighter by the same arithmetic (26/9) — DERIVED, not measured on
+  react, since no react fixture mounts the page. The candidate stands
+  or falls with the confirm-password one, which is the same structure.
 - Evidence: login-{wide,narrow}.png, register-{wide,narrow}.png,
   auth-pages-{wide,narrow}.png (tsumiki repo root).
