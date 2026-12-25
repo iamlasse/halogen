@@ -26,7 +26,7 @@ const submit = () => store.submit('post', props.url, { onSuccess: () => router.f
             <SubmitButton :pending="processing" class="w-full">{{ t('auth.registration.action') }}</SubmitButton>
         </FieldGroup>
     </form>
-    <p class="text-center text-sm text-muted-foreground">
+    <p class="mt-5 text-center text-sm text-muted-foreground">
         {{ t('auth.registration.have_account') }}
         <Link :href="loginUrl" :class="AUTH_LINK">{{ t('auth.registration.log_in') }}</Link>
     </p>

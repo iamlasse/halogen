@@ -74,7 +74,7 @@ const submit = () => store.submit('post', props.url, { onSuccess: () => router.f
             </template>
         </Button>
     </div>
-    <p v-if="registrationUrl" class="text-center text-sm text-muted-foreground">
+    <p v-if="registrationUrl" class="mt-5 text-center text-sm text-muted-foreground">
         {{ t('auth.login.no_account') }}
         <Link :href="registrationUrl" :class="AUTH_LINK">{{ t('auth.login.sign_up') }}</Link>
     </p>
