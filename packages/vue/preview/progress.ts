@@ -177,8 +177,8 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Multi-factor challenge and setup pages',
-                status: 'queued',
-                note: 'the profile’s factors: authenticator app, email codes and passkeys, each set up and confirmed',
+                status: 'skeleton',
+                note: 'written and mounted in the harness, not yet walked: the profile’s factors (authenticator app, email codes, passkeys), the page that requires one, and the login’s second step. Walking them closes this batch',
             },
         ],
     },
