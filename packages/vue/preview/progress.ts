@@ -84,8 +84,8 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Form auth pages (login, register, resets, confirm, multi-factor)',
-                status: 'queued',
-                note: 'the controls and the renderer have landed; login comes first as the proving ground, then register, the resets, confirm-password and multi-factor',
+                status: 'walked',
+                note: 'login, register, the two resets, confirm-password and the multi-factor challenge and set-up pages, each walked wide and narrow; their rows are under the form slice',
             },
         ],
     },
@@ -177,8 +177,8 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Multi-factor challenge and setup pages',
-                status: 'skeleton',
-                note: 'written and mounted in the harness, not yet walked: the profile’s factors (authenticator app, email codes, passkeys), the page that requires one, and the login’s second step. Walking them closes this batch',
+                status: 'walked',
+                note: 'the profile’s factors (authenticator app, email codes, passkeys, a host’s own provider), the page that requires one, and the login’s second step by code, by recovery code or by passkey. Walked wide and narrow: every confirm, the set-up QR with its key and code, a refused passkey ceremony, the recovery codes. The walk found one defect, which is fixed where it lived: a dialog that mounts already open was a wide window’s dialog on a phone — the recovery codes are exactly that dialog',
             },
         ],
     },

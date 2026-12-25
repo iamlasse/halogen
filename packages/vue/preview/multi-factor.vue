@@ -122,6 +122,12 @@ onMounted(() => http.setClient({ request: answer }));
         <section data-halogen-page="challenge-code" :style="CARD">
             <MultiFactorChallenge v-bind="challenge({})" />
         </section>
+        <!-- A provider that sends its codes also offers to send another. -->
+        <section data-halogen-page="challenge-email" :style="CARD">
+            <MultiFactorChallenge
+                v-bind="challenge({ provider: 'email', resendUrl: '/admin/multi-factor-challenge/resend' })"
+            />
+        </section>
         <section data-halogen-page="challenge-passkey" :style="CARD">
             <MultiFactorChallenge
                 v-bind="

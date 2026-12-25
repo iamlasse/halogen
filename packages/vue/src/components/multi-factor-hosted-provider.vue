@@ -16,6 +16,8 @@ const url = `${base}/${encodeURIComponent(provider.id)}`;
 const runner = useActionRunner({ slug: provider.id, resourceUrl: url });
 
 const endpoint = (action: { name: string }) => `${url}/actions/${encodeURIComponent(action.name)}`;
+// The action's own button, which the modal it may open gives the focus back to.
+const trigger = (event: MouseEvent) => event.currentTarget as HTMLElement | null;
 </script>
 
 <template>
@@ -32,7 +34,7 @@ const endpoint = (action: { name: string }) => `${url}/actions/${encodeURICompon
             :tinted="action.color === 'danger'"
             :class="cn('h-control-sm', action.color !== 'danger' && controlSurface)"
             :disabled="runner.running.value === endpoint(action)"
-            @click="runner.run(action, endpoint(action), null)"
+            @click="runner.run(action, endpoint(action), trigger($event))"
         >
             <Icon v-if="action.icon" :name="action.icon" />
             {{ action.label }}
