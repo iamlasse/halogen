@@ -41,10 +41,21 @@ window.addEventListener('message', ({ source, data }: MessageEvent<Message>) => 
 
 type Message = { halogenPreview?: { appearance?: 'light' | 'dark' } };
 
-const scenes = import.meta.glob<DocsPreview>('@conformance/previews/**/*.json', { import: 'default' });
-// The build rewrites the alias into each file's own path, so a scene is found by the part every spelling ends with.
-const key = named ? Object.keys(scenes).find((path) => path.endsWith(`/previews/${named}.json`)) : undefined;
-const load = named && key ? scenes[key] : undefined;
+const forkScenes = import.meta.glob<DocsPreview>('@conformance/previews/**/*.json', { import: 'default' });
+const otherScenes = import.meta.glob<DocsPreview>('@corpus/previews/**/*.json', { import: 'default' });
+
+// The build rewrites an alias into each file's own path, so a scene is found by the part every spelling ends with.
+const inCorpus = (scenes: Record<string, () => Promise<DocsPreview>>, name: string) => {
+    const key = Object.keys(scenes).find((path) => path.endsWith(`/previews/${name}.json`));
+    return key ? scenes[key] : undefined;
+};
+
+// Another edition's scenes come first, since a comparison draws those; `?corpus=fork` asks for the fork's own.
+const load = named
+    ? params.get('corpus') === 'fork'
+        ? (inCorpus(forkScenes, named) ?? inCorpus(otherScenes, named))
+        : (inCorpus(otherScenes, named) ?? inCorpus(forkScenes, named))
+    : undefined;
 if (named && !load) throw new Error(`No docs preview is named ${named}`);
 const scene = named && load ? await load() : undefined;
 const framed = scene ? scenePage(scene) : undefined;
