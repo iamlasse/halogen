@@ -183,6 +183,32 @@ export const BATCHES: Batch[] = [
         ],
     },
     {
+        name: 'P1T · The table slice (the list itself)',
+        areas: [
+            {
+                name: 'Table engine (@tanstack/vue-table 9.3.1)',
+                status: 'walked',
+                note: 'the same engine react’s list runs on, pinned to its version; the lead’s ruling, nothing imports it yet',
+            },
+            {
+                name: 'R1 · Table core that draws a plain list',
+                status: 'skeleton',
+                note: 'in port, one file per commit: the row actions and their menus, the column cell, the cells, the layout, the rows context, the table over TanStack, the grid, the toolbar, the pagination — then the frame draws the 235 table scenes',
+            },
+            {
+                name: 'R2 · Column cells by scene count',
+                status: 'queued',
+                note: 'text (50 scenes), icon (32), then image, color, relationship; behaviour from the walked bridge table',
+            },
+            {
+                name: 'R3 · Table features',
+                status: 'queued',
+                note: 'cards layout, grouping, summaries, sorting, reorder, editable cells, filters, search, query builder, saved views',
+            },
+            { name: 'R4 · Frame kinds: widgets, actions', status: 'queued', note: '56 and 30 scenes' },
+        ],
+    },
+    {
         name: 'P4 · Global search + notifications',
         areas: [
             { name: 'Global search results + ⌘K', status: 'queued', note: 'with useAsyncOptions' },

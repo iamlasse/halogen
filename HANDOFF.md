@@ -7,6 +7,74 @@ docs/plans/2026-12-23-halogen-vue-parity-inventory.md (P1-P8) and
 docs/plans/2026-12-23-halogen-vue-polish-handoff.md (runbook traps — still mostly
 valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
+## The table slice — R1 to R4 (@Coder7, opened 2026-12-25 — supersedes the lines below)
+
+The lead's next task after the multi-factor walk: extend the FRAME's
+scene kinds so the sweep proves more, tables first. The finding that
+reshaped it, raised before any porting: **the vue package has no
+DataTable.** P1 delivered the table's TOOLBAR (six pieces under
+`components/tables`: search, views menu, display popover, column
+manager — 915 lines); `data-table-display.vue` is the display POPOVER,
+and the harness's table is a hand-assembled fixture. The frame's list
+handling is three lines on top of `<DataTable>`. So drawing tables IS
+the table slice.
+
+Sizes, react side: `components/table` 31 files, 5,461 non-test lines
+(grid 644, data-table 558, cells 414, toolbar 317, bulk bar 299, rows
+context 282, pagination 262, list table 234); `components/columns` 13
+files, ~1,190 (text-column 354, select-column 269), of which vue has
+text-item, icon-value, image and color only. Also missing on the way:
+`actions/action-group-menu` (256) and the row half of `record-actions`
+(`rowSlots`, `isShown`, `RowActions`, `RowMenuItems`), `lib/lazy`,
+`lib/page-chunks`, `lib/table-features`. Present: every hook the table
+root imports (`use-kept`, `use-list-session`, `use-selection`,
+`use-snapshot`, `use-filter-labels`, `use-row-navigation`).
+
+**The engine (the lead's ruling):** react's list is a TanStack Table.
+`@tanstack/vue-table` 9.3.1 is in `packages/vue`, pinned exactly
+(`403d01c784`); it resolves the same `table-core` 9.3.1 that
+react-table does. Its API mirrors react's — `useTable({ features,
+columns, data, state, onSortingChange … })`, `FlexRender`, and every
+table-core export re-exported.
+
+**Watch-item (the lead's):** the vue adapter syncs through Vue
+watchers. Its `state` must be reactive, and the table's API is read
+inside computeds or render, never cached in setup. Check pinning and
+order against the walked bridge table EARLY, not at R1's end.
+
+THE LADDER (approved as proposed; one file per commit, gate + walk
+each; rotate at the wall — the ladder carries here):
+- **R1 — the core that draws a plain list.** Bottom-up so each commit
+  typechecks alone: `lib/table-features.ts`; `columns/column-cell` +
+  `columns/text-column`; `actions/action-group-menu` and the row half
+  of `record-actions`; `table/data-table-cells`; `use-table-layout`;
+  `use-row-target`; `use-row-expansion`; `use-rows-context`;
+  `use-list-table`; `data-table-row`, `-empty`, `-scroll`,
+  `-header-tooltip`; `list-toolbar` (the P1 toolbar REUNITES here —
+  not a rewrite); `data-table-grid`; `data-table-view`;
+  `data-table-pagination`; `data-table-tabs`; `list-frame`;
+  `data-table`; then `preview/frame.vue` draws `list`.
+- **R2 — column cells by scene count:** text-column (50 scenes),
+  column-cell, icon-column (32), then image, color, relationship.
+- **R3 — features:** layout/cards (18 scenes), grouping (12),
+  summaries (2), sorting-and-pagination (3), reordering (1), editable
+  cells (19), filters (26), search (10), query-builder (6), saved
+  views (5), then sparkline, calendar, board.
+- **R4 — frame kinds:** widgets (react 6 files, vue none; 56 scenes),
+  then actions (action-modal, header-actions, page-header-actions,
+  confirmation-modal, form-modal missing; 30 scenes).
+
+**Progress metric (the lead's):** the 235 table scenes by subregion.
+@Coder8's sweep script measures per region on its own.
+
+**Guardrails (the lead's):** port BEHAVIOUR from the tsumiki bridge's
+walked table (HalogenTable: the sort round-trip, the inline-PATCH
+cells, the fresh-row contract) and follow fork conventions on
+structure, as the form batch did. P4 stays @Coder8's.
+
+**Sharing the worktree with @Coder8:** stage by explicit path;
+`preview/parity-sweep.mjs` is theirs.
+
 ## Where we are (2026-12-25, after the multi-factor walk — supersedes the lines below)
 
 P1 and P2 CLOSED and collected. **P3 CLOSED on this branch**: the
