@@ -165,9 +165,11 @@ const showsGroup = computed(
 );
 
 // A revealable password is Password Input's: it holds the value and the field's state, and sets the input's type.
+// What the field says of its control, beside what the primitive keeps for itself. A field that says nothing of an
+// attribute leaves the primitive's own in place, as a password's `autocapitalize`.
 const passwordAttrs = computed(() => {
     const { type: _type, name: _name, required: _required, ...rest } = controlAttrs.value;
-    return rest;
+    return Object.fromEntries(Object.entries(rest).filter(([, given]) => given !== undefined));
 });
 </script>
 
@@ -236,13 +238,8 @@ const passwordAttrs = computed(() => {
                 </template>
             </PasswordInput>
             <InputGroup v-else :aria-disabled="disabled || undefined" :class="box">
-                <template v-if="prefixText || prefixIcon">
-                    <InputGroupAddon align="inline-start" :class="cn(prefixText && MUTED_PREFIX)">
-                        <InputGroupText v-if="prefixText">{{ prefixText }}</InputGroupText>
-                        <Icon v-if="prefixIcon" :name="prefixIcon" aria-hidden="true" />
-                    </InputGroupAddon>
-                </template>
-                <FieldActions :actions="prefixActions" place="affix" align="inline-start" />
+                <!-- The control comes first, as it does in react: an add-on sorts itself beside it, and a screen reader
+                     hears the value before the symbol. -->
                 <InputGroupInput
                     v-bind="controlAttrs"
                     :model-value="shownText()"
@@ -251,6 +248,13 @@ const passwordAttrs = computed(() => {
                     @keydown="onKeyDown"
                     @blur="onEditBlur"
                 />
+                <template v-if="prefixText || prefixIcon">
+                    <InputGroupAddon align="inline-start" :class="cn(prefixText && MUTED_PREFIX)">
+                        <InputGroupText v-if="prefixText">{{ prefixText }}</InputGroupText>
+                        <Icon v-if="prefixIcon" :name="prefixIcon" aria-hidden="true" />
+                    </InputGroupAddon>
+                </template>
+                <FieldActions :actions="prefixActions" place="affix" align="inline-start" />
                 <template v-if="suffixText || suffixIcon || copy">
                     <InputGroupAddon align="inline-end" :class="cn(suffixText && MUTED_SUFFIX)">
                         <Icon v-if="suffixIcon" :name="suffixIcon" aria-hidden="true" />

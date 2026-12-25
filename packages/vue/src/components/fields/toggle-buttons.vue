@@ -185,6 +185,7 @@ const groupStyle = computed((): CSSProperties | undefined => {
                         cn(
                             HEIGHTS[component.size ?? 'md'],
                             colorClass(colors[option.value] ?? 'primary', 'pressed'),
+                            'data-disabled:opacity-50 data-pressed:selected-segment',
                             grouped && 'transition-colors',
                             (fullWidth || layout) && 'flex-1',
                             layout && gridDirection === 'column' && 'flex w-full',

@@ -5,6 +5,7 @@ import {
     type FieldSnapshot,
     type FileUrls,
     type FormStore,
+    type FormField,
     type Operation,
     type OptionLabels,
     type UploadTarget,
@@ -65,6 +66,17 @@ export function isControlDisabled(
         isDisabled(component, operation) ||
         (!!component.readOnly && disablesReadOnly)
     );
+}
+
+// `required` when `requiredOn` names the page or `requiredWhen` holds.
+export function onPage<C extends FormField>(component: C, operation: Operation, requiredWhen: boolean): C {
+    const required = component.required || (component.requiredOn ?? []).includes(operation) || requiredWhen;
+    return required === component.required ? component : { ...component, required };
+}
+
+// Fused fields keep their labels for screen readers alone.
+export function inGroup<C extends FormField>(component: C, context: FormContext): C {
+    return context.fused ? { ...component, hiddenLabel: true } : component;
 }
 
 // Whether the field's control shows a read-only value itself, as a text input does.

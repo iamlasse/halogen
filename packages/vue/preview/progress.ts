@@ -115,7 +115,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Select family',
                 status: 'collected',
-                note: 'local paths: plain single/multiple (groups, disabled options, clear), searchable single/multiple (chips, filter, maxItems), boolean, reorder; relationship/tree/table selects await the remote slice',
+                note: 'local paths: plain single/multiple (groups, disabled options, clear), searchable single/multiple (chips, filter, maxItems), boolean, reorder. The relationship select’s server search landed with the parity sweep; tree and table selects await theirs',
             },
             {
                 name: 'Checkbox, radio, toggle, one-time-code',
@@ -151,6 +151,11 @@ export const BATCHES: Batch[] = [
                 name: 'Sortable list (handles, drag, move buttons)',
                 status: 'walked',
                 note: 'the tags reorder by a pointer drag and by their buttons; the repeater and item list take the same parts',
+            },
+            {
+                name: 'Frozen-scene frame + the parity sweep',
+                status: 'walked',
+                note: 'the harness draws the conformance corpus’s frozen scenes (?scene=<region>). 182 of the fork’s scenes, made only of landed components, were compared node by node with the fork’s own react on the same files: 176 identical, 6 explained by the UI SDK edition or a disclosed deferral. The sweep fixed fourteen defects across collected slices',
             },
             { name: 'Repeater, item-list, builder', status: 'queued', note: '' },
             { name: 'File family, editors', status: 'queued', note: 'the audit’s heavy defer' },

@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { formatDate } from '@halogenhq/core/formatted-date';
 import { colorClass, formatNumber, forValue, limitWords, trimEnd } from '@halogenhq/core';
-import { computed } from 'vue';
-import { useFormattingLocale, useTimeZone } from '@/lib/format';
-import { useLanguage, useTranslator } from '@/lib/i18n';
-import StatusBadge from '@/components/patterns/status-badge.vue';
+import { computed, createTextVNode, h, type VNode } from 'vue';
 import type { TextFormat } from '@/components/columns/text-format';
+import { useFormattingLocale, useTimeZone } from '@/lib/format';
+import { useTranslator } from '@/lib/i18n';
+import StatusBadge from '@/components/patterns/status-badge.vue';
 
+// A value as a text column's cell writes it: its label or its text, cut by the format's limits, a boolean as its word,
+// a number as the locale writes it, or a date as its time element. A badge holds the value in its tone; anything else
+// sits in a span of its tone, with a comma after it while more follow.
 const { format, item, last } = defineProps<{
     format: TextFormat;
     item: unknown;
@@ -16,25 +19,13 @@ const { format, item, last } = defineProps<{
 const t = useTranslator();
 const timeZone = useTimeZone();
 const locale = useFormattingLocale();
-const language = useLanguage();
 
-// shortcut: a `since` value shows its raw text until the live records' context ports with the table (P8).
 const tone = computed(() => forValue(format.colors, item)?.color ?? format.color ?? undefined);
 
-const text = computed(() => {
-    const label = forValue(format.labels, item)?.label;
-    if (label !== undefined) return label;
-    // shortcut: a value's code shows raw until the contract's nameOf and core's codes module graduate; the language
-    // stays for them.
-    void format;
-    void language;
-    if (typeof item === 'boolean') return t(item ? 'values.true' : 'values.false');
-    const number = format.numeric && formatNumber(item, { locale: locale.value, ...format.numeric });
-    if (number) return number;
-    if (date.value) return date.value.text;
-    return valueText(item);
-});
-
+const label = computed(() => forValue(format.labels, item)?.label);
+const number = computed(() =>
+    format.numeric ? formatNumber(item, { locale: locale.value, ...format.numeric }) : null,
+);
 const date = computed(() =>
     format.format && typeof item === 'string'
         ? formatDate(item, {
@@ -47,27 +38,42 @@ const date = computed(() =>
         : null,
 );
 
-const cut = computed(() => {
-    const kept = format.words ? limitWords(text.value, format.words).text : text.value;
+// A text cut by the format's limits keeps its whole self as its title. A value is always a node: `component :is` reads a
+// string as a tag's name.
+function cut(text: string): VNode {
+    const kept = format.words ? limitWords(text, format.words).text : text;
     const characters = Array.from(kept);
-    return format.limit && characters.length > format.limit
-        ? `${trimEnd(characters.slice(0, format.limit).join(''))}…`
-        : kept;
-});
+    const shown =
+        format.limit && characters.length > format.limit
+            ? `${trimEnd(characters.slice(0, format.limit).join(''))}…`
+            : kept;
+    return shown === text ? createTextVNode(text) : h('span', { title: text }, shown);
+}
 
 function valueText(value: unknown) {
     return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
+
+const formatted = computed((): VNode => {
+    if (label.value !== undefined) return cut(label.value);
+    if (typeof item === 'boolean') return createTextVNode(t(item ? 'values.true' : 'values.false'));
+    if (number.value) return createTextVNode(number.value);
+    if (date.value) {
+        return h(
+            'time',
+            { datetime: date.value.machine, title: format.format === 'dateTime' ? undefined : date.value.full },
+            date.value.text,
+        );
+    }
+    return cut(valueText(item));
+});
 </script>
 
 <template>
     <StatusBadge v-if="format.badge" :color="tone ?? 'gray'">
-        {{ cut }}
+        {{ format.prefix }}<component :is="formatted" />{{ format.suffix }}
     </StatusBadge>
-    <time v-else-if="date" :datetime="date.machine" :title="format.format === 'dateTime' ? undefined : date.full">
-        {{ date.text }}
-    </time>
-    <span v-else :class="tone && colorClass(tone, 'text')" :title="cut !== text ? text : undefined">
-        {{ cut }}{{ !last ? ', ' : '' }}
+    <span v-else :class="tone && colorClass(tone, 'text')">
+        {{ format.prefix }}<component :is="formatted" />{{ format.suffix }}{{ !last ? ', ' : '' }}
     </span>
 </template>

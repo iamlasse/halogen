@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { trim, descriptionId, errorId, type CheckboxList, type SelectOption } from '@halogenhq/core';
+import {
+    trim,
+    descriptionId,
+    errorId,
+    type CheckboxList,
+    type CheckboxListOptions,
+    type SelectOption,
+} from '@halogenhq/core';
 import { gridColumns } from '@halogenhq/core/grid';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { computed, ref } from 'vue';
@@ -16,13 +23,13 @@ import FieldError from '@/components/ui/field/field-error.vue';
 import FieldLabel from '@/components/ui/field/field-label.vue';
 import FieldSet from '@/components/ui/field/field-set.vue';
 import Input from '@/components/ui/input.vue';
+import { useJson } from '@/lib/http';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
-// The list of checkboxes from the field's own options, searched and bulk-toggled on the spot. A relationship's
-// options, and a related value's for the record that `recordKey` names, load under the resource's URL — their slice
-// brings the load; until then the field draws its own options.
-const { component, value, change, blur, id, ariaDescribedBy, error, disabled } = defineProps<{
+// The list of checkboxes: the field's own options, searched and bulk-toggled on the spot. A relationship's options,
+// and a related value's for the record that `recordKey` names, load under the resource's URL.
+const { component, value, change, blur, id, ariaDescribedBy, error, disabled, optionsUrl, recordKey } = defineProps<{
     component: CheckboxList;
     value: unknown;
     change: (value: FormDataConvertible) => void;
@@ -38,20 +45,48 @@ const { component, value, change, blur, id, ariaDescribedBy, error, disabled } =
 const { bulkToggleable, searchable, maxItems } = component;
 const t = useTranslator();
 
+// A relationship answers its records as options, and a related value the options of the record with their groups and
+// the disabled ones.
+const loads = computed(() => component.relationship !== undefined || component.recordOptions === true);
+const choices = useJson<SelectOption[] | CheckboxListOptions>(
+    computed(() =>
+        loads.value && optionsUrl ? `${optionsUrl}/fields/${encodeURIComponent(component.name)}/options` : null,
+    ),
+    {
+        params: computed(() =>
+            component.recordOptions && recordKey !== undefined ? { record: recordKey } : undefined,
+        ),
+    },
+);
+const loaded = computed(() => {
+    if (!loads.value || !optionsUrl) return null;
+    const answer: Partial<CheckboxListOptions> = Array.isArray(choices.data.value)
+        ? { options: choices.data.value }
+        : (choices.data.value ?? {});
+    return {
+        options: answer.options ?? [],
+        optionGroups: answer.optionGroups ?? [],
+        disabledOptions: answer.disabledOptions ?? [],
+        // The options have come, or failed to.
+        settled: !choices.loading.value,
+        failed: choices.error.value !== undefined,
+    };
+});
+
 const search = ref('');
 const query = computed(() => trim(search.value).toLocaleLowerCase());
 const matches = (options: SelectOption[]) =>
     query.value ? options.filter((option) => option.label.toLocaleLowerCase().includes(query.value)) : options;
 
-const options = computed(() => matches(component.options ?? []));
+const options = computed(() => matches(loaded.value?.options ?? component.options ?? []));
 const groups = computed(() =>
-    (component.optionGroups ?? [])
+    (loaded.value?.optionGroups ?? component.optionGroups ?? [])
         .map((group) => ({ ...group, options: matches(group.options) }))
         .filter((group) => group.options.length > 0),
 );
-const shownOptions = computed(() => [...options.value, ...groups.value.flatMap((group) => group.options)]);
 const descriptions = computed(() => component.descriptions ?? {});
-const disabledOptions = computed(() => new Set(component.disabledOptions ?? []));
+const disabledOptions = computed(() => new Set(loaded.value?.disabledOptions ?? component.disabledOptions ?? []));
+const shownOptions = computed(() => [...options.value, ...groups.value.flatMap((group) => group.options)]);
 const checked = computed(() => (Array.isArray(value) ? value.map(String) : []));
 const enabled = computed(() => shownOptions.value.filter((option) => !disabledOptions.value.has(option.value)));
 const shown = computed(() => new Set(enabled.value.map((option) => option.value)));
@@ -200,6 +235,10 @@ const checkAll = () =>
         <FieldDescription v-if="query && shownOptions.length === 0" role="status">
             {{ t('forms.fields.checkbox_list.empty') }}
         </FieldDescription>
+        <FieldDescription v-if="loaded?.settled && !loaded.failed && !query && shownOptions.length === 0">
+            {{ t('forms.fields.select.empty') }}
+        </FieldDescription>
+        <FieldDescription v-if="loaded?.failed" role="alert">{{ t('forms.fields.select.failed') }}</FieldDescription>
         <FieldHelperText :component :id :value />
         <FieldError :id="errorId(id)">{{ error }}</FieldError>
     </FieldSet>

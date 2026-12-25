@@ -26,6 +26,8 @@ import SelectOptionsList from '@/components/fields/select-options.vue';
 import SelectReorder from '@/components/fields/select-reorder.vue';
 import SelectSearchInput from '@/components/fields/select-search-input.vue';
 import SelectSearchOptions from '@/components/fields/select-search-options.vue';
+import SelectRelationship from '@/components/fields/select-relationship.vue';
+import type { Related } from '@/components/fields/select-relationship';
 import { Combobox } from '@/components/ui/combobox';
 import Field from '@/components/ui/field/field.vue';
 import FieldDescription from '@/components/ui/field/field-description.vue';
@@ -38,8 +40,7 @@ import { useTranslator } from '@/lib/i18n';
 // select loads its options. `optionLabel` names the records that the value starts with, which the edit page preloads.
 // `parentValue` is the value that a dependent select's options depend on, or the list of those that its `optionsFrom`
 // names, and `parentLabel` the first of those fields' label. `recordKey` goes with the searches of a relationship
-// select that ignores the record being edited. The relationship's server-side search comes with its own slice; until
-// then a remote select draws the searchable one over the options it holds.
+// select that ignores the record being edited.
 const {
     component,
     value,
@@ -85,6 +86,32 @@ const { name, required, placeholder, searchable, multiple, relationship, options
 const remote = !!relationship || !!component.searchResults;
 const field = encodeURIComponent(path ?? name);
 const url = optionsUrl ? `${optionsUrl}/fields/${field}/options` : undefined;
+
+// The label of the chosen record, when the page preloaded one.
+const optionLabelText = typeof optionLabel === 'string' ? optionLabel : undefined;
+
+// Where a relationship select searches the related model's records, and what it can open.
+const related = computed((): Related => ({
+    url: url ?? '',
+    preload: !!relationship?.preload,
+    params: {
+        ...(relationship?.ignoreRecord && recordKey !== undefined ? { record: recordKey } : {}),
+        ...(remote && optionsFrom && parents !== null ? { parent: parents } : {}),
+    },
+    debounce: component.searchDebounce ?? undefined,
+    optionForm: {
+        url: `${optionsUrl ?? ''}/fields/${field}/option-form`,
+        create: !!component.createOptionForm && !disabled && !component.readOnly,
+        edit: !!component.editOptionForm && !disabled && !component.readOnly,
+        label: component.label,
+        titleAttribute: relationship?.titleAttribute,
+    },
+    table: {
+        url: `${optionsUrl ?? ''}/fields/${field}/table`,
+        show: !!component.tableSelect && !disabled && !component.readOnly,
+        label: component.label,
+    },
+}));
 
 // A boolean select sends `true` and `false` rather than their keys.
 const onChange = (next: FormDataConvertible) => change(boolean && typeof next === 'string' ? next === 'true' : next);
@@ -287,6 +314,16 @@ function useDependentOptions(
                     <SelectOptionsList :choice :is-disabled="listDisabled" />
                 </SelectContent>
             </SelectRoot>
+            <SelectRelationship
+                v-else-if="remote"
+                :multiple="!!multiple"
+                :choice="choice"
+                :value="shown"
+                :change="onChange"
+                :label="optionLabelText"
+                :labels="Array.isArray(optionLabel) ? optionLabel : []"
+                :related
+            />
             <Combobox
                 v-else-if="!multiple"
                 :items="listData(choice, singleDisabled)"

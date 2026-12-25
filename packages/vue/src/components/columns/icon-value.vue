@@ -67,14 +67,15 @@ const aria = (hidden: boolean) => (hidden ? { 'aria-hidden': true } : { role: 'i
         :text="shown"
         class="inline-flex cursor-default rounded-sm"
     >
-        <Icon v-if="iconName" :name="iconName" :class="iconClass" aria-hidden="true" />
-        <component :is="fallback" v-else-if="fallback" :class="iconClass" aria-hidden="true" />
+        <!-- An icon alone names the value, inside its tooltip's trigger as outside it. -->
+        <Icon v-if="iconName" :name="iconName" :class="iconClass" v-bind="aria(false)" />
+        <component :is="fallback" v-else-if="fallback" :class="iconClass" v-bind="aria(false)" />
     </Tip>
     <span v-else-if="shown !== undefined" class="inline-flex items-center gap-1.5">
         <Icon v-if="iconName" :name="iconName" :class="iconClass" aria-hidden="true" />
         <component :is="fallback" v-else-if="fallback" :class="iconClass" aria-hidden="true" />
         <span>{{ shown }}</span>
     </span>
-    <Icon v-else-if="iconName" :name="iconName" :class="iconClass" role="img" :aria-label="label" />
-    <component :is="fallback" v-else-if="fallback" :class="iconClass" role="img" :aria-label="label" />
+    <Icon v-else-if="iconName" :name="iconName" :class="iconClass" v-bind="aria(false)" />
+    <component :is="fallback" v-else-if="fallback" :class="iconClass" v-bind="aria(false)" />
 </template>

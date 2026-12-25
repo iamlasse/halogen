@@ -53,7 +53,8 @@ const sectionInvalid = computed(() => {
 const inlines = computed(() => 'inlineLabel' in component && !!component.inlineLabel);
 const inner = computed((): FormContext => (inlines.value ? { ...context, inlineLabel: true } : context));
 // Inside a card, a section is drawn flat rather than as a card of its own.
-const nested = computed((): FormContext => ({ ...context, nested: true }));
+// A section's fields lay out in the section's context, which a layout around them may have given inline labels.
+const nested = computed((): FormContext => ({ ...inner.value, nested: true }));
 
 const own = computed(() => gridColumns(part.value.columns ?? {}));
 

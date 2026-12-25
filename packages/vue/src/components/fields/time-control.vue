@@ -98,8 +98,11 @@ const stepped = computed(() => {
         @update:value="(time: string | null) => change(time)"
         @blur="blur"
     >
-        <template #render="{ props }">
-            <InputGroup v-bind="props" />
+        <template #render="{ props, children }">
+            <!-- The group is the control's box; the segments the primitive hands over are what it holds. -->
+            <InputGroup v-bind="props">
+                <component :is="children" v-if="children" />
+            </InputGroup>
         </template>
     </TimeInput>
 </template>

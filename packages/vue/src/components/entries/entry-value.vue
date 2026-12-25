@@ -22,12 +22,12 @@ const own = computed(() => !!href.value && !newTab && isPanelUrl(href.value, pan
 </script>
 
 <template>
-    <Tooltip v-if="tooltip">
+    <Tooltip v-if="tooltip && href">
         <TooltipTrigger>
             <template #render="{ props }">
-                <Link v-if="href && own" v-bind="props" :href="href" :class="LINK"><slot /></Link>
+                <Link v-if="own" v-bind="props" :href="href" :class="LINK"><slot /></Link>
                 <a
-                    v-else-if="href"
+                    v-else
                     v-bind="props"
                     :href="href"
                     :target="newTab ? '_blank' : undefined"
@@ -36,9 +36,14 @@ const own = computed(() => !!href.value && !newTab && isPanelUrl(href.value, pan
                 >
                     <slot />
                 </a>
-                <span v-else v-bind="props" class="block min-w-0 cursor-default text-start"><slot /></span>
             </template>
         </TooltipTrigger>
+        <TooltipContent>{{ tooltip }}</TooltipContent>
+    </Tooltip>
+    <!-- A tooltip shows on hover and on focus of its trigger, which it describes: the value's link, or the trigger's
+         own button, which a span could not focus. -->
+    <Tooltip v-else-if="tooltip">
+        <TooltipTrigger class="block min-w-0 cursor-default text-start"><slot /></TooltipTrigger>
         <TooltipContent>{{ tooltip }}</TooltipContent>
     </Tooltip>
     <Link v-else-if="href && own" :href="href" :class="LINK"><slot /></Link>

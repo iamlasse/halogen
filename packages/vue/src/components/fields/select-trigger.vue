@@ -12,6 +12,8 @@ const { choice, class: className } = defineProps<{ choice: Choice; class?: HTMLA
 <template>
     <SelectTrigger
         :id="choice.id"
+        :aria-invalid="choice.invalid"
+        :aria-describedby="choice.describedBy"
         :class="
             cn(
                 // The input's text size on a phone, where a smaller one would zoom the page on focus.

@@ -84,6 +84,10 @@ const context = computed((): FormContext => ({
 const nested = computed((): FormContext => ({ ...context.value, nested: true }));
 
 const root = ref<HTMLElement | null>(null);
+// The grid's own box, since a component's ref is its instance rather than its element.
+const setRoot = (instance: unknown) => {
+    root.value = (instance as { $el?: HTMLElement } | null)?.$el ?? null;
+};
 useFocusFirstError(root, pending, failed);
 
 // On a full load, and after a visit to the page, which otherwise focuses the page's heading.
@@ -103,30 +107,28 @@ const cards = computed(() => (fillsPage ? pageCards(form.value.components, opera
 </script>
 
 <template>
-    <div ref="root" data-halogen-form="">
-        <!-- The fields in a row that wraps, each in a box of its column's least width. -->
-        <div v-if="row" class="flex min-w-0 flex-wrap items-end gap-x-field-x gap-y-field">
-            <FormItems
-                :components="form.components"
-                :columns="context.columns"
-                fallback="full"
-                :context="context"
-                wraps
-            />
-        </div>
-        <GridLayout v-else-if="!fillsPage" :columns="layout">
-            <FormItems :components="form.components" :columns="context.columns" fallback="full" :context="context" />
-        </GridLayout>
+    <!-- The fields in a row that wraps, each in a box of its column's least width. The form's own box is the grid, as it
+         is in react, so a page's stylesheet finds it at the same place. -->
+    <div v-if="row" ref="root" data-halogen-form="" class="flex min-w-0 flex-wrap items-end gap-x-field-x gap-y-field">
+        <FormItems :components="form.components" :columns="context.columns" fallback="full" :context="context" wraps />
+    </div>
+    <GridLayout v-else :ref="setRoot" data-halogen-form="" :columns="layout">
+        <FormItems
+            v-if="!fillsPage"
+            :components="form.components"
+            :columns="context.columns"
+            fallback="full"
+            :context="context"
+        />
         <template v-else>
             <template v-for="(card, index) in cards" :key="index">
-                <GridLayout v-if="card.framed" :columns="layout">
-                    <FormItems
-                        :components="card.components"
-                        :columns="context.columns"
-                        fallback="full"
-                        :context="context"
-                    />
-                </GridLayout>
+                <FormItems
+                    v-if="card.framed"
+                    :components="card.components"
+                    :columns="context.columns"
+                    fallback="full"
+                    :context="context"
+                />
                 <div v-else class="col-span-full min-w-0">
                     <div data-halogen-card="" class="section-card">
                         <SectionBody>
@@ -143,5 +145,5 @@ const cards = computed(() => (fillsPage ? pageCards(form.value.components, opera
                 </div>
             </template>
         </template>
-    </div>
+    </GridLayout>
 </template>

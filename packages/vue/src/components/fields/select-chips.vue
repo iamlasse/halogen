@@ -4,6 +4,7 @@ import type { ComponentPublicInstance, VNode, HTMLAttributes } from 'vue';
 import { computed } from 'vue';
 import { chipsBox, controlState } from '@/components/fields/control-state';
 import { isLocked, type Choice } from '@/components/fields/select';
+import ChipRemove from '@/components/patterns/chip-remove.vue';
 import ComboboxChip from '@/components/ui/combobox/combobox-chip.vue';
 import ComboboxChips from '@/components/ui/combobox/combobox-chips.vue';
 import ComboboxChipsInput from '@/components/ui/combobox/combobox-chips-input.vue';
@@ -47,11 +48,11 @@ const showsPlaceholder = computed(() =>
                     v-for="key in chosen as string[]"
                     :key
                     :value="key"
-                    :show-remove="!locked"
-                    :remove-label="t('forms.fields.select.remove', { label: label(key) })"
+                    :show-remove="false"
                     class="bg-secondary"
                 >
                     {{ label(key) }}
+                    <ChipRemove v-if="!locked" :label="t('forms.fields.select.remove', { label: label(key) })" />
                 </ComboboxChip>
             </template>
         </ComboboxValue>

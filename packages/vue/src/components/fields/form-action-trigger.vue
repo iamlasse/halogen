@@ -67,7 +67,7 @@ const tooltip = computed(() => waiting.value.tooltip ?? action.tooltip ?? (iconO
 
 <template>
     <template v-if="place === 'affix'">
-        <Tip v-if="tooltip" :text="tooltip" type="label">
+        <Tip v-if="tooltip" :text="tooltip">
             <template #trigger="{ props: tipProps }">
                 <InputGroupButton
                     v-bind="tipProps"

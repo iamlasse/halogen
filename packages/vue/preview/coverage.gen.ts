@@ -3,5 +3,5 @@
 // `node preview/counts.mjs`.
 export const COVERAGE = {
     lib: { done: 16, of: 75 },
-    components: { done: 92, of: 289 },
+    components: { done: 95, of: 289 },
 };

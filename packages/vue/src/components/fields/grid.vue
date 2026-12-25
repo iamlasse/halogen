@@ -16,6 +16,9 @@ const {
     class?: HTMLAttributes['class'];
 }>();
 
+// A class or an attribute given to the grid is the grid's alone, not its container's, as the react grid forwards them.
+defineOptions({ inheritAttrs: false });
+
 const attrs = useAttrs();
 
 // The grid is its own container, so that the same grid in a modal and on a page each lay out by the width they have.
