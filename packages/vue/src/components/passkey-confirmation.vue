@@ -8,8 +8,15 @@ import FieldGroup from '@/components/ui/field/field-group.vue';
 import { useTranslator } from '@/lib/i18n';
 import { toast } from '@/lib/toast';
 
-// The passkey that confirms it is the user: the browser asks for one, and its answer posts as the code.
-const { url, provider, options } = defineProps<{ url: string; provider: string; options: unknown }>();
+// The passkey that confirms it is the user: the browser asks for one, and its answer posts as the code. A page
+// that confirms it before an action and the login's second step both draw it.
+const { url, provider, options, visit } = defineProps<{
+    url: string;
+    provider: string;
+    options: unknown;
+    // How the post visits, which each page that confirms by a passkey sets its own way.
+    visit?: { preserveScroll?: boolean; preserveState?: boolean };
+}>();
 
 const t = useTranslator();
 const pending = ref(false);
@@ -28,6 +35,7 @@ const confirm = async () => {
         url,
         { provider, code },
         {
+            ...visit,
             onSuccess: () => router.flushAll(),
             onError: (errors) => (error.value = errors.code),
             onFinish: () => (pending.value = false),

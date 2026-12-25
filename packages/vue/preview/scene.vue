@@ -480,6 +480,7 @@ import SlowPart from './slow-part.vue';
 import FormControls from './form-controls.vue';
 import LoginPage from './login-page.vue';
 import AuthPages from './auth-pages.vue';
+import MultiFactor from './multi-factor.vue';
 </script>
 
 <template>
@@ -627,6 +628,11 @@ import AuthPages from './auth-pages.vue';
              expired. -->
         <div class="mt-4 max-w-5xl">
             <AuthPages />
+        </div>
+        <!-- The profile's second factors, the page that requires one, and the login's second step by a code and by a
+             passkey. -->
+        <div class="mt-4 max-w-5xl">
+            <MultiFactor />
         </div>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
