@@ -382,6 +382,107 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     module-scope `<script>` beside it: a page's `layout` function reads
     only what that block declares.
 
+## The frozen-scene frame and the parity sweep (@Coder7, 2026-12-25)
+
+The vue harness draws upstream's frozen scenes now, as the react frame
+does: `http://localhost:8130/?scene=<region>&appearance=dark`, ported
+1:1 from `packages/react/preview/{main.tsx,client.ts,rest.ts,scene.tsx}`
+into `packages/vue/preview/{main.ts,client.ts,rest.ts,frame-scene.ts,
+frame.vue}`. It draws the scene kinds whose components have landed
+(`form`, `infolist`, `notification`, `renderHook`) and says so, in the
+image, for the others.
+
+43. THE CORPORA DIFFER. The react frame on 8133 is built from UPSTREAM's
+    checkout (`/tmp/halogen-upstream`, 827 scenes). The fork's own
+    `conformance/previews` has 383: 213 names in both, and 84 of those
+    DIFFER IN CONTENT (the fork predates upstream's contract). So a
+    scene-for-scene file diff against `/tmp/react-scenes` mixes two
+    causes unless the corpus is the same on both sides. Three frames
+    separate them:
+    - 8135 = the FORK's react, on the fork's corpus (`npx vite --config
+      vite.preview.config.ts --port 8135` from `packages/react`). vue vs
+      this = porting defects only. START HERE.
+    - 8133 = upstream's react on upstream's corpus. vue (on upstream's
+      corpus) vs this = defects + drift; what the 8135 comparison calls
+      identical and this one calls different is DRIFT, for the contract
+      sync.
+    - The corpus is a setting: `HALOGEN_CONFORMANCE=<folder>` when the
+      vue harness starts (the alias `@conformance/` in
+      `vite.preview.config.ts`; default the fork's). An alias that eats
+      a slash must give one back (`+ path.sep`), and the build rewrites
+      the alias into each glob key, so a scene is looked up by the
+      suffix every spelling ends with.
+44. Compare DOM, not pixels, first: one profiler on both frames (every
+    element under `body`: slot, semantic attributes, classes as a
+    SORTED set), sequences diffed. Five kinds of difference recur and
+    are the UI SDK's own editions, not the port — normalise them or
+    they bury the real ones:
+    - a hidden `*-form-input` carries its value as an attribute in vue,
+      as a child `<option>` text in react; a controlled `<textarea>`
+      likewise (value property vs child text);
+    - the vue tooltip keeps its closed content in the document (`hidden`),
+      react's is absent until it opens;
+    - a part's `data-slot`: react's render prop lets the RENDER
+      element's name win in some parts (collapsible trigger → `button`)
+      and the component's in others (password group → `password-input`).
+      MEASURE, never assume;
+    - an attribute react prints as `false` and vue omits is real, not
+      primitive — check the wrapper forwards it (the select trigger did
+      not forward `aria-invalid` or `aria-describedby`).
+45. THE VUE UI-SDK FINDS A PART'S ELEMENT BY ITS SLOT NAME
+    (`attachRef`: the rendered vnode whose `props["data-slot"]` is the
+    part's). So two parts cannot share one element: rendering a chip AS
+    the sortable item (react's structure) left the drag dead, and
+    forcing the name would orphan the other part. Keep the nested
+    element when react merges them, and RE-WALK the gesture after any
+    such restructure — the profile said "one element, same classes"
+    while the pointer went nowhere.
+46. THE REGISTRY CHIP SWITCHES OFF POINTER EVENTS when it HOLDS A
+    DISABLED BUTTON (`has-disabled:pointer-events-none`). With the move
+    buttons on, the first and last chips always hold one. React's
+    tags-input undoes it (`has-disabled:pointer-events-auto …`) and
+    the comment says why; I had the classes, lost them in a rewrite,
+    and the chips went unclickable. `elementFromPoint` at a handle's
+    centre shows what really takes the pointer.
+47. The registry's grid forwards its attributes to the GRID, not the
+    container: `grid.vue` needed `inheritAttrs: false` (react's
+    `GridLayout` spreads `...props` on the inner div). And the form's
+    own box is the grid (`data-halogen-form` on `GridLayout`, as
+    react's ref'd grid), not a div around it.
+48. The dispatcher hands every control the field AS ITS PAGE SHOWS IT:
+    `onPage(component, operation, state.required)` (required on this
+    page, or when its conditions hold) and `inGroup` (a fused field's
+    label is for screen readers). Passing the raw schema loses the
+    required mark on conditionally required fields — invisible in a
+    fixture that only uses plain `required`.
+49. Two render functions lost content a template never would:
+    `text-item.vue` returned a bare `<time>` for a date (no tone, no
+    prefix/suffix, no `", "` between list items) and cut numbers and
+    dates by word limits react never applies; the time control dropped
+    the `children` its render slot handed over (lesson 27 again) and
+    drew an EMPTY box my walk had read as "an empty value". Mirror the
+    react function's branch for branch, then diff the scene.
+50. `component :is` reads a STRING as a tag name (lesson 14 named only
+    null): a render helper that returns text must return
+    `createTextVNode(text)`, never the string.
+51. Optional boolean props are `false` when absent, never `undefined`
+    (Vue's boolean casting), so a prop whose absence must differ from
+    `false` is a union of names: the multi-factor row's badge is
+    `state?: 'on' | 'off'`.
+52. Relationship loads are part of the field, not a later slice: a
+    relationship select (server search, the chosen record's preloaded
+    label kept while results change, `useRelatedSearch`) and a
+    relationship checkbox list (`useJson` on the field's options
+    endpoint) were both drawing nothing. The frame's scenes carry the
+    server's answers in `options`, which `previewClient` serves.
+53. Harness ordering: several pages on one document fight for the
+    focus. The login fixture mounts its page a turn later
+    (`setTimeout(…, 0)` in `onMounted`), after every other part has
+    taken the focus as it mounted.
+54. To read why a page is blank: `Page.addScriptToEvaluateOnNewDocument`
+    an error hook, reload, and read `window.__errs`. A probe installed
+    that way stays on ITS TAB: open a fresh tab for clean walks.
+
 ## Upstream PR candidates (rhythm fixes made in vue first)
 
 The owner ruled these bugs rather than quirks to keep: each is fixed in the
