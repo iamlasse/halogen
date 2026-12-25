@@ -1,8 +1,14 @@
 <script setup lang="ts">
-import type { AuthRegisterProps, AuthRequestPasswordResetProps, AuthResetPasswordProps } from '@halogenhq/core';
+import type {
+    AuthConfirmPasswordProps,
+    AuthRegisterProps,
+    AuthRequestPasswordResetProps,
+    AuthResetPasswordProps,
+} from '@halogenhq/core';
 import Register from '@/pages/Auth/Register.vue';
 import RequestPasswordReset from '@/pages/Auth/RequestPasswordReset.vue';
 import ResetPassword from '@/pages/Auth/ResetPassword.vue';
+import ConfirmPassword from '@/pages/Auth/ConfirmPassword.vue';
 
 // The harness's stylesheet holds only the classes the package's sources name, so the fixture's own layout rides in
 // inline styles.
@@ -44,6 +50,31 @@ const reset = {
     requestPasswordResetUrl: '/admin/forgot-password',
 } as unknown as AuthResetPasswordProps;
 const expired = { ...reset, isExpired: true } as AuthResetPasswordProps;
+
+// Confirming it is the user: by password with two other factors offered, by a code, by a passkey, and with neither a
+// password nor a factor, which logs in again.
+const factors = [
+    { id: 'app', label: 'Authenticator app', input: { type: 'code', length: 6 } },
+    { id: 'email', label: 'Email code', input: { type: 'code', length: 6 } },
+    { id: 'passkey', label: 'Passkey', input: { type: 'passkey' } },
+];
+const confirm = {
+    url: '/admin/confirm-password',
+    providers: factors,
+    hasPassword: true,
+    hasRecovery: true,
+    resendUrl: '/admin/confirm-password/resend',
+    cancelUrl: '/admin/settings',
+} as unknown as AuthConfirmPasswordProps;
+const confirmPassword = { ...confirm };
+const confirmCode = { ...confirm, provider: 'app' } as AuthConfirmPasswordProps;
+const confirmPasskey = {
+    ...confirm,
+    providers: [factors[2]],
+    provider: 'passkey',
+    passkeyOptions: { publicKey: { challenge: 'AAEC', timeout: 1 } },
+} as unknown as AuthConfirmPasswordProps;
+const confirmNeither = { ...confirm, providers: [], hasPassword: false } as AuthConfirmPasswordProps;
 </script>
 
 <template>
@@ -59,6 +90,18 @@ const expired = { ...reset, isExpired: true } as AuthResetPasswordProps;
         </section>
         <section data-halogen-page="reset-expired" :style="CARD">
             <ResetPassword v-bind="expired" />
+        </section>
+        <section data-halogen-page="confirm-password" :style="CARD">
+            <ConfirmPassword v-bind="confirmPassword" />
+        </section>
+        <section data-halogen-page="confirm-code" :style="CARD">
+            <ConfirmPassword v-bind="confirmCode" />
+        </section>
+        <section data-halogen-page="confirm-passkey" :style="CARD">
+            <ConfirmPassword v-bind="confirmPasskey" />
+        </section>
+        <section data-halogen-page="confirm-neither" :style="CARD">
+            <ConfirmPassword v-bind="confirmNeither" />
         </section>
     </div>
 </template>

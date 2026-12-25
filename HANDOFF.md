@@ -336,22 +336,55 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
     where a flex gap counts its bottom one (16 - 8); `mt-2` measures 0.
     The same fix is an upstream candidate below.
 
-## Upstream PR candidates (parity fixes made here first)
-
-- `packages/react/src/pages/Auth/Login.tsx`, the social block under the
-  form: `className="flex flex-col gap-2"` → `"mt-4 flex flex-col gap-4"`.
-  Identical DOM and classes to the vue page before the fix, so upstream
-  shows the same collision whenever a panel offers a social provider; the
-  demo misses it only because its fixture has none. Evidence:
-  login-wide.png, login-narrow.png (tsumiki repo root).
-- REPORTED, NOT CHANGED, awaiting a ruling: the trailing line under the
-  last control sits 0px from it on two pages — login's "Don't have an
-  account? Sign up" under the social button, and register's "Already
-  have an account? Log in" under its form. Tight, nothing overlaps, and
-  react is the same. A `mt-5` on that paragraph (the FieldGroup's own
-  gap) would match the card's rhythm on both pages, both renderers.
 35. The harness redactor rewrites JSON text like `"password":"…"` to
     `[REDACTED-SECRET-…]` in tool output — a value that reads redacted is
     usually just that key next to a string. Not a code fault.
 36. After `goto_url`, the scroll resets: scroll to the subject in the SAME
     call as `capture_screenshot`, and check the viewport width there too.
+
+37. A chain of `v-if` / `v-else-if` ENDS where the next element has no
+    branch: the confirm page's `<Form>` drew in every state beside the
+    branch that matched, because it carried no `v-else`. Every arm of a
+    one-of-these chain needs its directive; read the chain top to bottom
+    after writing it.
+38. `AuthLinkButton` is the BARE ui-sdk button with the link's classes, as
+    react's is. It had been built on the registry pattern button, whose
+    default look is the filled primary, so every "quiet" action drew lime
+    — the email prompt's log-out too. A wrapper's default variant is a
+    choice: check which button a link-like control is built on.
+39. Reading a pending button by `.disabled` lies when it is pending: the
+    pattern button stays focusable (`focusable-when-disabled`) and says so
+    with `aria-busy` and its spinner. Sample with `await`, never a
+    busy-wait loop, which blocks the flush that patches the DOM.
+40. This harness's toasts are ui-sdk's: query `[data-halogen-toast]`, not
+    sonner's `[data-sonner-toast]`.
+41. An automated browser holds a WebAuthn request open forever (no
+    authenticator answers). To walk a passkey's failure branch, replace
+    `navigator.credentials.get` with a rejection through
+    `Object.defineProperty(navigator.credentials, 'get', …)`, as a user
+    cancelling does.
+42. A template cannot reach a global the compiler does not whitelist
+    (`URLSearchParams` resolves against the component): build such values
+    in the script. And a `<script setup>` constant is invisible to the
+    module-scope `<script>` beside it: a page's `layout` function reads
+    only what that block declares.
+
+## Upstream PR candidates (rhythm fixes made in vue first)
+
+The owner ruled these bugs rather than quirks to keep: each is fixed in the
+vue page, measured at 390 and 1440, and the react page composes the same
+classes, so each one-liner belongs upstream too.
+
+- `packages/react/src/pages/Auth/Login.tsx`, the social block under the
+  form: `className="flex flex-col gap-2"` → `"mt-4 flex flex-col gap-4"`.
+  Its "Or" separator sat 8px inside "Forgot password?" and touched the
+  button under it; now 8px clear on either side.
+- `Login.tsx` and `Register.tsx`, the trailing line under the last
+  control: `className="text-center text-sm text-muted-foreground"` →
+  `"mt-5 text-center text-sm text-muted-foreground"`. It sat 0px from
+  the control; `mt-5` is the FieldGroup's own gap.
+- `ConfirmPassword.tsx`, the list of other ways to confirm:
+  `className="flex flex-col gap-2"` → `"flex flex-col gap-4"`, so the
+  "Other ways" separator keeps 8px from the button under it.
+- Evidence: login-{wide,narrow}.png, register-{wide,narrow}.png,
+  auth-pages-{wide,narrow}.png (tsumiki repo root).

@@ -2,7 +2,7 @@
 import { errorId, textValue, type OneTimeCodeInput } from '@halogenhq/core';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { OTPInput, OTPInputGroup, OTPInputSlot } from '@ui-sdk/vue/otp-input';
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import FieldHeading from '@/components/fields/field-heading.vue';
 import FieldHelperText from '@/components/fields/field-helper-text.vue';
 import { controlState } from '@/components/fields/control-state';
@@ -34,6 +34,11 @@ watch(code, (next) => {
     completed.value = false;
     (document.getElementById(id) as HTMLInputElement | null)?.form?.requestSubmit();
 });
+
+// The primitive takes no focus prop of its own, so a field that asks for the focus takes it once it is in the page.
+onMounted(() => {
+    if (autofocus) document.getElementById(id)?.focus();
+});
 </script>
 
 <template>
@@ -51,7 +56,6 @@ watch(code, (next) => {
             :value="code"
             :aria-invalid="!!error"
             :aria-describedby="ariaDescribedBy"
-            :data-autofocus="autofocus || undefined"
             class="flex w-fit items-center gap-2 data-disabled:cursor-not-allowed"
             @value-commit="completed = !!submitOnCompletion"
             @blur="blur"

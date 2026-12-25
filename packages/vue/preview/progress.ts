@@ -162,13 +162,18 @@ export const BATCHES: Batch[] = [
             },
             {
                 name: 'Register, request reset, reset password',
-                status: 'walked',
-                note: 'three small forms on the auth card, each over its own store; the reset wraps the emailed link’s token and address beside the new password, and an expired link offers a new one. Walked wide and narrow',
+                status: 'collected',
+                note: 'three small forms on the auth card, each over its own store; the reset wraps the emailed link’s token and address beside the new password, and an expired link offers a new one',
             },
             {
-                name: 'Confirm password, multi-factor pages',
+                name: 'Confirm password page',
+                status: 'walked',
+                note: 'by password, by a factor’s code in six slots, by a recovery code, by a passkey, or by logging in again; the other factors link to the same page. Walked wide and narrow, the passkey’s refusal toast included',
+            },
+            {
+                name: 'Multi-factor challenge and setup pages',
                 status: 'queued',
-                note: 'confirm-password needs the multi-factor code and recovery fields; its challenge and setup pages follow',
+                note: 'the profile’s factors: authenticator app, email codes and passkeys, each set up and confirmed',
             },
         ],
     },
