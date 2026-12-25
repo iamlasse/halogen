@@ -178,7 +178,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Multi-factor challenge and setup pages',
                 status: 'walked',
-                note: 'the profile’s factors (authenticator app, email codes, passkeys, a host’s own provider), the page that requires one, and the login’s second step by code, by recovery code or by passkey. Walked wide and narrow: every confirm, the set-up QR with its key and code, a refused passkey ceremony, the recovery codes. The walk found one defect, which is fixed where it lived: a dialog that mounts already open was a wide window’s dialog on a phone — the recovery codes are exactly that dialog',
+                note: 'the profile’s factors (authenticator app, email codes, passkeys, a host’s own provider), the page that requires one, and the login’s second step by code, by recovery code or by passkey. Walked wide and narrow: every confirm, the set-up QR with its key and code, a refused passkey ceremony, the recovery codes. The walk found two defects, each fixed where it lived: a dialog that mounts already open was a wide window’s dialog on a phone — the recovery codes are exactly that dialog; and each confirmation stayed open after its action, which on the real panel would leave “Turn off the authenticator app?” up over a factor already off',
             },
         ],
     },

@@ -37,6 +37,11 @@ const {
 
 const t = useTranslator();
 const action = computed(() => cn('h-control', colorClass(danger ? 'danger' : 'primary', 'solid')));
+// The action button dismisses nothing by itself here.
+const confirmAndClose = () => {
+    confirm();
+    close();
+};
 </script>
 
 <template>
@@ -50,7 +55,7 @@ const action = computed(() => cn('h-control', colorClass(danger ? 'danger' : 'pr
                 <AlertDialogCancel :class="cn('h-control', controlSurface)">{{
                     t('actions.cancel')
                 }}</AlertDialogCancel>
-                <AlertDialogAction :class="action" @click="confirm">
+                <AlertDialogAction :class="action" @click="confirmAndClose">
                     {{ submit }}
                 </AlertDialogAction>
             </AlertDialogFooter>
