@@ -41,10 +41,6 @@ const textOf = (written: unknown) => (written == null ? '' : String(written));
 const MUTED_PREFIX = 'self-stretch rounded-s-inherit border-e border-input bg-inset pe-2.5';
 const MUTED_SUFFIX = 'self-stretch rounded-e-inherit border-s border-input bg-inset ps-2.5';
 
-// The control of an input group, whose group draws the frame (the ui wrapper's own classes).
-const GROUP_INPUT =
-    'flex-1 rounded-none border-0 bg-transparent shadow-none ring-0 focus-visible:ring-0 disabled:bg-transparent aria-invalid:ring-0 dark:bg-transparent dark:disabled:bg-transparent';
-
 // A number input reads what is typed in the page's formatting locale, as "1,5" in Vietnamese, and writes a JSON
 // number, or the text as typed when the locale can't read it, which the server refuses as a field error. A money mask
 // groups with its own separators whatever the locale. A password always starts empty, since the record never sends it.
@@ -191,22 +187,14 @@ const passwordAttrs = computed(() => {
             >
                 <!-- A disabled group is inactive as a whole, its prefix and suffix included. -->
                 <template #render="{ props }">
-                    <!-- The primitive's props land on the group, whose own slot name wins them, as a render prop's
-                         element would. -->
-                    <InputGroup
-                        v-bind="props"
-                        data-slot="input-group"
-                        :aria-disabled="disabled || undefined"
-                        :class="box"
-                    >
+                    <InputGroup v-bind="props" :aria-disabled="disabled || undefined" :class="box">
                         <PasswordInputControl>
+                            <!-- The field's own attributes win over the primitive's, so the input keeps the id its
+                                 label names and a saved focus finds. -->
                             <template #render="{ props: control }">
-                                <!-- The field's own attributes win over the primitive's, so the input keeps the id its
-                                     label names and a saved focus finds. -->
-                                <input
+                                <InputGroupInput
                                     v-bind="{ ...control, ...passwordAttrs }"
-                                    :class="cn(GROUP_INPUT, groupControlState({ disabled }))"
-                                    data-slot="input-group-control"
+                                    :class="groupControlState({ disabled })"
                                 />
                             </template>
                         </PasswordInputControl>

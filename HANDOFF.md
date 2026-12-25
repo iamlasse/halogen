@@ -305,13 +305,26 @@ TRAPS THE SESSION EARNED FOR THIS BATCH:
 30. THE GATE NOW HAS FIVE LEGS (lead-adopted): `types:check`, `check`,
     `build:preview`, core tests on node 26, and the headed walk. The build
     is the only leg that catches lesson 22.
-31. Prop precedence is the reverse of react's render prop. React's
-    `render={<X/>}` lets X's own props win; in Vue an object `v-bind` on a
-    component FALLS THROUGH and overrides its root. When a primitive's
-    render-slot `props` go onto a wrapper, restate the wrapper's identity
-    after the bind (`v-bind="props" data-slot="input-group"`), and bind the
-    primitive's `control` BEFORE the field's attributes on a raw `<input>`
-    (`{ ...control, ...fieldAttrs }`). The password's id was the symptom.
+31. Prop precedence with a primitive's render slot — CORRECTED against
+    upstream's own frozen render (the first version of this lesson was
+    half wrong). Two different rules:
+    - On the NATIVE control the field's attributes win: bind the
+      primitive's `control` BEFORE the field's
+      (`{ ...control, ...fieldAttrs }`). The password's id was the
+      symptom: upstream's input has `id=password`, its label's `for`.
+    - On the WRAPPER the primitive's own attributes win in react too:
+      upstream's password group carries `data-slot="password-input"`,
+      not `input-group`. Restating the wrapper's slot "for parity" was a
+      divergence. Bind and leave it.
+    And compose the registry control rather than a bare element: the
+    password input drew without the registry's classes (no `h-8`, no
+    `text-base md:text-sm`, no placeholder colour) until it went through
+    `InputGroupInput` inside the control's render slot, as the date
+    pickers do.
+31a. When two compositions could both be "parity", MEASURE upstream's
+    frozen render (the react frame, `?scene=<region>`) instead of
+    reasoning from react's source: the class strings and attributes are
+    there to diff. Reading alone produced the wrong half of 31.
 32. patterns/button.vue forwards a `render` slot only when one is given
     (it used to drop it silently — hand-off lesson 4's class, third time).
     Before relying on a slot through a wrapper, grep the wrapper for

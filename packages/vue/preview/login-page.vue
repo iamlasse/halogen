@@ -48,10 +48,13 @@ const plainForm = () => {
 };
 
 const arrived = ref(false);
+// A turn later: other parts of the scene take the focus as they mount, and the bundle does arrive after the HTML.
 onMounted(() => {
-    document.body.append(plainForm());
-    document.querySelector<HTMLInputElement>('[data-halogen-login] [name="password"]')?.focus();
-    arrived.value = true;
+    setTimeout(() => {
+        document.body.append(plainForm());
+        document.querySelector<HTMLInputElement>('[data-halogen-login] [name="password"]')?.focus();
+        arrived.value = true;
+    }, 0);
 });
 onBeforeUnmount(() => document.querySelector('[data-halogen-shell]')?.remove());
 </script>

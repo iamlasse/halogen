@@ -99,9 +99,7 @@ const stepped = computed(() => {
         @blur="blur"
     >
         <template #render="{ props }">
-            <!-- The primitive's props land on the group, whose own slot name wins them, as a render prop's element
-                 would. -->
-            <InputGroup v-bind="props" data-slot="input-group" />
+            <InputGroup v-bind="props" />
         </template>
     </TimeInput>
 </template>
