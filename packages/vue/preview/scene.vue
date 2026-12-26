@@ -481,6 +481,7 @@ import FormControls from './form-controls.vue';
 import LoginPage from './login-page.vue';
 import AuthPages from './auth-pages.vue';
 import MultiFactor from './multi-factor.vue';
+import TableCells from './table-cells.vue';
 </script>
 
 <template>
@@ -634,6 +635,10 @@ import MultiFactor from './multi-factor.vue';
         <div class="mt-4 max-w-5xl">
             <MultiFactor />
         </div>
+        <!-- The corpus's text-column scenes, cell by cell, as the table's rows will draw them. -->
+        <section data-halogen-page="table-cells" class="mt-4">
+            <TableCells />
+        </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
         <div data-halogen-failures="" class="mt-4 flex max-w-3xl flex-col gap-3">
