@@ -35,9 +35,25 @@ widgets 0/56, resources 2/40, actions 1/30 — whole regions whose contract move
    `dark:hover:bg-accent`); the fork still hovers `bg-muted` (`hover:bg-muted`,
    `dark:hover:bg-input/50`). A systematic ui-sdk edition sync across menus and
    triggers.
-3. **Column placement's `md` var — 74 scenes.** Upstream's grid placement carries
-   `@md:col-(--grid-column-md)` beside `col-(--grid-column)`; the fork drops the
-   md variant, so responsive column spans drift. Example: `forms/text-input/1`.
+3. **The infolist entry's span — `entrySpan`, 94 scenes (88 infolists, 2
+   getting-started, 2 resources, 2 tables; recounted from the raw record
+   2026-12-26).** RE-MEASURED on a FRESH fork-react frame (:8141, clean module
+   graph, 2026-12-26): REAL — not the stale-frame artifact it was suspected to
+   be — but the mechanism is NOT a dropped class. Upstream's `entrySpan`
+   (core/components.ts:182) gives an entry without a `columnSpan` ONE column
+   when it is a short fact (TextEntry, Icon, Color, Image, Progress,
+   Sparkline) and all of them when it may be long; the fork's `Items` falls
+   back to `full` for everything, and a full span reads `1 / -1` at every
+   size, so `responsiveStyle` emits no md class. The sync is therefore: port
+   `entrySpan` core-ward (core owns it upstream) plus the Items call site
+   (`fallback === 'full' && isEntry(component) ? entrySpan(component) :
+   fallback`), react first, vue after — one commit for the mechanism. The
+   old example (`forms/text-input/1`) was WRONG: that scene is `same`; the
+   real witnesses are `infolists/text-entry/1` (upstream item
+   `@md:col-(--grid-column-md) col-(--grid-column) min-w-0`, fork item
+   `col-(--grid-column) min-w-0`) and `forms/sections/1`, whose md classes
+   MATCH on the fresh frame and whose residual DIFF is class 5's section
+   header split. Fork core and the vue renderer carry no `entrySpan` at all.
 4. **Date pickers — 38 scenes.** Upstream draws `[date-picker-hint]` and its picker
    in a `[popover-content]`; the fork's picker markup predates both.
    Example: `forms/date-time-picker/1`.
