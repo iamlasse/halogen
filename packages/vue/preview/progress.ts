@@ -155,7 +155,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Frozen-scene frame + the parity sweep',
                 status: 'walked',
-                note: 'the harness draws the conformance corpus’s frozen scenes (?scene=<region>). 182 of the fork’s scenes, made only of landed components, were compared node by node with the fork’s own react on the same files: 176 identical, 6 explained by the UI SDK edition or a disclosed deferral. The sweep fixed fourteen defects across collected slices',
+                note: 'the harness draws the conformance corpus’s frozen scenes (?scene=<region>). The manual sweep (182 scenes: 176 identical, 6 explained) is now a repeatable script — node preview/parity-sweep.mjs, exit non-zero on any unexplained diff — run against a pinned tree, never the live shared checkout. Its first run at 521d1826a3: 167 identical, 6 explained, and one standing defect class: the trigger chevron’s text-muted-foreground drops in vue (@lucide/vue 1.89 deletes a bound class)',
             },
             { name: 'Repeater, item-list, builder', status: 'queued', note: '' },
             { name: 'File family, editors', status: 'queued', note: 'the audit’s heavy defer' },
