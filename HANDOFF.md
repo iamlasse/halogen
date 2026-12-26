@@ -67,31 +67,31 @@ each; rotate at the wall — the ladder carries here):
 **Progress metric (the lead's):** the 235 table scenes by subregion.
 @Coder8's sweep script measures per region on its own.
 
-**WHERE R1 STANDS (2026-12-26, tip `511f541bf4`):** landed, in order —
-`lib/table-features.ts` (`80c52b20bc`); `columns/text-column.vue` with
-cut-text, lazy-placeholder, the fallback locale's mark, the records
-context and the two cell classes (`479b0285f3`); the icon, image and
-colour cells (`c417466fbe`); the cells a user may change — the write,
-toggle, checkbox, text input and both select cells, with the outline
-trigger and the popup search (`9fe960bf78`); and the dispatcher,
-`columns/column-cell.vue`, with its lazy chunk `editable-cell.vue`
-(`ba7ace276c`). Every column of every table scene now draws, cell by
-cell, in the fixture (`511f541bf4`): 94 scenes, 411 rows on this
-corpus. The first three of R2 joined R1 here, as the dispatcher could
-not typecheck without them.
+**WHERE R1 STANDS (2026-12-26, tip `99b2d1281d`):** landed, in order —
+`lib/table-features.ts` (`80c52b20bc`); every column's cell: the text
+column with its pieces (`479b0285f3`), the icon, image and colour cells
+(`c417466fbe`), the cells a user may change (`9fe960bf78`), and the
+dispatcher `columns/column-cell.vue` with its lazy chunk
+(`ba7ace276c`); the harness's stand-in that shows a cell's write
+(`42ba7ce560`); and the row actions: the popup container with tips
+that take one (`d01c71944e`), a group as a menu or as joined buttons
+with the rows' shared menus (`be7dc2ba7b`), and the row half of
+record-actions (`5c96da015b`). The fixtures draw every column of all
+94 table scenes and a list's row actions (`511f541bf4`, `99b2d1281d`).
 
-Nothing draws a LIST yet. Next, in order: `actions/action-group-menu`
-and the row half of `record-actions` (`rowSlots`, `isShown`,
-`RowActions`, `RowMenuItems`); `table/data-table-cells`;
+Nothing draws a LIST yet. Next, in order: `table/data-table-cells`
+(the selection boxes, the row's link, `RowContext` and `RowsContext`);
 `use-table-layout`; `use-row-target`; `use-row-expansion`;
 `use-rows-context`; `use-list-table`; `data-table-row`, `-empty`,
 `-scroll`, `-header-tooltip`; `list-toolbar` (the P1 toolbar REUNITES
-here); `data-table-grid`; `data-table-view`; `data-table-pagination`;
+here); `data-table-grid` (it carries the list's density, and with it
+`SharedTips` — vue's `Tip` and `Reason` still each carry their own
+popup); `data-table-view`; `data-table-pagination`;
 `data-table-tabs`; `list-frame`; `data-table`; then `preview/frame.vue`
 draws `list`.
 
-Lessons 63 to 71 came out of these landings; 64, 65, 68 and 71 are the
-ones that will bite again.
+Lessons 63 to 75 came out of these landings; 64, 65, 68, 71 and 72 are
+the ones that will bite again.
 
 **THE VISUAL BAR (the owner, through the lead, 2026-12-26):** the vue
 tables must LOOK like the demo's (demo.halogenhq.dev/admin/forge/audience,
@@ -818,6 +818,34 @@ What it found:
    never tried until the owner tried it. Drive each control both ways.
    And gate BEFORE walking: twice a walk ran on a tree the type gate
    had already refused, and the harness went blank.
+
+72. (table slice) A ref a composable returns is UNWRAPPED in a
+   template and left alone in a render function. Never write `.value`
+   in a template, and make a composable's default the same KIND of
+   thing as its provided value (a ref both ways). `usePopupContainer`
+   first answered `{ value }` outside a group and a computed inside
+   one; a template reading `.value` was right in the first case and
+   crashed in the second — it passed on a lone probe and blanked the
+   harness exactly where the feature was in use.
+
+73. (table slice) A list's controls take their size from the density
+   its GRID carries (`data-halogen-density`, compact by default:
+   `defaultLayout(columns, density = 'compact')`). A fixture's bare
+   table has none, so a row's trigger drew 28px where react's drew 24.
+   Put the attribute on the fixture's table before comparing sizes; the
+   menu and its items matched either way.
+
+74. (table slice) ui-sdk's menu parts are `menu-content`, `menu-item`,
+   `menu-group`; the `dropdown-menu-*` names are the registry
+   wrappers'. Find a popup by its ROLE (`[role=menu][data-open]`),
+   not by a slot name guessed from the wrapper. And a visit's trigger
+   for a shared menu is the component's `$el`, not the component.
+
+75. (table slice) In a list whose rows share their menus, the SHARED
+   menu renders the content — outside the joined group's popup
+   container; react does the same. Only a group's OWN menu (no
+   `SharedMenus` around) renders in the container. To walk the
+   container, mount a joined list without shared menus.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 

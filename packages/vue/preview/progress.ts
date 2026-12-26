@@ -193,7 +193,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'R1 · Table core that draws a plain list',
                 status: 'skeleton',
-                note: 'in port, one file per commit. Landed so far: every column’s cell — text, icon, image, color, and the cells a user may change (toggle, checkbox, text input, select over its options or a relationship), all drawn by one dispatcher; the fixture draws every column of all 94 table scenes. Still to port: the row actions and their menus, the table’s cells, the layout, the rows context, the table over TanStack, the grid, the toolbar, the pagination — then the frame draws the 235 table scenes',
+                note: 'in port, one file per commit. Landed so far: every column’s cell — text, icon, image, color, and the cells a user may change, all drawn by one dispatcher; a group of actions as a menu or as joined buttons, with the menus a list’s rows share; a table row’s actions. The fixtures draw every column of all 94 table scenes and a list’s row actions. Still to port: the table’s own cells, the layout, the rows context, the table over TanStack, the grid, the toolbar, the pagination — then the frame draws the 235 table scenes',
             },
             {
                 name: 'R2 · Column cells by scene count',
