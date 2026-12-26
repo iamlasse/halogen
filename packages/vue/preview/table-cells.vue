@@ -10,13 +10,14 @@ const scenes = import.meta.glob<Scene>('@corpus/previews/tables/*/*.json', { eag
 
 <script setup lang="ts">
 import { isEditableColumn } from '@halogenhq/core/table';
-import { computed, h, type VNode } from 'vue';
+import { h, type VNode } from 'vue';
 import type { CellEdit } from '@/components/columns/cell-write';
 import type { RowLinkWrapper } from '@/components/columns/column-cell';
 import ColumnCell from '@/components/columns/column-cell.vue';
 import IconColumnCell from '@/components/columns/icon-column.vue';
 import ImageColumnCell from '@/components/columns/image-column.vue';
 import TextColumnCell from '@/components/columns/text-column.vue';
+import { expectWrite, followCellWrites, writtenAt } from './cell-writes';
 
 // The harness's stylesheet holds only the classes the package's sources name, so the fixture's own layout rides in
 // inline styles, as the other fixtures' do.
@@ -31,27 +32,54 @@ const CELL = { border: '1px solid var(--border)', padding: '0.25rem 0.5rem', ver
 const NAME = { fontSize: '0.75rem', color: 'var(--muted-foreground)', marginBottom: '0.5rem' } as const;
 const ROWS = 4;
 
-const cells = computed(() =>
-    Object.entries(scenes)
-        .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
-        .map(([path, scene]) => ({
-            name: path.slice(path.indexOf('/tables/') + '/tables/'.length).replace('.json', ''),
-            records: scene.records.slice(0, ROWS),
-            columns: scene.resource.table.columns as Column[],
-            keyName: scene.resource.recordRouteKeyName,
-        })),
-);
+followCellWrites();
 
-// What a cell that the user may change writes through. The harness has no server, so the write goes where a list's
-// would and stops there.
-const editOf = (name: string, keyName: string, record: ResourceRecord): CellEdit => ({
-    url: `/admin/posts/${encodeURIComponent(String(record[keyName]))}/columns/${encodeURIComponent(name)}`,
-    optionsUrl: `/admin/posts/columns/${encodeURIComponent(name)}/options`,
-    slug: 'posts',
-    keyName,
-    key: String(record[keyName]),
-    version: () => 1,
-});
+// A row as the fixture draws it: the record, and for each column the user may change, what its cell writes through.
+type Row = { record: ResourceRecord; edits: Record<string, CellEdit> };
+
+// What a cell that the user may change writes through: where a list's would, under the scene's own records (rows of
+// different scenes share their keys).
+const editOf = (scene: string, name: string, keyName: string, record: ResourceRecord): CellEdit => {
+    const base = `/admin/scenes/${encodeURIComponent(scene)}`;
+    const edit: CellEdit = {
+        url: `${base}/${encodeURIComponent(String(record[keyName]))}/columns/${encodeURIComponent(name)}`,
+        optionsUrl: `${base}/columns/${encodeURIComponent(name)}/options`,
+        slug: 'posts',
+        keyName,
+        key: String(record[keyName]),
+        version: () => 1,
+    };
+    expectWrite(edit.url, record);
+    return edit;
+};
+
+const rowsOf = (scene: string, columns: Column[], keyName: string, records: ResourceRecord[]): Row[] =>
+    records.map((record) => ({
+        record,
+        edits: Object.fromEntries(
+            columns
+                .filter(isEditableColumn)
+                .map((column) => [column.name, editOf(scene, column.name, keyName, record)]),
+        ),
+    }));
+
+// What a cell shows: the record's value, or what the cell last wrote (see cell-writes.ts).
+const valueIn = (row: Row, column: Column): unknown =>
+    (row.edits[column.name] ? (writtenAt(row.edits[column.name].url) ?? row.record) : row.record)[column.name];
+
+// The scenes never change under the fixture, so this is read once.
+const cells = Object.entries(scenes)
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(([path, scene]) => {
+        const name = path.slice(path.indexOf('/tables/') + '/tables/'.length).replace('.json', '');
+        const columns = scene.resource.table.columns as Column[];
+        return {
+            name,
+            columns,
+            keyName: scene.resource.recordRouteKeyName,
+            rows: rowsOf(name, columns, scene.resource.recordRouteKeyName, scene.records.slice(0, ROWS)),
+        };
+    });
 
 // Each on the wire's own shape, as a scene would carry it.
 const base = { searchable: false, sortable: false, toggleable: false };
@@ -87,6 +115,12 @@ const searchRecords: ResourceRecord[] = [
     { id: 2, region: 'California' },
     { id: 1, slug: 'aria-wireless-headphones', category_id: 5, $cells: { category_id: { label: 'Headphones' } } },
 ];
+
+// The search columns, each with the one row that shows it: bare, and inside the row's link.
+const searchRows = searchColumns.map((column, index) => ({
+    column,
+    row: rowsOf('fixture/select-search', [column], 'id', [searchRecords[index]])[0],
+}));
 
 // Stands where the table's row link goes, around a cell's value.
 const link: RowLinkWrapper = (content: VNode) => h('a', { href: '#', 'data-row-link': '' }, [content]);
@@ -148,13 +182,13 @@ const stateRecords: ResourceRecord[] = [
                         </tr>
                     </thead>
                     <tbody>
-                        <tr v-for="(record, index) in cell.records" :key="String(record[cell.keyName] ?? index)">
+                        <tr v-for="(row, index) in cell.rows" :key="String(row.record[cell.keyName] ?? index)">
                             <td v-for="column in cell.columns" :key="column.name" :style="CELL">
                                 <ColumnCell
                                     :column
-                                    :value="record[column.name]"
-                                    :record
-                                    :edit="isEditableColumn(column) ? editOf(column.name, cell.keyName, record) : null"
+                                    :value="valueIn(row, column)"
+                                    :record="row.record"
+                                    :edit="row.edits[column.name] ?? null"
                                 />
                             </td>
                         </tr>
@@ -171,12 +205,13 @@ const stateRecords: ResourceRecord[] = [
                 <div style="overflow-x: auto">
                     <table style="border-collapse: collapse">
                         <tbody>
-                            <tr v-for="(record, index) in cell.records.slice(0, 2)" :key="'variants' + index">
+                            <tr v-for="(row, index) in cell.rows.slice(0, 2)" :key="'variants' + index">
                                 <td :style="CELL">
                                     <ColumnCell
                                         :column="cell.columns[0]"
-                                        :value="record[cell.columns[0].name]"
-                                        :record
+                                        :value="valueIn(row, cell.columns[0])"
+                                        :record="row.record"
+                                        :edit="row.edits[cell.columns[0].name] ?? null"
                                     />
                                 </td>
                                 <!-- A table's cell takes no max-width, so the box inside it holds the measure. -->
@@ -184,8 +219,8 @@ const stateRecords: ResourceRecord[] = [
                                     <div style="width: 2rem">
                                         <TextColumnCell
                                             :column="cell.columns[0]"
-                                            :value="record[cell.columns[0].name]"
-                                            :record
+                                            :value="valueIn(row, cell.columns[0])"
+                                            :record="row.record"
                                             truncate
                                         />
                                     </div>
@@ -195,16 +230,17 @@ const stateRecords: ResourceRecord[] = [
                                     <IconColumnCell
                                         v-if="cell.columns[0].component === 'IconColumn'"
                                         :column="cell.columns[0]"
-                                        :value="record[cell.columns[0].name]"
-                                        :record
+                                        :value="valueIn(row, cell.columns[0])"
+                                        :record="row.record"
                                         linked
                                     />
                                     <ColumnCell
                                         v-else
                                         :column="cell.columns[0]"
-                                        :value="record[cell.columns[0].name]"
-                                        :record
+                                        :value="valueIn(row, cell.columns[0])"
+                                        :record="row.record"
                                         :link="link"
+                                        :edit="row.edits[cell.columns[0].name] ?? null"
                                     />
                                 </td>
                             </tr>
@@ -218,23 +254,23 @@ const stateRecords: ResourceRecord[] = [
             <div style="overflow-x: auto">
                 <table style="border-collapse: collapse">
                     <tbody>
-                        <tr v-for="(column, index) in searchColumns" :key="index">
+                        <tr v-for="({ column, row }, index) in searchRows" :key="index">
                             <td :style="CELL" class="text-muted-foreground">{{ column.label }}</td>
                             <td :style="CELL">
                                 <ColumnCell
                                     :column
-                                    :value="searchRecords[index][column.name]"
-                                    :record="searchRecords[index]"
-                                    :edit="editOf(column.name, 'id', searchRecords[index])"
+                                    :value="valueIn(row, column)"
+                                    :record="row.record"
+                                    :edit="row.edits[column.name]"
                                 />
                             </td>
                             <td :style="CELL">
                                 <ColumnCell
                                     :column
-                                    :value="searchRecords[index][column.name]"
-                                    :record="searchRecords[index]"
+                                    :value="valueIn(row, column)"
+                                    :record="row.record"
                                     :link="link"
-                                    :edit="editOf(column.name, 'id', searchRecords[index])"
+                                    :edit="row.edits[column.name]"
                                 />
                             </td>
                         </tr>
