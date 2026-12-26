@@ -67,17 +67,30 @@ each; rotate at the wall — the ladder carries here):
 **Progress metric (the lead's):** the 235 table scenes by subregion.
 @Coder8's sweep script measures per region on its own.
 
-**WHERE R1 STANDS (2026-12-26, tip `6ce644bf96`):** landed, in order —
-`lib/table-features.ts` (`80c52b20bc`), then `columns/text-column.vue`
-with cut-text, lazy-placeholder, the fallback locale's mark, the records
-context and the two cell classes (`479b0285f3`), and the fixture
-`preview/table-cells.vue` that draws the corpus's text-column scenes
-cell by cell (`6ce644bf96`). Nothing draws a LIST yet: the next file is
-`columns/icon-column` (the cells' dispatcher, `column-cell.vue`, cannot
-typecheck without the icon, image and colour cells beside the text one —
-so the first three of R2 join R1 here), then `column-cell`, then
-`action-group-menu` and the row half of `record-actions`, and on up the
-ladder. Lessons 63 to 67 came out of this landing; 64 and 65 are the
+**WHERE R1 STANDS (2026-12-26, tip `511f541bf4`):** landed, in order —
+`lib/table-features.ts` (`80c52b20bc`); `columns/text-column.vue` with
+cut-text, lazy-placeholder, the fallback locale's mark, the records
+context and the two cell classes (`479b0285f3`); the icon, image and
+colour cells (`c417466fbe`); the cells a user may change — the write,
+toggle, checkbox, text input and both select cells, with the outline
+trigger and the popup search (`9fe960bf78`); and the dispatcher,
+`columns/column-cell.vue`, with its lazy chunk `editable-cell.vue`
+(`ba7ace276c`). Every column of every table scene now draws, cell by
+cell, in the fixture (`511f541bf4`): 94 scenes, 411 rows on this
+corpus. The first three of R2 joined R1 here, as the dispatcher could
+not typecheck without them.
+
+Nothing draws a LIST yet. Next, in order: `actions/action-group-menu`
+and the row half of `record-actions` (`rowSlots`, `isShown`,
+`RowActions`, `RowMenuItems`); `table/data-table-cells`;
+`use-table-layout`; `use-row-target`; `use-row-expansion`;
+`use-rows-context`; `use-list-table`; `data-table-row`, `-empty`,
+`-scroll`, `-header-tooltip`; `list-toolbar` (the P1 toolbar REUNITES
+here); `data-table-grid`; `data-table-view`; `data-table-pagination`;
+`data-table-tabs`; `list-frame`; `data-table`; then `preview/frame.vue`
+draws `list`.
+
+Lessons 63 to 71 came out of these landings; 64, 65, 68 and 71 are the
 ones that will bite again.
 
 **THE VISUAL BAR (the owner, through the lead, 2026-12-26):** the vue
@@ -771,6 +784,33 @@ What it found:
    auto-layout table gives a no-wrap cell its full text. To exercise a
    cut title in a fixture, put a box of a FIXED width inside the cell,
    narrower than the text after the cell's own padding.
+
+68. (table slice) A vue combobox reads `value` and `label` PROPERTIES
+   off each item, as the form's selects give them (`listData`); its
+   default filter is "contains" over that label. React's select cell
+   hands it bare keys and an `itemToLabel`. Ported that way the list
+   never narrows. Give it `{ value, label, disabled }` objects.
+
+69. (table slice) A combobox's query stays CONTROLLED, as react keeps
+   it: left alone, the vue combobox fills the search with the current
+   choice, so typing appends to it. Pass `:query` and handle
+   `@update:query` (the text alone) and `@query-change` (text and
+   details, which a relationship's search needs), and clear it as it
+   opens.
+
+70. (table slice) The harness cannot show a write landing: its records
+   are frozen JSON and it has no server, so after a choice the cell
+   still shows the old value. The owner saw exactly that ("it doesn't
+   change the selection on click"). What CAN be shown: the click
+   chooses, closes the popup and sends the write; and the visit's own
+   `optimistic` function, called by hand with a page of records,
+   rewrites that row's column alone. Say so when reporting.
+
+71. (table slice) The mouse is its own walk. Every choose was checked
+   with the keys (arrow, Enter) and passed; a CLICK on an option was
+   never tried until the owner tried it. Drive each control both ways.
+   And gate BEFORE walking: twice a walk ran on a tree the type gate
+   had already refused, and the harness went blank.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 
