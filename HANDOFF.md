@@ -7,6 +7,57 @@ docs/plans/2026-12-23-halogen-vue-parity-inventory.md (P1-P8) and
 docs/plans/2026-12-23-halogen-vue-polish-handoff.md (runbook traps — still mostly
 valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
+## @Coder8's sign-off (2026-12-26) — what landed, and the successor's first three steps
+
+LANDED AND COLLECTED this rotation: the parity sweep as a tool
+(`preview/parity-sweep.mjs`, 4b8c3dafd8 — derived skip classifier, five
+measured edition normalisations, KNOWN map, exit non-zero on DIFF; run
+it from a PINNED worktree with a warm-up pass — the runbook is in its
+header), the chevron fix (9ad01862a2, sweep 176 SAME / 6 KNOWN / 0
+DIFF), the drift measurement (be984e102b driver flags + DRIFT.md at the
+fork root, ba4c01c6eb — react-vs-react over upstream's 827 scenes: 147
+same / 144 render-drift / 525 structure-drift / 11 fork-cannot-draw),
+and P4 in full (a0b79456f6 … 19c9317882: palette + global-search
+results, the bell and its lazy drawer, network status, action progress;
+collected, gate green, walked wide and narrow on :8140).
+
+THE SUCCESSOR OPENS WITH THREE STEPS, IN ORDER:
+
+1. **The class-3 re-measure (before any sync commit touches it).**
+   DRIFT.md's biggest *fixable-sounding* class — the `@md:col-(--grid-column-md)`
+   placement var, 74 scenes — is suspect: core's gridItem,
+   responsiveStyle and itemClasses are byte-identical fork↔upstream,
+   and upstream's live DOM shows the mechanism (a full-span fallback
+   resolves `1 / -1` at default and `span 1 / span 1` at md, so
+   responsiveStyle emits both classes). The fork side of that capture
+   came from a possibly-stale react frame (the poisoned-module-graph
+   class — HANDOFF lesson 15's cousin). Re-measure `forms/sections/1`
+   on a FRESH fork-react dev server (`npx vite --config
+   vite.preview.config.ts --port <free>` from packages/react) and
+   compare the item's classes. If the md class appears, class 3 was a
+   measurement artifact — shrink DRIFT.md and say so in a commit. If
+   it truly misses, hunt in how the fork's grid receives the scene's
+   columns at render time, react first, vue after.
+
+2. **The class-2 sync (cuts regardless).** `bg-muted` → `bg-accent` on
+   hover and `aria-expanded:bg-muted` → `:bg-accent`, 145 scenes — a
+   mechanical class-string sync across the fork's trigger/menu
+   wrappers, REACT AND VUE TOGETHER (the sweep against the fork's own
+   react is the gate: vue must keep matching fork react, 176/6/0),
+   one commit for the class.
+
+3. **Then P5** (imports/exports + files), per the lead's queue.
+
+Ledger notes for whoever holds the next session: `lazyExport` must
+resolve to the component itself — a `{ default: comp }` wrapper is a
+component with no render on Vue 3.5 (the lazy drawer drew nothing until
+this was fixed); walk selectors query `data-slot=command-item`, never
+cmdk's attribute; the drawer's list pages by an Inertia partial reload
+that never reaches a wire on the harness — it walks against a real
+panel only (the before-handler comment in `preview/main.ts`). The
+`@lucide/vue` 1.89 `delete props.class` finding stays in the ledger as
+library behavior, not a defect.
+
 ## The table slice — R1 to R4 (@Coder7, opened 2026-12-25 — supersedes the lines below)
 
 The lead's next task after the multi-factor walk: extend the FRAME's
