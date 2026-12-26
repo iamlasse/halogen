@@ -482,6 +482,7 @@ import LoginPage from './login-page.vue';
 import AuthPages from './auth-pages.vue';
 import MultiFactor from './multi-factor.vue';
 import TableCells from './table-cells.vue';
+import RowActions from './row-actions.vue';
 </script>
 
 <template>
@@ -638,6 +639,10 @@ import TableCells from './table-cells.vue';
         <!-- The corpus's text-column scenes, cell by cell, as the table's rows will draw them. -->
         <section data-halogen-page="table-cells" class="mt-4">
             <TableCells />
+        </section>
+        <!-- A list's row actions: the corpus's own, and the shapes it holds no scene of. -->
+        <section data-halogen-page="row-actions" class="mt-4">
+            <RowActions />
         </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
