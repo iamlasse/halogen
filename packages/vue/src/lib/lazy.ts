@@ -12,7 +12,8 @@ export function lazyExport<M extends Record<string, Component>, K extends keyof 
     name: K,
 ): Component {
     parts.add({ name, load: () => load().then((module) => module[name]) });
-    return defineAsyncComponent(() => load().then((module) => ({ default: module[name] })));
+    // The component itself, not a `{ default }` wrapper — Vue reads the wrapper as a component with no render.
+    return defineAsyncComponent(() => load().then((module) => module[name]));
 }
 
 // Loads the code of the lazy components that `isDrawn` picks by name, and of those that it brings.

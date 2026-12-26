@@ -63,7 +63,8 @@ const framed = scene ? scenePage(scene) : undefined;
 // The page's component takes the page's props alone, so the scene rides in through a wrapper that hands it to the frame.
 const Framed = scene ? defineComponent({ name: 'FramedScene', render: () => h(Frame, { scene }) }) : undefined;
 
-// No visit leaves the fixture: the harness has no server.
+// No visit leaves the fixture: the harness has no server. (Inertia's own partial reload passes this gate but
+// never reaches the wire here — the drawer's list waits for a walk against a real panel.)
 router.on('before', () => false);
 if (scene) http.setClient(previewClient(scene));
 trackVisits();

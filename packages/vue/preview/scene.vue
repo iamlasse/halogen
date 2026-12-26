@@ -481,6 +481,7 @@ import FormControls from './form-controls.vue';
 import LoginPage from './login-page.vue';
 import AuthPages from './auth-pages.vue';
 import MultiFactor from './multi-factor.vue';
+import P4Surfaces from './p4-surfaces.vue';
 import TableCells from './table-cells.vue';
 import RowActions from './row-actions.vue';
 </script>
@@ -639,6 +640,10 @@ import RowActions from './row-actions.vue';
         <!-- The corpus's text-column scenes, cell by cell, as the table's rows will draw them. -->
         <section data-halogen-page="table-cells" class="mt-4">
             <TableCells />
+        </section>
+        <!-- P4's surfaces: the bell and its drawer, the palette, the network banner's place, the queued runs. -->
+        <section data-halogen-page="p4-surfaces" class="mt-4 max-w-5xl">
+            <P4Surfaces />
         </section>
         <!-- A list's row actions: the corpus's own, and the shapes it holds no scene of. -->
         <section data-halogen-page="row-actions" class="mt-4">

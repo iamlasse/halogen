@@ -14,10 +14,72 @@ export const panelPage: { url: string; props: Record<string, unknown>; scrollPro
             timezone: 'UTC',
             brandName: 'The Forge',
             loginField: 'email',
-            navigation: [],
+            navigation: [
+                {
+                    label: 'Shop',
+                    items: [
+                        { label: 'Products', url: '/admin/products', icon: 'package' },
+                        { label: 'Customers', url: '/admin/users', icon: null },
+                    ],
+                },
+            ],
             sidebar: {},
             unsavedChangesAlerts: true,
+            // P4's surfaces read these: the bell and its drawer, the palette, the queued runs' progress.
+            databaseNotifications: { position: 'topbar', pollingInterval: null },
+            globalSearch: { debounce: 0 },
         },
+        // The bell's count and list, and the queued runs the progress banner shows.
+        unreadDatabaseNotificationsCount: 3,
+        databaseNotifications: {
+            data: [
+                {
+                    id: 'notif-1',
+                    readAt: null,
+                    createdAt: new Date(Date.now() - 1800_000).toISOString(),
+                    notification: {
+                        title: 'Export finished',
+                        body: 'The products export is ready to download.',
+                        status: 'success',
+                        icon: null,
+                        iconColor: null,
+                        actions: [{ name: 'download', label: 'Download', url: '/admin/exports/1/download' }],
+                    },
+                },
+                {
+                    id: 'notif-2',
+                    readAt: new Date(Date.now() - 86_400_000).toISOString(),
+                    createdAt: new Date(Date.now() - 90_000_000).toISOString(),
+                    notification: {
+                        title: 'Import failed',
+                        body: 'Two rows of the customers import were refused.',
+                        status: 'danger',
+                        icon: null,
+                        iconColor: null,
+                        actions: [{ name: 'retry', label: 'Retry import', url: '/admin/imports/9/retry' }],
+                    },
+                },
+            ],
+        },
+        queuedRuns: [
+            {
+                id: 'run-1',
+                label: 'Export products',
+                records: 1240,
+                progress: 62,
+                isFinished: false,
+                isCancelled: false,
+                cancelUrl: '/admin/queued-runs/run-1/cancel',
+            },
+            {
+                id: 'run-2',
+                label: 'Import customers',
+                records: 88,
+                progress: 100,
+                isFinished: true,
+                isCancelled: false,
+            },
+        ],
         auth: { user: null },
         // The record's neighbours in the list that led to the page, which the navigation draws.
         recordNavigation: { previous: '1', next: '3', position: 2, total: 12 },

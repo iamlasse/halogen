@@ -211,11 +211,20 @@ export const BATCHES: Batch[] = [
     {
         name: 'P4 · Global search + notifications',
         areas: [
-            { name: 'Global search results + ⌘K', status: 'queued', note: 'with useAsyncOptions' },
             {
-                name: 'Database notifications + network status + action progress',
-                status: 'queued',
-                note: 'the live chrome',
+                name: 'Global search results + ⌘K',
+                status: 'walked',
+                note: 'the palette over the landed lib: search finds records and their actions, the navigation, the recent list, create and the page’s key-bound actions; the assistant’s row waits for P8',
+            },
+            {
+                name: 'Database notifications (drawer + bell)',
+                status: 'walked',
+                note: 'the lazy drawer, polling bell with its 99+ badge, mark/clear header; the list’s partial reload passes no wire on the harness — it walks against a real panel',
+            },
+            {
+                name: 'Network status + action progress',
+                status: 'walked',
+                note: 'the offline banner and the visit-failure toasts; the queued runs under their own banner, polled, with cancel and retry',
             },
         ],
     },
