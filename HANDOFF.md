@@ -798,13 +798,20 @@ What it found:
    details, which a relationship's search needs), and clear it as it
    opens.
 
-70. (table slice) The harness cannot show a write landing: its records
-   are frozen JSON and it has no server, so after a choice the cell
-   still shows the old value. The owner saw exactly that ("it doesn't
-   change the selection on click"). What CAN be shown: the click
-   chooses, closes the popup and sends the write; and the visit's own
-   `optimistic` function, called by hand with a page of records,
-   rewrites that row's column alone. Say so when reporting.
+70. (table slice) The harness has no server and lets no visit leave it
+   (`router.on('before', () => false)` — which DOES cancel in Inertia 3:
+   a global listener's `false` prevents the default). So a cell's write
+   showed nothing at all: the owner clicked an option and saw the value
+   stay ("it doesn't change the selection on click"), while the click
+   itself was sound. `preview/cell-writes.ts` is the stand-in now:
+   it follows the column writes the fixtures send and runs the visit's
+   OWN optimistic function over the row, so the cell shows what the
+   panel shows at once. Give each editable cell its own address (rows
+   of different scenes share their keys), call `expectWrite(url,
+   record)`, and read the value through `writtenAt(url)`. A visit's URL
+   is ABSOLUTE and a cell's is a path: key by pathname and search. What
+   it still cannot show: a refusal and its rollback — those need the
+   live host. Say which of the two you proved when reporting.
 
 71. (table slice) The mouse is its own walk. Every choose was checked
    with the keys (arrow, Enter) and passed; a CLICK on an option was
