@@ -67,6 +67,31 @@ each; rotate at the wall — the ladder carries here):
 **Progress metric (the lead's):** the 235 table scenes by subregion.
 @Coder8's sweep script measures per region on its own.
 
+**WHERE R1 STANDS (2026-12-26, tip `6ce644bf96`):** landed, in order —
+`lib/table-features.ts` (`80c52b20bc`), then `columns/text-column.vue`
+with cut-text, lazy-placeholder, the fallback locale's mark, the records
+context and the two cell classes (`479b0285f3`), and the fixture
+`preview/table-cells.vue` that draws the corpus's text-column scenes
+cell by cell (`6ce644bf96`). Nothing draws a LIST yet: the next file is
+`columns/icon-column` (the cells' dispatcher, `column-cell.vue`, cannot
+typecheck without the icon, image and colour cells beside the text one —
+so the first three of R2 join R1 here), then `column-cell`, then
+`action-group-menu` and the row half of `record-actions`, and on up the
+ladder. Lessons 63 to 67 came out of this landing; 64 and 65 are the
+ones that will bite again.
+
+**THE VISUAL BAR (the owner, through the lead, 2026-12-26):** the vue
+tables must LOOK like the demo's (demo.halogenhq.dev/admin/forge/audience,
+as the owner sees it in Brave). `/tmp/react-scenes/tables/` is upstream's
+own render of every table region. So from here through R4 every landing
+runs BOTH gates: the DOM sweep proves structure, and a SCREENSHOT of the
+vue render beside the matching corpus scene proves the look. The layers
+to carry: row density and hover states, column rhythm and header weight,
+badge tones in status cells, the toolbar (the P1 pieces, once the list
+toolbar lands), the pagination chrome. A screenshot is captured wide and
+narrow; name it `table-<region>-{vue,react}-<scene>.png` in the tsumiki
+repo root and name it in the commit.
+
 **Guardrails (the lead's):** port BEHAVIOUR from the tsumiki bridge's
 walked table (HalogenTable: the sort round-trip, the inline-PATCH
 cells, the fresh-row contract) and follow fork conventions on
@@ -706,6 +731,46 @@ What it found:
 62. `resendUrl` is sent only for a provider that SENDS its codes. An
    authenticator-app challenge rightly has no "Send a new code"; the
    fixture carries `challenge-email` for that case.
+
+63. (table slice) A slot's function closes over a BINDING, not a value.
+   `shown = h(Tip, ..., { default: () => shown })` hands the tip the
+   tip itself, and it renders itself until the stack runs out — before
+   the app mounts, so the harness goes blank with only `Maximum call
+   stack size exceeded` and `Invalid array length` to show. React's
+   `{content}` captures a value at JSX time. Whatever a slot returns
+    must be a `const` of its own.
+
+64. (table slice) A Vue node is a RECORD OF WHAT MOUNTED (its element,
+   its instance), not a description of what to mount, as a React
+   element is. Keep nodes in a `computed`, or return the same array
+   from a slot on each call, and whatever takes the content away and
+   brings it back (a tip opening, a line being cut) cannot mount it
+   again: the text simply vanished from every cut title, with no error
+   at all. Draw the tree AFRESH ON EACH RENDER, in functions the
+   template calls (`<component :is="draw()" />`) or in the template
+   itself, and let each slot's function make its own nodes. Computeds
+   hold values, never nodes. `text-item.vue`'s `<component :is>` over a
+   text node is the one old use that survives: a text node is never
+   re-mounted.
+
+65. (table slice) ui-sdk's tooltip trigger attaches only to a trigger
+   it can focus. A plain `<span v-bind="props">` in Tip's `trigger`
+   slot renders NOTHING; the pattern's own fallback span carries
+   `tabindex="0"`, which is why it works. Where react writes
+   `render={<span />}`, in vue take the default trigger.
+
+66. (table slice) To bisect a blank harness, mount the pieces alone on
+   a throwaway page UNDER `preview/` (the dev server's root), with its
+   own `PANEL_CONTEXT` provided as a test provides one, and importing
+   through the `@/` alias so the modules are the same instances. Each
+   try is a second there; through the harness it is half a minute and
+   the tab may hang. Delete the page after. Lesson 55's "load the scene
+   once" is still the first move; this is the second.
+
+67. (table slice) A table's cell takes no `max-width`, and an
+   auto-layout table gives a no-wrap cell its full text. To exercise a
+   cut title in a fixture, put a box of a FIXED width inside the cell,
+   narrower than the text after the cell's own padding.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 
