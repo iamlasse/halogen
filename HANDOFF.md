@@ -67,30 +67,45 @@ each; rotate at the wall — the ladder carries here):
 **Progress metric (the lead's):** the 235 table scenes by subregion.
 @Coder8's sweep script measures per region on its own.
 
-**WHERE R1 STANDS (2026-12-26, tip `99b2d1281d`):** landed, in order —
-`lib/table-features.ts` (`80c52b20bc`); every column's cell: the text
-column with its pieces (`479b0285f3`), the icon, image and colour cells
-(`c417466fbe`), the cells a user may change (`9fe960bf78`), and the
-dispatcher `columns/column-cell.vue` with its lazy chunk
-(`ba7ace276c`); the harness's stand-in that shows a cell's write
-(`42ba7ce560`); and the row actions: the popup container with tips
-that take one (`d01c71944e`), a group as a menu or as joined buttons
-with the rows' shared menus (`be7dc2ba7b`), and the row half of
-record-actions (`5c96da015b`). The fixtures draw every column of all
-94 table scenes and a list's row actions (`511f541bf4`, `99b2d1281d`).
+**WHERE R1 STANDS (2026-12-26, tip after the docs below):** collected
+through the row actions (`55e3b754af`). ON THE BRANCH, NOT YET WALKED —
+four commits, each saying so in its subject: the table's cells
+(`b95073958a`: `table/data-table-cells.ts`, the column cell, the page's
+and the row's checkbox, the links, the sort icon); the table's layout,
+where a row leads and what it expands to (`75f8e82dd0`); what a list's
+rows share (`1de87aeecd`: `table/use-rows-context.ts`, the row's key
+bindings, the `ActionRunner` type); and the body and rows, the heading's
+tooltip and the endless scroll (`0c1f7cfb75`). They pass types, check,
+build and core, and the sweep over the frozen scenes still reads 176
+SAME, 6 KNOWN, 0 DIFF (run against the live frames, 875 s) — but
+NOTHING DRAWS THEM under a list yet, so the walk waits for the grid.
 
-Nothing draws a LIST yet. Next, in order: `table/data-table-cells`
-(the selection boxes, the row's link, `RowContext` and `RowsContext`);
-`use-table-layout`; `use-row-target`; `use-row-expansion`;
-`use-rows-context`; `use-list-table`; `data-table-row`, `-empty`,
-`-scroll`, `-header-tooltip`; `list-toolbar` (the P1 toolbar REUNITES
-here); `data-table-grid` (it carries the list's density, and with it
-`SharedTips` — vue's `Tip` and `Reason` still each carry their own
-popup); `data-table-view`; `data-table-pagination`;
-`data-table-tabs`; `list-frame`; `data-table`; then `preview/frame.vue`
-draws `list`.
+**Two folders, on purpose:** the new table files are in
+`components/table/`, react's name, so every react import reads across;
+P1's toolbar pieces stay in `components/tables/` (`list-search`,
+`saved-views-menu`, `column-manager`, `data-table-display`,
+`display-popover`, `saved-view-name-dialog`). `list-toolbar` will import
+them from there.
 
-Lessons 63 to 75 came out of these landings; 64, 65, 68, 71 and 72 are
+Nothing draws a LIST yet. Next, in order:
+- **The header actions** (`actions/header-actions`): a sub-rung the
+  empty state, the toolbar and every resource page need, and one of the
+  four action files vue lacks. `header-actions.tsx` (393 lines) holds
+  `headerSlots`, `HeaderActionBar`, `HeaderActions`,
+  `ResourceHeaderActions`, `linkedOnNone` and `useResourceActions`;
+  `page-header-actions.tsx` (52) the page's own. It leans on the
+  `Toolbar` pattern (vue has it), on vue's `useActionRunner` (which has
+  no `.modal` yet — the action modal is a disclosed trim) and on the
+  lazy import and export dialogs, which wait for their own batch (P5).
+- `data-table-empty`; `use-list-table`; `list-toolbar` (the P1 toolbar
+  REUNITES here); `data-table-grid` — THE WALK POINT for everything
+  above: it carries the list's density (`data-halogen-density`,
+  compact by default) and, with it, `SharedTips` (vue's `Tip` and
+  `Reason` still each carry their own popup).
+- `data-table-view`; `data-table-pagination`; `data-table-tabs`;
+  `list-frame`; `data-table`; then `preview/frame.vue` draws `list`.
+
+Lessons 63 to 78 came out of these landings; 64, 65, 68, 71 and 72 are
 the ones that will bite again.
 
 **THE VISUAL BAR (the owner, through the lead, 2026-12-26):** the vue
@@ -846,6 +861,26 @@ What it found:
    container; react does the same. Only a group's OWN menu (no
    `SharedMenus` around) renders in the container. To walk the
    container, mount a joined list without shared menus.
+
+76. (table slice) The sweep is the regression leg for a change to a
+   SHARED piece. Changing `Tip`, `Reason` and the action trigger after
+   they were collected, I ran @Coder8's script against the live frames
+   (8130 and 8135, my edits hot-loaded): 182 scenes, 176 SAME, 6 KNOWN,
+   0 DIFF — the reference record, in 875 s. It wants a PINNED worktree
+   for a gate; against the live checkout it is a signal, and a
+   teammate's in-flight edit can blur it.
+
+77. (table slice) This vue's `vue` export (3.5.47) has no `toReactive`
+   in its types, and the package that has it is not one this one
+   names. Where the rows' context needs a plain object that reads
+   through a computed, a five-line Proxy does it (`followed`, in
+   `use-rows-context.ts`).
+
+78. (table slice) An `h()` call is stricter than a template: an
+   optional boolean prop wants `false`, never `undefined` (`inline:
+   !!inline`); a children array wants nodes, never `null`; and the
+   tab index on Inertia's `Link` binds as an attribute object
+   (`v-bind="{ tabindex }"`), not as a prop.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 
