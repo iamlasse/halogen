@@ -23,6 +23,14 @@ export const LINE_CLAMP = 'line-clamp-(--lines)';
 
 export const lines = (count: number): CSSProperties => ({ '--lines': count });
 
+// A cell's `text-align` doesn't reach the items of a flex box, so each box follows the alignment that its cell states.
+export const CELL_ITEMS =
+    'items-start group-data-[align=center]/cell:items-center group-data-[align=end]/cell:items-end';
+
+// A crowded table would squeeze a description to its longest word, so it keeps to the title's measure.
+export const CELL_DESCRIPTION =
+    'whitespace-normal group-data-fluid/cell:w-max group-data-fluid/cell:max-w-48 @3xl:group-data-fluid/cell:max-w-80';
+
 export function valueText(value: unknown) {
     return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }

@@ -13,7 +13,8 @@ const {
     type = 'description',
     class: className,
 } = defineProps<{
-    text: string;
+    // What the tip says, which its `text` slot may show as the value the trigger draws instead.
+    text?: string;
     // Whether the text names its trigger, which has no name of its own, or describes it.
     type?: 'label' | 'description';
     class?: HTMLAttributes['class'];
@@ -31,6 +32,9 @@ const {
                 </slot>
             </template>
         </TooltipTrigger>
-        <TooltipContent>{{ text }}</TooltipContent>
+        <!-- What the tip says, as a text or, where the trigger shows a formatted value, as the same value (`text` slot). -->
+        <TooltipContent>
+            <slot name="text">{{ text }}</slot>
+        </TooltipContent>
     </Tooltip>
 </template>

@@ -2,6 +2,7 @@
 import { formatDate } from '@halogenhq/core/formatted-date';
 import { colorClass, formatNumber, forValue, limitWords, trimEnd } from '@halogenhq/core';
 import { computed, createTextVNode, h, type VNode } from 'vue';
+import { useRecords } from '@/components/columns/records-context';
 import type { TextFormat } from '@/components/columns/text-format';
 import { useFormattingLocale, useTimeZone } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
@@ -19,6 +20,7 @@ const { format, item, last } = defineProps<{
 const t = useTranslator();
 const timeZone = useTimeZone();
 const locale = useFormattingLocale();
+const records = useRecords();
 
 const tone = computed(() => forValue(format.colors, item)?.color ?? format.color ?? undefined);
 
@@ -26,17 +28,21 @@ const label = computed(() => forValue(format.labels, item)?.label);
 const number = computed(() =>
     format.numeric ? formatNumber(item, { locale: locale.value, ...format.numeric }) : null,
 );
-const date = computed(() =>
-    format.format && typeof item === 'string'
-        ? formatDate(item, {
-              format: format.format,
-              locale: locale.value,
-              timeZone: format.timezone ?? timeZone.value,
-              dateStyle: format.dateStyle ?? undefined,
-              timeStyle: format.timeStyle ?? undefined,
-          })
-        : null,
-);
+const date = computed(() => {
+    // How long ago a moment was counts again as a response brings the records.
+    if (format.format === 'since') void records.value;
+    return (
+        format.format &&
+        typeof item === 'string' &&
+        formatDate(item, {
+            format: format.format,
+            locale: locale.value,
+            timeZone: format.timezone ?? timeZone.value,
+            dateStyle: format.dateStyle ?? undefined,
+            timeStyle: format.timeStyle ?? undefined,
+        })
+    );
+});
 
 // A text cut by the format's limits keeps its whole self as its title. A value is always a node: `component :is` reads a
 // string as a tag's name.

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { useTranslator } from '@/lib/i18n';
 
-// shortcut: only the place itself ports; the lazy column's skeleton place comes with the table's lazy columns.
+// A value's place when it is empty: the column's own text, or a dash that a screen reader names. A lazy column's value
+// keeps its place elsewhere, until it arrives (see `lazy-placeholder.vue`).
 const { text } = defineProps<{ text?: string | null }>();
 
 const t = useTranslator();
