@@ -58,7 +58,7 @@ const locked = computed(() => isLocked(choice));
                         <component :is="children" />
                     </InputGroupButton>
                 </template>
-                <XIcon class="pointer-events-none size-4" />
+                <XIcon class="pointer-events-none" />
             </ComboboxClear>
             <ComboboxTrigger :aria-label="t('forms.fields.select.show_options')" class="data-pressed:bg-transparent">
                 <template #render="{ props: triggerProps, children }">
@@ -66,7 +66,7 @@ const locked = computed(() => isLocked(choice));
                         <component :is="children" />
                     </InputGroupButton>
                 </template>
-                <ChevronDownIcon class="pointer-events-none size-4" />
+                <ChevronDownIcon class="pointer-events-none size-4 text-muted-foreground" />
             </ComboboxTrigger>
         </InputGroupAddon>
     </InputGroup>
