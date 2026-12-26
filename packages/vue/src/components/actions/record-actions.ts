@@ -2,6 +2,8 @@ import {
     recordKey,
     recordTitle,
     type Action,
+    type ActionGroup,
+    type ActionItem,
     type RecordActionState,
     type Resource,
     type ResourceRecord,
@@ -18,8 +20,8 @@ export type SelectedRecords = { isEmpty: boolean; keys: () => string[] };
 export const NONE_SELECTED: SelectedRecords = { isEmpty: true, keys: () => [] };
 
 export type RecordRunProps = {
-    // Such as the table's `recordActions`.
-    items: Action[];
+    // Such as the table's `recordActions`: single actions and groups of them.
+    items: ActionItem[];
     // By the action's name. The record doesn't show an action without a state.
     states: Record<string, RecordActionState>;
     resource: Resource;
@@ -37,6 +39,31 @@ export type RecordRunProps = {
     // The page prop of a table that another page embeds, whose row shows an optimistic action's outcome.
     tableProp?: string;
 };
+
+export type RowSlots = { primary?: ActionItem; menu?: ActionGroup };
+
+// The row opens its record, so the built-in Edit and View go in the trailing menu, unless the table's rows open
+// nothing. One action may show inline: the first that isn't a danger action, or a group that joins its buttons, so that
+// a row never shows a destructive link.
+export function rowSlots(items: ActionItem[], rowsOpenRecords: boolean): RowSlots {
+    const primary = items.find((item) =>
+        'group' in item
+            ? item.buttonGroup === true
+            : item.color !== 'danger' &&
+              builtinName(item) !== 'delete' &&
+              !(rowsOpenRecords && (builtinName(item) === 'edit' || builtinName(item) === 'view')),
+    );
+    const rest = items.filter((item) => item !== primary);
+    if (rest.length === 0) return { primary };
+    const [only] = rest;
+    const menu = rest.length === 1 && 'group' in only && !only.buttonGroup ? only : { group: rest };
+    return { primary, menu };
+}
+
+// Whether any action that the item holds has a state on the record.
+export function isShown(item: ActionItem, states: Record<string, RecordActionState>): boolean {
+    return actionsOf([item]).some((action) => states[action.name]);
+}
 
 // An action that reads the table's selection posts the selected records' keys in its input, and waits, disabled with a
 // hint, until records are selected.

@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import type { Action, ActionItem, ActionView, RecordActionState, Resource, ResourceRecord } from '@halogenhq/core';
-import type { RunOptions } from '@halogenhq/core/action-run';
+import { actionsOf, type RunOptions } from '@halogenhq/core/action-run';
 import { computed } from 'vue';
-import ActionTrigger from '@/components/actions/action-trigger.vue';
+import RecordActionTrigger from '@/components/actions/record-action-trigger.vue';
 import { recordActionRun, type SelectedRecords } from '@/components/actions/record-actions';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
-import type { ActionRun } from '@/lib/use-key-bindings';
+import { useActionKeyBindings } from '@/lib/use-key-bindings';
 
+// A record's actions, each as its trigger: single actions, and groups that open a menu or join their buttons. The
+// built-in Edit and View are links to the record's pages. An action that the policy denies with
+// `authorizationNotification` shows the denial as a toast, and doesn't run.
 const {
     items,
     states,
@@ -22,6 +25,7 @@ const {
     selected,
     tableProp,
 } = defineProps<{
+    // Such as the table's `recordActions`.
     items: ActionItem[];
     // By the action's name. The record doesn't show an action without a state.
     states: Record<string, RecordActionState>;
@@ -46,29 +50,27 @@ const {
 
 const t = useTranslator();
 
-// shortcut: the group menus land with the tables' row slice — an infolist's suffix and header actions are single.
-const singleActions = items.filter((item): item is Action => !('group' in item));
+const shown = computed(() =>
+    recordActionRun({ items, states, resource, record, recordUrl, resourceUrl, runner, selected, tableProp }, t),
+);
 
-const shown = computed((): ActionRun =>
-    recordActionRun(
-        { items: singleActions, states, resource, record, recordUrl, resourceUrl, runner, selected, tableProp },
-        t,
-    ),
+useActionKeyBindings(
+    () => actionsOf(items),
+    () => shown.value,
 );
 </script>
 
 <template>
     <div :class="cn('flex items-center justify-end gap-3', className)">
-        <template v-for="item in singleActions" :key="item.name">
-            <ActionTrigger
-                v-if="shown.states[item.name]"
-                :action="item"
-                :state="shown.states[item.name]"
-                :view="view"
-                :running="shown.running === item.name"
-                :inline="inline"
-                @run="(element) => shown.run(item, element)"
-            />
-        </template>
+        <RecordActionTrigger
+            v-for="(item, index) in items"
+            :key="index"
+            :item="item"
+            :states="shown.states"
+            :view="view"
+            :running="shown.running"
+            :run="shown.run"
+            :inline="inline"
+        />
     </div>
 </template>
