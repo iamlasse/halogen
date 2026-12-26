@@ -29,18 +29,22 @@ import { chromium } from 'playwright';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..', '..');
-const corpus = path.resolve(repo, 'conformance', 'previews');
-
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
     const at = args.indexOf(`--${name}`);
     return at >= 0 && args[at + 1] ? args[at + 1] : fallback;
 };
+const corpus = path.resolve(option('corpus', path.join(repo, 'conformance', 'previews')));
 const VUE_URL = option('vue-url', process.env.SWEEP_VUE_URL ?? 'http://localhost:8130');
 const REACT_URL = option('react-url', process.env.SWEEP_REACT_URL ?? 'http://localhost:8135');
 const OUT = option('out', '/tmp/parity-results.json');
 const ONLY = option('only', null);
 const NO_WARM = args.includes('--no-warm');
+// The drift run: the same driver compares any two frames over any corpus, so the labels follow it.
+const REACT_LABEL = option('react-label', 'react');
+const VUE_LABEL = option('vue-label', 'vue');
+const ALL_REGIONS = args.includes('--all-regions');
+const NO_SKIP = args.includes('--no-skip');
 const MAX_DIFF_LINES = Number(option('max-diff-lines', 8));
 const STABLE_POLLS = 3;
 const POLL_MS = 300;
@@ -89,17 +93,27 @@ const sceneName = (file) => path.relative(corpus, file).slice(0, -'.json'.length
 const componentNames = (text) => [...text.matchAll(/"component":\s*"([^"]+)"/g)].map((match) => match[1]);
 
 function discoverScenes() {
-    const regions = ['forms', 'infolists'];
-    const files = regions.flatMap((region) => walkJson(path.join(corpus, region)));
-    // A layouts file joins the universe when it holds a form of its own.
-    files.push(
-        ...walkJson(path.join(corpus, 'layouts')).filter((file) => /"form"\s*:/.test(readFileSync(file, 'utf8'))),
-    );
+    // --all-regions compares every region the corpus holds, for a drift run between two editions of react over
+    // one corpus; the default keeps the parity sweep's universe (forms, infolists, and layouts files with a form).
+    const files = ALL_REGIONS
+        ? readdirSync(corpus)
+              .filter((entry) => statSync(path.join(corpus, entry)).isDirectory())
+              .flatMap((region) => walkJson(path.join(corpus, region)))
+        : ['forms', 'infolists']
+              .flatMap((region) => walkJson(path.join(corpus, region)))
+              .concat(
+                  // A layouts file joins the universe when it holds a form of its own.
+                  walkJson(path.join(corpus, 'layouts')).filter((file) =>
+                      /"form"\s*:/.test(readFileSync(file, 'utf8')),
+                  ),
+              );
     const kept = [];
     const skipped = [];
     for (const file of files.sort()) {
         const text = readFileSync(file, 'utf8');
-        const unknown = [...new Set(componentNames(text).filter((name) => SKIP_REASONS.has(name)))];
+        // --no-skip tries every scene, for the same drift run: a renderer that cannot draw a scene is itself
+        // drift, and reports as a difference, not a skip.
+        const unknown = NO_SKIP ? [] : [...new Set(componentNames(text).filter((name) => SKIP_REASONS.has(name)))];
         const name = sceneName(file);
         if (unknown.length === 0) kept.push(name);
         else
@@ -300,8 +314,8 @@ function firstDifferences(a, b, limit) {
         if (a[at] === b[at]) continue;
         diffs.push({
             line: at,
-            react: a[at] ?? '(absent)',
-            vue: b[at] ?? '(absent)',
+            [REACT_LABEL]: a[at] ?? '(absent)',
+            [VUE_LABEL]: b[at] ?? '(absent)',
         });
     }
     return diffs;
@@ -361,20 +375,22 @@ try {
             scene,
             verdict,
             ...(explained ? { reason: explained, sameAfterAll: same } : {}),
-            ...(!same ? { react: referenceLines, vue: vueLines } : {}),
-            ...((!reference.stable || !vue.stable) && { unstable: !reference.stable ? 'react' : 'vue' }),
+            ...(!same ? { [REACT_LABEL]: referenceLines, [VUE_LABEL]: vueLines } : {}),
+            ...((!reference.stable || !vue.stable) && {
+                unstable: !reference.stable ? REACT_LABEL : VUE_LABEL,
+            }),
             ...((reference.problems.length > 0 || vue.problems.length > 0) && {
-                problems: { react: reference.problems, vue: vue.problems },
+                problems: { [REACT_LABEL]: reference.problems, [VUE_LABEL]: vue.problems },
             }),
         });
         const marker = same ? 'same' : explained ? 'known' : 'DIFF';
         console.log(`[${index + 1}/${scenes.length}] ${marker.padEnd(5)} ${scene}`);
         if (verdict === 'DIFF') {
             const diffs = firstDifferences(referenceLines, vueLines, MAX_DIFF_LINES);
-            for (const { line, react: reactLine, vue: vueLine } of diffs) {
-                console.log(`         @${line}`);
-                console.log(`           react: ${reactLine}`);
-                console.log(`           vue:   ${vueLine}`);
+            for (const diff of diffs) {
+                console.log(`         @${diff.line}`);
+                console.log(`           ${REACT_LABEL}: ${diff[REACT_LABEL]}`);
+                console.log(`           ${VUE_LABEL}:   ${diff[VUE_LABEL]}`);
             }
         }
     }
@@ -397,7 +413,7 @@ for (const [region, rows] of Object.entries(Object.groupBy(results, ({ scene }) 
 const report = {
     startedAt: new Date(startedAt).toISOString(),
     durationMs: Date.now() - startedAt,
-    frames: { vue: VUE_URL, react: REACT_URL },
+    frames: { [REACT_LABEL]: REACT_URL, [VUE_LABEL]: VUE_URL },
     universe: { kept: kept.length, skipped: skipped.length },
     totals: { scenes: results.length, SAME: count('SAME'), KNOWN: count('KNOWN'), DIFF: count('DIFF') },
     perRegion,
