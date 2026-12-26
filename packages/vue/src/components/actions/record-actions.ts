@@ -11,6 +11,7 @@ import {
 } from '@halogenhq/core';
 import { actionsOf, actionUrl, optimisticRows, type RunOptions } from '@halogenhq/core/action-run';
 import { builtinName } from '@/components/actions/builtin-actions';
+import { toValue, type MaybeRefOrGetter } from 'vue';
 import { toast } from '@/lib/toast';
 import type { ActionRun } from '@/lib/use-key-bindings';
 
@@ -32,7 +33,8 @@ export type RecordRunProps = {
     resourceUrl?: string;
     runner: {
         run: (action: Action, url: string, trigger: HTMLElement | null, options?: RunOptions) => void;
-        running: string | null;
+        // The endpoint of the action that runs: a value, or a ref that follows a list's state.
+        running: MaybeRefOrGetter<string | null>;
     };
     // For an action that reads the table's selection.
     selected?: SelectedRecords;
@@ -100,7 +102,8 @@ export function recordActionRun(
         };
         runner.run(action, url(action), trigger, field ? { ...options, input: { [field]: selected.keys() } } : options);
     };
-    const running = actionsOf(items).find((action) => runner.running === url(action))?.name;
+    const runningNow = toValue(runner.running);
+    const running = actionsOf(items).find((action) => runningNow === url(action))?.name;
     return { states, run, running };
 }
 

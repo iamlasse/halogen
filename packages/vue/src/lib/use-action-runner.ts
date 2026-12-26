@@ -1,6 +1,6 @@
 import { afterWrites, type Action, type ActionItem } from '@halogenhq/core';
 import { createActionRun, opensModal, type RunOptions } from '@halogenhq/core/action-run';
-import { computed, ref } from 'vue';
+import { computed, ref, type MaybeRefOrGetter } from 'vue';
 import { startAction } from '@/components/actions/action-chunks';
 import { useTranslator } from '@/lib/i18n';
 import { toast } from '@/lib/toast';
@@ -22,6 +22,12 @@ export type RunnerOptions = {
     uploads?: UploadOwner;
     // What each run takes where its own options set nothing, such as a table widget's, whose runs reload its prop.
     defaults?: RunOptions;
+};
+
+// The runner of the actions that a record's triggers call, as the rows of a list hand each row's record.
+export type ActionRunner = Pick<ReturnType<typeof useActionRunner>, 'run'> & {
+    // The endpoint of the action that runs, which a list's runner gives as a ref that follows its state.
+    running: MaybeRefOrGetter<string | null>;
 };
 
 // Where the user opened a modal from: its trigger, with the trigger's row or card, the list that holds it and its

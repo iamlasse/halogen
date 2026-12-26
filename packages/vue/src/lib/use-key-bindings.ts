@@ -161,6 +161,26 @@ export function useActionKeyBindings(actions: MaybeRefOrGetter<Action[]>, shown:
     );
 }
 
+// `list` is the `data-halogen-table` that holds the rows, each with its record's key in `data-record-row`. One binding
+// for each action serves them all, and runs what `runOn` gives for the row that has the focus.
+export function useRowKeyBindings(
+    actions: MaybeRefOrGetter<Action[]>,
+    list: MaybeRefOrGetter<HTMLElement | null>,
+    runOn: (key: string) => ActionRun | null,
+) {
+    const bindingOf = useActionBinding(() => {
+        const row = document.activeElement?.closest<HTMLElement>('[data-record-row]');
+        return row && row.closest('[data-halogen-table]') === toValue(list) ? runOn(row.dataset.recordRow!) : null;
+    });
+    useKeyBindings(
+        computed(() =>
+            toValue(actions)
+                .filter((action) => action.keyBindings)
+                .map((action) => ({ ...bindingOf(action), onRow: true })),
+        ),
+    );
+}
+
 // An action runs as its trigger would, opening its modal first or following its URL.
 function useActionBinding(shown: () => ActionRun | null): (action: Action) => KeyBinding {
     const panel = usePanel();

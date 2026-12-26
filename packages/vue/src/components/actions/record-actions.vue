@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Action, ActionItem, ActionView, RecordActionState, Resource, ResourceRecord } from '@halogenhq/core';
 import { actionsOf, type RunOptions } from '@halogenhq/core/action-run';
-import { computed } from 'vue';
+import { computed, type MaybeRefOrGetter } from 'vue';
 import RecordActionTrigger from '@/components/actions/record-action-trigger.vue';
 import { recordActionRun, type SelectedRecords } from '@/components/actions/record-actions';
 import { cn } from '@/lib/cn';
@@ -37,7 +37,7 @@ const {
     resourceUrl?: string;
     runner: {
         run: (action: Action, url: string, trigger: HTMLElement | null, options?: RunOptions) => void;
-        running: string | null;
+        running: MaybeRefOrGetter<string | null>;
     };
     // For an action that doesn't say its own.
     view: ActionView;
