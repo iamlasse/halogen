@@ -1,9 +1,26 @@
 <script lang="ts">
 import { HttpNetworkError, type HttpClient } from '@inertiajs/core';
 
-// What the dialogs of the multi-factor settings ask the server for: the secret an authenticator app takes, and the
-// request a passkey ceremony answers. The harness has no server; this answers those two and nothing else.
-const answer: HttpClient['request'] = async ({ url }) => {
+// What the harness's fixtures ask the server for: the secret an authenticator app takes, the request a passkey ceremony
+// answers, and the records a relationship cell searches as it opens (see table-cells.vue). The harness has no server;
+// this answers those and nothing else.
+const answer: HttpClient['request'] = async ({ url, params }) => {
+    if (url.endsWith('/columns/category_id/options')) {
+        const search = String(params?.search ?? '').toLowerCase();
+        const categories = [
+            { value: '1', label: 'Keyboards' },
+            { value: '5', label: 'Headphones' },
+            { value: '8', label: 'Monitors' },
+            { value: '9', label: 'USB-C cables' },
+        ];
+        return {
+            status: 200,
+            headers: {},
+            data: JSON.stringify(
+                categories.filter(({ label }) => !search || label.toLowerCase().includes(search.toLowerCase())),
+            ),
+        };
+    }
     if (url.endsWith('/app/create')) {
         return {
             status: 200,
