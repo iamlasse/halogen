@@ -9,12 +9,11 @@ import Tip from '@/components/patterns/tip.vue';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
-// shortcut: the icon carries no state of the record's own yet — `cellState` gives a table's cell an icon, a color or
-// a tooltip of its own, which comes with the tables' slice.
-const { format, value, placeholder } = defineProps<{
+const { format, value, placeholder, own } = defineProps<{
     format: IconFormat;
     value: unknown;
     placeholder?: string | null;
+    // What the record's row carries for the cell, which gives the value an icon and a color of its own first.
     own?: CellState;
 }>();
 
@@ -28,6 +27,7 @@ const showsPlaceholder = computed(() =>
 );
 
 const iconName = computed(() => {
+    if (own?.icon) return own.icon;
     if (format.boolean) return typeof value === 'boolean' ? (value ? format.trueIcon : format.falseIcon) : undefined;
     return forValue(format.icons, value)?.icon;
 });
@@ -38,6 +38,7 @@ const fallback = computed(() =>
 );
 
 const tone = computed(() => {
+    if (own?.color) return own.color;
     if (format.boolean && typeof value === 'boolean')
         return value ? (format.trueColor ?? 'success') : (format.falseColor ?? 'gray');
     return forValue(format.colors, value)?.color;
