@@ -12,6 +12,7 @@ import { cn } from '@/lib/cn';
 import { Link } from '@inertiajs/vue3';
 import { computed, mergeProps } from 'vue';
 import { startsAction } from '@/components/actions/action-chunks';
+import { usePopupContainer } from '@/components/patterns/popup-container';
 import ActionTriggerContent from '@/components/actions/action-trigger-content.vue';
 import { actionLabel, builtinName } from '@/components/actions/builtin-actions';
 import ActionButton from '@/components/patterns/action-button.vue';
@@ -50,6 +51,8 @@ const emit = defineEmits<{ run: [trigger: HTMLElement] }>();
 
 const panel = usePanel();
 const t = useTranslator();
+// A joined group's popups render beside the group.
+const container = usePopupContainer();
 
 const shown = computed((): Action => ({
     ...schema,
@@ -98,7 +101,8 @@ const start = computed(() => startsAction(schema));
 // A link in a new tab gets no access to the panel's window, and a built-in action's page is the panel's, at the path
 // of the URL that the application's own URL builds.
 const link = computed(() => {
-    if (!state.url || !isSafeUrl(state.url)) return undefined;
+    // An action that opens a modal, or that the user may not run, is a button rather than a link to its page.
+    if (!state.url || state.disabled || schema.inModal || !isSafeUrl(state.url)) return undefined;
     if (shown.value.openUrlInNewTab) return { is: 'a', href: state.url, target: '_blank', rel: 'noopener noreferrer' };
     if (builtinName(shown.value)) return { is: Link, href: pathOf(state.url) };
     return { is: isPanelUrl(state.url, panel.value.path) ? Link : 'a', href: state.url };
@@ -129,7 +133,7 @@ const runs = (event: MouseEvent) => emit('run', event.currentTarget as HTMLEleme
 <!-- A joined group's popups render beside it: its child rules would round the last popup as its last button
      (shadcn-ui/ui#13019). The group's container comes with the group's slice. -->
 <template>
-    <Reason v-if="reason" :text="reason">
+    <Reason v-if="reason" :text="reason" :container="container">
         <template #default="{ props }">
             <ActionButton
                 v-bind="mergeProps(buttonProps, props)"
@@ -148,7 +152,7 @@ const runs = (event: MouseEvent) => emit('run', event.currentTarget as HTMLEleme
             </ActionButton>
         </template>
     </Reason>
-    <Tip v-else-if="tooltip" :text="tooltip">
+    <Tip v-else-if="tooltip" :text="tooltip" :container="container">
         <template #trigger="{ props }">
             <ActionButton v-if="link" v-bind="mergeProps(buttonProps, props)">
                 <template #render="render">

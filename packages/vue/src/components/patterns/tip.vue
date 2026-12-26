@@ -12,12 +12,15 @@ const {
     text,
     type = 'description',
     class: className,
+    container,
 } = defineProps<{
     // What the tip says, which its `text` slot may show as the value the trigger draws instead.
     text?: string;
     // Whether the text names its trigger, which has no name of its own, or describes it.
     type?: 'label' | 'description';
     class?: HTMLAttributes['class'];
+    // Where the tip renders, when a place can't hold it beside its trigger, as a joined group's popup container.
+    container?: HTMLElement | null;
 }>();
 </script>
 
@@ -25,7 +28,7 @@ const {
     <Tooltip :type="type">
         <TooltipTrigger>
             <template #render="{ props }">
-                <slot name="trigger" :props="props">
+                <slot name="trigger" :props="props" :class="className">
                     <span v-bind="props" tabindex="0" :class="cn('inline-flex cursor-default rounded-sm', className)">
                         <slot />
                     </span>
@@ -33,7 +36,7 @@ const {
             </template>
         </TooltipTrigger>
         <!-- What the tip says, as a text or, where the trigger shows a formatted value, as the same value (`text` slot). -->
-        <TooltipContent>
+        <TooltipContent :container="container ?? undefined">
             <slot name="text">{{ text }}</slot>
         </TooltipContent>
     </Tooltip>

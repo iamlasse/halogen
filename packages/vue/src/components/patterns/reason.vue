@@ -5,7 +5,11 @@ import PopoverTrigger from '@/components/ui/popover/popover-trigger.vue';
 
 // Why a trigger is disabled, which its description says, and a popover that a tap or Enter opens too, since a touch
 // screen shows no tooltip. Each reason carries its own popover; a table's shared one comes with the tables' slice.
-const { text } = defineProps<{ text: string }>();
+const { text, container } = defineProps<{
+    text: string;
+    // Where the popover renders, when a place can't hold it beside its trigger, as a joined group's popup container.
+    container?: HTMLElement | null;
+}>();
 
 // As long as a tooltip's delay, in milliseconds.
 const DELAY = 600;
@@ -18,8 +22,12 @@ const DELAY = 600;
                 <slot :props="props" />
             </template>
         </PopoverTrigger>
-        <PopoverContent side="top" class="w-auto max-w-xs px-2 py-1 text-xs" initial-focus="none">{{
-            text
-        }}</PopoverContent>
+        <PopoverContent
+            side="top"
+            class="w-auto max-w-xs px-2 py-1 text-xs"
+            initial-focus="none"
+            :container="container ?? undefined"
+            >{{ text }}</PopoverContent
+        >
     </Popover>
 </template>
