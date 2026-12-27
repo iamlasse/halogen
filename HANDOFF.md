@@ -185,26 +185,86 @@ P1's toolbar pieces stay in `components/tables/` (`list-search`,
 `display-popover`, `saved-view-name-dialog`). `list-toolbar` will import
 them from there.
 
-The grid draws a LIST's rows. To close R1, in order:
-- **The header actions** (`actions/header-actions`): a sub-rung the
-  empty state, the toolbar and every resource page need, and one of the
-  four action files vue lacks. `header-actions.tsx` (393 lines) holds
-  `headerSlots`, `HeaderActionBar`, `HeaderActions`,
-  `ResourceHeaderActions`, `linkedOnNone` and `useResourceActions`;
-  `page-header-actions.tsx` (52) the page's own. It leans on the
-  `Toolbar` pattern (vue has it), on vue's `useActionRunner` (which has
-  no `.modal` yet — the action modal is a disclosed trim) and on the
-  lazy import and export dialogs, which wait for their own batch (P5).
-- `data-table-empty`; `list-toolbar` (the P1 toolbar REUNITES here);
-  `data-table-view`; `data-table-pagination`; `data-table-tabs`;
-  `list-frame`; `data-table` — which provides the rows context around
-  the grid, as `data-table.tsx:484` does, and carries `SharedTips` (vue's
-  `Tip` and `Reason` still each carry their own popup); then
-  `preview/frame.vue` draws `list`. `data-table-cards` follows: narrow
-  is cards on react's side.
+**WHERE R1 STANDS (2026-12-27, later — supersedes the block above):**
+every rung of the list but its root is on the branch and walked. Since
+the grid: the header actions (`actions/header-actions.ts`,
+`header-action-bar.vue`, `header-actions.vue`,
+`resource-header-actions.vue`, `page-header-actions.vue`); the empty
+state (`table/data-table-empty.vue`, with `create-link.vue`); the
+toolbar in react's current shape (`table/column-manager.vue` +
+`column-manager-draft.vue`, `saved-views-menu.ts`/`.vue`,
+`saved-view-name-dialog.vue`, `data-table-view.vue`, `view-popover.vue`,
+`patterns/selection-bar.vue`, `data-table-polling.vue`,
+`data-table-live.vue`, `data-table-bulk-bar.vue`, `list-toolbar.vue`);
+the pager (`data-table-pagination.vue`); the tabs
+(`data-table-tabs.vue`); and the list's region (`list-frame.vue`). The
+walk fixture (`preview/table-grid*.vue`) composes them over each list.
 
-Lessons 63 to 84 came out of these landings; 64, 65, 68, 71, 72 and 79
-are the ones that will bite again.
+**The P1 finding (the lead's ledger):** P1's toolbar pieces under
+`components/tables/` are NOT react's files by other names — a smaller
+design from before the sweep measured anything. Ruled: react's current
+shape is the parity target (ported, above); the P1 files stay untouched
+until the list draws and the scene fixture re-points, then RETIRE them
+with a supersession note.
+
+**Numbers against the fork's react, equal:** toolbar row 32 with the
+search 384x32 and View 77.05x32 (react's classes and icon); View popover
+320 wide, two 288x32 selects, reading the scene's group as react's does;
+selection bar at the same 32 px — "3 selected", Delete selected 117x28
+at 12.8 px, More and Clear 28x28; narrow View the same bottom sheet;
+pager band 28 (20 without the per-page select), same summary, 72x28
+select; tabs row 393x36 with every tab's state, size, font, colour and
+badge colour identical; the gap under the table card 16 px and over it
+16, as react's (the owner found it missing: ListFrame owns it).
+
+**The user's menu (the owner's shell slice):** `components/shell/nav-user.vue`
++ `lib/use-shell-sidebar.ts`, over the harness's topbar avatar. Opens on
+click, Enter, ArrowDown; closes on outside click, Escape and Tab, with
+the focus back on the avatar; arrows and End walk the items; the
+appearance choice turns the document and writes its cookies; 224 wide,
+right-aligned to the avatar at 1440 and at 390; a guest sees a "Log in"
+link. NOT YET DRAWN: an item's action opens no modal (the runner has
+none); no scene has a second locale.
+
+**Three fixes to shared pieces, each found by a walk:**
+- `components/suspense.vue` — a boundary takes ONE root per slot
+  (lesson 79).
+- `patterns/toolbar.vue` — both More buttons outlined on the card, as
+  react moved them (fc48819525, dda0d04892).
+- `src/css/app.css` — six rules react's stylesheet has none of, from the
+  harness's first commit, removed by ruling: the 14 px override of a
+  small control's 12.8 px, semibold 24 px dialog titles, an overlay at
+  0.44 for react's 0.10, a link's focus ring, a transparented focus
+  outline, a dark hover accent. What stays beyond react's there: the
+  hover fill's `--muted: var(--accent)` (the contract sync's lane) and
+  `[data-slot='combobox-empty'][data-empty] { display: flex }` — NOT
+  compared; likely the vue ui-sdk edition needs it; compare before
+  touching.
+
+**Frames:** 8130 = the live checkout, @Coder7's to restart after any
+landing that adds files (the Tailwind scan is start-time); 8150 =
+@Coder7's walk frame (`npx vite --config vite.preview.config.ts --port
+8150 --strictPort --bypass-lock` from `packages/vue`); 8135 = the fork's
+react, the comparison; 8140 = @Coder9's; 8141–8143 another rig's.
+
+The grid draws a LIST's rows, and everything around them. To close R1:
+- **`data-table`** (558 lines): the root that composes them — the list
+  session over the query, the selection, the rows context PROVIDED
+  around the grid (as `data-table.tsx:484` does), `SharedTips` (vue's
+  `Tip` and `Reason` still each carry their own popup), the filter
+  indicators (`filters/filter-indicators`), the summaries and tab
+  counts through `late-props`, `RecordsContext`, the embedded table and
+  the choosing table. The walk fixture `preview/table-grid-list.vue` is
+  its rehearsal: what it wires by hand, `data-table` owns.
+- then `preview/frame.vue` draws `list` — and the sweep covers every
+  table piece for the first time.
+- `data-table-cards` follows: narrow is cards on react's side.
+- The action modal (`actions/action-modal`) and the import and export
+  dialogs close the disclosed trims (`runner.modal`,
+  `useResourceActions.dialog`).
+
+Lessons 63 to 91 came out of these landings; 64, 65, 68, 71, 72, 79, 85
+and 86 are the ones that will bite again.
 
 **THE VISUAL BAR (the owner, through the lead, 2026-12-26):** the vue
 tables must LOOK like the demo's (demo.halogenhq.dev/admin/forge/audience,
@@ -1026,6 +1086,64 @@ What it found:
    object — a named constant is refused at transform time and blanks the
    page with only an overlay to say so. One glob with a literal options
    object, then pick the files by name, draws what each corpus holds.
+
+85. (table slice) THE SCOPED GATE IS NOT THE BUILD. `watch()` on a
+   destructured prop needs a getter, `watch(() => prop, …)`: vue-tsc,
+   oxlint and eslint all pass the bare prop, and the SFC compiler
+   refuses it at load — the page is an overlay. Run
+   `npm run build:preview` on every NEW `.vue` before walking it.
+
+86. (shell slice) A RENDER SLOT HANDS BACK ITS CHILDREN, and the element
+   it draws must draw them: `<template #render="{ props, children }">`
+   then `<component :is="element" v-bind="props"><component :is="children"
+   /></component>`. An element that renders `props` alone draws empty
+   rows with their separators — the owner saw three blank bands in the
+   user's menu. The landed shape to copy: `actions/action-menu-item.vue`.
+
+87. (harness) THE HARNESS'S STYLESHEET HOLDS ONLY WHAT THE PACKAGE'S
+   SOURCES NAME. A fixture's own classes are silently absent:
+   `h-screen` (the shell was never bound to the window), `h-topbar`
+   (never generated), `@container/list`. Three more faults of the same
+   family sat in every screenshot: the shell's root lacked
+   `data-halogen-layout`, and the frame's `index.html` zeroes
+   `--topbar-height` on a document without one (a 33 px top bar for a
+   56 px one); `main` was not `relative`, so absolutely positioned
+   helpers inside it — `sr-only` spans, hidden form inputs — reached the
+   document and made it 43,000 px long; and the frame's padding on
+   `#app` is a framed scene's, not the fixture's. Set a fixture's layout
+   INLINE, mark its root, make its scroller a containing block. When a
+   number looks wrong on the harness, read `getComputedStyle` before
+   blaming the component.
+
+88. (frames) A DEV FRAME'S TAILWIND SCAN IS START-TIME. Classes first
+   named in a NEW file are missing until the frame restarts, and nothing
+   else sees it: the sweep compares class names, and a measurement at
+   rest never hovers. Check the class in `document.styleSheets`, or
+   restart, before judging a look. A restart mid-sweep poisons the run.
+
+89. (worktree) A NODE_MODULES SYMLINK FROM A PINNED WORKTREE INTO THE
+   LIVE CHECKOUT is a loaded gun: an `npm ci` in that worktree follows
+   the link, and its first step — delete node_modules — empties the live
+   checkout's. Symptom: every gate leg exits 127 (`vue-tsc: command not
+   found`). First `git status` (is the untracked work intact?), then
+   tell the lead, then `npm ci` at the fork root. Never commit on a dead
+   gate.
+
+90. (stylesheet) A RULE THAT EXISTS IN ONE EDITION'S ENTRY STYLESHEET
+   AND NOT THE OTHER'S is a parity defect until ruled otherwise: diff
+   `packages/*/src/css/app.css` (stripping comments). A DOM sweep cannot
+   see it — it compares class names, and both editions emit the same
+   ones; the computed style is what differs. Measure one target per rule
+   on both frames where one exists, and say plainly when a reading is
+   derived from the cascade instead.
+
+91. (measuring) `Page.bringToFront` is what makes a harness tab visible
+   (`switch_tab` alone does not); a CDP click needs about 90 ms between
+   press and release or a ui-sdk dropdown reads open-then-close; a CDP
+   Enter needs `text: '\r'` to fire a button's click. `js()` returns
+   some strings twice-encoded — decode until it stops being a string.
+   And say each URL ONCE into a variable: the same stray quote cost four
+   failed probes in one session.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 

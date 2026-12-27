@@ -188,12 +188,12 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Table engine (@tanstack/vue-table 9.3.1)',
                 status: 'walked',
-                note: 'the same engine react’s list runs on, pinned to its version; the lead’s ruling, nothing imports it yet',
+                note: 'the same engine react’s list runs on, pinned to its version; the lead’s ruling. The list’s table runs on it',
             },
             {
                 name: 'R1 · Table core that draws a plain list',
                 status: 'skeleton',
-                note: 'in port, one file per commit. Landed and walked: every column’s cell, a group of actions, a table row’s actions, and the grid itself — headings, grouped rows, summaries, selection, sort and a row’s menu, each equal to the fork’s react on both corpora, with the walk-debt cleared. The walk found and fixed a shared fault: a boundary’s fallback never drew. Still to port to close R1: header actions, the empty state, the toolbar, the pagination and tabs, the list frame and the table; then the frame draws the 235 table scenes. Narrow is cards on react’s side — the grid has no narrow reference until cards land',
+                note: 'in port, one file per commit. Landed and walked, each equal to the fork’s react by measurement: every column’s cell, a group of actions, a table row’s actions, the grid, the header actions, the empty state, the toolbar in react’s current shape (View, the column manager, saved views, the selection bar), the pager, the tabs and the list’s region — including the 16px gap the owner found missing under the table. Three fixes to shared pieces came out of the walks: a boundary’s fallback never drew, the toolbar’s More button, and six stylesheet rules react’s has none of. The topbar’s avatar now opens the user’s menu. Still to port to close R1: the table’s root, then the frame draws the 235 table scenes. Narrow is cards on react’s side — the grid has no narrow reference until cards land',
             },
             {
                 name: 'R2 · Column cells by scene count',
