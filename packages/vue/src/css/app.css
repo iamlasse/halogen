@@ -65,11 +65,6 @@
 
 /* What the registry's own utilities set apart from the design system. Each rule weighs what the utility does. */
 @layer utilities {
-    /* Text is 12 or 14 px and never between. */
-    .text-\[0\.8rem\] {
-        @apply text-sm;
-    }
-
     [data-slot='dialog-title'],
     [data-slot='alert-dialog-title'],
     [data-slot='card-title'] {
