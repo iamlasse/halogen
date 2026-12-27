@@ -27,6 +27,9 @@ import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import DisplayPopover from '@/components/tables/display-popover.vue';
 import EntryView from '@/components/entries/entry.vue';
 import Shell from './shell.vue';
+
+// `?nogrid` leaves the table's grid out, to tell its errors from the cells'.
+const noGrid = new URLSearchParams(location.search).has('nogrid');
 import type { RenderSchema } from '@/components/entries/render-schema';
 import FieldValue from '@/components/entries/field-value.vue';
 import Toaster from '@/components/toaster.vue';
@@ -484,6 +487,7 @@ import MultiFactor from './multi-factor.vue';
 import P4Surfaces from './p4-surfaces.vue';
 import TableCells from './table-cells.vue';
 import RowActions from './row-actions.vue';
+import TableGrid from './table-grid.vue';
 </script>
 
 <template>
@@ -648,6 +652,10 @@ import RowActions from './row-actions.vue';
         <!-- A list's row actions: the corpus's own, and the shapes it holds no scene of. -->
         <section data-halogen-page="row-actions" class="mt-4">
             <RowActions />
+        </section>
+        <!-- The list's table over the corpus's scenes: headings, rows, groups, summaries. -->
+        <section v-if="!noGrid" data-halogen-page="table-grid" class="mt-4">
+            <TableGrid />
         </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->

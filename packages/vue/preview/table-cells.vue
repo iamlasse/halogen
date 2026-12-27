@@ -70,6 +70,8 @@ const valueIn = (row: Row, column: Column): unknown =>
 // The scenes never change under the fixture, so this is read once.
 const cells = Object.entries(scenes)
     .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    // Another corpus files a widget's scene under the tables too, which has no list to draw cells for.
+    .filter(([, scene]) => scene?.resource?.table)
     .map(([path, scene]) => {
         const name = path.slice(path.indexOf('/tables/') + '/tables/'.length).replace('.json', '');
         const columns = scene.resource.table.columns as Column[];
