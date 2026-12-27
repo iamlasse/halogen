@@ -242,26 +242,68 @@ none); no scene has a second locale.
   touching.
 
 **Frames:** 8130 = the live checkout, @Coder7's to restart after any
-landing that adds files (the Tailwind scan is start-time); 8150 =
+landing that adds files (the Tailwind scan is start-time); 8153 =
 @Coder7's walk frame (`npx vite --config vite.preview.config.ts --port
-8150 --strictPort --bypass-lock` from `packages/vue`); 8135 = the fork's
-react, the comparison; 8140 = @Coder9's; 8141–8143 another rig's.
+8153 --strictPort --bypass-lock` from `packages/vue`; 8150 was taken by
+another lane's static preview on 2026-12-27 at 19:33 — check who holds a
+port before starting on it); 8135 = the fork's react, the comparison;
+8140 = @Coder9's; 8141–8143, 8151 another rig's.
 
-The grid draws a LIST's rows, and everything around them. To close R1:
-- **`data-table`** (558 lines): the root that composes them — the list
-  session over the query, the selection, the rows context PROVIDED
-  around the grid (as `data-table.tsx:484` does), `SharedTips` (vue's
-  `Tip` and `Reason` still each carry their own popup), the filter
-  indicators (`filters/filter-indicators`), the summaries and tab
-  counts through `late-props`, `RecordsContext`, the embedded table and
-  the choosing table. The walk fixture `preview/table-grid-list.vue` is
-  its rehearsal: what it wires by hand, `data-table` owns.
-- then `preview/frame.vue` draws `list` — and the sweep covers every
-  table piece for the first time.
-- `data-table-cards` follows: narrow is cards on react's side.
-- The action modal (`actions/action-modal`) and the import and export
+**THE ROOT IS DRAWN (2026-12-27, night):** `table/data-table.vue` — the
+list's root — and `filters/filter-indicators.vue`. It composes every rung
+over the list's own session (`lib/use-list-session`), provides the rows
+context and the records around the grid, and gives the tab counts and the
+summaries to the pieces that draw them. `preview/frame.vue` draws `list`
+through `preview/frame-list.vue`. **Every measured property is equal to
+the fork's react on five frozen list scenes in both frames** — grouping/1,
+text-column/1, tabs/1, empty-state/1, layout/3: the list's size, the
+tabs row, the toolbar and what it holds, the gaps above and below the
+table, the table and its header, every column's width, every row's
+height, the group rows, the density, the select and actions columns, the
+pager's size and text, the empty state's size.
+
+**The session, walked through the root:** a header click asks the server
+for `sort=placed_at…` and the header reads `ascending`; a tab asks for
+`tab=pending`; a search asks for `search=rust` once the typing settles;
+a group chosen in View asks for `group=status`; 25 per page asks for
+`per_page=25`; the narrowed empty state's reset drops the search and the
+page then shows the plain one. The harness has no server and refuses
+every visit, so the stand-in answers at the seam the table gives a table
+on no page (`source.visit`): `preview/list-stand-in.ts`, shared by the
+frame and the fixture (`preview/data-table*.vue`).
+
+**The root's trims, each marked `shortcut:` in the file:** the card list
+(react `list-cards` + `data-table-cards`, 445 lines — a narrow list and a
+columns layout draw the grid meanwhile, where react draws cards); the
+client-side table; the translatable columns' locale switcher; filters
+laid out beside the list; the shared tips (vue's `Tip` and `Reason` each
+carry their own popup); the action modal a row runs; the render hooks of
+a row's actions. The stand-in holds the scene's records and groups alone:
+what it asks for changes, the records do not.
+
+**The sweeps, both against a frame that must stay up until it ends:**
+`node preview/parity-sweep.mjs --vue-url http://localhost:8153 --react-url
+http://localhost:8135 --out …` over the 182 frozen scenes is the
+regression leg for a change to a shared piece; add
+`--all-regions --only tables` for the table scenes (92 kept) — possible
+only since the frame draws `list`. `--only` alone narrows the default
+universe, which never held the tables. A restart of either frame
+mid-run kills the run at the scene it is on (I did it once).
+
+What remains after the root:
+- **Retire the P1 toolbar pieces** under `components/tables/` with a
+  supersession note — first re-point `preview/scene.vue`, which still
+  draws them in its own hand-assembled table.
+- **The cards** (`list-cards`, `data-table-cards`): narrow is cards on
+  react's side; the grid has no narrow reference until they land.
+- **The action modal** (`actions/action-modal`) and the import and export
   dialogs close the disclosed trims (`runner.modal`,
-  `useResourceActions.dialog`).
+  `useResourceActions.dialog`); then the root's remaining trims.
+- **The rest of the shell** is unported: `nav-main` (429),
+  `app-sidebar` (201), `app-sidebar-header` (237), `tenant-menu` (300),
+  `top-navigation` (93), `shortcut-sheet` (143). The harness's shell is a
+  fixture with the user's menu over it.
+- R2 to R4 per the ladder above.
 
 Lessons 63 to 91 came out of these landings; 64, 65, 68, 71, 72, 79, 85
 and 86 are the ones that will bite again.
