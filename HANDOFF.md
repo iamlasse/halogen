@@ -51,8 +51,40 @@ worktree's, started WITHOUT HALOGEN_CONFORMANCE (the fork corpus is the repo
 root's `conformance/previews/`; the corpus env flips `@corpus` to upstream for
 the drift records — restart with it only for those runs, then back). The
 transfer-options trim is disclosed in both dialogs' commits; the image editor
-trim in the file field's. The shared node_modules symlink means an @Coder7
-package.json push wants `npm ci` here before gating (the addendum's rule).
+trim in the file field's.
+
+P5 COLLECTED by the lead. THE GRADUATION IS COMMITTED ON TOP
+(60818f758c, unpushed at this writing): `entrySpan` core-ward (trimmed to the
+fork's entry union — the contract's later kinds join their branches when the
+contract sync brings them, `unreachable` refuses the gap) + the Items call site
+in fork react (infolist-renderer.tsx) and fork vue (infolist-items.vue). The
+spot-check on the rig (worktree at the tip + upstream previews overlay) shows
+the md placement class on BOTH frames' items, byte-identical to upstream:
+`min-w-0 col-(--grid-column) @md:col-(--grid-column-md)`. The region re-count
+and the fork-corpus gate are the two numbers that remain before a push.
+
+TWO INFRASTRUCTURE LESSONS THIS SESSION (both now known to the lead):
+- The handover's node_modules symlink was WORSE than documented: `npm ci` in
+  the worktree FOLLOWS the symlink and EMPTIES its target — my 12:43 ci emptied
+  the live checkout's installs while @Coder7 held it (they restored; no blame
+  assigned, the hazard is now fully known). THE RULE AS AMENDED: a pinned
+  worktree keeps node_modules a REAL directory (npm ci freely, never re-link);
+  the shared symlink era also silently resolved @halogenhq/core to the LIVE
+  checkout — which means every frame this session ran before the ci read the
+  live core (byte-identical then, so the P5 records stand, but the trap is
+  real).
+- Two vite dev servers sharing one node_modules/.vite through a symlinked
+  install serve each other's stale transforms — a rig at a new tip read the
+  OLD infolist-items.vue and hid the graduation. Each frame set gets its own
+  real install (APFS `cp -c -R` clones instantly), and a stale cache pointing
+  at live-checkout absolute paths fails the fs allow-list with a BLANK page —
+  wipe node_modules/.vite after any install surgery.
+
+The rig for drift-side verification: `git worktree add --detach /tmp/<rig>
+<tip>` + `cp -R /tmp/halogen-upstream/conformance/previews/* conformance/
+previews/` + its own node_modules clone, then a react and a vue frame from it
+(ports used this session: 8140 vue + 8141 react = the pinned worktree on the
+fork corpus; 8142 vue + 8143 react = the rig on upstream's).
 
 ## @Coder8's sign-off (2026-12-26) — what landed, and the successor's first three steps
 
