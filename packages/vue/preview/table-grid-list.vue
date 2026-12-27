@@ -14,6 +14,8 @@ import viewsFixture from './views.json';
 import RowMenuItems from '@/components/actions/row-menu-items.vue';
 import SharedMenus from '@/components/actions/shared-menus.vue';
 import DataTableEmpty from '@/components/table/data-table-empty.vue';
+import DataTablePagination from '@/components/table/data-table-pagination.vue';
+import { useTranslator } from '@/lib/i18n';
 import DataTableGrid from '@/components/table/data-table-grid.vue';
 import ListToolbar from '@/components/table/list-toolbar.vue';
 import { ROWS } from '@/components/table/data-table-cells';
@@ -45,6 +47,7 @@ const {
     props?: Record<string, unknown>;
 }>();
 
+const t = useTranslator();
 const panel = usePanel();
 // The list's element, which the shortcuts of its rows look for the focus in.
 const listElement = ref<HTMLElement | null>(null);
@@ -159,6 +162,12 @@ const search = (searches: Record<string, string>) => {
     query.value = { ...query.value, search: searches[LIST_SEARCH] || null, page: 1 };
 };
 const group = (next: SortLevel | null) => (query.value = { ...query.value, group: next });
+// A turned page goes into the list's query, as its session takes it.
+const turned = ref('');
+const turn = (changes: Record<string, unknown>) => {
+    turned.value = JSON.stringify(changes);
+    query.value = { ...query.value, ...changes };
+};
 const setFilters = (values: Record<string, FilterValue>) => (query.value = { ...query.value, filters: values });
 const views: SavedViews = viewsFixture;
 const pageUrl = () => `${location.pathname}${location.search}`;
@@ -200,7 +209,7 @@ provide(
 </script>
 
 <template>
-    <section :data-scene="name" class="min-w-0">
+    <section :data-scene="name" :data-turned="turned" class="min-w-0">
         <p class="mb-2 text-xs text-muted-foreground">{{ name }}</p>
         <div style="container-type: inline-size; container-name: list">
             <ListToolbar
@@ -280,6 +289,12 @@ provide(
                     />
                 </template>
             </SharedMenus>
+            <DataTablePagination
+                :records="records"
+                :table="resource.table"
+                :label="t('table.pagination.label')"
+                @change="turn"
+            />
         </div>
     </section>
 </template>

@@ -15,12 +15,45 @@ const names = [
     'layout/striped',
     'layout/column-borders',
     'layout/record-click-select',
+    'pagination/1',
+    'pagination/6',
     'empty-state/1',
 ];
 const scenes = names.flatMap((name) => {
     const scene = all[Object.keys(all).find((path) => path.endsWith(`/tables/${name}.json`)) ?? ''];
     return scene ? [{ name, scene }] : [];
 });
+// The pager's first scene over two pages, as upstream's own render of a list shows it: page 1 of 2.
+const paged = scenes.find((list) => list.name === 'pagination/1');
+if (paged)
+    scenes.push({
+        name: 'pagination/1 over two pages',
+        scene: {
+            ...paged.scene,
+            props: {
+                ...paged.scene.props,
+                paginator: {
+                    current_page: 1,
+                    last_page: 2,
+                    per_page: 2,
+                    total: 3,
+                    from: 1,
+                    to: 2,
+                    links: [
+                        { url: '/admin/orders?page=1', label: '&laquo; Previous', page: null, active: false },
+                        { url: '/admin/orders?page=1', label: '1', page: 1, active: true },
+                        { url: '/admin/orders?page=2', label: '2', page: 2, active: false },
+                        { url: '/admin/orders?page=2', label: 'Next &raquo;', page: null, active: false },
+                    ],
+                    path: '/admin/orders',
+                    first_page_url: '/admin/orders?page=1',
+                    last_page_url: '/admin/orders?page=2',
+                    next_page_url: '/admin/orders?page=2',
+                    prev_page_url: null,
+                },
+            },
+        },
+    });
 // The same empty list, narrowed by a search: it offers Reset in place of New.
 const empty = scenes.find((list) => list.name === 'empty-state/1');
 if (empty)
