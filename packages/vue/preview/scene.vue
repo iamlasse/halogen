@@ -488,6 +488,7 @@ import P4Surfaces from './p4-surfaces.vue';
 import TableCells from './table-cells.vue';
 import RowActions from './row-actions.vue';
 import TableGrid from './table-grid.vue';
+import HeaderActions from './header-actions.vue';
 </script>
 
 <template>
@@ -656,6 +657,10 @@ import TableGrid from './table-grid.vue';
         <!-- The list's table over the corpus's scenes: headings, rows, groups, summaries. -->
         <section v-if="!noGrid" data-halogen-page="table-grid" class="mt-4">
             <TableGrid />
+        </section>
+        <!-- A page header's actions: a record page's, a resource page's, and a page's own. -->
+        <section data-halogen-page="header-actions" class="mt-4">
+            <HeaderActions />
         </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
