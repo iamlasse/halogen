@@ -27,5 +27,9 @@ const t = useTranslator();
         <template #default="{ state }">
             <slot :order="state.order as string[]" />
         </template>
+        <!-- `render` draws the list as another element, such as a table's body. -->
+        <template v-if="$slots.render" #render="scope">
+            <slot name="render" v-bind="scope ?? {}" />
+        </template>
     </parts.Root>
 </template>
