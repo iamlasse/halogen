@@ -10,9 +10,12 @@ import {
     UsersIcon,
 } from '@lucide/vue';
 import { ref } from 'vue';
+import NavUser from '@/components/shell/nav-user.vue';
+import SidebarProvider from '@/components/ui/sidebar/sidebar-provider.vue';
 
 // The harness's frame of the demo's chrome: a static sidebar and topbar in the panel's own tokens, so a slice's walk
-// screenshots read like the demo admin's, not a bare page. Nothing here runs — it holds the fixture.
+// screenshots read like the demo admin's, not a bare page. Nothing here runs but the user's menu, which is the ported
+// component over the topbar's avatar.
 const ITEM = 'flex items-center gap-2 rounded-md px-2 py-1.5 text-sm';
 const ACTIVE = 'bg-sidebar-accent text-sidebar-accent-foreground';
 const LINK = `${ITEM} text-sidebar-muted`;
@@ -39,7 +42,9 @@ const groups: { label: string; items: { label: string; icon: typeof SearchIcon; 
 </script>
 
 <template>
-    <div class="flex h-screen w-full overflow-hidden">
+    <!-- Marked as the app's layout is, which is what gives the document its top bar's height; and sized by hand, since the
+         harness's stylesheet holds only what the package's sources name. -->
+    <div data-halogen-layout="" class="flex w-full overflow-hidden" style="height: 100vh">
         <!-- The demo's sidebar goes off-canvas at a phone's width, where only the topbar's toggle brings it back. -->
         <aside v-if="open" class="hidden w-60 flex-none flex-col bg-sidebar text-sidebar-foreground md:flex">
             <div class="flex items-center gap-2 p-4">
@@ -62,8 +67,9 @@ const groups: { label: string; items: { label: string; icon: typeof SearchIcon; 
                 </div>
             </nav>
         </aside>
-        <div class="flex min-w-0 flex-1 flex-col">
-            <header class="flex h-topbar flex-none items-center gap-2 border-b px-4">
+        <!-- The user's menu reads the sidebar's state, which the registry's provider keeps. -->
+        <SidebarProvider class="flex min-h-0 min-w-0 flex-1 flex-col">
+            <header class="flex flex-none items-center gap-2 border-b px-4" style="height: var(--topbar-height)">
                 <button
                     type="button"
                     class="text-muted-foreground hover:text-foreground"
@@ -83,15 +89,11 @@ const groups: { label: string; items: { label: string; icon: typeof SearchIcon; 
                 <button type="button" class="text-muted-foreground hover:text-foreground" aria-label="Notifications">
                     <BellIcon class="size-4" />
                 </button>
-                <span
-                    class="flex size-7 items-center justify-center rounded-full bg-primary text-xs font-medium text-primary-foreground"
-                >
-                    LL
-                </span>
+                <NavUser placement="topbar" />
             </header>
-            <main class="min-h-0 flex-1 overflow-y-auto p-page">
+            <main class="relative min-h-0 flex-1 overflow-y-auto p-page">
                 <slot />
             </main>
-        </div>
+        </SidebarProvider>
     </div>
 </template>

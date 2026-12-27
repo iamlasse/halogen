@@ -59,6 +59,9 @@ const load = named
 if (named && !load) throw new Error(`No docs preview is named ${named}`);
 const scene = named && load ? await load() : undefined;
 const framed = scene ? scenePage(scene) : undefined;
+// The frame's own chrome — the root's padding, which keeps a scene off the window's edge — belongs to a framed scene
+// alone. The fixture draws the panel's shell, which fills the window itself.
+if (!scene) document.querySelector('#app')?.removeAttribute('style');
 
 // The page's component takes the page's props alone, so the scene rides in through a wrapper that hands it to the frame.
 const Framed = scene ? defineComponent({ name: 'FramedScene', render: () => h(Frame, { scene }) }) : undefined;
@@ -77,7 +80,12 @@ await createInertiaApp({
     page: {
         component: 'Preview',
         url: framed?.url ?? panelPage.url,
-        props: { errors: {}, ...(framed?.props ?? panelPage.props) },
+        // `?guest` draws the harness as a guest sees it: no user, so the avatar gives way to a "Log in" link.
+        props: {
+            errors: {},
+            ...(framed?.props ??
+                (params.has('guest') ? { ...panelPage.props, auth: { user: null } } : panelPage.props)),
+        },
         version: null,
         flash: {},
         rescuedProps: [],

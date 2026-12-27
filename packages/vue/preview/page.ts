@@ -14,6 +14,7 @@ export const panelPage: { url: string; props: Record<string, unknown>; scrollPro
             timezone: 'UTC',
             brandName: 'The Forge',
             loginField: 'email',
+            loginUrl: '/admin/login',
             navigation: [
                 {
                     label: 'Shop',
@@ -28,6 +29,18 @@ export const panelPage: { url: string; props: Record<string, unknown>; scrollPro
             // P4's surfaces read these: the bell and its drawer, the palette, the queued runs' progress.
             databaseNotifications: { position: 'topbar', pollingInterval: null },
             globalSearch: { debounce: 0 },
+            // The topbar's avatar opens the user's menu, as the demo's does.
+            userMenu: {
+                position: 'topbar',
+                groups: [
+                    [
+                        { label: 'Profile', url: '/admin/profile', icon: 'user' },
+                        { label: 'API tokens', url: '/admin/user-api-tokens' },
+                    ],
+                    [{ label: 'Documentation', url: 'https://halogenhq.dev/docs', openUrlInNewTab: true }],
+                    [{ label: 'Delete account', url: '/admin/profile/delete', color: 'danger' }],
+                ],
+            },
         },
         // The bell's count and list, and the queued runs the progress banner shows.
         unreadDatabaseNotificationsCount: 3,
@@ -80,7 +93,8 @@ export const panelPage: { url: string; props: Record<string, unknown>; scrollPro
                 isCancelled: false,
             },
         ],
-        auth: { user: null },
+        // The demo's signed-in user; `?guest` in the harness's address shows the guest's "Log in" instead.
+        auth: { user: { id: 1, name: 'Ada Lovelace', email: 'ada@example.com', avatarUrl: null } },
         // The record's neighbours in the list that led to the page, which the navigation draws.
         recordNavigation: { previous: '1', next: '3', position: 2, total: 12 },
         subNavigationBadges: { '/admin/posts/comments': { label: '3', color: 'info', tooltip: '3 waiting' } },
