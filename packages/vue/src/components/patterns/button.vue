@@ -84,8 +84,9 @@ const height = computed(() =>
             <slot name="render" v-bind="scope ?? {}" />
         </template>
         <!-- The label stays in place under the spinner, unseen, so the button keeps its width and its accessible
-        name. -->
-        <template v-if="pending === undefined">
+        name. Only a button that is pending draws that place: a trigger's props pass `pending` as false, and a span
+        around its label would be a node react's button doesn't have. -->
+        <template v-if="!pending">
             <slot />
         </template>
         <template v-else>
