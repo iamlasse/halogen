@@ -193,7 +193,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'R1 · Table core that draws a plain list',
                 status: 'skeleton',
-                note: 'in port, one file per commit. Landed and walked so far: every column’s cell — text, icon, image, color, and the cells a user may change, all drawn by one dispatcher; a group of actions as a menu or as joined buttons, with the menus a list’s rows share; a table row’s actions. On the branch but NOT YET WALKED, since nothing draws them under a list: the table’s own cells, its layout, where a row leads, what it expands to, and what its rows share. Still to port: the table’s own cells, the layout, the rows context, the table over TanStack, the grid, the toolbar, the pagination — then the frame draws the 235 table scenes',
+                note: 'in port, one file per commit. Landed and walked: every column’s cell, a group of actions, a table row’s actions, and the grid itself — headings, grouped rows, summaries, selection, sort and a row’s menu, each equal to the fork’s react on both corpora, with the walk-debt cleared. The walk found and fixed a shared fault: a boundary’s fallback never drew. Still to port to close R1: header actions, the empty state, the toolbar, the pagination and tabs, the list frame and the table; then the frame draws the 235 table scenes. Narrow is cards on react’s side — the grid has no narrow reference until cards land',
             },
             {
                 name: 'R2 · Column cells by scene count',

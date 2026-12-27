@@ -118,18 +118,65 @@ each; rotate at the wall — the ladder carries here):
 **Progress metric (the lead's):** the 235 table scenes by subregion.
 @Coder8's sweep script measures per region on its own.
 
-**WHERE R1 STANDS (2026-12-26, tip after the docs below):** collected
-through the row actions (`55e3b754af`). ON THE BRANCH, NOT YET WALKED —
-four commits, each saying so in its subject: the table's cells
-(`b95073958a`: `table/data-table-cells.ts`, the column cell, the page's
-and the row's checkbox, the links, the sort icon); the table's layout,
-where a row leads and what it expands to (`75f8e82dd0`); what a list's
-rows share (`1de87aeecd`: `table/use-rows-context.ts`, the row's key
-bindings, the `ActionRunner` type); and the body and rows, the heading's
-tooltip and the endless scroll (`0c1f7cfb75`). They pass types, check,
-build and core, and the sweep over the frozen scenes still reads 176
-SAME, 6 KNOWN, 0 DIFF (run against the live frames, 875 s) — but
-NOTHING DRAWS THEM under a list yet, so the walk waits for the grid.
+**WHERE R1 STANDS (2026-12-27, tip after the docs below):** THE GRID IS
+ON THE BRANCH AND WALKED (`2d2a6c8904`), and the walk-debt is cleared:
+the four commits that waited for it — the table's cells, its layout and
+where a row leads, what it expands to, what its rows share, the body and
+rows, the heading's tooltip, the endless scroll — all draw under a list
+now. With the grid came `use-list-table` (the table over TanStack), the
+group row, the summary rows and footer, the reorder toggle and rows, and
+the walk fixture (`preview/table-grid*.vue`). All rebased over P4's
+seven commits; the gate at the integrated tip: types, check, build, core
+(105 files, 1452 tests), and the sweep 176 SAME, 6 KNOWN, 0 DIFF.
+
+**The walk** (`/admin?list=…`, the grid's section; by mouse, 1440 and
+390): the sort cycles `none → ascending → descending → none` with its
+arrow; a row's checkbox selects it (the page reads `mixed`), shift-click
+takes the range (the page reads `true`), the page checkbox turns both
+ways; a row's menu opens with Edit and Delete and closes; a group's
+heading shows and an expansion toggle opens a row under the record and
+closes it; a click on a row of a click-to-select list selects it.
+
+**Measured against the fork's react, every number equal:** on the fork's
+corpus (8135) — grouped scene: table 250, header 40, group row 29,
+record row 41, select and actions columns 40 each, the menu's items
+128×28; the other scenes within 1px. On upstream's corpus (vue on 8136
+against the drift worktree's react on 8137) — summaries: table 228,
+footer rows 53 with the label over the value; expand: 130 with 45px rows;
+striped: the middle row tinted; column borders: the same `border-e`
+class and a 1px rule; click-to-select: `10263:true`, then both.
+
+**A defect the walk found in a shared piece, fixed at the root**
+(`f2e13d3573`, `components/suspense.vue`): the boundary takes ONE root
+from each of its slots, and the wrapper's fallback gave it two — the
+consumer's fallback and the `Loading` marker. Vue drew a comment in their
+place and warned; nothing showed while a lazy part loaded, the marker
+never counted as loading, and a boundary whose fallback held a component
+died when it resolved. The group headings never appeared until the two
+were made one fragment. The sweep is what proves a change like this
+safe.
+
+**The lead's watch-item, answered:** the adapter's `table.atoms.<slice>`
+are Vue-reactive, but only read inside a computed, a render or a
+watcher. The grid reads them there (`columnPinning`, the header groups,
+`getIsSorted` in the header's render), and a sort click reaches the DOM
+without a cached read.
+
+**What the walk could not show, said plainly:**
+- At 390 the react list is CARDS (`data-table-cards`), not a table: the
+  grid has no narrow reference. It stays a compact table there without
+  overflow, and CARDS are what narrow parity needs next.
+- An expansion's content: the harness holds no record page, so both
+  frames say "This could not be loaded." in the 53px row.
+- Reordering writes an order to a server; NOT YET WALKED.
+- The empty state is the fixture's bare text (react's is 208px); it is
+  `data-table-empty`'s to port.
+- The react frame's header does not change `aria-sort` on the harness:
+  its sort is a visit the harness refuses. Mine keeps the query by hand.
+
+Evidence in the tsumiki repo root: `table-grid-{text-column-1,
+column-basics-1,layout-3,grouping-1}-react-top-vue-bottom.png` and
+`table-grid-grouping-1-narrow-react-left-vue-right.png`.
 
 **Two folders, on purpose:** the new table files are in
 `components/table/`, react's name, so every react import reads across;
@@ -138,7 +185,7 @@ P1's toolbar pieces stay in `components/tables/` (`list-search`,
 `display-popover`, `saved-view-name-dialog`). `list-toolbar` will import
 them from there.
 
-Nothing draws a LIST yet. Next, in order:
+The grid draws a LIST's rows. To close R1, in order:
 - **The header actions** (`actions/header-actions`): a sub-rung the
   empty state, the toolbar and every resource page need, and one of the
   four action files vue lacks. `header-actions.tsx` (393 lines) holds
@@ -148,16 +195,16 @@ Nothing draws a LIST yet. Next, in order:
   `Toolbar` pattern (vue has it), on vue's `useActionRunner` (which has
   no `.modal` yet — the action modal is a disclosed trim) and on the
   lazy import and export dialogs, which wait for their own batch (P5).
-- `data-table-empty`; `use-list-table`; `list-toolbar` (the P1 toolbar
-  REUNITES here); `data-table-grid` — THE WALK POINT for everything
-  above: it carries the list's density (`data-halogen-density`,
-  compact by default) and, with it, `SharedTips` (vue's `Tip` and
-  `Reason` still each carry their own popup).
-- `data-table-view`; `data-table-pagination`; `data-table-tabs`;
-  `list-frame`; `data-table`; then `preview/frame.vue` draws `list`.
+- `data-table-empty`; `list-toolbar` (the P1 toolbar REUNITES here);
+  `data-table-view`; `data-table-pagination`; `data-table-tabs`;
+  `list-frame`; `data-table` — which provides the rows context around
+  the grid, as `data-table.tsx:484` does, and carries `SharedTips` (vue's
+  `Tip` and `Reason` still each carry their own popup); then
+  `preview/frame.vue` draws `list`. `data-table-cards` follows: narrow
+  is cards on react's side.
 
-Lessons 63 to 78 came out of these landings; 64, 65, 68, 71 and 72 are
-the ones that will bite again.
+Lessons 63 to 84 came out of these landings; 64, 65, 68, 71, 72 and 79
+are the ones that will bite again.
 
 **THE VISUAL BAR (the owner, through the lead, 2026-12-26):** the vue
 tables must LOOK like the demo's (demo.halogenhq.dev/admin/forge/audience,
@@ -932,6 +979,53 @@ What it found:
    !!inline`); a children array wants nodes, never `null`; and the
    tab index on Inertia's `Link` binds as an attribute object
    (`v-bind="{ tabindex }"`), not as a prop.
+
+79. (table slice) A Suspense boundary takes ONE root from each of its
+   slots. Given two, Vue 3.5.47 draws a comment in their place, warns
+   `<Suspense> slots expect a single root node.`, and keeps the two as
+   the comment's dynamic children — so nothing shows while the content
+   loads, and when the fallback holds a component the boundary dies as
+   it resolves (it unmounts what never mounted). `components/suspense.vue`
+   is fixed; any OTHER `<Suspense>` with a two-root `#fallback` or
+   default slot has the same fault. A read-only way to see it: a
+   conditional breakpoint in the running page (`Debugger.setBreakpointByUrl`
+   with a condition that logs and returns false) — never a debug line in
+   `node_modules`.
+
+80. (table slice) A template `ref="x"` writes the element into the setup
+   binding of that name. If `x` also holds a composable's result, the
+   first re-render reads `.something` off a `div` and throws mid-flush —
+   and Vue abandons the rest of the update, so the page looks stale
+   (a sort that "does nothing"). Name a template ref after its element
+   (`listElement`), never after the thing beside it.
+
+81. (table slice) Two fixtures on one page tag their scenes by the same
+   name. Scope every selector and click to the section
+   (`[data-halogen-page="table-grid"] [data-scene="…"]`); an unscoped
+   one reads the first fixture's scene and reports its numbers.
+
+82. (table slice) A second vue frame against ANOTHER corpus:
+   `HALOGEN_CONFORMANCE=<folder> npx vite --config vite.preview.config.ts
+   --port 8136 --bypass-lock` from `packages/vue` (Vite's command lock
+   refuses a second dev process of one project without it). The fork's
+   react has no such switch — for the fork's react on upstream's scenes,
+   serve the drift worktree (`/private/tmp/halogen-drift-fork`, the fork
+   at `9ad01862a2` holding upstream's corpus) on a port of your own.
+   What differs there is the three frames' rule: vue against fork-react
+   is a defect, fork-react against upstream (`/tmp/react-scenes`) is
+   drift — upstream lays a summary out inline where the fork stacks it.
+
+83. (table slice) A hidden tab freezes CSS animations at frame 0: a menu
+   measured in one reads 0.95× and opacity 0. Bring the tab to the front
+   (`switch_tab`) before measuring or clicking. And never write a
+   table's state from a probe (`table.setSorting(…)`): it is controlled,
+   the page's owner never hears of it, and the page throws from then on.
+   Read `table.atoms.<slice>.get()`; click by mouse.
+
+84. (table slice) `import.meta.glob` takes its options as a LITERAL
+   object — a named constant is refused at transform time and blanks the
+   page with only an overlay to say so. One glob with a literal options
+   object, then pick the files by name, draws what each corpus holds.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 
