@@ -13,6 +13,7 @@ import { actionUrl, actionsOf } from '@halogenhq/core/action-run';
 import { ROW_PROPS, type Selection } from '@halogenhq/core/table';
 import type { Row } from '@tanstack/vue-table';
 import { computed, h, toValue, type ComputedRef, type MaybeRefOrGetter, type VNode } from 'vue';
+import { followed } from '@/lib/followed';
 import { menusOf } from '@/components/actions/shared-menus';
 import { isShown, recordActionRun, rowSlots, type SelectedRecords } from '@/components/actions/record-actions';
 import RowActions from '@/components/actions/row-actions.vue';
@@ -39,6 +40,9 @@ const ROW_ACTIONS_LABELED_FROM = '4xl';
 const NO_STATES: Record<string, NonNullable<RecordActionStates[string]>> = {};
 
 type ListRow = Row<ListFeatures, ResourceRecord>;
+
+// What each row shows of its record.
+export type RowStateOf = (row: ListRow) => RowState;
 
 export type Options = {
     // The list's element, which the shortcuts of its rows look for the focus in.
@@ -260,15 +264,4 @@ export function useRowsContext(options: MaybeRefOrGetter<Options>): {
     );
 
     return { rows, stateOf };
-}
-
-// A plain object that reads through `source`, so that a cell's reads of it follow the rows as their records change.
-// (Vue's own `toReactive` is in a package this one doesn't name.)
-function followed<T extends object>(source: ComputedRef<T>): T {
-    return new Proxy({} as T, {
-        get: (_target, key) => source.value[key as keyof T],
-        has: (_target, key) => key in source.value,
-        ownKeys: () => Reflect.ownKeys(source.value),
-        getOwnPropertyDescriptor: (_target, key) => Object.getOwnPropertyDescriptor(source.value, key),
-    });
 }
