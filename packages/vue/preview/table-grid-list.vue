@@ -8,7 +8,7 @@ import {
     type SavedViews,
     type SortLevel,
 } from '@halogenhq/core';
-import { createSelection, LIST_SEARCH, type Selection } from '@halogenhq/core/table';
+import { createSelection, LIST_SEARCH, type Selection, shownTab } from '@halogenhq/core/table';
 import { computed, onBeforeUpdate, onMounted, provide, ref, toRef } from 'vue';
 import viewsFixture from './views.json';
 import RowMenuItems from '@/components/actions/row-menu-items.vue';
@@ -17,6 +17,7 @@ import DataTableEmpty from '@/components/table/data-table-empty.vue';
 import DataTablePagination from '@/components/table/data-table-pagination.vue';
 import { useTranslator } from '@/lib/i18n';
 import DataTableGrid from '@/components/table/data-table-grid.vue';
+import ListFrame from '@/components/table/list-frame.vue';
 import ListToolbar from '@/components/table/list-toolbar.vue';
 import { ROWS } from '@/components/table/data-table-cells';
 import type { FooterSummaries } from '@/components/table/data-table-summary';
@@ -49,8 +50,11 @@ const {
 
 const t = useTranslator();
 const panel = usePanel();
-// The list's element, which the shortcuts of its rows look for the focus in.
+// The list's element, which the shortcuts of its rows look for the focus in. A template ref on a component holds the
+// component, not its element.
 const listElement = ref<HTMLElement | null>(null);
+const setList = (element: unknown) =>
+    (listElement.value = (element as { $el?: HTMLElement } | null)?.$el ?? (element as HTMLElement | null) ?? null);
 const narrow = useIsBelow('sm');
 
 // Every ability and every action is allowed, as the frame's page hands them out.
@@ -170,6 +174,9 @@ const turn = (changes: Record<string, unknown>) => {
 };
 const setFilters = (values: Record<string, FilterValue>) => (query.value = { ...query.value, filters: values });
 const views: SavedViews = viewsFixture;
+// The query's tab, or the table's default, or its first.
+const tab = computed(() => shownTab(resource.table, query.value));
+const setTab = (name: string) => (query.value = { ...query.value, tab: name, page: 1 });
 const pageUrl = () => `${location.pathname}${location.search}`;
 
 const { rows, stateOf } = useRowsContext(() => ({
@@ -211,7 +218,16 @@ provide(
 <template>
     <section :data-scene="name" :data-turned="turned" class="min-w-0">
         <p class="mb-2 text-xs text-muted-foreground">{{ name }}</p>
-        <div style="container-type: inline-size; container-name: list">
+        <ListFrame
+            :ref="setList"
+            :resource="resource"
+            :embedded="false"
+            :saved-views="views"
+            :url="pageUrl()"
+            :tab="tab"
+            @layout="layout.setLayout"
+            @tab="setTab"
+        >
             <ListToolbar
                 :resource="resource"
                 :base="listBase"
@@ -243,7 +259,7 @@ provide(
                 @reset-filters="setFilters({})"
             />
             <SharedMenus :groups="menus">
-                <div ref="listElement" data-halogen-table="" style="container-type: inline-size">
+                <div style="container-type: inline-size">
                     <DataTableGrid
                         :table="list.table"
                         :resource="resource"
@@ -295,6 +311,6 @@ provide(
                 :label="t('table.pagination.label')"
                 @change="turn"
             />
-        </div>
+        </ListFrame>
     </section>
 </template>

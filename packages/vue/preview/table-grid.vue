@@ -17,6 +17,7 @@ const names = [
     'layout/record-click-select',
     'pagination/1',
     'pagination/6',
+    'tabs/1',
     'empty-state/1',
 ];
 const scenes = names.flatMap((name) => {
