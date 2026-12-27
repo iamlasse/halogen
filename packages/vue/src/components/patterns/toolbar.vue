@@ -31,6 +31,7 @@ import { EllipsisIcon } from '@lucide/vue';
 import { computed, ref, watchPostEffect } from 'vue';
 import { useTranslator } from '@/lib/i18n';
 import { cn } from '@/lib/cn';
+import { controlSurface } from '@/components/fields/control-state';
 import Button from '@/components/patterns/button.vue';
 import DropdownMenu from '@/components/ui/dropdown-menu/dropdown-menu.vue';
 import DropdownMenuContent from '@/components/ui/dropdown-menu/dropdown-menu-content.vue';
@@ -114,12 +115,17 @@ const hasMenu = computed(() => overflow.value.length > 0 || alwaysMore.value);
             <DropdownMenu>
                 <DropdownMenuTrigger>
                     <template #render="{ props: triggerProps }">
+                        <!-- Both sizes are outlined on the card, as a row's other outlined controls are. -->
                         <Button
                             v-bind="triggerProps"
-                            :variant="size === 'sm' ? 'ghost' : 'outline'"
-                            :icon-only="size === 'sm'"
+                            variant="outline"
+                            icon-only
                             :size="size === 'sm' ? 'sm' : 'md'"
-                            :class="size === 'sm' ? cn('relative size-control-sm hit-area') : cn('relative hit-area')"
+                            :class="
+                                size === 'sm'
+                                    ? cn('relative hit-area size-control-sm', controlSurface)
+                                    : cn('relative hit-area size-control', controlSurface)
+                            "
                             :aria-label="t('actions.more')"
                         >
                             <EllipsisIcon aria-hidden="true" />
