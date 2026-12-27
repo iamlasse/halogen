@@ -63,6 +63,7 @@ export {
     placement,
     isEntry,
     isContent,
+    entrySpan,
     isCustomField,
     isCustomEntry,
     isCustomLayout,

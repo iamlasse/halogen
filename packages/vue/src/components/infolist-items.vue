@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+    entrySpan,
     isBuiltin,
     isCustomEntry,
     isCustomLayout,
@@ -99,7 +100,11 @@ const shown = computed<ShownItem[]>(() =>
         if (!isBuiltin(component)) {
             return { kind: 'unknown', key: `unknown-${index}`, name: component.component };
         }
-        const span = gridItem(columns, placement(component), fallback);
+        const span = gridItem(
+            columns,
+            placement(component),
+            fallback === 'full' && isEntry(component) ? entrySpan(component) : fallback,
+        );
         if (isLayout(component)) {
             return { kind: 'layout', key: `layout-${index}`, component, span };
         }

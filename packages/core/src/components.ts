@@ -162,6 +162,26 @@ export function isContent(component: BuiltinComponent): component is ContentComp
     return (CONTENTS as readonly string[]).includes(component.component);
 }
 
+// How many of an infolist's columns an entry without a `columnSpan` spans: a short fact one, so that facts pair up, and
+// what may be long all of them. The contract's later entries (the progress, sparkline and file kinds) join their
+// branches when the contract sync brings them — `unreachable` refuses the gap.
+export function entrySpan(component: EntryComponent): 1 | 'full' {
+    switch (component.component) {
+        case 'TextEntry':
+            return component.html || component.list || component.bulleted || component.lineClamp ? 'full' : 1;
+        case 'IconEntry':
+        case 'ColorEntry':
+        case 'ImageEntry':
+            return 1;
+        case 'KeyValueEntry':
+        case 'RepeatableEntry':
+        case 'CodeEntry':
+            return 'full';
+        default:
+            return unreachable(component);
+    }
+}
+
 // The default case of a renderer's switch, which `tsc` flags first through `never`.
 export function unreachable(component: never): never {
     throw new Error(`Unhandled built-in component ${JSON.stringify(component)}`);

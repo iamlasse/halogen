@@ -1,4 +1,5 @@
 import {
+    entrySpan,
     isBuiltin,
     isCustomEntry,
     isCustomLayout,
@@ -169,7 +170,11 @@ function Items({
                 </div>
             );
         }
-        const span = gridItem(columns, placement(component), fallback);
+        const span = gridItem(
+            columns,
+            placement(component),
+            fallback === 'full' && isEntry(component) ? entrySpan(component) : fallback,
+        );
         if (isLayout(component)) {
             return (
                 <div
