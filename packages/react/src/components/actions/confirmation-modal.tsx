@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { succeeded, type ModalProps } from '@/components/actions/action-modal';
 import { alignmentOf, ModalIcon, modalText, optimistically } from '@/components/actions/action-modal-header';
 import { controlSurface } from '@/components/fields/control-state';
-import { PendingLabel } from '@/components/submit-button';
+import { PendingLabel } from '@/components/patterns/button';
 import {
     AlertDialog,
     AlertDialogAction,
