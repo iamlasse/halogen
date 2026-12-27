@@ -4,6 +4,7 @@ import { createSelection, type Selection } from '@halogenhq/core/table';
 import { computed, provide, ref, toRef } from 'vue';
 import RowMenuItems from '@/components/actions/row-menu-items.vue';
 import SharedMenus from '@/components/actions/shared-menus.vue';
+import DataTableEmpty from '@/components/table/data-table-empty.vue';
 import DataTableGrid from '@/components/table/data-table-grid.vue';
 import { ROWS } from '@/components/table/data-table-cells';
 import type { FooterSummaries } from '@/components/table/data-table-summary';
@@ -45,6 +46,7 @@ const {
     bulkActions,
     paginator: records,
     query: first,
+    toolbarStates,
 } = listProps({
     resource,
     records: given,
@@ -54,6 +56,13 @@ const listBase = listUrl(panel.value.path, resource);
 const base = `${panel.value.path}/${resource.slug}`;
 
 const query = ref(first);
+// A search or a filter narrows the list, so records may exist but not match.
+const narrowed = computed(
+    () =>
+        !!query.value.search ||
+        Object.keys(query.value.searchColumns).length > 0 ||
+        Object.keys(query.value.filters).length > 0,
+);
 
 const expansion = useRowExpansion({ resource, base: listBase, embedded: false });
 const rules = useRowTarget(() => ({
@@ -164,7 +173,16 @@ provide(
                     :group-props="list.groupProps"
                     :is-collapsed="list.isCollapsed"
                 >
-                    <template #empty><span class="text-muted-foreground">No records.</span></template>
+                    <template #empty>
+                        <DataTableEmpty
+                            :resource="resource"
+                            :narrowed="narrowed"
+                            :create-url="`${base}/create`"
+                            :header-actions="resource.table.headerActions"
+                            :states="toolbarStates"
+                            :on-reset="() => {}"
+                        />
+                    </template>
                 </DataTableGrid>
             </div>
             <template #items="{ group, target }">

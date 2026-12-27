@@ -21,6 +21,17 @@ const scenes = names.flatMap((name) => {
     const scene = all[Object.keys(all).find((path) => path.endsWith(`/tables/${name}.json`)) ?? ''];
     return scene ? [{ name, scene }] : [];
 });
+// The same empty list, narrowed by a search: it offers Reset in place of New.
+const empty = scenes.find((list) => list.name === 'empty-state/1');
+if (empty)
+    scenes.push({
+        name: 'empty-state/1 narrowed by a search',
+        scene: {
+            ...empty.scene,
+            records: [],
+            props: { ...empty.scene.props, query: { search: 'nothing matches', searchColumns: {}, filters: {} } },
+        },
+    });
 </script>
 
 <script setup lang="ts">
