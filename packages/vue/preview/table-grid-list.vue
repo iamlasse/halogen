@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { listUrl, recordUrl, type Resource, type ResourceRecord } from '@halogenhq/core';
-import { createSelection, type Selection } from '@halogenhq/core/table';
-import { computed, provide, ref, toRef } from 'vue';
+import {
+    listUrl,
+    recordUrl,
+    type FilterValue,
+    type Resource,
+    type ResourceRecord,
+    type SavedViews,
+    type SortLevel,
+} from '@halogenhq/core';
+import { createSelection, LIST_SEARCH, type Selection } from '@halogenhq/core/table';
+import { computed, onBeforeUpdate, onMounted, provide, ref, toRef } from 'vue';
+import viewsFixture from './views.json';
 import RowMenuItems from '@/components/actions/row-menu-items.vue';
 import SharedMenus from '@/components/actions/shared-menus.vue';
 import DataTableEmpty from '@/components/table/data-table-empty.vue';
 import DataTableGrid from '@/components/table/data-table-grid.vue';
+import ListToolbar from '@/components/table/list-toolbar.vue';
 import { ROWS } from '@/components/table/data-table-cells';
 import type { FooterSummaries } from '@/components/table/data-table-summary';
 import { SUMMARIES } from '@/components/table/late-props';
@@ -16,12 +26,13 @@ import { useRowsContext } from '@/components/table/use-rows-context';
 import { useTableLayout } from '@/components/table/use-table-layout';
 import { useActionRunner } from '@/lib/use-action-runner';
 import { useIsBelow } from '@/lib/use-breakpoint';
+import { useFilterLabels } from '@/lib/use-filter-labels';
 import { usePanel } from '@/lib/panel-context';
 import { listProps } from './frame-scene';
 
 // One list over one scene of the corpus, wired as the table wires a plain list: where a row leads, what it expands to,
-// the layout a viewer keeps, the table over TanStack, the selection, and what the rows share. No toolbar, pager or
-// empty state: those are the table's own slices. The grid is the part this walks.
+// the layout a viewer keeps, the table over TanStack, the selection, what the rows share, and the toolbar over them.
+// No pager or tabs yet: those are the table's own slices.
 const {
     name,
     resource,
@@ -118,6 +129,40 @@ const runner = useActionRunner({
     deepLinks: resource.table.recordActions,
     uploads: { resource: resource.slug },
 });
+// The selection reads the page's rows and its query anew before each render, as a renderer sets them after its own.
+const showSelection = () =>
+    selection.setOptions({
+        rows: list.shownRows.value.filter((row) => rules.value.isSelectable(row.original)).map((row) => row.id),
+        versions: {},
+        query: query.value,
+    });
+onMounted(showSelection);
+onBeforeUpdate(showSelection);
+
+// The toolbar's inputs write the list's query, which this list keeps by its own hand.
+const searched = ref<Record<string, string>>({ [LIST_SEARCH]: first.search ?? '' });
+const filterValues = computed<Record<string, FilterValue>>(() => query.value.filters);
+const filterLabels = useFilterLabels(resource.table.filters, filterValues, listBase);
+const filters = computed(() =>
+    resource.table.filters.length > 0
+        ? {
+              table: resource.table,
+              layout: resource.table.filtersLayout,
+              values: filterValues.value,
+              labels: filterLabels.value,
+              optionsUrl: listBase,
+          }
+        : undefined,
+);
+const search = (searches: Record<string, string>) => {
+    searched.value = searches;
+    query.value = { ...query.value, search: searches[LIST_SEARCH] || null, page: 1 };
+};
+const group = (next: SortLevel | null) => (query.value = { ...query.value, group: next });
+const setFilters = (values: Record<string, FilterValue>) => (query.value = { ...query.value, filters: values });
+const views: SavedViews = viewsFixture;
+const pageUrl = () => `${location.pathname}${location.search}`;
+
 const { rows, stateOf } = useRowsContext(() => ({
     list: listElement,
     resource,
@@ -157,47 +202,84 @@ provide(
 <template>
     <section :data-scene="name" class="min-w-0">
         <p class="mb-2 text-xs text-muted-foreground">{{ name }}</p>
-        <SharedMenus :groups="menus">
-            <div ref="listElement" data-halogen-table="" class="@container">
-                <DataTableGrid
-                    :table="list.table"
-                    :resource="resource"
-                    :layout="layout.layout.value"
-                    :schema-columns="layout.schemaColumns.value"
-                    :runs="list.runs.value"
-                    :multi-sort="list.sorting.value.length > 0"
-                    :loading="false"
-                    :table-ref="layout.tableElement"
-                    :state-of="stateOf"
-                    :row-indexes="list.rowIndexes.value"
-                    :group-props="list.groupProps"
-                    :is-collapsed="list.isCollapsed"
-                >
-                    <template #empty>
-                        <DataTableEmpty
-                            :resource="resource"
-                            :narrowed="narrowed"
-                            :create-url="`${base}/create`"
-                            :header-actions="resource.table.headerActions"
-                            :states="toolbarStates"
-                            :on-reset="() => {}"
-                        />
-                    </template>
-                </DataTableGrid>
-            </div>
-            <template #items="{ group, target }">
-                <RowMenuItems
-                    v-if="rowOf(target.row)"
-                    :group="group"
-                    :trigger="target.trigger"
-                    :items="resource.table.recordActions"
-                    :states="recordActions[target.row] ?? {}"
-                    :resource="resource"
-                    :record="rowOf(target.row)!.original"
-                    :record-url="recordUrl(base, resource, rowOf(target.row)!.original)"
-                    :runner="runner"
-                />
-            </template>
-        </SharedMenus>
+        <div style="container-type: inline-size; container-name: list">
+            <ListToolbar
+                :resource="resource"
+                :base="listBase"
+                :infinite="false"
+                :scrolled-on="false"
+                :narrow="narrow"
+                :selection="selection"
+                :records="records"
+                :query="query"
+                :runner="runner"
+                :toolbar-states="toolbarStates"
+                :bulk-actions="bulkActions"
+                :filters="filters"
+                :beside="null"
+                :shown-columns="resource.table.columns"
+                :layout="layout.layout.value"
+                :measure="() => undefined"
+                :title="layout.title.value"
+                :saved-views="views"
+                :url="pageUrl()"
+                :searched="searched"
+                @sort="sortBy"
+                @group="group"
+                @layout="layout.setLayout"
+                @view-layout="layout.setLayout"
+                @apply-view="() => {}"
+                @search="search"
+                @apply-filters="setFilters"
+                @reset-filters="setFilters({})"
+            />
+            <SharedMenus :groups="menus">
+                <div ref="listElement" data-halogen-table="" style="container-type: inline-size">
+                    <DataTableGrid
+                        :table="list.table"
+                        :resource="resource"
+                        :layout="layout.layout.value"
+                        :schema-columns="layout.schemaColumns.value"
+                        :runs="list.runs.value"
+                        :multi-sort="
+                            list.sorting.value.length > 1 &&
+                            resource.table.columns.some(
+                                (column) => column.name === list.sorting.value[0]?.id && column.sortable,
+                            )
+                        "
+                        :loading="false"
+                        :table-ref="layout.tableElement"
+                        :state-of="stateOf"
+                        :row-indexes="list.rowIndexes.value"
+                        :group-props="list.groupProps"
+                        :is-collapsed="list.isCollapsed"
+                    >
+                        <template #empty>
+                            <DataTableEmpty
+                                :resource="resource"
+                                :narrowed="narrowed"
+                                :create-url="`${base}/create`"
+                                :header-actions="resource.table.headerActions"
+                                :states="toolbarStates"
+                                :on-reset="() => {}"
+                            />
+                        </template>
+                    </DataTableGrid>
+                </div>
+                <template #items="{ group, target }">
+                    <RowMenuItems
+                        v-if="rowOf(target.row)"
+                        :group="group"
+                        :trigger="target.trigger"
+                        :items="resource.table.recordActions"
+                        :states="recordActions[target.row] ?? {}"
+                        :resource="resource"
+                        :record="rowOf(target.row)!.original"
+                        :record-url="recordUrl(base, resource, rowOf(target.row)!.original)"
+                        :runner="runner"
+                    />
+                </template>
+            </SharedMenus>
+        </div>
     </section>
 </template>
