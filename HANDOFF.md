@@ -7,6 +7,53 @@ docs/plans/2026-12-23-halogen-vue-parity-inventory.md (P1-P8) and
 docs/plans/2026-12-23-halogen-vue-polish-handoff.md (runbook traps — still mostly
 valid; the spike-specific ones apply only when the spike's bundle pivots here).
 
+## @Coder9's rotation (2026-12-27) — the re-measure, the scoping that reshaped the sync, P5
+
+LANDED on `coder8/measurement-lane` (the lead merges at collection): the class-3
+re-measure and its DRIFT.md amendment (c582e6619f), the export dialog
+(78a300bfcb), the import dialog + description-list (81e0734de5), the header
+actions — the bar and its three wirings, with the dialogs behind their chunks
+(653a653678), and the file field in full (ac6c144ef6). P5 is LANDED, walked
+wide and narrow on the harness's new probe sections
+(`data-halogen-page=header-actions` and `=file-field`), and on the board as
+`walked`. The gate at the file field's tip: types:check, check, build:preview,
+core 105/1452, and the sweep 176 SAME / 6 KNOWN / 0 DIFF over the frozen
+scenes — plus a NEW record: over upstream's 12 file-upload scenes the vue
+field matches fork react's 6 SAME, and 6 more the fork react draws NOTHING
+on (blank body, no overlay) which the sweep's KNOWN map now carries.
+
+THE CONTRACT-SYNC'S SHAPE, as the lead re-ruled on 26-27 Dec:
+- Class 3 is REAL for infolists (94 scenes): the mechanism is upstream's
+  `entrySpan` (core/components.ts:182), which the fork predates — a fresh-frame
+  spot-check + a source probe of both cores settled an argument between two
+  honest records (@Coder8's artifact ruling was over-broad; forms/sections/1's
+  md classes genuinely match, its residual DIFF is class 5's section split).
+  The graduation: `entrySpan` core-ward + the Items call site, react then vue.
+  It lands AFTER P5 — next up.
+- Class 2 is NOT a token swap: a bg-muted→bg-accent string sync closes ZERO
+  render-drift scenes (simulated over the raw record, every variant mapping).
+  The accent hover tokens live in upstream's new `patterns/` layer —
+  patterns/button, segmented, combobox-empty, form-card, spinner, sparkline,
+  select, alert-dialog, mention-list are MISSING in the fork's react, and
+  control-state/toolbar-menus/select-relationship/tenant-menu/tree-select
+  diverge. The fork's ui/* primitives are byte-identical to upstream's. So
+  class 2 = a STRUCTURAL port starting at patterns/button, react and vue.
+- The lead's standing rule, first earned here: NO drift class is trusted on a
+  single capture — spot-check each on a fresh fork-react dev frame before
+  cutting a sync commit.
+- A pen.dev canvas of all react scenes sits at
+  tsumiki-packages-rust-port/ui/halogen-scenes-and-components.pen (the owner's;
+  design-level reference for class questions — the PNG corpus + sweep stay the
+  mechanical gates).
+
+Walk/collection notes for the next session: the vue harness on :8140 is this
+worktree's, started WITHOUT HALOGEN_CONFORMANCE (the fork corpus is the repo
+root's `conformance/previews/`; the corpus env flips `@corpus` to upstream for
+the drift records — restart with it only for those runs, then back). The
+transfer-options trim is disclosed in both dialogs' commits; the image editor
+trim in the file field's. The shared node_modules symlink means an @Coder7
+package.json push wants `npm ci` here before gating (the addendum's rule).
+
 ## @Coder8's sign-off (2026-12-26) — what landed, and the successor's first three steps
 
 LANDED AND COLLECTED this rotation: the parity sweep as a tool
