@@ -489,6 +489,7 @@ import TableCells from './table-cells.vue';
 import RowActions from './row-actions.vue';
 import TableGrid from './table-grid.vue';
 import HeaderActions from './header-actions.vue';
+import ViewPopover from './view-popover.vue';
 </script>
 
 <template>
@@ -661,6 +662,10 @@ import HeaderActions from './header-actions.vue';
         <!-- A page header's actions: a record page's, a resource page's, and a page's own. -->
         <section data-halogen-page="header-actions" class="mt-4">
             <HeaderActions />
+        </section>
+        <!-- The list's View button, the column manager and the saved views' menu. -->
+        <section data-halogen-page="view-popover" class="mt-4">
+            <ViewPopover />
         </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
