@@ -1012,6 +1012,15 @@ What it found:
    tab index on Inertia's `Link` binds as an attribute object
    (`v-bind="{ tabindex }"`), not as a prop.
 
+79. (patterns port, promoted by the lead — the blanket rule beside 17/51) An
+   OPTIONAL BOOLEAN PROP ON A PATTERN OR ANY SHARED PIECE is declared with a
+   destructure default of `undefined` (`pending = undefined`): an explicit
+   default makes Vue skip the boolean casting, so an absent prop stays
+   undefined and a passed `false` stays false — which is what react's caller
+   reads. Without it, an absent boolean casts to false and the piece draws
+   the false state where react draws the unset one (the pattern button drew
+   the pending wrapper around every bare label). Three strikes: 17, 51, this.
+
 ## The parity sweep as a tool (the successor's first tooling task)
 
 The lead's ruling: the 182-scene comparison becomes a REPEATABLE script
