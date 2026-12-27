@@ -43,7 +43,10 @@ const {
     size = 'md',
     iconOnly = false,
     tinted = false,
-    pending,
+    // `= undefined` keeps an absent pending distinct from false, as react's reads: false draws the label's wrapper
+    // (the width and the name stay under the spinner), absent draws the children bare. Vue would cast an absent
+    // boolean to false.
+    pending = undefined,
     disabled,
     class: className,
 } = defineProps<{
