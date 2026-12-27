@@ -54,6 +54,16 @@ widgets 0/56, resources 2/40, actions 1/30 — whole regions whose contract move
    `col-(--grid-column) min-w-0`) and `forms/sections/1`, whose md classes
    MATCH on the fresh frame and whose residual DIFF is class 5's section
    header split. Fork core and the vue renderer carry no `entrySpan` at all.
+   **CLOSED (2026-12-27, 60818f758c)**: `entrySpan` graduated core-ward
+   (trimmed to the fork's entry union; the contract's progress, sparkline and
+   file kinds join their branches when the contract sync brings them) + both
+   renderers' Items call sites. Post-graduation recount over upstream's 827:
+   the md mismatch drops 94 → 32 scenes, and every remaining one holds an
+   entry kind or a region the fork cannot draw yet (progress/sparkline
+   entries, undrawn resourcePage/widget regions, repeater shapes) — no scene
+   the fork draws still misses the class. Spot-check on the rig: fork react
+   and fork vue items both read `min-w-0 col-(--grid-column)
+   @md:col-(--grid-column-md)`, byte-identical to upstream.
 4. **Date pickers — 38 scenes.** Upstream draws `[date-picker-hint]` and its picker
    in a `[popover-content]`; the fork's picker markup predates both.
    Example: `forms/date-time-picker/1`.
