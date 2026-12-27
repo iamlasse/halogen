@@ -207,11 +207,18 @@ const drawBlock = (): VNode =>
     ]);
 
 const copy = () => void copyText(items.value.map(valueText).join(', '), t);
+
+// A value's place when it is empty sits in the row's link too, as the value would: the row keeps its one link, whatever
+// its title column shows.
+const drawEmpty = (): VNode => {
+    const drawn = h(Placeholder, { text: column.placeholder });
+    return link ? link(drawn) : drawn;
+};
 </script>
 
 <template>
     <LazyPlaceholder v-if="awaitsLazyState(column, record)" :label="column.label" />
-    <Placeholder v-else-if="isBlank(state)" :text="column.placeholder" />
+    <component :is="drawEmpty()" v-else-if="isBlank(state)" />
     <span v-else :class="cn('inline-flex items-center gap-1.5', truncate && 'max-w-full')">
         <span v-if="icon" :class="cn('inline-flex items-baseline gap-1.5', truncate && 'min-w-0')">
             <!-- The text sets the value's baseline, which the icon before it would set at its bottom edge. -->
