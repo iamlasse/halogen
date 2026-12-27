@@ -57,7 +57,6 @@ const LOAD_TIMEOUT_MS = 20_000;
 const SKIP = [
     // Drawn as an `UnknownComponent` placeholder (form-items).
     ['TreeSelect', 'unknown placeholder until its slice'],
-    ['FileUpload', 'unknown placeholder until its slice'],
     ['RichEditor', 'unknown placeholder until its slice'],
     ['MarkdownEditor', 'unknown placeholder until its slice'],
     ['CodeEditor', 'unknown placeholder until its slice'],
@@ -137,6 +136,13 @@ const KNOWN = {
     'layouts/section-and-fieldset/7': 'the collapsible trigger renders as button in react, as its part in vue',
     'layouts/section-and-fieldset/8': 'the collapsible trigger renders as button in react, as its part in vue',
     'infolists/code-entry/1': 'code entry waits for the CodeMirror dep',
+    // The fork react's file field predates these scenes' contract and draws nothing; the vue field draws them whole.
+    'forms/file-upload/4': 'the fork react file field draws nothing on the scene',
+    'forms/file-upload/5': 'the fork react file field draws nothing on the scene',
+    'forms/file-upload/avatar': 'the fork react file field draws nothing on the scene',
+    'forms/file-upload/count': 'the fork react file field draws nothing on the scene',
+    'forms/file-upload/image-dimensions': 'the fork react file field draws nothing on the scene',
+    'forms/file-upload/sizes': 'the fork react file field draws nothing on the scene',
 };
 
 // ── The profiler ──────────────────────────────────────────────────────────────────────────────────────────────

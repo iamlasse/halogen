@@ -24,6 +24,10 @@ const t = useTranslator();
         :message="sortableMessage(t)"
         @update:value="(next: string[]) => emit('reorder', next)"
     >
+        <!-- `render` draws the root as another element, such as a list's `ul`. -->
+        <template v-if="$slots.render" #render="{ props, children }">
+            <slot name="render" v-bind="{ props, children }" />
+        </template>
         <template #default="{ state }">
             <slot :order="state.order as string[]" />
         </template>

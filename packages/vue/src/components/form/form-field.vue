@@ -15,6 +15,7 @@ import CheckboxField from '@/components/fields/checkbox.vue';
 import CheckboxListField from '@/components/fields/checkbox-list.vue';
 import ColorPickerField from '@/components/fields/color-picker.vue';
 import DateTimePickerField from '@/components/fields/date-time-picker.vue';
+import FileUploadField from '@/components/fields/file-upload.vue';
 import FieldHeading from '@/components/fields/field-heading.vue';
 import FieldHelperText from '@/components/fields/field-helper-text.vue';
 import { hasHelperText, hasHint } from '@/components/fields/field-heading';
@@ -59,6 +60,12 @@ const describedBy = computed(
 );
 
 const optionLabel = computed(() => context.optionLabels[path.value]);
+// The names that the stored files had, which the file field shows its items by.
+const fileNames = computed(() =>
+    component.component === 'FileUpload' && component.fileNamesField
+        ? store.getSnapshot().values[component.fileNamesField]
+        : undefined,
+);
 const presented = computed(() => operation === 'view' && isPresented(component));
 // The field as this page shows it: required where the page or its conditions make it so, its label hidden in a fused
 // group. Every control and heading draws this one.
@@ -158,5 +165,16 @@ const parentLabel = computed(() => {
             :component="shown as never"
         />
         <SliderField v-else-if="component.component === 'Slider'" v-bind="base" :component="shown as never" />
+        <FileUploadField
+            v-else-if="component.component === 'FileUpload'"
+            v-bind="base"
+            :component="shown as never"
+            :path="path"
+            :target="context.files?.target"
+            :urls="context.files?.urls?.[path]"
+            :download-urls="context.files?.downloadUrls?.[path]"
+            :names="fileNames"
+            :track-upload="store.trackUpload"
+        />
     </template>
 </template>

@@ -98,9 +98,8 @@ const kind = (component: Component): Kind => {
     if (name(component) === 'Hidden') return 'hidden';
     // The repeater's and the builder's items come with their slice; until then the list shows as unknown.
     if (name(component) === 'Repeater' || name(component) === 'Builder') return 'list';
-    // The tree, file and editor fields, and the content components, come with their slices.
-    if (['TreeSelect', 'FileUpload', 'RichEditor', 'MarkdownEditor', 'CodeEditor'].includes(name(component)))
-        return 'unknown';
+    // The tree and editor fields, and the content components, come with their slices.
+    if (['TreeSelect', 'RichEditor', 'MarkdownEditor', 'CodeEditor'].includes(name(component))) return 'unknown';
     return 'field';
 };
 

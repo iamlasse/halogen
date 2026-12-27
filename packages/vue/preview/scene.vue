@@ -484,6 +484,8 @@ import MultiFactor from './multi-factor.vue';
 import P4Surfaces from './p4-surfaces.vue';
 import TableCells from './table-cells.vue';
 import RowActions from './row-actions.vue';
+import HeaderActions from './header-actions.vue';
+import FileField from './file-field.vue';
 </script>
 
 <template>
@@ -648,6 +650,14 @@ import RowActions from './row-actions.vue';
         <!-- A list's row actions: the corpus's own, and the shapes it holds no scene of. -->
         <section data-halogen-page="row-actions" class="mt-4">
             <RowActions />
+        </section>
+        <!-- The header actions: the resource's bar with its dialogs' built-ins, and a page's own. -->
+        <section data-halogen-page="header-actions" class="mt-4 max-w-5xl">
+            <HeaderActions />
+        </section>
+        <!-- The file field: the drop zone, the upload against a stubbed endpoint, the items' list. -->
+        <section data-halogen-page="file-field" class="mt-4 max-w-5xl">
+            <FileField />
         </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->
