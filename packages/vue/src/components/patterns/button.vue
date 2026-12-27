@@ -25,7 +25,7 @@ const TINTED = { registry: 'destructive', className: undefined } as const;
 // pointer as the controls beside it do. The smallest has no token: its hit area reaches the pointer's target.
 const SIZES = {
     xs: { label: 'xs', icon: 'icon-xs', height: undefined, square: undefined },
-    sm: { label: 'sm', icon: 'icon-sm', height: 'h-control-sm text-sm', square: 'size-control-sm' },
+    sm: { label: 'sm', icon: 'icon-sm', height: 'h-control-sm', square: 'size-control-sm' },
     md: { label: 'default', icon: 'icon', height: 'h-control', square: 'size-control' },
     lg: { label: 'lg', icon: 'icon-lg', height: 'h-control-lg', square: 'size-control-lg' },
 } as const;
@@ -63,9 +63,10 @@ const {
 const look = computed(() => (variant === 'danger' && tinted ? TINTED : VARIANTS[variant]));
 const box = computed(() => SIZES[size]);
 // A small ghost button sits inside a bar, a heading or a card, whose room it keeps on a coarse pointer too: its hit
-// area reaches the target. One in a row of controls sets `h-control-sm`.
+// area reaches the target. One in a row of controls sets `h-control-sm`. The registry's size sets the text at every
+// size, as react's button does: a small one reads at 12.8 px.
 const height = computed(() =>
-    variant === 'ghost' && size === 'sm' ? 'text-sm' : iconOnly ? box.value.square : box.value.height,
+    variant === 'ghost' && size === 'sm' ? undefined : iconOnly ? box.value.square : box.value.height,
 );
 </script>
 
