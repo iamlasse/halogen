@@ -1,11 +1,11 @@
-import { colorClass, errorsUnder, resourceCacheTag, type FormStore, type Importer } from '@halogenhq/core';
+import { errorsUnder, resourceCacheTag, type FormStore, type Importer } from '@halogenhq/core';
 import { guessHeader, IMPORT_HEADER_BYTES, importHeaders, importMapping, isWorkbook } from '@halogenhq/core/import';
 import { router } from '@inertiajs/react';
-import { DownloadIcon, LoaderCircleIcon } from 'lucide-react';
+import { DownloadIcon } from 'lucide-react';
 import { useId, useState } from 'react';
 import { chunks } from '@/components/actions/action-chunks';
 import { Suspense } from '@/components/suspense';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
 import {
@@ -23,7 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
-import { controlSurface, fieldSurface } from '@/components/fields/control-state';
+import { fieldSurface } from '@/components/fields/control-state';
 import { cn } from '@/lib/cn';
 
 const TransferOptions = lazyExport(chunks.transferOptions, 'TransferOptions');
@@ -237,21 +237,14 @@ export function ImportDialog({ importer, url, resourceUrl, slug, label, open, on
                         <DownloadIcon aria-hidden="true" />
                         {t('imports.dialog.example')}
                     </Button>
-                    <Button
-                        variant="outline"
-                        className={cn('h-control', controlSurface)}
-                        disabled={processing}
-                        onClick={() => onOpenChange(false)}
-                    >
+                    <Button variant="outline" disabled={processing} onClick={() => onOpenChange(false)}>
                         {t('actions.cancel')}
                     </Button>
                     <Button
-                        className={cn('h-control', colorClass('primary', 'solid'))}
-                        disabled={!file || processing || (!!importer.options && !options)}
-                        aria-busy={processing || undefined}
+                        pending={processing}
+                        disabled={!file || (!!importer.options && !options)}
                         onClick={submit}
                     >
-                        {processing && <LoaderCircleIcon className="animate-spin" />}
                         {t('imports.dialog.submit')}
                     </Button>
                 </DialogFooter>

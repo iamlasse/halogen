@@ -1,14 +1,14 @@
 <script setup lang="ts">
-import { colorClass, resourceCacheTag, type Importer } from '@halogenhq/core';
+import { resourceCacheTag, type Importer } from '@halogenhq/core';
 import { guessHeader, IMPORT_HEADER_BYTES, importHeaders, importMapping, isWorkbook } from '@halogenhq/core/import';
 import { router } from '@inertiajs/vue3';
-import { DownloadIcon, LoaderCircleIcon } from '@lucide/vue';
+import { DownloadIcon } from '@lucide/vue';
 import { ref, useId } from 'vue';
-import { controlSurface, fieldSurface } from '@/components/fields/control-state';
+import { fieldSurface } from '@/components/fields/control-state';
 import FileDropZone from '@/components/fields/file-drop-zone.vue';
 import DescriptionList from '@/components/patterns/description-list.vue';
 import ResponsiveDialog from '@/components/patterns/responsive-dialog.vue';
-import Button from '@/components/ui/button.vue';
+import Button from '@/components/patterns/button.vue';
 import DialogContent from '@/components/ui/dialog/dialog-content.vue';
 import DialogDescription from '@/components/ui/dialog/dialog-description.vue';
 import DialogFooter from '@/components/ui/dialog/dialog-footer.vue';
@@ -210,21 +210,10 @@ const fileErrors = [
                     <DownloadIcon aria-hidden="true" />
                     {{ t('imports.dialog.example') }}
                 </Button>
-                <Button
-                    variant="outline"
-                    :class="cn('h-control', controlSurface)"
-                    :disabled="processing"
-                    @click="emit('update:open', false)"
-                >
+                <Button variant="outline" :disabled="processing" @click="emit('update:open', false)">
                     {{ t('actions.cancel') }}
                 </Button>
-                <Button
-                    :class="cn('h-control', colorClass('primary', 'solid'))"
-                    :disabled="!file || processing"
-                    :aria-busy="processing || undefined"
-                    @click="submit"
-                >
-                    <LoaderCircleIcon v-if="processing" class="animate-spin" />
+                <Button :pending="processing" :disabled="!file" @click="submit">
                     {{ t('imports.dialog.submit') }}
                 </Button>
             </DialogFooter>

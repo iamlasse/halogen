@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { colorClass, type Exporter, type ExportFormat, type Records, type Resource } from '@halogenhq/core';
+import { type Exporter, type ExportFormat, type Records, type Resource } from '@halogenhq/core';
 import { recordsTotal } from '@halogenhq/core/table';
 import { router, usePage } from '@inertiajs/vue3';
-import { LoaderCircleIcon } from '@lucide/vue';
 import { computed, ref, useId } from 'vue';
-import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/ui/button.vue';
+import Button from '@/components/patterns/button.vue';
 import Checkbox from '@/components/ui/checkbox.vue';
 import DialogContent from '@/components/ui/dialog/dialog-content.vue';
 import DialogDescription from '@/components/ui/dialog/dialog-description.vue';
@@ -22,7 +20,6 @@ import FieldLegend from '@/components/ui/field/field-legend.vue';
 import FieldSet from '@/components/ui/field/field-set.vue';
 import RadioGroup from '@/components/ui/radio-group/radio-group.vue';
 import RadioGroupItem from '@/components/ui/radio-group/radio-group-item.vue';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import { toast } from '@/lib/toast';
 
@@ -164,21 +161,10 @@ const FORMATS: Record<string, string> = {
                 </FieldSet>
             </FieldGroup>
             <DialogFooter>
-                <Button
-                    variant="outline"
-                    :class="cn('h-control', controlSurface)"
-                    :disabled="processing"
-                    @click="emit('update:open', false)"
-                >
+                <Button variant="outline" :disabled="processing" @click="emit('update:open', false)">
                     {{ t('actions.cancel') }}
                 </Button>
-                <Button
-                    :class="cn('h-control', colorClass('primary', 'solid'))"
-                    :disabled="columns.length === 0 || processing"
-                    :aria-busy="processing || undefined"
-                    @click="submit"
-                >
-                    <LoaderCircleIcon v-if="processing" class="animate-spin" />
+                <Button :pending="processing" :disabled="columns.length === 0" @click="submit">
                     {{ t('exports.dialog.submit') }}
                 </Button>
             </DialogFooter>
