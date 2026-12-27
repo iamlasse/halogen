@@ -8,6 +8,7 @@ import RenderHook from '@/components/render-hook.vue';
 import Loading from '@/components/loading.vue';
 import Toaster, { toaster } from '@/components/toaster.vue';
 import FormRenderer from '@/components/form/form-renderer.vue';
+import FrameList from './frame-list.vue';
 import { registerCatalog } from '@halogenhq/core';
 import { shownAction } from './frame-scene';
 import { catalogUrl } from './frame-scene';
@@ -103,6 +104,7 @@ onBeforeUnmount(() => toaster.dismiss());
         :record-key="form.operation === 'create' ? undefined : '1'"
         :files="{ target: { resource: 'posts', record: form.operation === 'create' ? undefined : '1' } }"
     />
+    <FrameList v-else-if="isScene(scene, 'list')" :scene="scene" />
     <RenderHook v-else-if="isScene(scene, 'renderHook')" :hook="scene.hook" />
     <p
         v-else

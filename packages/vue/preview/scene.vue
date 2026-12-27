@@ -488,6 +488,7 @@ import P4Surfaces from './p4-surfaces.vue';
 import TableCells from './table-cells.vue';
 import RowActions from './row-actions.vue';
 import TableGrid from './table-grid.vue';
+import DataTableFixture from './data-table.vue';
 import HeaderActions from './header-actions.vue';
 import ViewPopover from './view-popover.vue';
 </script>
@@ -658,6 +659,10 @@ import ViewPopover from './view-popover.vue';
         <!-- The list's table over the corpus's scenes: headings, rows, groups, summaries. -->
         <section v-if="!noGrid" data-halogen-page="table-grid" class="mt-4">
             <TableGrid />
+        </section>
+        <!-- The table's own root over the corpus's scenes: the session answers to a stand-in for the server. -->
+        <section data-halogen-page="data-table" class="mt-4">
+            <DataTableFixture />
         </section>
         <!-- A page header's actions: a record page's, a resource page's, and a page's own. -->
         <section data-halogen-page="header-actions" class="mt-4">
