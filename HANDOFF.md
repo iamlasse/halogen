@@ -185,6 +185,48 @@ P1's toolbar pieces stay in `components/tables/` (`list-search`,
 `display-popover`, `saved-view-name-dialog`). `list-toolbar` will import
 them from there.
 
+**SIGN-OFF (2026-12-28, @Coder7, rotated at the context wall — tip
+`f29b1db5d9`, pushed). READ THIS FIRST; it supersedes the status blocks
+below where they differ.**
+- **The user's menu is DONE, not in flight.** `components/shell/nav-user.vue`
+  draws every item; the owner's "three empty bands" was a ui-sdk render
+  slot's dropped children (lesson 86), fixed in `1fe0f35cb1` and its
+  follow-up. Walked at 1440 and 390.
+- **The table's root is DRAWN and the frame draws `list`** (`table/
+  data-table.vue`, `preview/frame-list.vue`): every measured property
+  equal to the fork's react on five frozen list scenes in both frames.
+- **The gate at `58932096c6`, on a pinned copy of the tip:** the 182
+  frozen scenes 176 SAME / 6 KNOWN / 0 DIFF; the 92 table scenes 78
+  SAME / 14 DIFF, the 14 all the View button.
+- **`f29b1db5d9` is NOT YET SWEPT** — the last commit. It moves the
+  list's buttons from the button pattern to the registry's button, as
+  every react table piece does; types, lint and build are green and the
+  View button measures equal to react's. THE SUCCESSOR'S FIRST ACT: the
+  pinned gate below at `f29b1db5d9`, both sweeps. Expected: the tables at
+  92 SAME, or whatever the filters trigger still differs by.
+- **A correction to the triage below:** the View button's `bg-accent`
+  was NOT the class-2 sync. React's registry button hovers with
+  `bg-muted`; the `bg-accent` came from the vue BUTTON PATTERN's own
+  ghost and outline recipes (the same early commit as the size rules),
+  which thirteen of this slice's pieces drew through. The pattern stays
+  for `filters-popup.vue`, `table-filters.vue` and the pieces outside
+  this slice that need a pending button's place; whether those match
+  react is NOT measured.
+- **What remains, in order:** the pinned gate on `f29b1db5d9`; whatever
+  the table sweep still shows (the filters trigger's chips and the
+  filters popup are the likely next — `filters/filters-popup.vue` is a
+  P1-era piece); then the list under "What remains after the root".
+- **Frames:** 8130 = the live checkout, restarted at this tip (the
+  owner's surface; @Coder7's successor restarts it after any landing
+  that adds files); 8135 = the fork's react, the comparison — UP;
+  8153 and 8154 are STOPPED; 8150, 8151 and 8141–8143 are other lanes'.
+- **Seventeen files in this checkout are MODIFIED AND UNCOMMITTED by
+  another session** (the date, time and colour pickers, select, text
+  input, `ui/input.vue`, the entry, the copy button moved, core's
+  English catalog, `scripts/poll-halogen.sh`). None are this lane's.
+  Commit by explicit path; stage only your own hunk where a fix shares
+  a file with them (lesson 92).
+
 **WHERE R1 STANDS (2026-12-27, later — supersedes the block above):**
 every rung of the list but its root is on the branch and walked. Since
 the grid: the header actions (`actions/header-actions.ts`,
@@ -289,6 +331,63 @@ regression leg for a change to a shared piece; add
 only since the frame draws `list`. `--only` alone narrows the default
 universe, which never held the tables. A restart of either frame
 mid-run kills the run at the scene it is on (I did it once).
+
+**THE FIRST SWEEP OF THE TABLES (2026-12-27, night; the live checkout
+against 8135): 92 scenes — 72 SAME, 20 DIFF.** Each listing begins at
+the scene's first differing node and stops at eight, so the FIRST cause
+of a scene is the one to read. Triage:
+- **14 scenes begin at the View button.** Two causes in it: a wrapper
+  `span` around its label, and `bg-muted` on react against `bg-accent`
+  on vue. The span was ours and is FIXED (`51fac65e97`): the button
+  pattern wrapped its label for any defined `pending`, and a trigger's
+  props pass `pending: false`, so every trigger drawn as a button — View,
+  Filters, the toolbar's More, a row's actions — carried a node react's
+  has none of; the rest of each listing was the icon's nodes shifted by
+  it. The fill was OURS too, and I first called it the class-2 sync —
+  wrongly: react's registry button hovers with `bg-muted` at the tip;
+  the `bg-accent` was the vue button pattern's recipe. FIXED in
+  `f29b1db5d9` (thirteen pieces now draw with the registry's button).
+- **6 scenes begin in a cell** (text-column/8, /12, /16, /17,
+  text-formatting/12, /22): a row whose title column shows a placeholder
+  had NO row link — the text cell drew the placeholder bare where react
+  wraps it (`wrap(<Placeholder …/>)`), so the row had no link for a
+  screen reader to name it by, and its click led nowhere. FIXED
+  (`b1c6ab7e3c`). My hand measurements never saw it: they asked whether
+  the toolbar, the sizes and the first row were right, not every row's
+  link.
+- **The filters trigger** shows behind those in the scenes that have
+  filters: react draws a chip list with `aria-label="Filters"` and a
+  count; vue's is the older P1 shape (`filters/filters-trigger.vue`,
+  `patterns/filter-button.vue`). The next rung.
+- Every scene without a View button and with no placeholder title was
+  SAME: headers, rows, every column's cells, selection, menus, the
+  pager and the empty state are node-for-node react's.
+
+**The regression sweep on the live checkout read 159 SAME / 6 KNOWN /
+17 DIFF** — all 17 in form, infolist and layout scenes. Three read in
+full differ in files another session has left MODIFIED AND UNCOMMITTED in
+this checkout since 18:46 that day (seventeen files: the date, time and
+colour pickers, select, text input, `ui/input.vue`, `ui/field`, the
+entry, the copy button moved to `components/copy-button.vue`,
+`core/lang/en.json`, `scripts/poll-halogen.sh`). A frame that serves the
+live checkout serves those too. None are this lane's; commit by explicit
+path, and where one of theirs shares a file with a fix of yours, stage
+ONLY your own hunk (lesson 92). The pinned sweeps below are the gate.
+
+**THE GATE IS A PINNED COPY OF THE TIP, not the live checkout:**
+```
+git worktree add --detach /tmp/halogen-c7-gate <tip>
+ln -s <repo>/node_modules /tmp/halogen-c7-gate/node_modules   # never npm there
+# packages/vue/vite.gate.config.ts, in that worktree:
+#   import { mergeConfig } from 'vite'; import base from './vite.preview.config';
+#   export default mergeConfig(base, { cacheDir: '/tmp/halogen-c7-gate-cache' });
+(cd /tmp/halogen-c7-gate/packages/vue && npx vite --config vite.gate.config.ts --port 8154 --strictPort)
+(cd /tmp/halogen-c7-gate/packages/vue && node preview/parity-sweep.mjs --vue-url http://localhost:8154 --react-url http://localhost:8135 --out …)
+```
+The cache of its own is what the runbook's recipe lacks: without it a
+second frame writes its optimized dependencies into the live frames'
+`node_modules/.vite`. Remove the worktree and its link when done — a link
+like that is what emptied this checkout's node_modules (lesson 89).
 
 What remains after the root:
 - **Retire the P1 toolbar pieces** under `components/tables/` with a
@@ -1186,6 +1285,32 @@ What it found:
    some strings twice-encoded — decode until it stops being a string.
    And say each URL ONCE into a variable: the same stray quote cost four
    failed probes in one session.
+
+92. (gate) A FILE SOMEONE ELSE IS EDITING takes only your own hunk. A
+   `git add` of the whole file commits their work under your name; and
+   `git add -p` is no way out when their change sits on the line next
+   to yours — git merges both into one hunk, and I staged the removal of
+   a function the template still called. Build the content you mean
+   (HEAD plus your change), `git hash-object -w` it and
+   `git update-index --cacheinfo`; then read `git diff --cached` AND
+   `git diff` for that file: the first must be only yours, the second
+   only theirs.
+
+93. (gate) A SCRIPTED WRITE IS NOT A WRITE UNTIL IT IS READ BACK. One
+   line of a two-part fix vanished between the script and the disk —
+   the function landed, the template line that called it did not — and
+   the gate stayed green, because an unused function in `<script setup>`
+   breaks nothing. The walk would have shown no fix and called it
+   mine-to-chase. After writing by script, `grep` for what you wrote;
+   prefer the edit tool.
+
+94. (sweep) A DIFF LISTING STARTS AT THE FIRST DIFFERING NODE and stops
+   at eight lines. Read the FIRST pair: it names the cause, and the
+   rest is usually that node's insert shifting what follows. A scene
+   whose listing starts deep in a row is not "more of the toolbar" —
+   it is a cell. And hand-picked measurements cannot stand in for the
+   sweep: I measured the toolbar, the sizes and the first row of a
+   scene and called it equal while six scenes had rows with no link.
 
 ## The parity sweep as a tool (the successor's first tooling task)
 
