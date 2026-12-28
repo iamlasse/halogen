@@ -27,6 +27,7 @@ import { type MenuTarget } from '@/components/actions/shared-menus';
 import { ROWS, type Drawn } from '@/components/table/data-table-cells';
 import DataTableEmpty from '@/components/table/data-table-empty.vue';
 import DataTableGrid from '@/components/table/data-table-grid.vue';
+import ListCards from '@/components/table/list-cards.vue';
 import DataTablePagination from '@/components/table/data-table-pagination.vue';
 import DataTableScroll from '@/components/table/data-table-scroll.vue';
 import ListFrame from '@/components/table/list-frame.vue';
@@ -138,9 +139,13 @@ const resource = useKept(() => schema);
 const base = computed(() => `${panel.value.path}/${resource.value.slug}`);
 const listBase = computed(() => listUrl(panel.value.path, resource.value));
 const narrow = useIsBelow('sm');
-// shortcut: the card list (react list-cards + data-table-cards, 445 lines) waits for its slice; a narrow list and a
-// table with a columns layout draw the grid meanwhile, where react draws each record as a card.
-const cards = false;
+// A row of every column would scroll sideways on a phone, so there each record is a card, unless the table opts out,
+// and a table with a columns layout lays its records out as cards at every width.
+const cards = computed(
+    () =>
+        (resource.value.table.columnsLayout ?? []).length > 0 ||
+        (narrow.value && resource.value.table.withoutStackedOnMobile !== true),
+);
 // A client-side table sorts and searches in the browser, and a list that scrolls infinitely joins its pages.
 const infinite = computed(() => !!resource.value.table.infiniteScroll && !embedded);
 // shortcut: a client-side table (react ClientDataTable, over its features' chunk) draws as a server one meanwhile.
@@ -196,7 +201,7 @@ const listRunner = useActionRunner(
 );
 // A reorderable table's rows move by their handles while the user reorders them, in the table's own order, which a
 // search, a filter or a sort ends.
-const reorderable = computed(() => !!resource.value.table.reorderable && !embedded && !cards);
+const reorderable = computed(() => !!resource.value.table.reorderable && !embedded && !cards.value);
 const reorderingOn = ref(false);
 const inTableOrder = computed(() => listsTableOrder(query, resource.value.table));
 const reordering = computed(() => reorderable.value && reorderingOn.value && inTableOrder.value);
@@ -259,7 +264,7 @@ const { rows: rowsContext, stateOf } = useRowsContext(() => ({
     shownRows: list.shownRows.value,
     linkColumns: linkColumns.value,
     title: title.value,
-    cards,
+    cards: cards.value,
     infinite: infinite.value,
     rules,
     expansion,
@@ -391,7 +396,31 @@ const Rows = ({ infinite: scrolls }: { infinite: boolean }, { slots }: SetupCont
         <SharedTips>
             <SharedMenus :groups="menus">
                 <template #items="{ group, target }"><component :is="menuItems(group, target)" /></template>
-                <component :is="Rows" :infinite="infinite">
+                <ListCards
+                    v-if="cards"
+                    :resource="resource"
+                    :state-of="stateOf"
+                    :runs="list.runs.value"
+                    :is-empty="list.rows.value.length === 0"
+                    :selectable="rules.selectable && embedded?.choosing?.multiple !== false"
+                    :loading="loading"
+                    :columns="shownColumns"
+                    :link-column="linkColumns[0]"
+                    :is-collapsed="list.isCollapsed"
+                    :group-props="list.groupProps"
+                >
+                    <template #empty>
+                        <DataTableEmpty
+                            :resource="resource"
+                            :narrowed="narrowed"
+                            :create-url="createUrl"
+                            :header-actions="headerActions"
+                            :states="toolbarStates"
+                            :on-reset="session.reset"
+                        />
+                    </template>
+                </ListCards>
+                <component :is="Rows" v-else :infinite="infinite">
                     <DataTableGrid
                         :table="list.table"
                         :resource="resource"
