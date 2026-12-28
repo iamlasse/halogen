@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Align, Side } from '@ui-sdk/core';
-import { PopoverContent as PopoverContentPrimitive } from '@ui-sdk/vue/popover';
+import { PopoverContent as PopoverContentPrimitive, type PopoverInitialFocus } from '@ui-sdk/vue/popover';
 import type { HTMLAttributes } from 'vue';
 import { cn } from '@/lib/cn';
 
@@ -10,12 +10,14 @@ const {
     alignOffset = 0,
     side = 'bottom',
     sideOffset = 4,
+    initialFocus,
 } = defineProps<{
     class?: HTMLAttributes['class'];
     align?: Align;
     alignOffset?: number;
     side?: Side;
     sideOffset?: number;
+    initialFocus?: PopoverInitialFocus;
 }>();
 
 const classes =
@@ -28,6 +30,7 @@ const classes =
         :align-offset="alignOffset"
         :side="side"
         :side-offset="sideOffset"
+        :initial-focus="initialFocus"
         :class="cn(classes, className)"
     >
         <template v-for="(_, slot) in $slots" #[slot]="scope">

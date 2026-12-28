@@ -22,6 +22,7 @@ import { RECORD_PROPS, listsTableOrder, opensDefaultView, shownTab, type ListPar
 import { Fragment, computed, h, provide, ref, shallowRef, toRef, watch, type SetupContext, type VNode } from 'vue';
 import ViewModal from '@/components/actions/view-modal.vue';
 import SharedMenus from '@/components/actions/shared-menus.vue';
+import SharedTips from '@/components/patterns/shared-tips.vue';
 import { type MenuTarget } from '@/components/actions/shared-menus';
 import { ROWS, type Drawn } from '@/components/table/data-table-cells';
 import DataTableEmpty from '@/components/table/data-table-empty.vue';
@@ -387,37 +388,39 @@ const Rows = ({ infinite: scrolls }: { infinite: boolean }, { slots }: SetupCont
                 :on-reset="session.reset"
             />
         </Suspense>
-        <SharedMenus :groups="menus">
-            <template #items="{ group, target }"><component :is="menuItems(group, target)" /></template>
-            <component :is="Rows" :infinite="infinite">
-                <DataTableGrid
-                    :table="list.table"
-                    :resource="resource"
-                    :layout="layout"
-                    :schema-columns="schemaColumns"
-                    :runs="list.runs.value"
-                    :multi-sort="multiSort"
-                    :loading="loading"
-                    :table-ref="elements.tableElement"
-                    :state-of="stateOf"
-                    :row-indexes="list.rowIndexes.value"
-                    :group-props="list.groupProps"
-                    :is-collapsed="list.isCollapsed"
-                    :reordering="reorderingProps"
-                >
-                    <template #empty>
-                        <DataTableEmpty
-                            :resource="resource"
-                            :narrowed="narrowed"
-                            :create-url="createUrl"
-                            :header-actions="headerActions"
-                            :states="toolbarStates"
-                            :on-reset="session.reset"
-                        />
-                    </template>
-                </DataTableGrid>
-            </component>
-        </SharedMenus>
+        <SharedTips>
+            <SharedMenus :groups="menus">
+                <template #items="{ group, target }"><component :is="menuItems(group, target)" /></template>
+                <component :is="Rows" :infinite="infinite">
+                    <DataTableGrid
+                        :table="list.table"
+                        :resource="resource"
+                        :layout="layout"
+                        :schema-columns="schemaColumns"
+                        :runs="list.runs.value"
+                        :multi-sort="multiSort"
+                        :loading="loading"
+                        :table-ref="elements.tableElement"
+                        :state-of="stateOf"
+                        :row-indexes="list.rowIndexes.value"
+                        :group-props="list.groupProps"
+                        :is-collapsed="list.isCollapsed"
+                        :reordering="reorderingProps"
+                    >
+                        <template #empty>
+                            <DataTableEmpty
+                                :resource="resource"
+                                :narrowed="narrowed"
+                                :create-url="createUrl"
+                                :header-actions="headerActions"
+                                :states="toolbarStates"
+                                :on-reset="session.reset"
+                            />
+                        </template>
+                    </DataTableGrid>
+                </component>
+            </SharedMenus>
+        </SharedTips>
         <p v-if="searchCapped" role="status" class="text-sm text-muted-foreground">{{ t('table.search_capped') }}</p>
         <DataTablePagination
             v-if="!embedded?.withoutPagination && !infinite"
