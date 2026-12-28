@@ -68,9 +68,14 @@ const aria = (hidden: boolean) => (hidden ? { 'aria-hidden': true } : { role: 'i
         :text="shown"
         class="inline-flex cursor-default rounded-sm"
     >
-        <!-- An icon alone names the value, inside its tooltip's trigger as outside it. -->
-        <Icon v-if="iconName" :name="iconName" :class="iconClass" v-bind="aria(false)" />
-        <component :is="fallback" v-else-if="fallback" :class="iconClass" v-bind="aria(false)" />
+        <!-- An icon alone names the value, inside its tooltip's trigger as outside it. The trigger is the focusable
+             span react renders for it (icon-column's tabIndex 0, which the focus needs to show the tip). -->
+        <template #trigger="{ props, class: triggerClass }">
+            <span v-bind="props" :class="triggerClass" tabindex="0">
+                <Icon v-if="iconName" :name="iconName" :class="iconClass" v-bind="aria(false)" />
+                <component :is="fallback" v-else-if="fallback" :class="iconClass" v-bind="aria(false)" />
+            </span>
+        </template>
     </Tip>
     <span v-else-if="shown !== undefined" class="inline-flex items-center gap-1.5">
         <Icon v-if="iconName" :name="iconName" :class="iconClass" aria-hidden="true" />
