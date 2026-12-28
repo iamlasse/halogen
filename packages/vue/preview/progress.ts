@@ -27,7 +27,11 @@ export const BATCHES: Batch[] = [
             },
             { name: 'Display control', status: 'collected', note: 'density, groups, columns, layout' },
             { name: 'Badge tones + row kebab', status: 'collected', note: 'per-value tones; actions fold into More' },
-            { name: 'Text item (column cell)', status: 'collected', note: 'tones, labels, numbers, dates, cuts' },
+            {
+                name: 'Text item (column cell)',
+                status: 'collected',
+                note: 'tones, labels, numbers, dates, cuts; a narrow list draws its records as CARDS, as react’s (274dd51d8e: walked at 390, screenshots pixel-identical; sweeps 176/6/0 + 92/0/0)',
+            },
             { name: 'Progress-bar columns', status: 'queued', note: 'the demo bar’s meter' },
             { name: 'Pagination chrome', status: 'queued', note: 'page controls under the table' },
             { name: 'Column narrowing/toggle + results count', status: 'queued', note: 'the bar’s remainder' },
