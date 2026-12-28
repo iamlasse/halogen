@@ -24,7 +24,7 @@ const { view, open, finalFocus, onClosed } = defineProps<{
 const emit = defineEmits<{ 'update:open': [open: boolean] }>();
 
 const t = useTranslator();
-const width = computed(() => cn('@container', modalWidth(null, '2xl')));
+const width = computed(() => cn('responsive-dialog modal @container', modalWidth(null, '2xl')));
 const title = computed(() =>
     view ? t('resources.pages.view.title', { title: recordTitle(view.resource, view.record) }) : undefined,
 );
@@ -38,7 +38,7 @@ const title = computed(() =>
         @update:open="(next) => emit('update:open', next)"
         @open-change-complete="(next: boolean) => !next && onClosed()"
     >
-        <DialogContent :class="width" :final-focus="finalFocus">
+        <DialogContent initial-focus="content" :class="width" :final-focus="finalFocus">
             <DialogHeader v-if="!view || !title">
                 <DialogTitle class="flex items-center gap-2">
                     <LoaderCircleIcon class="animate-spin" />
@@ -49,7 +49,7 @@ const title = computed(() =>
                 <DialogHeader class="pe-8">
                     <DialogTitle>{{ title }}</DialogTitle>
                 </DialogHeader>
-                <div :class="DIALOG_BODY">
+                <div class="overscroll-contain" :class="DIALOG_BODY">
                     <RecordView v-bind="view" :fills-page="false" />
                 </div>
             </template>

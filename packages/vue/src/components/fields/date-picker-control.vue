@@ -78,7 +78,7 @@ const boxClasses = cn(
         :max="component.maxDate ?? undefined"
         :unavailable="component.disabledDates?.length ? component.disabledDates : undefined"
         :week-starts-on="component.firstDayOfWeek ?? undefined"
-        :close-on-select="!component.withoutClosingOnDateSelection"
+        :close-on-select="!$slots.time && !component.withoutClosingOnDateSelection"
         :time-zone="component.withoutTime || component.withoutTimezone ? undefined : zone"
         :default-month="defaultMonth"
         :controller
@@ -103,6 +103,7 @@ const boxClasses = cn(
                 <Icon :name="prefixIcon" aria-hidden="true" />
             </InputGroupAddon>
             <InputGroupAddon align="inline-end">
+                <slot name="summary" />
                 <Icon v-if="suffixIcon" :name="suffixIcon" aria-hidden="true" />
                 <DatePickerTrigger :aria-label="t('forms.fields.date.choose', { label })">
                     <template #render="{ props: triggerProps, children }">
@@ -115,7 +116,12 @@ const boxClasses = cn(
             </InputGroupAddon>
         </InputGroup>
         <DatePickerContent :class="POPUP">
-            <CalendarMonths />
+            <div class="flex">
+                <CalendarMonths />
+                <div v-if="$slots.time" class="flex gap-1 border-s p-2">
+                    <slot name="time" />
+                </div>
+            </div>
         </DatePickerContent>
     </DatePicker>
 </template>

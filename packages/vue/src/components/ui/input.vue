@@ -16,3 +16,21 @@ const classes =
         </template>
     </InputPrimitive>
 </template>
+
+<style scoped>
+input[type='search']::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    width: 1rem;
+    height: 1rem;
+    cursor: pointer;
+    color: var(--muted-foreground);
+    background:
+        linear-gradient(currentColor, currentColor) center / 100% 2px no-repeat,
+        linear-gradient(currentColor, currentColor) center / 2px 100% no-repeat;
+    transform: rotate(45deg);
+}
+
+input[type='search']::-webkit-search-cancel-button:hover {
+    color: var(--foreground);
+}
+</style>

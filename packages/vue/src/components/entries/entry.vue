@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Alignment, EntryComponent } from '@halogenhq/core';
 import { computed } from 'vue';
-import CopyButton from '@/components/entries/copy-button.vue';
+import CopyButton from '@/components/copy-button.vue';
 import EntryContent from '@/components/entries/entry-content.vue';
 import type { RenderSchema } from '@/components/entries/render-schema';
 import type { RenderSuffixAction } from '@/components/entries/render-suffix-action';
@@ -64,7 +64,11 @@ const valueClass = computed(() =>
             {{ component.label }}
         </FieldTitle>
         <div :class="valueClass">
-            <div v-if="copyable || suffix" class="flex min-w-0 items-start gap-1">
+            <div
+                v-if="copyable || suffix"
+                class="flex min-w-0 gap-1"
+                :class="component.component === 'ColorEntry' ? 'items-center' : 'items-start'"
+            >
                 <div class="min-w-0">
                     <EntryValue :url :tooltip="component.tooltip" :new-tab="!!component.openUrlInNewTab">
                         <EntryContent :component :value :render-schema />

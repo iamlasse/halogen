@@ -2,9 +2,11 @@
 import type { DateTimePicker, TimePicker } from '@halogenhq/core';
 import { steppedTimes, withSeconds } from '@halogenhq/core/date-time';
 import { TimeInput } from '@ui-sdk/vue/time-input';
-import { Select as SelectRoot, SelectContent, SelectItem } from '@ui-sdk/vue/select';
+import { Select as SelectRoot } from '@ui-sdk/vue/select';
 import { computed } from 'vue';
 import { controlState } from '@/components/fields/control-state';
+import SelectContent from '@/components/ui/select/select-content.vue';
+import SelectItem from '@/components/ui/select/select-item.vue';
 import SelectTrigger from '@/components/ui/select/select-trigger.vue';
 import SelectValue from '@/components/ui/select/select-value.vue';
 import InputGroup from '@/components/ui/input-group/input-group.vue';

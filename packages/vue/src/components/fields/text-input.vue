@@ -39,7 +39,7 @@ const textOf = (written: unknown) => (written == null ? '' : String(written));
 // A text prefix or suffix sits on a muted add-on of its own, apart from what the user types, with a divider in the
 // frame's colour.
 const MUTED_PREFIX = 'self-stretch rounded-s-inherit border-e border-input bg-inset pe-2.5';
-const MUTED_SUFFIX = 'self-stretch rounded-e-inherit border-s border-input bg-inset ps-2.5';
+const MUTED_SUFFIX = 'self-stretch rounded-e-inherit border-s border-input bg-inset ps-2.5 has-[>button]:me-0';
 
 // A number input reads what is typed in the page's formatting locale, as "1,5" in Vietnamese, and writes a JSON
 // number, or the text as typed when the locale can't read it, which the server refuses as a field error. A money mask

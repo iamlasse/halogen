@@ -3,7 +3,6 @@ import { cellState, colorClass, isBlank, splitList, type ResourceRecord, type Te
 import { formatDate } from '@halogenhq/core/formatted-date';
 import { fallbackLocale } from '@halogenhq/core/content-locales';
 import { awaitsLazyState } from '@halogenhq/core/table';
-import { CopyIcon } from '@lucide/vue';
 import { computed, h, ref, type VNode } from 'vue';
 import type { ColumnCellProps, RowLinkWrapper } from '@/components/columns/column-cell';
 import CutText from '@/components/columns/cut-text.vue';
@@ -26,7 +25,7 @@ import Icon from '@/components/icon.vue';
 import FallbackLocale from '@/components/patterns/fallback-locale.vue';
 import Tip from '@/components/patterns/tip.vue';
 import Button from '@/components/ui/button.vue';
-import { copyText } from '@/lib/clipboard';
+import CopyButton from '@/components/copy-button.vue';
 import { cn } from '@/lib/cn';
 import { useFormattingLocale, useTimeZone } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
@@ -206,8 +205,6 @@ const drawBlock = (): VNode =>
         drawExpand(),
     ]);
 
-const copy = () => void copyText(items.value.map(valueText).join(', '), t);
-
 // A value's place when it is empty sits in the row's link too, as the value would: the row keeps its one link, whatever
 // its title column shows.
 const drawEmpty = (): VNode => {
@@ -226,14 +223,6 @@ const drawEmpty = (): VNode => {
             <component :is="drawBlock()" />
         </span>
         <component :is="drawBlock()" v-else />
-        <Button
-            v-if="column.copyable"
-            variant="ghost"
-            size="icon-xs"
-            :aria-label="t('table.copy', { label: column.label })"
-            @click="copy"
-        >
-            <CopyIcon />
-        </Button>
+        <CopyButton v-if="column.copyable" :label="column.label" :value="items.map(valueText).join(', ')" />
     </span>
 </template>

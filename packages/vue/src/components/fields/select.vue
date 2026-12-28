@@ -2,7 +2,7 @@
 import { errorId, type OptionLabels, type Select, type SelectOption } from '@halogenhq/core';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { useAsyncOptions } from '@ui-sdk/vue/async-options';
-import { Select as SelectRoot, SelectClear, SelectContent } from '@ui-sdk/vue/select';
+import { Select as SelectRoot, SelectClear } from '@ui-sdk/vue/select';
 import { computed, ref, watch, type ComponentPublicInstance, type ComputedRef } from 'vue';
 import FieldHeading from '@/components/fields/field-heading.vue';
 import FieldHelperText from '@/components/fields/field-helper-text.vue';
@@ -32,6 +32,7 @@ import { Combobox } from '@/components/ui/combobox';
 import Field from '@/components/ui/field/field.vue';
 import FieldDescription from '@/components/ui/field/field-description.vue';
 import FieldError from '@/components/ui/field/field-error.vue';
+import SelectContent from '@/components/ui/select/select-content.vue';
 import SelectValue from '@/components/ui/select/select-value.vue';
 import { getJson } from '@/lib/http';
 import { useTranslator } from '@/lib/i18n';

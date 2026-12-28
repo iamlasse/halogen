@@ -92,7 +92,7 @@ const showsClear = computed(() => nullable && text.value !== '' && !readOnly);
                             :aria-label="t('forms.fields.color.pick')"
                             :aria-controls="id"
                             :disabled
-                            class="relative size-6 shrink-0 cursor-pointer overflow-hidden rounded-sm border border-border disabled:cursor-not-allowed"
+                            class="relative block size-6 shrink-0 cursor-pointer overflow-hidden rounded-sm border border-border disabled:cursor-not-allowed"
                         >
                             <ColorPickerSwatch v-if="color" class="absolute inset-0 bg-(--color-picker-color)" />
                             <span
