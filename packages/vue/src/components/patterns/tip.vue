@@ -3,7 +3,6 @@ import type { HTMLAttributes } from 'vue';
 import Tooltip from '@/components/ui/tooltip/tooltip.vue';
 import TooltipContent from '@/components/ui/tooltip/tooltip-content.vue';
 import TooltipTrigger from '@/components/ui/tooltip/tooltip-trigger.vue';
-import { cn } from '@/lib/cn';
 
 // A tooltip over a trigger: the trigger that shows it comes in the `trigger` slot, which receives the trigger's own
 // props to bind — a button without one — or else the text stands for a value that names itself through a focusable
@@ -29,9 +28,11 @@ const {
         <TooltipTrigger>
             <template #render="{ props }">
                 <slot name="trigger" :props="props" :class="className">
-                    <span v-bind="props" tabindex="0" :class="cn('inline-flex cursor-default rounded-sm', className)">
+                    <!-- The trigger's own element is a button, as react's `renderElement('button', …)` draws when no
+                    `render` comes in; it carries the caller's classes and nothing of the pattern's. -->
+                    <button v-bind="props" type="button" :class="className">
                         <slot />
-                    </span>
+                    </button>
                 </slot>
             </template>
         </TooltipTrigger>
