@@ -15,7 +15,7 @@ import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import { fieldSurface } from '@/components/fields/control-state';
 import ColumnManager from '@/components/table/column-manager.vue';
 import SavedViewsMenu from '@/components/table/saved-views-menu.vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import FiltersForm from '@/components/filters/table-filters.vue';
 import Label from '@/components/ui/label.vue';
 import PopoverTitle from '@/components/ui/popover/popover-title.vue';

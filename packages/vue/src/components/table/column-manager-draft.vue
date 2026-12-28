@@ -16,7 +16,7 @@ import { ArrowDownIcon, ArrowUpIcon, PinIcon } from '@lucide/vue';
 import { computed, ref, useId } from 'vue';
 import { fieldSurface } from '@/components/fields/control-state';
 import Tip from '@/components/patterns/tip.vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import Checkbox from '@/components/ui/checkbox.vue';
 import Input from '@/components/ui/input.vue';
 import Label from '@/components/ui/label.vue';
@@ -120,8 +120,7 @@ const commitWidth = (name: string) => {
                         <Button
                             v-bind="props"
                             variant="ghost"
-                            icon-only
-                            size="sm"
+                            size="icon-sm"
                             :aria-pressed="row.pinned"
                             :disabled="row.isKept"
                             focusable-when-disabled
@@ -136,8 +135,7 @@ const commitWidth = (name: string) => {
                         <Button
                             v-bind="props"
                             variant="ghost"
-                            icon-only
-                            size="sm"
+                            size="icon-sm"
                             :disabled="row.isKept || row.first"
                             focusable-when-disabled
                             @click="onChange(withMoved(draft, movable, row.name, -1))"
@@ -151,8 +149,7 @@ const commitWidth = (name: string) => {
                         <Button
                             v-bind="props"
                             variant="ghost"
-                            icon-only
-                            size="sm"
+                            size="icon-sm"
                             :disabled="row.isKept || row.last"
                             focusable-when-disabled
                             @click="onChange(withMoved(draft, movable, row.name, 1))"

@@ -4,7 +4,7 @@ import { router } from '@inertiajs/vue3';
 import { RefreshCwIcon } from '@lucide/vue';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import { useTranslator } from '@/lib/i18n';
 import { cn } from '@/lib/cn';
 

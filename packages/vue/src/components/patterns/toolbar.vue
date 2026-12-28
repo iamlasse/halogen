@@ -32,7 +32,7 @@ import { computed, ref, watchPostEffect } from 'vue';
 import { useTranslator } from '@/lib/i18n';
 import { cn } from '@/lib/cn';
 import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import DropdownMenu from '@/components/ui/dropdown-menu/dropdown-menu.vue';
 import DropdownMenuContent from '@/components/ui/dropdown-menu/dropdown-menu-content.vue';
 import DropdownMenuSeparator from '@/components/ui/dropdown-menu/dropdown-menu-separator.vue';
@@ -115,12 +115,12 @@ const hasMenu = computed(() => overflow.value.length > 0 || alwaysMore.value);
             <DropdownMenu>
                 <DropdownMenuTrigger>
                     <template #render="{ props: triggerProps }">
-                        <!-- Both sizes are outlined on the card, as a row's other outlined controls are. -->
+                        <!-- Both sizes are outlined on the card, as a row's other outlined controls are: the registry's
+                             outline button on the control's surface. -->
                         <Button
                             v-bind="triggerProps"
                             variant="outline"
-                            icon-only
-                            :size="size === 'sm' ? 'sm' : 'md'"
+                            :size="size === 'sm' ? 'icon-sm' : 'icon'"
                             :class="
                                 size === 'sm'
                                     ? cn('relative hit-area size-control-sm', controlSurface)

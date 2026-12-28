@@ -3,9 +3,9 @@ import type { HTMLAttributes } from 'vue';
 import { useTranslator } from '@/lib/i18n';
 import { cn } from '@/lib/cn';
 import AliasedIcon from '@/components/aliased-icon.vue';
+import Button from '@/components/ui/button.vue';
 import { FilterIcon } from '@lucide/vue';
 import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
 
 // The button that opens a list's or a dashboard's filters, with the count of the active ones.
 const { count, class: className } = defineProps<{
@@ -18,6 +18,7 @@ const t = useTranslator();
 </script>
 
 <template>
+    <!-- The registry's outline button on the control's surface, as react's. -->
     <Button variant="outline" :class="cn('h-control', controlSurface, className)">
         <AliasedIcon alias="tablesFiltersTriggerButton" :fallback="FilterIcon" aria-hidden="true" />
         {{ t('table.filters.label') }}

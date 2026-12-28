@@ -3,7 +3,7 @@ import { readJson, removeStorage, writeJson } from '@halogenhq/core';
 import { PauseIcon, PlayIcon } from '@lucide/vue';
 import { computed } from 'vue';
 import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import Tooltip from '@/components/ui/tooltip/tooltip.vue';
 import TooltipContent from '@/components/ui/tooltip/tooltip-content.vue';
 import TooltipTrigger from '@/components/ui/tooltip/tooltip-trigger.vue';
@@ -54,7 +54,7 @@ const label = computed(() => t(paused.value ? 'table.polling.resume' : 'table.po
                 <Button
                     v-bind="props"
                     variant="outline"
-                    icon-only
+                    size="icon"
                     :class="cn('size-control', controlSurface)"
                     :aria-label="label"
                     @click="flip"

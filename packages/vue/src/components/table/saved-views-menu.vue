@@ -3,7 +3,7 @@ import { type SavedView, type SavedViewWrite, type SavedViews, type TableLayout 
 import { activeView, savedViewsUrl, viewGroups, viewQuery, viewUrl } from '@halogenhq/core/table';
 import { computed, ref } from 'vue';
 import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import AlertDialog from '@/components/ui/alert-dialog/alert-dialog.vue';
 import AlertDialogAction from '@/components/ui/alert-dialog/alert-dialog-action.vue';
 import AlertDialogCancel from '@/components/ui/alert-dialog/alert-dialog-cancel.vue';

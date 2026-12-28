@@ -8,7 +8,7 @@ import CreateLink from '@/components/create-link.vue';
 import { controlSurface } from '@/components/fields/control-state';
 import HostComponent from '@/components/host-component.vue';
 import Icon from '@/components/icon.vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import RenderHook from '@/components/render-hook.vue';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';

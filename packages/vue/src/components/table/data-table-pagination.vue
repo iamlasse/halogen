@@ -13,7 +13,7 @@ import {
 import { ChevronLeftIcon, ChevronRightIcon, ChevronsLeftIcon, ChevronsRightIcon } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
 import { controlSurface, fieldSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import Input from '@/components/ui/input.vue';
 import Select from '@/components/ui/select/select.vue';
 import SelectContent from '@/components/ui/select/select-content.vue';
@@ -153,8 +153,7 @@ const jumpTo = (event: KeyboardEvent) => {
                     <Button
                         v-if="table.extremePaginationLinks"
                         variant="outline"
-                        icon-only
-                        size="sm"
+                        size="icon-sm"
                         :class="cn('size-control-sm', controlSurface, 'text-muted-foreground')"
                         :aria-label="t('table.pagination.first')"
                         :disabled="!pages.extremes.first"
@@ -223,8 +222,7 @@ const jumpTo = (event: KeyboardEvent) => {
                     <Button
                         v-if="pages.hasLast"
                         variant="outline"
-                        icon-only
-                        size="sm"
+                        size="icon-sm"
                         :class="cn('size-control-sm', controlSurface, 'text-muted-foreground')"
                         :aria-label="t('table.pagination.last')"
                         :disabled="!pages.extremes.last"

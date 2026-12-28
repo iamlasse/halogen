@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { XIcon } from '@lucide/vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import Toolbar, { type ToolbarItem } from '@/components/patterns/toolbar.vue';
 import Separator from '@/components/ui/separator.vue';
 import { useTranslator } from '@/lib/i18n';
@@ -44,8 +44,7 @@ const t = useTranslator();
         <Toolbar :items="actions" :label="t('table.actions.open_bulk')" size="sm" class="flex-1" />
         <Button
             variant="ghost"
-            icon-only
-            size="sm"
+            size="icon-sm"
             class="relative hit-area size-control-sm"
             :aria-label="t('table.selection.clear')"
             @click="onClear"

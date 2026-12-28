@@ -2,7 +2,7 @@
 import type { Filter, FilterIndicator, FilterValue } from '@halogenhq/core';
 import { formFilterRecord, indicatorOf, type FilterLabels } from '@halogenhq/core/filters';
 import { computed } from 'vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import FilterChips, { type FilterChip } from '@/components/patterns/filter-chips.vue';
 import { useTranslator } from '@/lib/i18n';
 

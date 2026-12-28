@@ -6,8 +6,8 @@ import AliasedIcon from '@/components/aliased-icon.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import { controlSurface } from '@/components/fields/control-state';
 import { lazyExport } from '@/lib/lazy';
-import Button from '@/components/patterns/button.vue';
 import Skeleton from '@/components/ui/skeleton.vue';
+import Button from '@/components/ui/button.vue';
 import Popover from '@/components/ui/popover/popover.vue';
 import PopoverContent from '@/components/ui/popover/popover-content.vue';
 import PopoverTrigger from '@/components/ui/popover/popover-trigger.vue';
@@ -74,6 +74,7 @@ const open = ref(false);
     <Popover :open="open" :presentation="sheet ? 'sheet' : 'popover'" @update:open="(next) => (open = next)">
         <PopoverTrigger>
             <template #render="{ props }">
+                <!-- The registry's outline button on the control's surface, as react's View button. -->
                 <Button v-bind="props" variant="outline" :class="cn('h-control', controlSurface, className)">
                     <Settings2Icon aria-hidden="true" />
                     {{ t('table.view') }}

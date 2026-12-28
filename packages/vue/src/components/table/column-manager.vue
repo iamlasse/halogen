@@ -2,7 +2,7 @@
 import { colorClass, sameJson, type Column, type ColumnManagerLayout, type TableLayout } from '@halogenhq/core';
 import { h, mergeProps, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { controlSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import ResponsiveDialog from '@/components/patterns/responsive-dialog.vue';
 import ColumnManagerDraft from '@/components/table/column-manager-draft.vue';
 import DialogContent from '@/components/ui/dialog/dialog-content.vue';

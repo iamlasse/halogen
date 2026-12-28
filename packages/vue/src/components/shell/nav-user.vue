@@ -9,7 +9,7 @@ import RenderHook from '@/components/render-hook.vue';
 import Avatar from '@/components/ui/avatar/avatar.vue';
 import AvatarFallback from '@/components/ui/avatar/avatar-fallback.vue';
 import AvatarImage from '@/components/ui/avatar/avatar-image.vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import DropdownMenu from '@/components/ui/dropdown-menu/dropdown-menu.vue';
 import DropdownMenuContent from '@/components/ui/dropdown-menu/dropdown-menu-content.vue';
 import DropdownMenuGroup from '@/components/ui/dropdown-menu/dropdown-menu-group.vue';
@@ -135,7 +135,7 @@ const logout = () =>
         </template>
         <DropdownMenuTrigger v-else>
             <template #render="{ props }">
-                <Button :ref="setTrigger" v-bind="props" variant="ghost" icon-only class="rounded-full">
+                <Button :ref="setTrigger" v-bind="props" variant="ghost" size="icon" class="rounded-full">
                     <Avatar aria-hidden="true">
                         <AvatarImage v-if="user.avatarUrl" :src="user.avatarUrl" alt="" />
                         <AvatarFallback aria-hidden="true">{{ initials(user.name) }}</AvatarFallback>

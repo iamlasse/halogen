@@ -3,7 +3,7 @@ import { colorClass, isBlankText, type SavedView, type SavedViewWrite, type Tabl
 import { LoaderCircleIcon } from '@lucide/vue';
 import { ref, useId } from 'vue';
 import { controlSurface, fieldSurface } from '@/components/fields/control-state';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 import ResponsiveDialog from '@/components/patterns/responsive-dialog.vue';
 import type { Naming } from '@/components/table/saved-views-menu';
 import Checkbox from '@/components/ui/checkbox.vue';
