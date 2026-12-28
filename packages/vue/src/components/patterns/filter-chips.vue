@@ -10,21 +10,13 @@ export type FilterChip = {
     onRemove?: (() => void) | null;
     class?: HTMLAttributes['class'];
 };
-
-// The next chip's button, or the one before it, takes the focus of one that leaves with its chip.
-function focusNeighbour(remove: HTMLElement) {
-    const chip = remove.closest('li');
-    const button = (item: Element | null | undefined) =>
-        item?.querySelector<HTMLElement>('[data-filter-chip-remove]') ?? undefined;
-    (button(chip?.nextElementSibling) ?? button(chip?.previousElementSibling))?.focus();
-}
 </script>
 
 <script setup lang="ts">
 import { useTranslator } from '@/lib/i18n';
 import { cn } from '@/lib/cn';
 import { XIcon } from '@lucide/vue';
-import Button from '@/components/patterns/button.vue';
+import Button from '@/components/ui/button.vue';
 
 const { chips, class: className } = defineProps<{
     chips: FilterChip[];
@@ -33,8 +25,7 @@ const { chips, class: className } = defineProps<{
 
 const t = useTranslator();
 
-const remove = (chip: FilterChip, event: MouseEvent) => {
-    focusNeighbour(event.currentTarget as HTMLElement);
+const remove = (chip: FilterChip) => {
     chip.onRemove?.();
 };
 </script>
@@ -50,12 +41,10 @@ const remove = (chip: FilterChip, event: MouseEvent) => {
                 <Button
                     v-if="chip.onRemove"
                     variant="ghost"
-                    icon-only
-                    size="xs"
+                    size="icon-xs"
                     class="relative hit-area"
                     :aria-label="t('table.filters.remove', { indicator: chip.label })"
-                    data-filter-chip-remove=""
-                    @click="(event) => remove(chip, event)"
+                    @click="remove(chip)"
                 >
                     <XIcon aria-hidden="true" />
                 </Button>
@@ -70,12 +59,10 @@ const remove = (chip: FilterChip, event: MouseEvent) => {
             <Button
                 v-if="chip.onRemove"
                 variant="ghost"
-                icon-only
-                size="xs"
+                size="icon-xs"
                 class="relative hit-area"
                 :aria-label="t('table.filters.remove', { indicator: chip.label })"
-                data-filter-chip-remove=""
-                @click="(event) => remove(chip, event)"
+                @click="remove(chip)"
             >
                 <XIcon aria-hidden="true" />
             </Button>
