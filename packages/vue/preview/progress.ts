@@ -23,7 +23,7 @@ export const BATCHES: Batch[] = [
             {
                 name: 'Filters button + panel',
                 status: 'collected',
-                note: 'the wire-shaped filter form; a chip’s remove is the registry’s button (013ae011a4’s gate: 176/6/0 frozen, tables 91/1 — the last DIFF is the disclosed shared-tips trim)',
+                note: 'the wire-shaped filter form; the tip and reason share one tooltip and popover with the rows (42ab7b26cd’s gate: 176/6/0 frozen, tables 92/0 — the sweep is clean)',
             },
             { name: 'Display control', status: 'collected', note: 'density, groups, columns, layout' },
             { name: 'Badge tones + row kebab', status: 'collected', note: 'per-value tones; actions fold into More' },
