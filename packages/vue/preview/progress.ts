@@ -20,7 +20,7 @@ export const BATCHES: Batch[] = [
         areas: [
             { name: 'Views menu + saved views', status: 'collected', note: 'save, rename, copy, apply, delete' },
             { name: 'List search', status: 'collected', note: 'with ⌘K shortcut' },
-            { name: 'Filters button + panel', status: 'collected', note: 'the wire-shaped filter form' },
+            { name: 'Filters button + panel', status: 'collected', note: 'the wire-shaped filter form; a chip’s remove is the registry’s button (013ae011a4’s gate: 176/6/0 frozen, tables 91/1 — the last DIFF is the disclosed shared-tips trim)' },
             { name: 'Display control', status: 'collected', note: 'density, groups, columns, layout' },
             { name: 'Badge tones + row kebab', status: 'collected', note: 'per-value tones; actions fold into More' },
             { name: 'Text item (column cell)', status: 'collected', note: 'tones, labels, numbers, dates, cuts' },

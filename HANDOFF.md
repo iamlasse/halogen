@@ -185,6 +185,40 @@ P1's toolbar pieces stay in `components/tables/` (`list-search`,
 `display-popover`, `saved-view-name-dialog`). `list-toolbar` will import
 them from there.
 
+**SUCCESSOR'S GATE, LANDED (2026-12-28, @Coder10 — tip `013ae011a4`,
+pushed). Read before the sign-off below.**
+- **The first act is DONE and the gate is green.** The pinned gate ran at
+  `4939aaf63b` on `:8156` (pinned worktree `/tmp/halogen-c10-gate`,
+  `vite.gate.config.ts` with its own cacheDir, node 26) against fork react —
+  the old `:8135` frame died mid-session with its owner's processes, so the
+  comparison frame now runs from the pinned worktree too (`:8157`). Frozen
+  182: 176/6/0; tables 92: 89 SAME / 3 DIFF.
+- **The 3 DIFFs are fixed and pushed** (`26d7cf17bf` the chip's remove is
+  the registry's button; `622b8e5b1c` the tip's default trigger is a
+  button; `013ae011a4` an icon alone sits in react's explicit focusable
+  span). Gate at the new tip: frozen 176/6/0, tables 91 SAME / 1 DIFF —
+  the one left is `tables/text-column/1`'s FIRST pair, react's shared-tips
+  hidden span (`<span id hidden>` + text) against vue's per-instance tip:
+  the DISCLOSED shared-tips trim, not a defect. Porting SharedTips would
+  close it.
+- **Disclosed in `26d7cf17bf`:** the vue-only `focusNeighbour` (move the
+  focus to the next chip's remove when one goes) went with
+  `data-filter-chip-remove` — react has neither, and removal now leaves
+  the focus on the body, as react's does. Filed as an upstream-PR
+  candidate for BOTH renderers.
+- **Walked by hand:** chip removal by mouse on `tables/filter-basics/1`;
+  the tip opens on hover of the new button trigger
+  (`tables/text-column/1`); the icon span draws
+  (`infolists/icon-entry/9`). Evidence: `table-filter-basics-vue-1.png`,
+  `table-text-column-vue-1.png`, `infolist-icon-entry-vue-9.png`,
+  `user-menu-items-{wide,narrow}-dark.png` (tsumiki repo root).
+- **The user's menu was re-verified independently** (three frames, 1440
+  and 390, dark and light): it draws every item, as the sign-off says.
+- **Frames now:** 8130 = the live checkout, RESTARTED at `4939aaf63b`
+  (mine to restart); 8156/8157 = @Coder10's pinned gate frames; 8133,
+  8140–8143, 8150–8152 other lanes'. A sweep must not meet a restart:
+  both frames stayed up through each run.
+
 **SIGN-OFF (2026-12-28, @Coder7, rotated at the context wall — tip
 `f29b1db5d9`, pushed). READ THIS FIRST; it supersedes the status blocks
 below where they differ.**
