@@ -1410,3 +1410,15 @@ classes, so each one-liner belongs upstream too.
   or falls with the confirm-password one, which is the same structure.
 - Evidence: login-{wide,narrow}.png, register-{wide,narrow}.png,
   auth-pages-{wide,narrow}.png (tsumiki repo root).
+- `packages/react/src/components/patterns/filter-button.tsx` (`FilterChips`),
+  and the same shape anywhere else a chip list's remove renders: keep the
+  focus after a chip's remove. React's `onClick={chip.onRemove}` unmounts
+  the chip and drops the focus to `<body>`; a keyboard user loses their
+  place in the list. The vue port carried a `focusNeighbour` — the next
+  chip's remove button (or the previous one at the list's end) takes the
+  focus — until 013ae011a4 removed it for parity, on the lead's ruling
+  that the affordance is real and belongs UPSTREAM: file for BOTH
+  renderers once the owner gives the go on the upstream package. The
+  implementation to propose is the removed one (a `data-filter-chip-remove`
+  hook and a neighbour-focus on remove); measure its DOM cost first (one
+  attribute per remove button).

@@ -26,6 +26,7 @@ import {
     changedFilters,
     defersFilters,
     filtersFormParts,
+    isBuiltinFilter,
     shownFilters,
     type FilterLabels,
 } from '@halogenhq/core/filters';
@@ -58,6 +59,12 @@ const emit = defineEmits<{
 // How long, in milliseconds, a live list waits for the user to stop writing a rule or a form's field.
 const WRITING_DELAY = 500;
 
+// A rule or a form's field is written over many keystrokes, so a live list waits for the writing to stop; the
+// rest of the filters apply at once.
+const isWritten = (filter: Filter) =>
+    isBuiltinFilter(filter) &&
+    (filter.component === 'QueryBuilder' || (filter.component === 'QueryFilter' && filter.form !== undefined));
+
 const t = useTranslator();
 const draft = ref<Record<string, FilterValue>>({ ...props.values });
 const added = ref<string[]>([]);
@@ -87,12 +94,12 @@ const change = (filter: Filter, value: FilterValue | undefined) => {
     if (value === undefined) delete next[filter.name];
     else next[filter.name] = value;
     draft.value = next;
-    if (deferred.value) {
-        clearTimeout(timer);
-        timer = setTimeout(() => apply(next), WRITING_DELAY);
-        return;
-    }
-    apply(next);
+    // A deferred form waits for its Apply, and nothing applies beneath the user's hand. A live list applies at
+    // once, or after a rule or a form's field stops being written.
+    if (deferred.value) return;
+    clearTimeout(timer);
+    if (isWritten(filter)) timer = setTimeout(() => apply(next), WRITING_DELAY);
+    else apply(next);
 };
 
 const deferred = computed(() => props.deferred ?? defersFilters(props.table, props.layout));
