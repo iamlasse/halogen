@@ -8,7 +8,9 @@ const KEY: InjectionKey<true> = Symbol('in-page-header');
 // title that a main action would take the room of is the page's own. The header provides the key; the bar reads it.
 export function useFoldsActions(): ComputedRef<boolean> {
     const inHeader = inject(KEY, false);
-    return computed(() => useIsBelow('sm').value && inHeader);
+    // The breakpoint's composable subscribes on mount, so it runs at the bar's setup, not inside the computed.
+    const below = useIsBelow('sm');
+    return computed(() => below.value && inHeader);
 }
 
 // For the page header's own setup, when its pattern lands with the pages batch.

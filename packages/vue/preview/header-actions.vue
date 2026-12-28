@@ -42,8 +42,13 @@ const scene = {
 <script setup lang="ts">
 import type { ActionItem, RecordActionState } from '@halogenhq/core';
 import { actionsOf } from '@halogenhq/core/action-run';
+import { provide } from 'vue';
 import PageHeaderActions from '@/components/actions/page-header-actions.vue';
 import ResourceHeaderActions from '@/components/actions/resource-header-actions.vue';
+import { foldsActionsKey } from '@/components/patterns/page-header';
+
+// The probe's bars sit in a page header's place, so the fold reads them below sm.
+provide(foldsActionsKey(), true);
 
 // The built-in actions the dialogs open from, with the shapes their dialogs read.
 const importer = {
