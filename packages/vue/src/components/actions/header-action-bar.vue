@@ -11,6 +11,7 @@ import DropdownMenuGroup from '@/components/ui/dropdown-menu/dropdown-menu-group
 import DropdownMenuLabel from '@/components/ui/dropdown-menu/dropdown-menu-label.vue';
 import DropdownMenuSeparator from '@/components/ui/dropdown-menu/dropdown-menu-separator.vue';
 import { useTranslator } from '@/lib/i18n';
+import { useFoldsActions } from '@/components/patterns/page-header';
 
 const {
     items,
@@ -40,6 +41,8 @@ const {
 }>();
 
 const t = useTranslator();
+// The page header's bar folds into its More menu on a phone, where the title is the page's own.
+const isFolded = useFoldsActions();
 
 const slots = computed(() => headerSlots(items, (action) => !!states[action.name], choice));
 
@@ -142,6 +145,7 @@ const empty = computed(
                 : end
         "
         :menu-end="menuEnd"
+        :is-folded="isFolded"
         :label="label ?? t('layout.page_actions')"
         :class="className"
     />

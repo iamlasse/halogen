@@ -7,13 +7,14 @@ import {
     type ResourceRecord,
 } from '@halogenhq/core';
 import { actionsOf } from '@halogenhq/core/action-run';
-import { type VNode } from 'vue';
+import { computed, type VNode } from 'vue';
 import HeaderActionBar from '@/components/actions/header-action-bar.vue';
 import { recordActionRun } from '@/components/actions/record-actions';
 import type { PrimaryChoice } from '@/components/actions/header-actions';
 import { useActionRunner, type ActionRunner } from '@/lib/use-action-runner';
 import { useActionKeyBindings } from '@/lib/use-key-bindings';
 import { usePanel } from '@/lib/panel-context';
+import { useFoldsActions } from '@/components/patterns/page-header';
 import { useTranslator } from '@/lib/i18n';
 
 const {
@@ -23,7 +24,7 @@ const {
     actions: items,
     // By the action's name.
     states: given,
-    choice,
+    choice: choiceGiven,
     controls,
 } = defineProps<{
     resource: Resource;
@@ -58,6 +59,10 @@ useActionKeyBindings(
     () => actionsOf(items),
     () => shown,
 );
+
+// A phone keeps a record's main action in the menu too, since the title that it would take the room of is the record's.
+const foldsActions = useFoldsActions();
+const choice = computed<PrimaryChoice>(() => (foldsActions.value ? 'none' : choiceGiven));
 </script>
 
 <template>
