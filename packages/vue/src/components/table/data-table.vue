@@ -460,8 +460,9 @@ const Rows = ({ infinite: scrolls }: { infinite: boolean }, { slots }: SetupCont
             @change="session.visit"
         />
         <template #modals>
-            <!-- shortcut: the modal of an action that a row runs waits for the action modal's slice (the vue runner
-                 has none). -->
+            <!-- The modal of the action that a row runs, which the runner holds — the page renders it once, away from
+                 the trigger that a run may take away. -->
+            <component :is="listRunner.modal.value" v-if="!embedded && listRunner.modal.value" />
             <ViewModal
                 v-if="preview"
                 :resource-url="base"

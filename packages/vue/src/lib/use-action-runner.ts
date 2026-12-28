@@ -1,6 +1,8 @@
 import { afterWrites, type Action, type ActionItem } from '@halogenhq/core';
 import { createActionRun, opensModal, type RunOptions } from '@halogenhq/core/action-run';
-import { computed, ref, type MaybeRefOrGetter } from 'vue';
+import { computed, h, ref, type MaybeRefOrGetter, type VNode } from 'vue';
+import ActionModal from '@/components/actions/action-modal.vue';
+import ViewModal from '@/components/actions/view-modal.vue';
 import { startAction } from '@/components/actions/action-chunks';
 import { useTranslator } from '@/lib/i18n';
 import { toast } from '@/lib/toast';
@@ -28,6 +30,9 @@ export type RunnerOptions = {
 export type ActionRunner = Pick<ReturnType<typeof useActionRunner>, 'run'> & {
     // The endpoint of the action that runs, which a list's runner gives as a ref that follows its state.
     running: MaybeRefOrGetter<string | null>;
+    // The modal of the action that the user opened, which the page renders once, where react's runner hands its
+    // `modal` node.
+    modal: MaybeRefOrGetter<VNode | null>;
 };
 
 // Where the user opened a modal from: its trigger, with the trigger's row or card, the list that holds it and its
@@ -71,7 +76,34 @@ export function useActionRunner({ slug, resourceUrl, deepLinks, uploads: _upload
         };
     });
 
-    return { run, running: computed(() => snapshot.value.running), opened, shared };
+    // The one modal the page renders once: an action that shows its page in a modal opens the view modal, and the
+    // rest open the action's own. Fresh nodes on each open — a cached vnode cannot mount twice.
+    const modal = computed<VNode | null>(() => {
+        const current = opened.value;
+        const props = shared.value;
+        if (!current || !props) return null;
+        // The view modal opens through its `update:open`; the action modal reads its `onOpenChange` prop instead.
+        const { 'onUpdate:open': _onUpdate, url: _url, ...focus } = props;
+        return current.action.inModal
+            ? h(ViewModal, {
+                  ...props,
+                  resourceUrl,
+                  recordKey: current.options.key ?? '',
+              })
+            : h(ActionModal, {
+                  ...focus,
+                  url: current.url,
+                  action: current.action,
+                  name: current.action.name,
+                  resourceUrl,
+                  slug,
+                  uploads: _uploads,
+                  options: current.options,
+                  onOpenChange: session.setOpen,
+              });
+    });
+
+    return { run, running: computed(() => snapshot.value.running), opened, shared, modal };
 }
 
 function originOf(trigger: HTMLElement | null): Origin {

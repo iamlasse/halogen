@@ -140,10 +140,12 @@ export function useRowsContext(options: MaybeRefOrGetter<Options>): {
 
     const runOf = ({ actions, record, url, running }: RowState, selected?: SelectedRecords) => {
         const current = o();
-        // The row's actions run through the runner of its record, and show as running what it shows.
+        // The row's actions run through the runner of its record, and show as running what it shows. A row's runner
+        // opens no modal of its own: the list's holds the one modal, which the page renders.
         const runner: ActionRunner = {
             run: (action, url, trigger, options) => runnerFor(record).run(action, url, trigger, options),
             running,
+            modal: null,
         };
         return {
             items: rowItems.value,

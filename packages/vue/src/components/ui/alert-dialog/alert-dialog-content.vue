@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { DialogFinalFocus, DialogInitialFocus } from '@ui-sdk/core/dialog';
 import { AlertDialogContent as AlertDialogContentPrimitive } from '@ui-sdk/vue/alert-dialog';
 import type { HTMLAttributes } from 'vue';
 import { cn } from '@/lib/cn';
@@ -6,9 +7,16 @@ import AlertDialogOverlay from './alert-dialog-overlay.vue';
 
 defineOptions({ inheritAttrs: false });
 
-const { size = 'default', class: className } = defineProps<{
+const {
+    size = 'default',
+    class: className,
+    initialFocus,
+    finalFocus,
+} = defineProps<{
     size?: 'default' | 'sm';
     class?: HTMLAttributes['class'];
+    initialFocus?: DialogInitialFocus;
+    finalFocus?: DialogFinalFocus;
 }>();
 
 const classes =
@@ -17,7 +25,13 @@ const classes =
 
 <template>
     <AlertDialogOverlay />
-    <AlertDialogContentPrimitive v-bind="$attrs" :data-size="size" :class="cn(classes, className)">
+    <AlertDialogContentPrimitive
+        v-bind="$attrs"
+        :data-size="size"
+        :initial-focus="initialFocus"
+        :final-focus="finalFocus"
+        :class="cn(classes, className)"
+    >
         <template v-for="(_, slot) in $slots" #[slot]="scope">
             <slot :name="slot" v-bind="scope ?? {}" />
         </template>
