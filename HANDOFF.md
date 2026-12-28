@@ -1021,6 +1021,16 @@ What it found:
    the false state where react draws the unset one (the pattern button drew
    the pending wrapper around every bare label). Three strikes: 17, 51, this.
 
+80. (page-header slice) A composable that SUBSCRIBES ON MOUNT (useIsBelow,
+    useSnapshot, useKept) never runs inside another composable's computed —
+    its lifecycle hooks don't register there and its ref sits at the
+    mount-time default forever, silently (the fold read `false` at every
+    width, so the bar never folded). Call it at the consuming setup's top
+    level and combine in the computed after — lesson 19's shape, met again
+    from the composing side. And the walk's rig read: Inertia rewrites the
+    scene URL, so a reload loses `?scene=` — navigate fresh per viewport
+    instead.
+
 ## The parity sweep as a tool (the successor's first tooling task)
 
 The lead's ruling: the 182-scene comparison becomes a REPEATABLE script
