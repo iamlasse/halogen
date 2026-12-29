@@ -27,7 +27,7 @@ if (empty)
 // number matches — no visit asked. (A live search's query moves through `showQuery`, which the harness's `before`
 // refuses, so the walk holds the initial query's narrowing and sorting; the typing shows on a real panel.)
 const base = scenes.find((list) => list.name === 'text-column/1');
-if (base)
+if (base) {
     scenes.push({
         name: 'text-column/1 as a client-side table, searched',
         scene: {
@@ -42,6 +42,27 @@ if (base)
             },
         },
     });
+    // The same list, translatable: the content locale that its values show, which the session reads them in.
+    scenes.push({
+        name: 'text-column/1 translatable',
+        scene: {
+            ...base.scene,
+            resource: {
+                ...base.scene.resource,
+                table: {
+                    ...base.scene.resource.table,
+                    locales: {
+                        available: [
+                            { code: 'en', label: 'English' },
+                            { code: 'fr', label: 'Français' },
+                        ],
+                        active: 'en',
+                    },
+                },
+            },
+        },
+    });
+}
 </script>
 
 <script setup lang="ts">

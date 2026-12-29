@@ -69,6 +69,7 @@ export function useListStandIn({ resource, records: given, props: scene }: Stand
             page: (params.page as number | undefined) ?? 1,
             perPage: (params.per_page as number | undefined) ?? query.value.perPage,
             tab: (params.tab as string | undefined) ?? null,
+            locale: (params.locale as string | undefined) ?? query.value.locale,
             filters: params['filter[]'] === '' ? {} : filters,
         };
     };

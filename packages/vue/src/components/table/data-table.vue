@@ -32,6 +32,7 @@ import DataTablePagination from '@/components/table/data-table-pagination.vue';
 import DataTableScroll from '@/components/table/data-table-scroll.vue';
 import ListFrame from '@/components/table/list-frame.vue';
 import ListToolbar from '@/components/table/list-toolbar.vue';
+import ContentLocaleSwitcher from '@/components/form/content-locale-switcher.vue';
 import { SUMMARIES, TAB_COUNTS } from '@/components/table/late-props';
 import { useListTable } from '@/components/table/use-list-table';
 import type { ClientTable } from '@/lib/table-features';
@@ -147,6 +148,8 @@ const resource = useKept(() => schema);
 const base = computed(() => `${panel.value.path}/${resource.value.slug}`);
 const listBase = computed(() => listUrl(panel.value.path, resource.value));
 const narrow = useIsBelow('sm');
+// An embedded table shows the content locale of the page that embeds it.
+const listLocales = computed(() => (embedded ? undefined : resource.value.table.locales));
 const client = computed(() => givenClient ?? (resource.value.table.clientSide && !embedded ? clientTable : undefined));
 // A row of every column would scroll sideways on a phone, so there each record is a card, unless the table opts out,
 // and a table with a columns layout lays its records out as cards at every width.
@@ -359,7 +362,13 @@ const Rows = ({ infinite: scrolls }: { infinite: boolean }, { slots }: SetupCont
         @layout="setLayout"
         @tab="session.showTab"
     >
-        <!-- shortcut: translatable columns' locale switcher (react ContentLocaleSwitcher) waits for its slice. -->
+        <!-- An embedded table shows the content locale of the page that embeds it. -->
+        <ContentLocaleSwitcher
+            v-if="listLocales"
+            :locales="listLocales.available"
+            :value="query.locale ?? listLocales.active"
+            :on-change="session.showLocale"
+        />
         <ListToolbar
             v-if="toolbar"
             :resource="resource"
