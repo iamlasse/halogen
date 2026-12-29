@@ -33,6 +33,7 @@ import DataTableScroll from '@/components/table/data-table-scroll.vue';
 import ListFrame from '@/components/table/list-frame.vue';
 import ListToolbar from '@/components/table/list-toolbar.vue';
 import ContentLocaleSwitcher from '@/components/form/content-locale-switcher.vue';
+import FiltersPanel from '@/components/filters/filters-panel.vue';
 import { SUMMARIES, TAB_COUNTS } from '@/components/table/late-props';
 import { useListTable } from '@/components/table/use-list-table';
 import type { ClientTable } from '@/lib/table-features';
@@ -312,8 +313,7 @@ const narrowed = computed(
 const filtersLayout = computed(() => resource.value.table.filtersLayout);
 const hasFilters = computed(() => toolbar.value && resource.value.table.filters.length > 0);
 const beside = computed(() => (hasFilters.value ? besideFrom(filtersLayout.value) : null));
-// shortcut: filters laid out beside the list (react FiltersPanel, on a `beside` layout's side) wait for the panel's
-// slice; they stay behind the toolbar's button meanwhile, as a narrower list's do.
+
 const filterProps = computed(() =>
     hasFilters.value
         ? {
@@ -362,6 +362,11 @@ const Rows = ({ infinite: scrolls }: { infinite: boolean }, { slots }: SetupCont
         @layout="setLayout"
         @tab="session.showTab"
     >
+        <!-- The filters' place while they draw beside the list, above or below its content: a row of controls in the
+             panel's own look, which applies as it changes. -->
+        <div v-if="beside === '3xl' && filtersLayout !== 'belowContent' && filterProps" class="hidden @3xl/list:block">
+            <FiltersPanel v-bind="filterProps" @apply="(values) => session.filter(values)" />
+        </div>
         <!-- An embedded table shows the content locale of the page that embeds it. -->
         <ContentLocaleSwitcher
             v-if="listLocales"

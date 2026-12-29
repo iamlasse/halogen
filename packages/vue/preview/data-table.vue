@@ -5,7 +5,16 @@ type Scene = { resource: Resource; records: ResourceRecord[]; props?: Record<str
 
 // The scenes of the corpus that each carry a table feature, picked from the corpus by name.
 const all = import.meta.glob<Scene>('@corpus/previews/tables/*/*.json', { eager: true, import: 'default' });
-const names = ['text-column/1', 'grouping/1', 'layout/3', 'pagination/1', 'tabs/1', 'layout/expand', 'empty-state/1'];
+const names = [
+    'text-column/1',
+    'grouping/1',
+    'layout/3',
+    'pagination/1',
+    'tabs/1',
+    'layout/expand',
+    'empty-state/1',
+    'filter-basics/1',
+];
 const scenes = names.flatMap((name) => {
     const scene = all[Object.keys(all).find((path) => path.endsWith(`/tables/${name}.json`)) ?? ''];
     return scene ? [{ name, scene }] : [];
@@ -62,6 +71,20 @@ if (base) {
             },
         },
     });
+    // The same filters beside their list: the panel draws in place of the popup once the region is wide enough
+    // (besideFrom('aboveContent') = '3xl'), and the form applies as it changes.
+    const filterable = scenes.find((list) => list.name === 'filter-basics/1');
+    if (filterable)
+        scenes.push({
+            name: 'filter-basics/1 with its filters beside the list',
+            scene: {
+                ...filterable.scene,
+                resource: {
+                    ...filterable.scene.resource,
+                    table: { ...filterable.scene.resource.table, filtersLayout: 'aboveContent' },
+                },
+            },
+        });
 }
 </script>
 

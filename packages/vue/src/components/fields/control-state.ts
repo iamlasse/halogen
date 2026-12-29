@@ -2,6 +2,9 @@
 // dark mode it shows the surface under it, card or popover, where the registry's take a translucent grey.
 export const fieldSurface = 'bg-card dark:bg-transparent';
 
+export const outlineDisclosureToggle =
+    'aria-expanded:bg-card dark:aria-expanded:bg-transparent aria-expanded:hover:bg-muted dark:aria-expanded:hover:bg-input/50';
+
 export const controlSurface = 'bg-card text-foreground dark:bg-transparent';
 
 export const disclosureToggle = 'aria-expanded:bg-transparent aria-expanded:hover:bg-muted';
