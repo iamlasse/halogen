@@ -15,8 +15,9 @@ const scenes = import.meta.glob<Scene>('@corpus/previews/tables/text-column/1.js
 import type { Action, ActionItem } from '@halogenhq/core';
 import { actionsOf } from '@halogenhq/core/action-run';
 import type { RunOptions } from '@halogenhq/core/action-run';
-import { computed, reactive } from 'vue';
+import { computed, reactive, watch } from 'vue';
 import RowActionsList from './row-actions-list.vue';
+import { useActionRunner } from '@/lib/use-action-runner';
 
 // The harness's stylesheet holds only the classes the package's sources name, so the fixture's own layout rides in
 // inline styles, as the other fixtures' do.
@@ -61,6 +62,22 @@ const runnerOf = (list: string) =>
 
 // What no scene of the corpus holds: a row's actions of every other shape, on the wire's own shape.
 const no = { searchable: false, sortable: false, toggleable: false };
+// A form action's modal: the input it collects from a row, with a footer action of its own.
+const featureForm: ActionItem = {
+    name: 'feature',
+    label: 'Feature',
+    icon: 'star',
+    color: 'primary',
+    requiresConfirmation: false,
+    modalHeading: 'Feature the post',
+    modalDescription: 'The post goes to the front page for a week.',
+    modalWidth: 'lg',
+    extraFooterActions: [{ name: 'feature-longer', label: 'Feature for a month', icon: 'calendar' }],
+    schema: [
+        { component: 'TextInput', name: 'headline', label: 'Headline', required: true, autofocus: true },
+        { component: 'Textarea', name: 'note', label: 'Note', rows: 2 },
+    ],
+} as unknown as ActionItem;
 const resource = {
     recordRouteKeyName: 'id',
     recordTitleAttribute: 'title',
@@ -81,6 +98,7 @@ const publish: ActionItem[] = [
             { name: 'export-csv', label: 'CSV', icon: 'file-down', requiresConfirmation: false },
             { name: 'share', label: 'Share', icon: 'share', requiresConfirmation: false },
             { name: 'delete', label: 'Delete', icon: 'trash', color: 'danger', requiresConfirmation: true },
+            featureForm,
         ],
     },
 ];
@@ -93,6 +111,8 @@ const publishStates = {
         'export-csv': {},
         share: { disabled: true, tooltip: 'Publish the post first.' },
         delete: {},
+        feature: {},
+        'feature-longer': {},
     },
     // A draft: nothing to publish, and little to do.
     '2': { view: { url: '/admin/posts/2' }, delete: {} },
@@ -127,6 +147,22 @@ const joinedRunner = runnerOf('joined');
 joinedRunner.running = '/admin/posts/1/actions/duplicate';
 
 const runners = { corpus: runnerOf('corpus'), publish: runnerOf('publish'), joined: joinedRunner };
+
+// The form action's modal, which the real runner holds (the stub runners above record a run; they open nothing).
+const featureRunner = useActionRunner({ slug: 'posts', resourceUrl: '/admin/posts' });
+// The list's row follows the running endpoint as a plain string, as its prop asks.
+const featureListRunner = reactive({
+    run: featureRunner.run,
+    running: '' as string | null,
+});
+watch(
+    () => featureRunner.running.value,
+    (running) => (featureListRunner.running = running),
+);
+const featureStates = { '1': { feature: {}, 'feature-longer': {} } };
+const featureRecords = [record(1, 'Wireless headphones')];
+const featureItems: ActionItem[] = [featureForm];
+
 // The last run, on screen: what the runner was asked for.
 const last = computed(() => runs.at(-1));
 </script>
@@ -174,6 +210,18 @@ const last = computed(() => runs.at(-1));
             :card="CARD"
             :cell="CELL"
         />
+        <RowActionsList
+            name="fixture/row-actions · a form action's modal, on the real runner"
+            :resource="resource"
+            :items="featureItems"
+            :states="featureStates"
+            :records="featureRecords"
+            :runner="featureListRunner"
+            :card="CARD"
+            :cell="CELL"
+        />
+        <!-- The real runner's one modal, which the page renders once. -->
+        <component :is="featureRunner.modal.value" />
         <!-- What the runner was last asked, since nothing runs it. -->
         <output
             v-if="last"

@@ -4,6 +4,7 @@ import { hasForm } from '@halogenhq/core/action-run';
 import { router } from '@inertiajs/vue3';
 import { watch } from 'vue';
 import ConfirmationModal from '@/components/actions/confirmation-modal.vue';
+import FormModal from '@/components/actions/form-modal.vue';
 import { succeeded, type ModalProps } from '@/components/actions/action-modal';
 import type { UploadOwner } from '@/lib/use-action-runner';
 import { useActionModal } from '@/lib/use-action-modal';
@@ -55,8 +56,8 @@ watch(
 
 <template>
     <Suspense>
-        <ConfirmationModal
-            v-if="!hasForm(action)"
+        <FormModal
+            v-if="hasForm(action)"
             :action="action"
             :url="url"
             :name="name"
@@ -70,6 +71,20 @@ watch(
             :on-closed="onClosed"
             :loaded="loaded"
         />
-        <!-- shortcut: a form action's modal (react FormModal) waits for its slice, and draws nothing meanwhile. -->
+        <ConfirmationModal
+            v-else
+            :action="action"
+            :url="url"
+            :name="name"
+            :resource-url="resourceUrl"
+            :slug="slug"
+            :uploads="uploads"
+            :options="options"
+            :open="open && !(options.authorize && loaded.loading)"
+            :on-open-change="onOpenChange"
+            :final-focus="finalFocus"
+            :on-closed="onClosed"
+            :loaded="loaded"
+        />
     </Suspense>
 </template>

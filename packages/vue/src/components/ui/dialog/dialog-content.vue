@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { XIcon } from '@lucide/vue';
 import { DialogClose as DialogClosePrimitive, DialogContent as DialogContentPrimitive } from '@ui-sdk/vue/dialog';
+import type { DialogFinalFocus, DialogInitialFocus } from '@ui-sdk/core/dialog';
 import type { HTMLAttributes } from 'vue';
 import Button from '@/components/ui/button.vue';
 import { cn } from '@/lib/cn';
@@ -9,9 +10,16 @@ import DialogOverlay from './dialog-overlay.vue';
 
 defineOptions({ inheritAttrs: false });
 
-const { class: className, showCloseButton = true } = defineProps<{
+const {
+    class: className,
+    showCloseButton = true,
+    initialFocus,
+    finalFocus,
+} = defineProps<{
     class?: HTMLAttributes['class'];
     showCloseButton?: boolean;
+    initialFocus?: DialogInitialFocus;
+    finalFocus?: DialogFinalFocus;
 }>();
 const t = useTranslator();
 
@@ -21,7 +29,12 @@ const classes =
 
 <template>
     <DialogOverlay />
-    <DialogContentPrimitive v-bind="$attrs" :class="cn(classes, className)">
+    <DialogContentPrimitive
+        v-bind="$attrs"
+        :initial-focus="initialFocus"
+        :final-focus="finalFocus"
+        :class="cn(classes, className)"
+    >
         <template v-if="$slots.render" #render="scope">
             <slot name="render" v-bind="scope" />
         </template>

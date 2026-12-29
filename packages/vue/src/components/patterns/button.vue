@@ -45,6 +45,7 @@ const {
     tinted = false,
     pending,
     disabled,
+    type,
     class: className,
 } = defineProps<{
     variant?: ButtonVariant;
@@ -57,6 +58,8 @@ const {
     // Whether what the button started still runs. It is disabled then, and keeps its focus, its width and its name.
     pending?: boolean;
     disabled?: boolean;
+    // A form's button that does not submit it says so; a bare button submits its form.
+    type?: 'button' | 'submit' | 'reset';
     class?: HTMLAttributes['class'];
 }>();
 
@@ -74,6 +77,7 @@ const height = computed(() =>
     <Button
         :variant="look.registry"
         :size="iconOnly ? box.icon : box.label"
+        :type="type"
         :class="cn(height, look.className, className)"
         :disabled="pending || disabled"
         :focusable-when-disabled="pending"
