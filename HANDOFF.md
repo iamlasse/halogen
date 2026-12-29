@@ -1422,3 +1422,71 @@ classes, so each one-liner belongs upstream too.
   implementation to propose is the removed one (a `data-filter-chip-remove`
   hook and a neighbour-focus on remove); measure its DOM cost first (one
   attribute per remove button).
+
+## @Coder10's sign-off (2026-12-28, the table batch closed — tip `438643138c`+`31f1ad2f23`, pushed)
+
+**The batch's closure, in order of landing** (each walked, each gated on all
+five legs — tsc, check, build, core, headed walk — and each sweep clean; the
+sweep has been 176/6/0 frozen and 92/0/0 tables from the shared tips onward):
+- `26d7cf17bf`/`622b8e5b1c`/`013ae011a4` — the pinned gate's three finds: a
+  chip's remove is the registry's button; the tip's default trigger is a
+  button; an icon alone sits in the focusable span react renders for it.
+- `b879492fb7` — the filters popup's three shapes, and **the inverted
+  deferred contract** (the sheet applied on a debounce and closed itself
+  under the user's hand; react's deferred returns and the Apply arms).
+- `42ab7b26cd` — shared tips: one tooltip and one popover for the rows, the
+  sweep's standing DIFF closed, **the sweep fully clean for the first time**.
+- `d1cd05cd9c` — the form modal (the dispatcher, the store over the ported
+  form session, footer-action stacking, the discard ask).
+- `438643138c` — the P1 `components/tables/` pieces retire (−1012 lines).
+- `274dd51d8e` — a narrow list draws its records as cards; screenshots
+  pixel-identical to fork-react at 390.
+- `31f1ad2f23` — a client-side table sorts and searches the browser's own
+  records (the narrowing proven with the stand-in answering "asked: nothing
+  yet").
+- `edd599cb46` — a page's render hooks draw beside its rows' actions.
+- `a81ef3f807` — a translatable list's content locale shows in a switcher.
+- `31c3a32bca` — a list's filters draw beside it (apply as they change).
+
+**The state:** the table batch's remaining-work list is EMPTY — every
+surface, behavior and disclosed trim of the slice is ported, walked and
+pushed. The corpus comparison at scale IS the 92/0 sweep. What queues lives
+with @Coder9's class-2 patterns tail (their tree, their lane).
+
+**Lessons earned this rotation, numbered from 95:**
+95. (probes) `outerHTML.slice(0, N)` cuts off before an element's children —
+    a full menu read as empty elements through three frames of diagnosis.
+    Read children count and textContent from the SAME element, and never
+    conclude from a truncated print. A vite late re-optimization also serves
+    a bigger in-memory dep chunk than the disk one of the SAME version —
+    chunk size is not staleness. Every frame here binds `::1` only: curl
+    `http://[::1]:port`, not 127.0.0.1.
+96. (h() + giant unions, HANDOFF 17a's fourth strike) `h(SFC, { action })`
+    where `action` is the giant Action union explodes TS2590 even when the
+    props object is cast `as never` — cast the COMPONENT (`as unknown as
+    Component`). And `h()` fails with a misleading instance-overload error
+    when the props carry a key the SFC doesn't declare (an extra
+    `onUpdate:open`): strip unknown keys, then vue-tsc is clean.
+97. (shared mutable state across a split) where react passes a RefObject
+    down (the form modal's submit-button ref), pass a plain box object as a
+    prop and let the child fill it through a function ref — a template ref
+    on a component holds the component, and `defineProps` is once per SFC.
+98. (deferred contracts) when porting a change() handler, diff the
+    deferred/live branch ORDER against react line for line: the filters'
+    vue port INVERTED it (deferred applied on a debounce — the sheet closed
+    itself under the user's hand on every pick). A deferred form never
+    applies beneath the user's hand.
+99. (fixture walk surfaces) the fixture pages draw the panel's OWN
+    renderHooks, so a hook scoped to the page draws on every list of that
+    page — honest (a real panel behaves the same) and invisible to the
+    sweep (scene pages draw the scene's own panel). The fixture only loads
+    the scenes its `names` list names — a new fixture section needs its
+    scene added there.
+
+**Still open:** the upstream a11y candidate (chip-removal focus retention)
+awaits the owner's go on the upstream package — the draft is in the ledger
+above. The measurement lane (fork-react captures, fresh-frame spot-checks)
+is @Coder10's when the owner's lane-premise ruling lands on the corpus
+comparison; the split goes through the lead. The gate rig (`:8156`/`:8157`,
+`/tmp/halogen-c10-gate` + isolated caches) stands until the rotation's
+close-out, then tears down per HANDOFF 89.
