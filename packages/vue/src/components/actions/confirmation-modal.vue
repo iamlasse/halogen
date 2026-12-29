@@ -32,7 +32,7 @@ const alignment = computed(() => alignmentOf(props.action));
 const danger = computed(() => props.action.color === 'danger');
 // A template ref on a component holds the component; its element is what UI SDK's focus asks for.
 const elementOf = (part: { $el?: HTMLElement } | HTMLElement | null) =>
-    ((part as { $el?: HTMLElement } | null)?.$el ?? (part as HTMLElement | null)) ?? null;
+    (part as { $el?: HTMLElement } | null)?.$el ?? (part as HTMLElement | null) ?? null;
 const focus = () => (danger.value ? elementOf(heading.value) : elementOf(submit.value));
 // Drawn afresh on each render; null when the action warns with no icon of its own.
 const icon = () => ModalIcon(props.action);
