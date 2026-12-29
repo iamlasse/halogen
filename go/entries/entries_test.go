@@ -5,7 +5,9 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"html"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/langtest"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 )
@@ -108,8 +111,8 @@ func TestARelatedOrComputedEntryFormatsWhatItsTypeHolds(t *testing.T) {
 	bound(t, func(p *post) *entries.Infolist {
 		return entries.New(
 			entries.NewComputedTextEntry("published", func(context.Context, *post) time.Time { return time.Now() }).Date().Timezone("Asia/Ho_Chi_Minh"),
-			entries.NewRelationshipTextEntry(&p.Author, "name").Markdown(),
-			entries.NewRelationshipTextEntry(&p.Comments, "body").Bulleted().LimitList(2).ExpandableLimitedList(),
+			entries.NewTextEntry(&p.Author.Name).Markdown(),
+			entries.NewRelationshipTextEntry(&p.Comments, func(c *comment) *string { return &c.Body }).Bulleted().LimitList(2).ExpandableLimitedList(),
 		)
 	})
 }
@@ -139,21 +142,27 @@ func TestAnEntryRefusesAColumnThatDoesntHoldWhatItShows(t *testing.T) {
 			},
 			"the content entry's FileAttachmentsDisk and FileAttachmentsVisibility read the images of HTML, which it doesn't render: add HTML",
 		},
+		"a custom block of Markdown": {
+			func(p *post) *entries.Infolist {
+				return entries.New(entries.NewTextEntry(&p.Content).Markdown().CustomBlock(quote))
+			},
+			"the content entry's CustomBlock shows a block of HTML, which it doesn't render: add HTML",
+		},
 		"Markdown of a related number": {
 			func(p *post) *entries.Infolist {
-				return entries.New(entries.NewRelationshipTextEntry(&p.Author, "id").Markdown())
+				return entries.New(entries.NewTextEntry(&p.Author.ID).Markdown())
 			},
 			"the author__id entry, whose type is int64, holds no text",
 		},
 		"bullets of one related record": {
 			func(p *post) *entries.Infolist {
-				return entries.New(entries.NewRelationshipTextEntry(&p.Author, "name").Bulleted())
+				return entries.New(entries.NewTextEntry(&p.Author.Name).Bulleted())
 			},
 			"the author__name entry, whose type is string, holds no list",
 		},
 		"a date of related records": {
 			func(p *post) *entries.Infolist {
-				return entries.New(entries.NewRelationshipTextEntry(&p.Comments, "body").Date())
+				return entries.New(entries.NewRelationshipTextEntry(&p.Comments, func(c *comment) *string { return &c.Body }).Date())
 			},
 			"the comments__body entry, whose type is []string, shows a date",
 		},
@@ -273,7 +282,7 @@ func TestImagesAndRepeatedItemsShowOnTheViewPageAlone(t *testing.T) {
 	).BindForm(probe)
 
 	wantProblem(t, err, "shows images on the View page")
-	wantProblem(t, err, "repeats its items on the View page")
+	wantProblem(t, err, "the comments entry shows related records, which the View page loads with its record")
 }
 
 func TestALazySectionIsAnInfolists(t *testing.T) {
@@ -316,7 +325,7 @@ func TestAnEntryInsideALayoutHidesOnItsPages(t *testing.T) {
 
 func TestARelationshipsEntryReadsTheRelatedRecordsColumn(t *testing.T) {
 	shown := bound(t, func(p *post) *entries.Infolist {
-		return entries.New(entries.NewRelationshipTextEntry(&p.Author, "name"), entries.NewRelationshipTextEntry(&p.Comments, "body"))
+		return entries.New(entries.NewTextEntry(&p.Author.Name), entries.NewRelationshipTextEntry(&p.Comments, func(c *comment) *string { return &c.Body }))
 	})
 
 	values := map[string]any{}
@@ -379,7 +388,7 @@ func TestALoadedEntryShowsWhatItsLoadReadsForTheRecordsKey(t *testing.T) {
 
 func TestAnEntryLinksOnlyOverTheWebMailOrThePhone(t *testing.T) {
 	shown := bound(t, func(p *post) *entries.Infolist {
-		return entries.New(entries.NewTextEntry(&p.Slug).URLFunc(func(p *post) string { return p.Slug }))
+		return entries.New(entries.NewTextEntry(&p.Slug).URLFunc(func(_ context.Context, p *post) (string, error) { return p.Slug, nil }))
 	})
 
 	for location, want := range map[string]string{
@@ -389,8 +398,8 @@ func TestAnEntryLinksOnlyOverTheWebMailOrThePhone(t *testing.T) {
 		"javascript:alert(1)":    "",
 		"":                       "",
 	} {
-		if got := shown.Entries[0].URL(&post{Slug: location}); got != want {
-			t.Errorf("%q links to %q", location, got)
+		if got, err := shown.Entries[0].URL(t.Context(), &post{Slug: location}); err != nil || got != want {
+			t.Errorf("%q links to %q (%v)", location, got, err)
 		}
 	}
 }
@@ -409,8 +418,33 @@ func TestMarkdownAndHTMLRenderSanitizedOnTheServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if html := value.(string); strings.Contains(html, "script") || strings.Contains(html, "onclick") {
-			t.Errorf("the %s entry shows %s", entry.Name, html)
+		if shown := value.(string); strings.Contains(shown, "script") || strings.Contains(shown, "onclick") {
+			t.Errorf("the %s entry shows %s", entry.Name, shown)
+		}
+	}
+}
+
+type quoteConfig struct {
+	Source string `json:"source"`
+}
+
+var quote = form.NewCustomBlock("quote", "Quote", func(context.Context, *quoteConfig) ([]form.Component, error) {
+	return nil, nil
+}).RenderFunc(func(_ context.Context, c *quoteConfig) (string, error) {
+	return "<aside>" + html.EscapeString(c.Source) + "</aside>", nil
+})
+
+func TestHTMLShowsTheCustomBlocksThatTheEntryDeclares(t *testing.T) {
+	shown := bound(t, func(p *post) *entries.Infolist {
+		return entries.New(entries.NewTextEntry(&p.Content).HTML().CustomBlock(quote), entries.NewTextEntry(&p.Title).HTML())
+	})
+
+	content := []byte(`"<p>Hi</p><div data-type=\"customBlock\" data-id=\"quote\" data-config=\"{&quot;source&quot;:&quot;<Ada>&quot;}\"></div>"`)
+	attributes := schema.ResourceRecord{"content": content, "title": content}
+	for i, want := range []string{"<p>Hi</p><aside>&lt;Ada&gt;</aside>", "<p>Hi</p>"} {
+		value, err := shown.Entries[i].State(context.Background(), &post{}, attributes)
+		if err != nil || value != want {
+			t.Errorf("the %s entry shows %v (%v), want %s", shown.Entries[i].Name, value, err, want)
 		}
 	}
 }
@@ -444,6 +478,22 @@ func TestARepeatableEntrysTableHasAColumnForEachEntry(t *testing.T) {
 			Table(entries.NewTableColumn("Body")).
 			Schema(func(c *comment) []form.Component { return []form.Component{entries.NewTextEntry(&c.Body)} }))
 	})
+}
+
+func TestARepeatableEntrysColumnsFollowTheItemsSize(t *testing.T) {
+	shown := bound(t, func(p *post) *entries.Infolist {
+		return entries.New(entries.NewRelationshipRepeatableEntry(&p.Comments).
+			ResponsiveColumns(schema.NewResponsive(1).From(schema.ContainerSizeMD, 4)).
+			Schema(func(c *comment) []form.Component { return []form.Component{entries.NewTextEntry(&c.Body)} }))
+	})
+
+	encoded, err := json.Marshal(shown.Schema.Components[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"columns":{"default":1,"md":4}`; !strings.Contains(string(encoded), want) {
+		t.Fatalf("the entry is %s, without %s", encoded, want)
+	}
 }
 
 func TestASecondSchemaAddsToTheItemsAndASecondTableReplacesTheColumns(t *testing.T) {
@@ -528,12 +578,12 @@ func TestARepeatableEntrysItemsShowNoRelationship(t *testing.T) {
 	for name, build := range map[string]func(p *post) *entries.Infolist{
 		"related records": func(p *post) *entries.Infolist {
 			return entries.New(entries.NewRelationshipRepeatableEntry(&p.Comments).Schema(func(c *comment) []form.Component {
-				return []form.Component{entries.NewTextEntry(&c.Body), entries.NewRelationshipTextEntry(&c.Author, "name")}
+				return []form.Component{entries.NewTextEntry(&c.Body), entries.NewTextEntry(&c.Author.Name)}
 			}))
 		},
 		"a JSON column's items": func(p *post) *entries.Infolist {
 			return entries.New(entries.NewRepeatableEntry(&p.Pinned).Schema(func(c *comment) []form.Component {
-				return []form.Component{entries.NewRelationshipTextEntry(&c.Author, "name")}
+				return []form.Component{entries.NewTextEntry(&c.Author.Name)}
 			}))
 		},
 	} {
@@ -553,18 +603,16 @@ func TestAnEntrysLocaleIsALanguageTag(t *testing.T) {
 }
 
 func TestARepeatableEntrysChildrenAndHeadersReadInTheRequestsLocale(t *testing.T) {
-	catalog := i18n.NewCatalog("forge", "comment").
-		Messages("en", []byte(`{"comment": "Comment"}`)).
-		Messages("vi", []byte(`{"comment": "Bình luận"}`))
+	catalog := langtest.Words{"Comment": "Bình luận"}
 	shown := bound(t, func(p *post) *entries.Infolist {
 		return entries.New(entries.NewRelationshipRepeatableEntry(&p.Comments).
 			Schema(func(c *comment) []form.Component {
-				return []form.Component{entries.NewTextEntry(&c.Body).Label(catalog.Label("comment"))}
+				return []form.Component{entries.NewTextEntry(&c.Body).Label("Comment")}
 			}).
-			Table(entries.NewTableColumn(catalog.Label("comment"))))
+			Table(entries.NewTableColumn("Comment")))
 	})
 
-	adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), "vi"), shown.Adjustments, schema.Form{Columns: shown.Schema.Columns, Components: shown.Schema.Components})
+	adjusted, err := bind.Adjust(catalog.In(t, "vi"), shown.Adjustments, schema.Form{Columns: shown.Schema.Columns, Components: shown.Schema.Components})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,17 +632,15 @@ func TestARepeatableEntrysChildrenAndHeadersReadInTheRequestsLocale(t *testing.T
 }
 
 func TestAnEntrysValueLabelsFromACatalogReadInTheRequestsLocale(t *testing.T) {
-	catalog := i18n.NewCatalog("forge", "draft").
-		Messages("en", []byte(`{"draft": "Draft"}`)).
-		Messages("vi", []byte(`{"draft": "Bản nháp"}`))
+	catalog := langtest.Words{"Draft": "Bản nháp"}
 	shown := bound(t, func(p *post) *entries.Infolist {
 		return entries.New(
-			entries.NewTextEntry(&p.Slug).Badge().Labels(table.ValueLabel("draft", catalog.Label("draft")), table.ValueLabel("live", "Live")),
-			entries.NewIconEntry(&p.Title).Labels(table.ValueLabel("draft", catalog.Label("draft"))),
+			entries.NewTextEntry(&p.Slug).Badge().Labels(table.ValueLabel("draft", i18n.LabelOf("Draft")), table.ValueLabel("live", "Live")),
+			entries.NewIconEntry(&p.Title).Labels(table.ValueLabel("draft", i18n.LabelOf("Draft"))),
 		)
 	})
 	labels := func(locale string) []string {
-		adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), locale), shown.Adjustments, schema.Form{Columns: shown.Schema.Columns, Components: shown.Schema.Components})
+		adjusted, err := bind.Adjust(catalog.In(t, locale), shown.Adjustments, schema.Form{Columns: shown.Schema.Columns, Components: shown.Schema.Components})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -618,6 +664,49 @@ func TestAnEntrysValueLabelsFromACatalogReadInTheRequestsLocale(t *testing.T) {
 	}
 }
 
+type phase string
+
+func (p phase) Label() string { return strings.ToUpper(string(p)) }
+
+func (p phase) Color() schema.Color {
+	if p == "live" {
+		return schema.ColorSuccess
+	}
+
+	return schema.ColorGray
+}
+
+func (p phase) Icon() schema.Icon {
+	if p == "live" {
+		return schema.IconGlobe
+	}
+
+	return schema.IconPencil
+}
+
+func TestAnEnumsConstantsGiveAnEntryTheirLabelsColorsAndIcons(t *testing.T) {
+	phases := []phase{"draft", "live"}
+	shown := bound(t, func(p *post) *entries.Infolist {
+		return entries.New(
+			entries.NewTextEntry(&p.Slug).EnumLabels(phases...).EnumColors(phases...),
+			entries.NewIconEntry(&p.Title).EnumLabels(phases...).EnumColors(phases...).EnumIcons(phases...),
+		)
+	})
+	labels := `[{"label":"DRAFT","value":"draft"},{"label":"LIVE","value":"live"}]`
+	colors := `[{"color":"gray","value":"draft"},{"color":"success","value":"live"}]`
+	icons := `[{"icon":"pencil","value":"draft"},{"icon":"globe","value":"live"}]`
+	for i, want := range []map[string]string{
+		{"labels": labels, "colors": colors},
+		{"labels": labels, "colors": colors, "icons": icons},
+	} {
+		for prop, value := range want {
+			if got := string(shown.Schema.Components[i].Props[prop]); got != value {
+				t.Errorf("entry %d has the %s %s, want %s", i, prop, got, value)
+			}
+		}
+	}
+}
+
 // The View page loads the desk's count and newest ID into it.
 type desk struct {
 	ID          int64  `json:"id"`
@@ -626,6 +715,8 @@ type desk struct {
 	PostsCount  *int64 `json:"posts_count,omitzero" model:"count"`
 	PostsSumID  *int64 `json:"posts_sum_id,omitzero" model:"sum=posts.id"`
 	PostsExists *bool  `json:"posts_exists,omitzero" model:"exists=posts"`
+	PostsMaxID  *int64 `json:"posts_max_id,omitzero" model:"max=posts.id"`
+	PostsMinID  *int64 `json:"posts_min_id,omitzero" model:"min=posts.id"`
 }
 
 // A ledger sums its invoices' totals, decimals, into no field of its own.
@@ -640,24 +731,31 @@ type ledger struct {
 	Invoices []invoice `json:"invoices,omitzero" model:"has_many"`
 }
 
-func TestAMissingSumsFieldTakesTheTypeOfItsColumn(t *testing.T) {
+func TestAMissingAggregatesFieldTakesTheTypeOfItsColumn(t *testing.T) {
 	probe, l := bind.NewProbe[ledger]()
-	_, err := entries.New(entries.NewSumTextEntry(&l.Invoices, "total")).BindInfolist(probe)
+	_, err := entries.New(entries.NewSumTextEntry(&l.Invoices, func(i *invoice) *numeric.Decimal { return &i.Total })).BindInfolist(probe)
 
 	wantProblem(t, err, "add InvoicesSumTotal *numeric.Decimal `json:\"invoices_sum_total,omitzero\" model:\"sum=invoices.total\"`")
+
+	probe, l = bind.NewProbe[ledger]()
+	_, err = entries.New(entries.NewMaxTextEntry(&l.Invoices, func(i *invoice) *numeric.Decimal { return &i.Total })).BindInfolist(probe)
+
+	wantProblem(t, err, "add InvoicesMaxTotal *numeric.Decimal `json:\"invoices_max_total,omitzero\" model:\"max=invoices.total\"`")
 }
 
 func TestAnAggregateEntryShowsTheFieldThatItsRelationshipFills(t *testing.T) {
 	probe, d := bind.NewProbe[desk]()
 	bound, err := entries.New(
 		entries.NewCountTextEntry(&d.Posts).Label("Posts"),
-		entries.NewSumTextEntry(&d.Posts, "id"),
+		entries.NewSumTextEntry(&d.Posts, func(p *post) *int64 { return &p.ID }),
 		entries.NewExistsTextEntry(&d.Posts),
+		entries.NewMaxTextEntry(&d.Posts, func(p *post) *int64 { return &p.ID }),
+		entries.NewMinTextEntry(&d.Posts, func(p *post) *int64 { return &p.ID }),
 	).BindInfolist(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []string{"posts_count", "posts_sum_id", "posts_exists"} {
+	for i, want := range []string{"posts_count", "posts_sum_id", "posts_exists", "posts_max_id", "posts_min_id"} {
 		entry := bound.Entries[i]
 		if entry.Name != want || entry.Aggregate == nil || entry.Aggregate.Relation.Name != "posts" {
 			t.Errorf("entry %d is %+v", i, entry)
@@ -668,8 +766,14 @@ func TestAnAggregateEntryShowsTheFieldThatItsRelationshipFills(t *testing.T) {
 	_, err = form.New(entries.NewCountTextEntry(&d.Posts)).BindForm(probe)
 	wantProblem(t, err, "the posts_count entry aggregates related records, which the View page loads with its record")
 	probe, d = bind.NewProbe[desk]()
-	_, err = entries.New(entries.NewAvgTextEntry(&d.Posts, "rating")).BindInfolist(probe)
-	wantProblem(t, err, "rating")
+	_, err = form.New(entries.NewRelationshipTextEntry(&d.Posts, func(p *post) *string { return &p.Title })).BindForm(probe)
+	wantProblem(t, err, "the posts entry shows related records, which the View page loads with its record")
+	probe, d = bind.NewProbe[desk]()
+	_, err = entries.New(entries.NewAvgTextEntry(&d.Posts, func(p *post) *string { return &p.Title })).BindInfolist(probe)
+	wantProblem(t, err, "desk has no field for the avg of its posts")
+	probe, d = bind.NewProbe[desk]()
+	_, err = entries.New(entries.NewSumTextEntry(&d.Posts, func(c *comment) *int64 { return &c.ID })).BindInfolist(probe)
+	wantProblem(t, err, "the posts relationship's column: the function names a column of entries_test.comment, but the relationship's records are entries_test.post")
 }
 
 func TestALayoutShownByTheRecordHidesItsEntriesOnTheOthers(t *testing.T) {
@@ -706,18 +810,39 @@ func TestALayoutShownByTheRecordHidesItsEntriesOnTheOthers(t *testing.T) {
 	wantProblem(t, err, "checks its images' files, which it reads from no disk")
 }
 
+func TestAnEntryThatOpensFilesRefusesWhatItCantDo(t *testing.T) {
+	for problem, build := range map[string]func(p *post) *entries.Infolist{
+		"lists files that it reads from no disk: call Disk": func(p *post) *entries.Infolist {
+			return entries.New(entries.NewFileEntry(&p.Cover))
+		},
+		"the cover entry opens its files and links to a URL": func(p *post) *entries.Infolist {
+			return entries.New(entries.NewFileEntry(&p.Cover).Disk("public").URLFunc(func(_ context.Context, _ *post) (string, error) { return "/posts", nil }))
+		},
+		"FileNames reads the pinned column": func(p *post) *entries.Infolist {
+			return entries.New(entries.NewFileEntry(&p.Cover).Disk("public").FileNames(&p.Pinned))
+		},
+		"opens its images' files, which it reads from no disk": func(p *post) *entries.Infolist {
+			return entries.New(entries.NewImageEntry(&p.Cover).Decorative().Openable())
+		},
+	} {
+		_, err := infolist(t, build)
+		wantProblem(t, err, problem)
+	}
+	probe, p := bind.NewProbe[post]()
+	_, err := form.New(entries.NewFileEntry(&p.Cover).Disk("public")).BindForm(probe)
+	wantProblem(t, err, "the cover entry shows files on the View page: put it in the resource's Infolist")
+}
+
 func TestACustomEntrysPropsReadACatalogsLabelsInEachRequest(t *testing.T) {
-	catalog := i18n.NewCatalog("tags", "heading", "count").
-		Messages("en", []byte(`{"heading": "Tags", "count": ":count tags"}`)).
-		Messages("vi", []byte(`{"heading": "Thẻ", "count": ":count thẻ"}`))
+	catalog := langtest.Words{"Tags": "Thẻ", ":count tags": ":count thẻ"}
 	shown := bound(t, func(p *post) *entries.Infolist {
 		return entries.New(
-			entries.NewCustomEntry(&p.Title, "TagsList").Label(catalog.Label("heading")).
-				Props(map[string]any{"heading": catalog.Label("heading"), "count": catalog.Label("count")}),
+			entries.NewCustomEntry(&p.Title, "TagsList").Label("Tags").
+				Props(map[string]any{"heading": i18n.LabelOf("Tags"), "count": i18n.LabelOf(":count tags")}),
 		)
 	})
 	for locale, want := range map[string]string{"en": "Tags", "vi": "Thẻ"} {
-		adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), locale), shown.Adjustments, schema.Form{Columns: shown.Schema.Columns, Components: shown.Schema.Components})
+		adjusted, err := bind.Adjust(catalog.In(t, locale), shown.Adjustments, schema.Form{Columns: shown.Schema.Columns, Components: shown.Schema.Components})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -742,9 +867,35 @@ type gallery struct {
 	Photos []string `json:"photos" db:"-"`
 }
 
+func TestAComputedCustomEntryShowsWhatItsFunctionReturns(t *testing.T) {
+	shown := bound(t, func(*post) *entries.Infolist {
+		return entries.New(entries.NewComputedCustomEntry("address", "PostLink", func(_ context.Context, p *post) []string { return []string{"blog", p.Slug} }).Props(map[string]int{"max": 5}))
+	})
+	encoded, err := json.Marshal(shown.Schema.Components[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var component map[string]any
+	if err := json.Unmarshal(encoded, &component); err != nil {
+		t.Fatal(err)
+	}
+	if component["component"] != "PostLink" || component["custom"] != "entry" || component["name"] != "address" {
+		t.Errorf("the entry is %s", encoded)
+	}
+	address, err := shown.Entries[0].State(t.Context(), &post{Slug: "rust"}, schema.ResourceRecord{})
+	if got, ok := address.([]string); err != nil || !ok || !slices.Equal(got, []string{"blog", "rust"}) {
+		t.Errorf("the entry shows %v: %v", address, err)
+	}
+
+	_, err = infolist(t, func(*post) *entries.Infolist {
+		return entries.New(entries.NewComputedCustomEntry("address", "PostLink", func(context.Context, *gallery) string { return "" }))
+	})
+	wantProblem(t, err, "write its function over *post")
+}
+
 func TestACustomEntryOfARelatedValueShowsWhatTheFieldLoads(t *testing.T) {
 	probe, g := bind.NewProbe[gallery]()
-	shown, err := entries.New(entries.NewRelatedCustomEntry(&g.Photos, "MediaThumbnails")).BindInfolist(probe)
+	shown, err := entries.New(entries.NewRelatedCustomEntry(&g.Photos, "PhotoStrip")).BindInfolist(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +907,7 @@ func TestACustomEntryOfARelatedValueShowsWhatTheFieldLoads(t *testing.T) {
 	if err := json.Unmarshal(encoded, &component); err != nil {
 		t.Fatal(err)
 	}
-	if component["component"] != "MediaThumbnails" || component["custom"] != "entry" || component["name"] != "photos" {
+	if component["component"] != "PhotoStrip" || component["custom"] != "entry" || component["name"] != "photos" {
 		t.Errorf("the entry is %s", encoded)
 	}
 	photos, err := shown.Entries[0].State(context.Background(), &gallery{}, schema.ResourceRecord{"photos": jsontext.Value(`["harbour.png"]`)})
@@ -765,6 +916,40 @@ func TestACustomEntryOfARelatedValueShowsWhatTheFieldLoads(t *testing.T) {
 	}
 
 	probe, g = bind.NewProbe[gallery]()
-	_, err = entries.New(entries.NewRelatedCustomEntry(&g.Title, "MediaThumbnails")).BindInfolist(probe)
+	_, err = entries.New(entries.NewRelatedCustomEntry(&g.Title, "PhotoStrip")).BindInfolist(probe)
 	wantProblem(t, err, "is a column: give it a field of its own that no column holds")
+}
+
+type photo struct {
+	UUID string  `json:"uuid"`
+	Name string  `json:"name"`
+	URL  *string `json:"url"`
+}
+
+func (p photo) NamedImage() schema.NamedImage { return schema.NamedImage{Name: p.Name, URL: p.URL} }
+
+type album struct {
+	ID     int64   `json:"id"`
+	Photos []photo `json:"photos" db:"-"`
+}
+
+func TestAnImageEntryOfARelatedValueShowsItsImagesByTheirNames(t *testing.T) {
+	probe, a := bind.NewProbe[album]()
+	shown, err := entries.New(entries.NewRelatedImageEntry(&a.Photos)).BindInfolist(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded := jsontext.Value(`[{"uuid":"a1","name":"Harbour","url":"/harbour.png"},{"uuid":"a2","name":"plan.pdf","url":null}]`)
+	photos, err := shown.Entries[0].State(t.Context(), &album{}, schema.ResourceRecord{"photos": loaded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(photos)
+	if want := `[{"name":"Harbour","url":"/harbour.png"},{"name":"plan.pdf"}]`; err != nil || string(encoded) != want {
+		t.Errorf("the entry shows %s: %v, want %s", encoded, err, want)
+	}
+
+	probe, a = bind.NewProbe[album]()
+	_, err = entries.New(entries.NewRelatedImageEntry(&a.Photos).Disk("local")).BindInfolist(probe)
+	wantProblem(t, err, "the photos entry's images come with their own URLs")
 }

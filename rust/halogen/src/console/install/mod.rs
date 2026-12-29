@@ -14,15 +14,12 @@ use laravel::console::{Console, command};
 use laravel::prelude::Inject;
 
 use self::features::{Feature, UserKey};
-use super::model::Model;
 use super::project::{Note, PANEL, Project, report};
 use crate::renderer::PanelRenderer;
 
-pub(super) const DASHBOARD: &str = "src/admin/dashboard.rs";
 const RESOURCES: &str = "src/admin/resources/mod.rs";
 const POLICY: &str = "src/policies/admin.rs";
 const POLICIES: &str = "src/policies/mod.rs";
-const MANIFEST: &str = "Cargo.toml";
 const USER_MODEL: &str = "src/models/user.rs";
 const MODELS: &str = "src/models/mod.rs";
 const MIGRATIONS: &str = "database/migrations";
@@ -30,16 +27,16 @@ const CONSOLE: &str = "src/console/mod.rs";
 const USER_COMMAND: &str = "src/console/make_halogen_user.rs";
 const PANEL_TEST: &str = "tests/panel_boots.rs";
 const SKILL: &str = ".agents/skills/halogen/SKILL.md";
-const NEXT_STEPS: &str = "Add a resource with `make:halogen-resource User --generate`, create a user with `make:halogen-user`, then open /admin.";
+const SKILLS: &str = ".agents/skills";
+const QUICKSTART: &str = "https://halogenhq.dev/rust/docs/0.x/getting-started/quickstart";
 
 /// The agent skill points at the documentation shared by people and coding agents.
 const SKILL_SOURCE: &str = include_str!("../../../resources/agents/halogen/SKILL.md");
 /// What starts the development server, which the developer registers in their agent's own configuration.
 const SERVER_COMMAND: &str = "cargo run --features halogen/dev-mcp -- halogen:mcp";
 
-/// Scaffold the admin panel with the renderer that `HalogenServiceProvider` names, its policy, its
-/// dashboard, the test that it boots and the `make:halogen-user` command, and register the panel in
-/// `src/app.rs`.
+/// Scaffold the admin panel with the renderer that `HalogenServiceProvider` names, its policy, the
+/// test that it boots and the `make:halogen-user` command, and register the panel in `src/app.rs`.
 #[command("halogen:install")]
 pub(super) async fn install(
     renderer: Inject<PanelRenderer>,
@@ -49,6 +46,9 @@ pub(super) async fn install(
     /// Also write the model and the migration of the users' saved views of the lists.
     #[arg(long)]
     saved_views: bool,
+    /// Also write the model and the migration of the users' layouts of the dashboards.
+    #[arg(long)]
+    dashboard_layouts: bool,
     /// Also write the model and the migration of the panel's activity log.
     #[arg(long)]
     activity_log: bool,
@@ -80,6 +80,7 @@ pub(super) async fn install(
     let options = Options {
         notifications,
         saved_views,
+        dashboard_layouts,
         activity_log,
         discussions,
         collaboration,
@@ -94,9 +95,34 @@ pub(super) async fn install(
         if console.is_interactive() {
             star::offer(console).await;
         }
-        console.success(NEXT_STEPS);
+        let address = crate::url::app_address(None, "/admin");
+        console.success(next_steps(&Project { base: &base }, &address));
     }
     code
+}
+
+/// The commands that lead from the installed panel to a login in it, and its `address`.
+fn next_steps(project: &Project<'_>, address: &str) -> String {
+    let mut steps = vec!["laravel migrate"];
+    if project.exists(USER_COMMAND) {
+        steps.push(if project.has_verified_users() {
+            "laravel make:halogen-user --verified"
+        } else {
+            "laravel make:halogen-user"
+        });
+    }
+    steps.push("laravel dev");
+    let steps: String = steps
+        .iter()
+        .enumerate()
+        .map(|(at, step)| format!("  {}. {step}\n", at + 1))
+        .collect();
+    let agents = if project.exists(SKILLS) && !project.exists(SKILL) {
+        "\nFor your coding agent: laravel halogen:install --agents"
+    } else {
+        ""
+    };
+    format!("Your panel is ready. Next:\n\n{steps}\nThen open {address}\nDocs: {QUICKSTART}{agents}")
 }
 
 /// What `halogen:install` writes besides the panel.
@@ -106,6 +132,8 @@ pub(crate) struct Options {
     pub(crate) notifications: bool,
     /// The table of the users' saved views.
     pub(crate) saved_views: bool,
+    /// The table of the users' dashboard layouts.
+    pub(crate) dashboard_layouts: bool,
     /// The table of the panel's activity log.
     pub(crate) activity_log: bool,
     /// The table of the discussions.
@@ -129,18 +157,13 @@ pub(crate) fn scaffold(base: &Path, renderer: &PanelRenderer, options: Options) 
     let mut notes = Vec::new();
 
     let user = project.read(USER_MODEL).ok();
-    let verified = user
-        .as_deref()
-        .and_then(|source| Model::parse(source, "User").ok())
-        .is_some_and(|user| user.fields.iter().any(|f| f.name == "email_verified_at"));
-    project.admin_policy(verified, &mut notes)?;
+    project.admin_policy(project.has_verified_users(), &mut notes)?;
     project.panel(renderer, &mut notes)?;
     project.panel_test(&mut notes)?;
     for module in ["admin", "policies"] {
         project.declare_in_lib(module, &mut notes)?;
     }
     project.register_panel("admin", &mut notes)?;
-    project.contract_checks(&mut notes)?;
     project.user_command(user.as_deref(), &mut notes)?;
 
     let features: Vec<&Feature> = options.features().collect();
@@ -163,8 +186,8 @@ pub(crate) fn scaffold(base: &Path, renderer: &PanelRenderer, options: Options) 
     if options.ai && user.is_some_and(|source| !source.contains("MustVerifyEmail")) {
         notes.push(Note::Warn(format!(
             "The OAuth server finds an identity provider's user by their verified email address: derive \
-             `laravel::auth::MustVerifyEmail` on `User` in {USER_MODEL}, and mark the handler that its \
-             verification links open `#[laravel::auth::page(verify_email)]`."
+             `laravel::auth::MustVerifyEmail` on `User` in {USER_MODEL}, and add `auth.discover(\"halogen\")` to the \
+             application's `with_auth`, for the page that its verification links open."
         )));
     }
     if options.agents {

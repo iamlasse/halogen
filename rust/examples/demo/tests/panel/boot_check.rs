@@ -1,5 +1,5 @@
 //! The boot check: The Forge's panel boots, and misuse that the domain must not model fails at boot
-//! with one report of every problem. Each fixture is a resource of this test: an empty label, a slug
+//! with one report of every problem. Each fixture is a resource or a page of this test: an empty label, a slug
 //! that the panel has, nullable cursor sorts, a lazily loaded list that scrolls infinitely, a modal's
 //! relationship select of a model that the panel has no resource for, a rule on a column that the
 //! form doesn't have, a relationship select of a column that no relation holds its key in, links to
@@ -7,29 +7,34 @@
 //! one page on one key binding, actions placed where they can't run, option forms in a relation
 //! manager's form, and a component that no asset module lists.
 
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use app::admin::actions::{ClearMyDrafts, SubmitForReview};
-use app::admin::components::MapPicker;
-use app::admin::pages::CalendarPage;
 use app::admin::panel;
-use app::admin::resources::{IssueResource, PostResource, StaffResource, SubscriberResource};
+use app::admin::resources::{IssueResource, PostResource, SubscriberResource};
+use app::admin::widgets::NextMeetupData;
 use app::models::{Category, CategoryPolicy, Post, PostPolicy, Tag, User};
 use app::write::Write;
+use halogen::accounts::social::Provider;
 use halogen::action::{Actions, BulkActions, DeleteAction, EditAction};
-use halogen::auth::social::Provider;
-use halogen::custom::CustomField;
+use halogen::custom::CustomPage;
 use halogen::form::{Form, Rule, Rules, Select, TextInput};
+use halogen::i18n::Label;
 use halogen::import::{ImportAction, ImportColumn};
 use halogen::relation_manager::RelationManagers;
-use halogen::table::{Group, Table, TextColumn};
+use halogen::table::{Group, QueryBuilder, RelationshipConstraint, Table, TextColumn};
 use halogen::testing::assert_panel_boots;
+use halogen::widgets::CustomWidget;
 use halogen::{
     Action, ActionDefinition, ActionResult, Admin, AssetModule, Input, Key, KeyBinding, MenuItem, Panel, PanelId,
-    any_user,
+    PanelPage, any_user,
 };
 use halogen_react::React;
+use laravel::Application;
 use laravel::auth::Access;
+use laravel::config::database::{ConnectionConfig, Source};
+use laravel::model::{BelongsTo, HasMany, model};
 use serde::{Deserialize, Serialize};
 
 /// The report that `panel` fails to boot with.
@@ -38,15 +43,42 @@ pub fn boot_report<I: PanelId>(panel: &Panel<User, I>) -> String {
     *panic.downcast::<String>().expect("the report")
 }
 
+struct StyleGuide;
+
+impl PanelPage for StyleGuide {
+    type User = User;
+
+    const SLUG: &'static str = "style-guide";
+
+    fn title() -> Label {
+        "Style guide".into()
+    }
+}
+
+impl CustomPage for StyleGuide {
+    type Props = ();
+    type Query = ();
+
+    const COMPONENT: &'static str = "StyleGuide";
+
+    fn authorize(_user: &User) -> impl Future<Output = laravel::Result<Access>> + Send {
+        std::future::ready(Ok(Access::allow()))
+    }
+
+    async fn props(_user: &User, _query: ()) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
 #[laravel::test]
-fn the_forges_panel_boots(_app: laravel::Application) {
+fn the_forges_panel_boots(_app: Application) {
     assert_panel_boots(&panel());
 }
 
 // The newsroom's, the records' and the portal's catalogs, and those that the plugins register: each locale that a
 // catalog holds has every key's message, and declares each key that it names.
 #[laravel::test]
-fn both_panels_boot_with_every_catalog_whole(_app: laravel::Application) {
+fn both_panels_boot_with_every_catalog_whole(_app: Application) {
     assert_panel_boots(&panel());
     assert_panel_boots(&app::write::panel());
 }
@@ -55,14 +87,14 @@ fn both_panels_boot_with_every_catalog_whole(_app: laravel::Application) {
 fn a_panel_named_after_its_pages_fails_to_boot() {
     let panel = Panel::new(any_user::<User>)
         .renderer::<React>()
-        .custom_page::<CalendarPage>()
+        .custom_page::<StyleGuide>()
         .id::<Write>();
     let report = boot_report(&panel);
     assert!(
         report.contains("`.id::<Write>()` comes right after `Panel::new`"),
         "{report}"
     );
-    assert!(report.contains("the page `CalendarPage`"), "{report}");
+    assert!(report.contains("the page `StyleGuide`"), "{report}");
 }
 
 #[test]
@@ -90,6 +122,171 @@ fn the_boot_refuses_a_social_login_without_providers_with_one_twice_or_without_a
     let hidden = boot_report(&panel().without_login().social_login([Provider::github()]));
     assert!(hidden.contains("it has a social login and no login page"), "{hidden}");
     assert_panel_boots(&panel().social_login([Provider::github(), Provider::google()]));
+}
+
+#[test]
+fn the_boot_refuses_a_passkey_login_without_passkeys_or_a_login_page() {
+    let panel = || Panel::new(any_user::<User>).renderer::<React>();
+    let without_passkeys = boot_report(&panel().passkey_login());
+    assert!(
+        without_passkeys.contains("it has a passkey login but no passkeys"),
+        "{without_passkeys}"
+    );
+    let hidden = boot_report(&panel().without_login().passkey_login());
+    assert!(hidden.contains("it has a passkey login and no login page"), "{hidden}");
+}
+
+#[model(connection = "directory")]
+pub struct Correspondent {
+    pub id: i64,
+    pub name: String,
+}
+
+#[model(connection = "directory")]
+pub struct Telegram {
+    pub id: i64,
+    pub dispatch_id: i64,
+    pub text: String,
+}
+
+#[model(table = "posts")]
+pub struct Dispatch {
+    pub id: i64,
+    pub correspondent_id: i64,
+    pub title: String,
+
+    #[belongs_to]
+    pub correspondent: BelongsTo<Correspondent>,
+
+    #[has_many]
+    pub telegrams: HasMany<Telegram>,
+}
+
+pub struct DispatchPolicy;
+
+impl DispatchPolicy {
+    pub fn view_any(_user: &User) -> bool {
+        true
+    }
+
+    pub fn view(_user: &User, _dispatch: &Dispatch) -> bool {
+        true
+    }
+
+    pub fn create(_user: &User) -> bool {
+        false
+    }
+
+    pub fn update(_user: &User, _dispatch: &Dispatch) -> bool {
+        false
+    }
+
+    pub fn delete(_user: &User, _dispatch: &Dispatch) -> bool {
+        false
+    }
+}
+
+#[halogen::resource(
+    model = Dispatch,
+    policy = DispatchPolicy,
+    without_tenant_scope,
+    user = User,
+    slug = "dispatches",
+    record_title_attribute = Dispatch::title,
+    globally_searchable_attributes = [Dispatch::title, (Dispatch::correspondent, Correspondent::name)]
+)]
+impl halogen::ResourceHooks for DispatchResource {
+    fn form(form: Form<Dispatch>) -> Form<Dispatch> {
+        form.components((TextInput::new(Dispatch::title).required(),))
+    }
+
+    fn table(table: Table<Dispatch>) -> Table<Dispatch> {
+        table
+            .columns((
+                TextColumn::new(Dispatch::title).sortable().searchable(),
+                TextColumn::relationship(Dispatch::correspondent, Correspondent::name)
+                    .sortable()
+                    .searchable(),
+                TextColumn::relationship(Dispatch::telegrams, Telegram::text).searchable(),
+                TextColumn::count(Dispatch::telegrams).sortable(),
+            ))
+            .groups([Group::relationship(Dispatch::correspondent, Correspondent::name)])
+            .filters((QueryBuilder::new().constraints((RelationshipConstraint::new(Dispatch::correspondent),)),))
+    }
+}
+
+#[halogen::resource(model = Dispatch, policy = DispatchPolicy, without_tenant_scope, user = User, slug = "read-dispatches")]
+impl halogen::ResourceHooks for ReadDispatchResource {
+    fn form(form: Form<Dispatch>) -> Form<Dispatch> {
+        form.components((TextInput::new(Dispatch::title).required(),))
+    }
+
+    fn table(table: Table<Dispatch>) -> Table<Dispatch> {
+        table.columns((
+            TextColumn::new(Dispatch::title).sortable().searchable(),
+            TextColumn::relationship(Dispatch::correspondent, Correspondent::name).searchable(),
+            TextColumn::relationship(Dispatch::telegrams, Telegram::text),
+            TextColumn::computed("telegram", |dispatch: &Dispatch| dispatch.title.clone())
+                .sortable_by([Dispatch::title]),
+        ))
+    }
+}
+
+fn with_a_directory(url: impl FnOnce(&str) -> String + 'static) -> Application {
+    app::testing::configure()
+        .with_config(|config, _| {
+            let Source::Url(own) = &config.database.connections[&config.database.default].source else {
+                panic!("The Forge's connection is a URL");
+            };
+            let directory = ConnectionConfig::new(url(own));
+            config.database.connections.insert("directory".to_owned(), directory);
+        })
+        .create()
+}
+
+fn with_a_directory_elsewhere() -> Application {
+    with_a_directory(|_| "postgres://directory.test/directory".to_owned())
+}
+
+fn with_a_directory_of_the_same_database() -> Application {
+    with_a_directory(|own| own.to_owned())
+}
+
+#[laravel::test(app = with_a_directory_elsewhere)]
+fn the_boot_refuses_a_query_through_records_of_another_database(_app: Application) {
+    let panel = || Panel::new(any_user::<User>).renderer::<React>();
+    let report = boot_report(&panel().resource::<DispatchResource>());
+    let refused: Vec<&str> = report
+        .lines()
+        .filter_map(|line| line.split_once("DispatchResource can't ")?.1.split_once(": `"))
+        .map(|(what, _)| what)
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            "sort by `correspondent__name`",
+            "sort by `telegrams_count`",
+            "group by `correspondent__name`",
+            "search `telegrams__text`",
+            "filter through `correspondent`",
+            "search `correspondent__name` globally",
+        ],
+        "{report}"
+    );
+    assert!(
+        report.contains("of the connection `directory`, another database"),
+        "{report}"
+    );
+    assert_panel_boots(&panel().resource::<ReadDispatchResource>());
+}
+
+#[laravel::test(app = with_a_directory_of_the_same_database)]
+fn two_connections_to_one_database_share_its_records(_app: Application) {
+    assert_panel_boots(
+        &Panel::new(any_user::<User>)
+            .renderer::<React>()
+            .resource::<DispatchResource>(),
+    );
 }
 
 #[halogen::resource(model = Category, policy = CategoryPolicy, without_tenant_scope, user = User, slug = "unlabeled-categories")]
@@ -145,7 +342,6 @@ impl halogen::ResourceHooks for CategoryTreeResource {
                 Group::new(Category::name).labels([("News", "News first")]),
             ))
             .infinite_scroll()
-            .lazy_loaded()
     }
 }
 
@@ -168,7 +364,7 @@ impl halogen::ResourceHooks for RuledCategoryResource {
 }
 
 /// Chooses a staff member for a post's fee, an amount rather than any relation's key, and links a post
-/// to its tags and to its author.
+/// to its tags and to its author, which it peeks at too.
 #[halogen::resource(model = Post, policy = PostPolicy, without_tenant_scope, user = User, slug = "paid-posts")]
 impl halogen::ResourceHooks for PaidPostResource {
     fn form(form: Form<Post>) -> Form<Post> {
@@ -178,8 +374,10 @@ impl halogen::ResourceHooks for PaidPostResource {
     fn table(table: Table<Post>) -> Table<Post> {
         table.columns((
             TextColumn::new(Post::title),
-            TextColumn::relationship(Post::tags, Tag::handle).url_to_related(),
-            TextColumn::relationship(Post::user, User::name).url_to_related(),
+            TextColumn::relationship(Post::tags, Tag::handle)
+                .url_to_related()
+                .peek(),
+            TextColumn::relationship(Post::user, User::name).url_to_related().peek(),
         ))
     }
 }
@@ -211,7 +409,9 @@ impl halogen::ResourceHooks for AssignedCategoryResource {
     }
 }
 
-impl Action<AssignedCategoryResource> for AssignCategory {
+impl Action for AssignCategory {
+    type Model = Category;
+    type User = User;
     type Input = AssignCategoryInput;
 
     fn definition(
@@ -257,8 +457,6 @@ fn every_misuse_fails_the_boot_in_one_report() {
          Remove `sortable()` or `infinite_scroll()`
 - CategoryTreeResource can't sort `accent` by `color`: a cursor-paginated table can't sort by a column that holds \
          NULL. Sort it by columns that hold none, or remove `infinite_scroll()`
-- CategoryTreeResource can't load its records after its page and scroll infinitely, which appends each page's \
-         records to those it holds: remove `lazy_loaded()` or `infinite_scroll()`
 - RuledCategoryResource's `rules` checks `parent_id`, which the form has no field for, so the rule never sees a \
          value that the form writes: add the field, or remove the rule
 - PaidPostResource's relationship select of `fee` writes a related record's key in a column that no \
@@ -267,13 +465,21 @@ fn every_misuse_fails_the_boot_in_one_report() {
 - PaidPostResource can't link `tags__handle` to its related record: `tags` relates several records. Link a column \
          of a relation to one record, or drop `url_to_related()`
 - UploadsResource's slug `uploads` is one of the panel's own paths, whose routes would shadow it: give it another
-- the `paid-posts` resource can't link `user__name` to its related record: the panel has no resource for its model, \
-         or only one nested under a parent record. Add the model's resource, whose policy decides the page that the \
-         cell opens, or drop `url_to_related()`
-- the `paid-posts` resource's `fee` relates to a model that the panel has no resource for: add that model's \
-         resource, whose query scope and policy bound the records it offers and writes
-- the `assigned-categories` resource's action `assign-category` relates its `user_id` to a model that the panel has \
-         no resource for: add that model's resource, whose query scope and policy bound the records it offers"
+- the `paid-posts` resource can't link `user__name` to its related record: the panel has no resource for `User`, or \
+         only one nested under a parent record. Drop `url_to_related()`, and add it back once `laravel \
+         make:halogen-resource User` wrote the resource, whose policy decides the page that the cell opens
+- the `paid-posts` resource can't peek at the related record of `tags__handle`: its relation relates several \
+         records. Peek from a relation to one record, or drop the peek
+- the `paid-posts` resource can't peek at the related record of `user__name`: the panel has no resource for \
+         `User` with an infolist, or only one nested under a parent record. Add an `infolist()` to the model's \
+         resource, whose entries the peek shows, or drop the peek. `laravel make:halogen-resource User` writes the \
+         resource, once the peek is out
+- the `paid-posts` resource's `fee` relates to `User`, which the panel has no resource for: take it out, run \
+         `laravel make:halogen-resource User` and put it back beside that resource, whose query scope and policy \
+         bound the records it offers and writes
+- the `assigned-categories` resource's action `assign-category` relates its `user_id` to `User`, which the panel \
+         has no resource for: take it out, run `laravel make:halogen-resource User` and put it back beside that \
+         resource, whose query scope and policy bound the records it offers"
     );
 }
 
@@ -389,7 +595,9 @@ impl halogen::ResourceHooks for FeaturedCategoryResource {
     }
 }
 
-impl Action<FeaturedCategoryResource> for FeatureCategory {
+impl Action for FeatureCategory {
+    type Model = Category;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Category>) -> ActionDefinition<Category> {
@@ -405,7 +613,9 @@ impl Action<FeaturedCategoryResource> for FeatureCategory {
     }
 }
 
-impl Action<FeaturedCategoryResource> for Pin {
+impl Action for Pin {
+    type Model = Category;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Category>) -> ActionDefinition<Category> {
@@ -431,7 +641,7 @@ fn actions_of_one_page_on_one_key_binding_fail_the_boot_naming_both() {
     );
 }
 
-/// Lists a category's posts, whose form there creates a tag and edits the author as the post's own does.
+/// Lists a category's posts, whose form there creates a tag through a form that leaves its handle out.
 #[halogen::resource(model = Category, policy = CategoryPolicy, without_tenant_scope, user = User, slug = "filed-categories")]
 impl halogen::ResourceHooks for FiledCategoryResource {
     fn form(form: Form<Category>) -> Form<Category> {
@@ -455,11 +665,8 @@ impl halogen::RelationManagerHooks for FiledPostsRelationManager {
     fn form(form: Form<Post>) -> Form<Post> {
         form.components((
             TextInput::new(Post::title).required(),
-            Select::relationship(Post::user_id, User::name)
-                .required()
-                .edit_option_form(),
-            Select::relationship(Post::reviewer_id, User::name).table_select::<StaffResource>(),
-            Select::belongs_to_many(Post::tags, Tag::name).create_option_form(),
+            Select::belongs_to_many(Post::tags, Tag::name)
+                .create_option_form_with(|tag: Form<Tag>| tag.components([TextInput::new(Tag::name).required()])),
         ))
     }
 
@@ -469,32 +676,27 @@ impl halogen::RelationManagerHooks for FiledPostsRelationManager {
 }
 
 #[test]
-fn an_option_form_in_a_relation_managers_form_fails_the_boot_naming_its_select() {
+fn a_relation_managers_create_form_that_leaves_out_a_required_column_fails_the_boot() {
     let report = boot_report(&panel().resource::<FiledCategoryResource>());
-    for select in ["user_id", "tags"] {
-        let problem = format!(
-            "FiledPostsRelationManager's form opens no option form: drop `create_option_form` and `edit_option_form` \
-             from its `{select}` select, which the resource's form can have"
-        );
-        assert!(report.contains(&problem), "{report}");
-    }
-    assert!(!report.contains("`reviewer_id`"), "{report}");
+    let problem = "the `filed-categories` resource's relation manager of `posts`'s `tags` creates a record through a \
+                   form that the `tags` resource can't save: it leaves out `handle`";
+    assert!(report.contains(problem), "{report}");
 }
 
-/// The Calendar, with a module that lists the venues' map picker alone, as after a component was registered in
-/// `resources/js/halogen-extensions.ts` and left out of the panel's list.
+/// A page with a module that lists the next meetup alone, as after a component was registered in
+/// `halogen-extensions.ts` and left out of the panel's list.
 #[test]
 fn a_component_that_no_asset_module_lists_fails_the_boot() {
     let panel = Panel::<User>::new(any_user)
         .renderer::<React>()
-        .custom_page::<CalendarPage>()
+        .custom_page::<StyleGuide>()
         .asset_module(
-            AssetModule::new(React, "/build/halogen-extensions/extensions.js").components([MapPicker::COMPONENT]),
+            AssetModule::new(React, "/build/halogen-extensions/extensions.js").components([NextMeetupData::COMPONENT]),
         );
     assert_eq!(
         boot_report(&panel),
         "the panel at `/admin` can't boot:
-- CalendarPage renders the component `Calendar`, which none of the panel's asset modules lists: register it in one, \
-         and list it, as in `AssetModule::new(R, url).pages([\"Calendar\"])`"
+- StyleGuide renders the component `StyleGuide`, which none of the panel's asset modules lists: register it in one, \
+         and list it, as in `AssetModule::new(R, url).pages([\"StyleGuide\"])`"
     );
 }

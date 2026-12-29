@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { isScene, type Scene } from '@halogenhq/conformance/scene';
+import { isScene, scenePage, type DashboardScene, type Scene, type ScenePage } from '@halogenhq/conformance/scene';
 import { http, router } from '@inertiajs/react';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
@@ -7,16 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import translations from '@halogenhq/core/lang/en.json';
 import { previewClient, type DocsPreview } from '../preview/client';
 import { atRest } from '../preview/rest';
-import { scenePage, SceneView, type ScenePage } from '../preview/scene';
+import { SceneView } from '../preview/scene';
 
-// The scenes of the docs' live previews, which `rust/examples/shop/docs/previews` writes from the pages' samples.
+// Both Shops compare their sample builders with these frozen scenes.
 const scenes = import.meta.glob<DocsPreview>('../../../conformance/previews/**/*.json', {
     eager: true,
     import: 'default',
 });
 
 // The components read the scene's page through `usePage`.
-const page: ScenePage = { url: '/admin', props: {} };
+const page: ScenePage = { component: 'Halogen/Dashboard', url: '/admin', props: {} };
 
 // As the conformance binding (`corpus.test.tsx`) mounts a scene: on a page without a server or a document title.
 vi.mock('@inertiajs/react', async (original) => ({
@@ -61,12 +61,11 @@ it.each(Object.entries(scenes))('draws %s with no unknown component and no error
     const errors = vi.spyOn(console, 'error');
     vi.spyOn(http, 'getClient').mockReturnValue(previewClient(scene));
     Object.assign(page, scenePage(scene));
-    // jsdom lays nothing out, so a chart measured through the setup's ResizeObserver would be drawn at no size.
-    if (isScene(scene, 'widgets')) vi.stubGlobal('ResizeObserver', undefined);
     const { unmount } = await act(async () => render(<SceneView scene={scene} />));
     // Let lazy components finish importing before checking the content, especially the first chart.
     await act(() => vi.dynamicImportSettled());
-    await waitFor(() => expect(document.body.textContent).not.toBe(''));
+    // An icon alone has a name in place of text.
+    await waitFor(() => expect(document.body.textContent || screen.queryAllByRole('img')).not.toHaveLength(0));
     expect(document.body.textContent).not.toContain(translations['forms.unknown_component']);
     if (isScene(scene, 'action')) {
         for (const action of scene.actions) {
@@ -81,6 +80,15 @@ it.each(Object.entries(scenes))('draws %s with no unknown component and no error
     act(unmount);
 });
 
+it('starts the gift wrap preview checked without an order', async () => {
+    const scene = scenes['../../../conformance/previews/forms/toggle/checkbox-3.json'];
+    Object.assign(page, scenePage(scene));
+    const { unmount } = render(<SceneView scene={scene} />);
+    const checkbox = await screen.findByRole('checkbox', { name: 'Gift wrap' });
+    expect(checkbox.getAttribute('aria-checked')).toBe('true');
+    unmount();
+});
+
 it('opens the restock preview with the footer action its record allows', async () => {
     const scene = scenes['../../../conformance/previews/actions/modals/6.json'];
     Object.assign(page, scenePage(scene));
@@ -90,6 +98,28 @@ it('opens the restock preview with the footer action its record allows', async (
     await modal.findByRole('button', { name: 'Restock and activate' });
     expect(modal.getByRole('button', { name: 'Add to stock' })).toBeTruthy();
     expect(modal.getByLabelText('Units received', { exact: false })).toBeTruthy();
+    unmount();
+});
+
+it("shows the actions of a dashboard's header", async () => {
+    const { dashboard } = scenes['../../../conformance/previews/widgets/dashboards/1.json'] as DashboardScene;
+    const headerActions = [{ name: 'archive', label: 'Archive', requiresConfirmation: false }];
+    const scene: Scene = { dashboard: { ...dashboard, widgets: [], headerActions }, data: {} };
+    Object.assign(page, scenePage(scene));
+    const { unmount } = render(<SceneView scene={scene} />);
+    expect(await screen.findByRole('button', { name: 'Archive' })).toBeTruthy();
+    unmount();
+});
+
+it.each([
+    ['peek', 'ethan.carter@example.com'],
+    ['peek-with', '+1 212 555 0134'],
+])("answers a list's %s with the related record", async (name, shown) => {
+    const scene = scenes[`../../../conformance/previews/tables/relationship-columns/${name}.json`];
+    Object.assign(page, scenePage(scene));
+    vi.spyOn(http, 'getClient').mockReturnValue(previewClient(scene));
+    const { unmount } = render(<SceneView scene={scene} />);
+    expect(await screen.findByText(shown)).toBeTruthy();
     unmount();
 });
 
@@ -118,7 +148,7 @@ it('sizes a toast scene to its toasts at rest while they still grow in', async (
     // jsdom lays nothing out: a toast's content is 60px tall, and its box has grown to 32px of that as it enters.
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(60);
     vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(32);
-    const scene: Scene = { toasts: [{ status: 'success', title: 'Saved.' }] };
+    const scene: Scene = { toasts: [{ status: 'success', title: 'Saved' }] };
     Object.assign(page, scenePage(scene));
     const { container, unmount } = await act(async () => render(<SceneView scene={scene} />));
     // The toast's height and the gaps of `bottom-4` and `top-4` between it and the edges of the frame.
@@ -129,7 +159,7 @@ it('sizes a toast scene to its toasts at rest while they still grow in', async (
 it('sizes a toast scene to its toasts again when their content changes size after the first measure', async () => {
     const watched = watchResizes();
     const contentHeight = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(60);
-    const scene: Scene = { toasts: [{ status: 'success', title: 'Saved.' }] };
+    const scene: Scene = { toasts: [{ status: 'success', title: 'Saved' }] };
     Object.assign(page, scenePage(scene));
     const { container, unmount } = await act(async () => render(<SceneView scene={scene} />));
     const box = () => container.querySelector<HTMLElement>(':scope > div')?.style.height;
@@ -143,6 +173,22 @@ it('sizes a toast scene to its toasts again when their content changes size afte
     expect(box()).toBe('112px');
     act(unmount);
 });
+
+it('is at rest only once its last button is pressed and what that opens shows', async () => {
+    watchResizes();
+    // jsdom has no layout to tell a hidden element by.
+    HTMLElement.prototype.checkVisibility ??= () => true;
+    const scene = scenes['../../../conformance/previews/tables/filters/select-filter-3.json'];
+    Object.assign(page, scenePage(scene));
+    vi.spyOn(http, 'getClient').mockReturnValue(previewClient(scene));
+    const { unmount } = await act(async () => render(<SceneView scene={scene} />));
+    const frame = { fonts: { status: 'loaded' }, getAnimations: () => [] } as unknown as Document;
+    let options: number | undefined;
+    void atRest(frame).then(() => (options = screen.queryAllByRole('option').length));
+    await vi.waitFor(() => expect(options).toBeDefined(), { timeout: 8000 });
+    expect(options).toBeGreaterThan(0);
+    act(unmount);
+}, 10_000);
 
 describe('atRest', () => {
     // `running` until its `end`, which an endless animation never reaches.

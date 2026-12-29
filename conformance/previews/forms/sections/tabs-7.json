@@ -1,0 +1,42 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Tabs",
+                "children": [
+                    {
+                        "component": "Tab",
+                        "children": [
+                            {
+                                "component": "TextInput",
+                                "name": "name",
+                                "label": "Name",
+                                "required": false
+                            }
+                        ],
+                        "key": "details",
+                        "label": "Details",
+                        "badge": "Public",
+                        "badgeColor": "success"
+                    }
+                ]
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 1,
+        "name": "Aria Wireless Headphones",
+        "price": "249.00",
+        "cost": "118.50",
+        "keywords": "over-ear, noise cancelling, travel"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

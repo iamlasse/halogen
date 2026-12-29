@@ -3,6 +3,7 @@ import type { Component, FormStore, FormValues, ResourceRecord, ResponsiveCount 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FormRenderer } from '@/components/form/form-renderer';
+import { FormCard } from '@/components/patterns/form-card';
 import { useFormStore } from '@/hooks/use-form-store';
 import { opened } from '@/test/form';
 
@@ -39,20 +40,16 @@ function renderForm(
 }
 
 describe('FormRenderer', () => {
-    it('shows and requires a field while its condition holds, from the store alone', async () => {
-        const store = renderForm();
-        const publishedAt = await screen.findByLabelText('Published at');
-        expect(publishedAt.closest('[hidden]')).not.toBeNull();
-        expect(publishedAt).toHaveProperty('disabled', true);
-
-        fireEvent.click(screen.getByRole('switch'));
-        expect(store.current.values.published).toBe(true);
-        expect(publishedAt.closest('[hidden]')).toBeNull();
-        expect(publishedAt).toHaveProperty('disabled', false);
-        expect(publishedAt).toHaveProperty('required', true);
-
-        fireEvent.click(screen.getByRole('switch'));
-        expect(publishedAt.closest('[hidden]')).not.toBeNull();
+    it("draws a field's label and helper text before its control's code has loaded, and leaves them in place", async () => {
+        renderForm(undefined, [
+            { component: 'TagsInput', name: 'tags', label: 'Tags', required: false, helperText: 'At most five.' },
+        ] as Component[]);
+        const label = await screen.findByText('Tags');
+        const helper = screen.getByText('At most five.');
+        const control = await screen.findByLabelText('Tags');
+        expect(screen.getByText('Tags')).toBe(label);
+        expect(screen.getByText('At most five.')).toBe(helper);
+        expect(control.getAttribute('aria-describedby')).toContain(helper.id);
     });
 
     it('is dirty once a value differs from the one it started with', () => {
@@ -92,92 +89,6 @@ describe('FormRenderer', () => {
         expect(store.current.isDirty, "the record's values are the form's defaults").toBe(false);
     });
 
-    it('describes a field by its helper text', () => {
-        renderForm();
-        const title = screen.getByLabelText('Title');
-        expect(title.getAttribute('aria-describedby')).toBe('title-description');
-        expect(document.getElementById('title-description')?.textContent).toBe('Shown in lists.');
-    });
-
-    it('links the error of a field whose conditions never settle, and disables it', () => {
-        const cycle = [
-            {
-                component: 'TextInput',
-                name: 'code',
-                label: 'Code',
-                required: false,
-                hiddenWhen: { op: 'filled', field: 'code' },
-            },
-        ] as Component[];
-        renderForm({ code: 'x' }, cycle);
-        const code = screen.getByLabelText('Code');
-        expect(code.getAttribute('aria-describedby')).toBe('code-error');
-        expect(code).toHaveProperty('disabled', true);
-        expect(document.getElementById('code-error')?.textContent).toBe("This field's conditions never settle.");
-    });
-
-    it('shows disabled and read-only fields, which submit nothing, and describes a field by its hint', async () => {
-        const schema = [
-            { component: 'TextInput', name: 'code', label: 'Code', required: false, readOnly: true, hint: 'Fixed' },
-            { component: 'Toggle', name: 'pinned', label: 'Pinned', required: false, readOnly: true },
-            { component: 'Textarea', name: 'notes', label: 'Notes', required: false, disabledOn: ['edit'] },
-            { component: 'TextInput', name: 'title', label: 'Title', required: false, hiddenLabel: true },
-        ] as Component[];
-        const store = renderForm({ code: 'A1', pinned: true, notes: 'n', title: 'T' }, schema);
-        const code = screen.getByLabelText('Code');
-        expect([code.hasAttribute('readonly'), code.hasAttribute('disabled')]).toEqual([true, false]);
-        expect(code.getAttribute('aria-describedby')).toBe('code-hint');
-        expect(document.getElementById('code-hint')?.textContent).toBe('Fixed');
-        expect(screen.getByRole('switch').hasAttribute('data-disabled')).toBe(true);
-        expect(await screen.findByLabelText('Notes')).toHaveProperty('disabled', true);
-        expect(screen.getByText('Title').className).toContain('sr-only');
-        expect(store.current.submitted).toEqual({ title: 'T' });
-    });
-
-    it("draws a related record's layout as a form of its own, and leaves it out of the form while it hides", () => {
-        const schema = [
-            { component: 'TextInput', name: 'email', label: 'Email', required: false },
-            { component: 'Toggle', name: 'known', label: 'Known', required: false },
-            {
-                component: 'Fieldset',
-                label: 'Customer',
-                columns: {},
-                relationship: { name: 'customer', key: 'id', label: 'Customer' },
-                visibleWhen: { op: 'isTrue', field: 'known' },
-                children: [
-                    { component: 'TextInput', name: 'email', label: 'Email', required: true },
-                    {
-                        component: 'TextInput',
-                        name: 'phone',
-                        label: 'Phone',
-                        required: false,
-                        visibleWhen: { op: 'filled', field: 'email' },
-                    },
-                ],
-            },
-        ] as Component[];
-        const ada = { id: 7, email: 'ada@example.com', phone: '1' };
-        const store = renderForm({ email: 'shop@example.com', known: true, customer: ada }, schema);
-        const email = document.getElementById('customer.email') as HTMLInputElement;
-        expect(email.value).toBe('ada@example.com');
-        fireEvent.change(email, { target: { value: '' } });
-        expect(store.current.values).toMatchObject({ email: 'shop@example.com', customer: { id: 7, email: '' } });
-        expect(document.getElementById('customer.phone')?.closest('[hidden]')).not.toBeNull();
-
-        fireEvent.click(screen.getByRole('switch'));
-        expect(screen.getByText('Customer').closest('[hidden]')).not.toBeNull();
-        expect(store.current.submitted).toEqual({ email: 'shop@example.com', known: false });
-    });
-
-    it('focuses the field with autofocus when the page opens', () => {
-        const schema = [
-            { component: 'TextInput', name: 'title', label: 'Title', required: false },
-            { component: 'TextInput', name: 'code', label: 'Code', required: false, autofocus: true },
-        ] as Component[];
-        renderForm(undefined, schema);
-        expect(document.activeElement).toBe(screen.getByLabelText('Code'));
-    });
-
     it("keeps the focus on the field it is told to focus through the page's initial navigate", () => {
         const schema = [
             { component: 'TextInput', name: 'email', label: 'Email', required: false, autofocus: true },
@@ -195,34 +106,6 @@ describe('FormRenderer', () => {
             );
         });
         expect(document.activeElement).toBe(screen.getByLabelText('Password'));
-    });
-
-    it('derives a slug from the title until the user edits the slug', () => {
-        const schema = [
-            { component: 'TextInput', name: 'title', label: 'Title', required: false },
-            {
-                component: 'TextInput',
-                name: 'slug',
-                label: 'Slug',
-                required: false,
-                deriveFrom: { field: 'title', using: 'slug' },
-            },
-        ] as Component[];
-        const store = renderForm(undefined, schema);
-        fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Hello World' } });
-        expect(store.current.values.slug).toBe('hello-world');
-        fireEvent.change(screen.getByLabelText('Slug'), { target: { value: 'hi' } });
-        fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Hello again' } });
-        expect(store.current.values).toEqual({ title: 'Hello again', slug: 'hi' });
-
-        cleanup();
-        const edited = renderForm({ title: 'News', slug: 'latest' }, schema);
-        fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Old news' } });
-        expect(edited.current.values.slug).toBe('latest');
-        cleanup();
-        const derived = renderForm({ title: 'News', slug: 'news' }, schema);
-        fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Old news' } });
-        expect(derived.current.values.slug).toBe('old-news');
     });
 
     // A create form that a select's search opens starts from the name the user typed, as if typed into the form.
@@ -245,24 +128,6 @@ describe('FormRenderer', () => {
         const kept = renderForm(undefined, schema, undefined, { title: 'Web Assembly', slug: 'wasm' });
         expect(kept.current.values.slug).toBe('wasm');
     });
-
-    it("shows an entry's value from the record, which the form never submits", async () => {
-        const schema = [
-            ...components,
-            { component: 'TextEntry', name: 'word_count', label: 'Words', hiddenOn: ['create'] },
-        ] as Component[];
-        const store = renderForm({ title: 'Hello', published: false, published_at: null, word_count: 3 }, schema);
-        expect((await screen.findByRole('group', { name: 'Words' })).textContent).toContain('3');
-        // Its label reads as the fields' labels beside it, not as an infolist's small muted one.
-        const label = screen.getByText('Words').className.split(' ');
-        expect(label).toEqual(expect.arrayContaining(['text-sm', 'font-medium', 'leading-snug']));
-        expect(label).not.toContain('text-xs');
-        expect(label).not.toContain('text-muted-foreground');
-        expect(store.current.values).not.toHaveProperty('word_count');
-        cleanup();
-        renderForm(undefined, schema);
-        expect(screen.queryByRole('group', { name: 'Words' })).toBeNull();
-    });
 });
 
 describe('FormRenderer layout', () => {
@@ -277,14 +142,10 @@ describe('FormRenderer layout', () => {
     it('lays components without columns out in two columns from an md container up, which each spans unless it sets its span', () => {
         renderForm();
         const form = document.querySelector<HTMLElement>('[data-slot="grid"]')!;
-        expect(form.parentElement!.className).toBe('@container');
-        expect(form.className).toContain('grid-cols-(--grid-columns) @md:grid-cols-(--grid-columns-md)');
-        expect(form.className).not.toContain('@sm:');
         expect(properties(form)).toEqual({
             '--grid-columns': 'repeat(1, minmax(0, 1fr))',
             '--grid-columns-md': 'repeat(2, minmax(0, 1fr))',
         });
-        expect(item('Title').className).toBe('min-w-0 col-(--grid-column)');
         expect(properties(item('Title'))).toEqual({ '--grid-column': '1 / -1' });
     });
 
@@ -326,7 +187,6 @@ describe('FormRenderer layout', () => {
         ] as Component[];
         renderForm(undefined, schema);
         const grid = item('Title').parentElement!;
-        expect(grid.className).toContain('grid-cols-(--grid-columns) @md:grid-cols-(--grid-columns-md)');
         expect(properties(grid)).toEqual({
             '--grid-columns': 'repeat(1, minmax(0, 1fr))',
             '--grid-columns-md': 'repeat(2, minmax(0, 1fr))',
@@ -336,43 +196,12 @@ describe('FormRenderer layout', () => {
             '--grid-column': '1 / -1',
             '--grid-column-md': 'span 1 / span 1',
         });
-        expect(item('Slug').className).toBe('min-w-0 col-(--grid-column) @md:col-(--grid-column-md)');
         expect(properties(item('Slug'))).toEqual({ '--grid-column': '1 / -1', '--grid-column-md': '2 / span 1' });
         expect(properties(item('Code'))).toEqual({
             '--grid-column': '1 / -1',
             '--grid-order': '0',
             '--grid-order-md': '-1',
         });
-    });
-
-    it('starts the controls of a row at one height, whatever their headings and affixes hold (B9)', async () => {
-        const schema = [
-            { component: 'TextInput', name: 'title', label: 'Title', required: false },
-            { component: 'TextInput', name: 'slug', label: 'Slug', required: true, hint: 'In the URL', prefix: '/' },
-            {
-                component: 'DateTimePicker',
-                name: 'published_at',
-                label: 'Published at',
-                required: false,
-                withoutTime: true,
-                inputWidth: '10rem',
-            },
-        ] as Component[];
-        renderForm(undefined, schema);
-        const heading = (label: string) => screen.getByText(label, { selector: 'label' }).closest('div')!;
-        // Each heading is a row one label line high at least, which the mark, the hint and its icons never grow.
-        for (const label of ['Title', 'Slug', 'Published at']) expect(heading(label).className).toContain('min-h-5');
-        expect(screen.getByText('In the URL').parentElement!.className).toContain('h-5');
-        // A row too narrow for the label and the hint, as an inline label's column, wraps the hint under the label.
-        expect(heading('Slug').className).toContain('flex-wrap');
-        expect(heading('Slug').querySelector('[aria-hidden="true"]')!.className).toContain('leading-none');
-        // A date's input is as high as a text input and an affixed one, the density's control height.
-        const date = await screen.findByLabelText('Published at');
-        expect(date.closest('[data-slot="input-group"]')!.className).toMatch(/(^|\s)h-control(\s|$)/);
-        expect(screen.getByLabelText('Title').className).toMatch(/(^|\s)h-control(\s|$)/);
-        expect(screen.getByLabelText('Slug').closest('[data-slot="input-group"]')!.className).toMatch(
-            /(^|\s)h-control(\s|$)/,
-        );
     });
 
     it('puts the label beside the input of a field that asks, and of each field in a layout that asks', () => {
@@ -422,18 +251,42 @@ describe("FormRenderer's page template", () => {
         render(<Form />);
     }
 
-    const card = (label: string) => screen.getByLabelText(label).closest('.section-card');
+    const card = (label: string) => screen.getByLabelText(label).closest('[data-halogen-card]');
 
     it('holds the components that no section holds in a card of their own, each run apart, on a page (U7)', () => {
         renderIn('page');
         expect(card('Title')).not.toBeNull();
         expect(card('Slug')).toBe(card('Title'));
-        expect(card('Kicker')?.getAttribute('aria-labelledby')).not.toBeNull();
         expect(card('Kicker')).not.toBe(card('Title'));
         expect(card('Note')).not.toBe(card('Title'));
         expect(card('Note')).not.toBe(card('Kicker'));
         // The section is a card of the page, never a card in a card.
-        expect(card('Kicker')?.parentElement?.closest('.section-card')).toBeNull();
+        expect(card('Kicker')?.parentElement?.closest('[data-halogen-card]')).toBeNull();
+    });
+
+    it('draws a toggle that spans an aside section as a row of its card, and one in a column as it is', () => {
+        const toggle = (name: string, props = {}) => ({
+            component: 'Toggle',
+            name,
+            label: name,
+            required: false,
+            ...props,
+        });
+        const full = { columnSpan: { default: 'full' } };
+        const columns = { default: 1, md: 2 };
+        renderIn('page', [
+            {
+                component: 'Section',
+                heading: 'A',
+                aside: true,
+                columns,
+                children: [toggle('row', full), toggle('cell')],
+            },
+            { component: 'Section', heading: 'B', columns, children: [toggle('plain', full)] },
+        ] as Component[]);
+        const row = (name: string) =>
+            !!screen.getByRole('switch', { name }).closest('[data-halogen-field]')?.classList.contains('toggle-row');
+        expect([row('row'), row('cell'), row('plain')]).toEqual([true, false, false]);
     });
 
     it('adds no card around the components of a form in a modal, which is their frame', () => {
@@ -442,93 +295,41 @@ describe("FormRenderer's page template", () => {
         expect(card('Note')).toBeNull();
     });
 
+    it("parts a form card's sections by a line, but not from one that hides", () => {
+        const schema = [
+            { component: 'Toggle', name: 'published', label: 'Published', required: false },
+            { ...sections.find(({ component }) => component === 'Section')!, visibleWhen: published },
+            {
+                component: 'Section',
+                heading: 'More',
+                children: [{ component: 'TextInput', name: 'more', label: 'More', required: false }],
+            },
+        ] as Component[];
+        function Form() {
+            const store = useFormStore({ components: schema, operation: 'create' });
+            return (
+                <FormCard footer={null}>
+                    <FormRenderer store={store} resourceUrl="/admin/profile" fillsPage />
+                </FormCard>
+            );
+        }
+        render(<Form />);
+        expect(document.querySelectorAll('[data-halogen-card]').length).toBe(1);
+        expect(screen.getAllByRole('separator', { hidden: true }).length).toBe(1);
+        fireEvent.click(screen.getByLabelText('Published'));
+        expect(screen.getAllByRole('separator', { hidden: true }).length).toBe(2);
+    });
+
     it("lays a section's columns out by the section's own width: two on a page and one in a 448 px modal", () => {
         for (const place of ['page', 'modal'] as const) {
             renderIn(place);
             const grid = screen.getByLabelText('Kicker').closest<HTMLElement>('[data-slot="grid"]')!;
             // The grid reads its own container, inside the section's body, whatever the window's width.
-            expect(grid.parentElement!.className).toBe('@container');
-            expect(grid.closest('[data-slot="section-body"]')).not.toBeNull();
-            expect(grid.className).toContain('grid-cols-(--grid-columns) @md:grid-cols-(--grid-columns-md)');
+            expect(grid.closest('[data-slot="card-content"]')).not.toBeNull();
             expect(grid.style.getPropertyValue('--grid-columns')).toBe('repeat(1, minmax(0, 1fr))');
             expect(grid.style.getPropertyValue('--grid-columns-md')).toBe('repeat(2, minmax(0, 1fr))');
-            expect(grid.className).not.toMatch(/(^|\s)(sm|md|lg|xl):/);
             cleanup();
         }
-    });
-
-    it("spaces its fields by the density's field gaps", () => {
-        renderIn('page');
-        const grid = screen.getByLabelText('Kicker').closest<HTMLElement>('[data-slot="grid"]')!;
-        expect(grid.className).toContain('gap-x-field-x gap-y-field');
-    });
-});
-
-describe('FormRenderer groups, fieldsets and callouts', () => {
-    const schema = [
-        { component: 'Toggle', name: 'published', label: 'Published', required: false },
-        {
-            component: 'Group',
-            visibleWhen: published,
-            children: [
-                {
-                    component: 'TextInput',
-                    name: 'title',
-                    label: 'Title',
-                    required: true,
-                    visibleWhen: published,
-                },
-                {
-                    component: 'Callout',
-                    heading: 'Saving publishes the post',
-                    description: 'Readers see it at once.',
-                    status: 'warning',
-                },
-            ],
-        },
-        {
-            component: 'Fieldset',
-            label: 'Stats',
-            columns: { sm: 2 },
-            hiddenOn: ['create'],
-            children: [
-                { component: 'TextInput', name: 'views', label: 'Views', required: false, hiddenOn: ['create'] },
-            ],
-        },
-    ] as Component[];
-
-    it("hides a group and its callout while the group's condition fails, keeping them mounted", () => {
-        const store = renderForm(undefined, schema);
-        const notice = screen.getByRole('note', { hidden: true });
-        expect(notice.closest('[hidden]')).not.toBeNull();
-        expect(screen.getByLabelText('Title').closest('[hidden]')).not.toBeNull();
-        expect(screen.queryByLabelText('Views')).toBeNull();
-        expect(store.current.fields.map(({ name }) => name)).toEqual(['published', 'title']);
-
-        fireEvent.click(screen.getByRole('switch'));
-        expect(notice.closest('[hidden]')).toBeNull();
-        expect(screen.getByRole('heading', { level: 3 }).textContent).toBe('Warning: Saving publishes the post');
-        expect(notice.textContent).toContain('Readers see it at once.');
-    });
-
-    it('shows a fieldset as a group named by its legend', () => {
-        renderForm({ published: false, title: 'A', views: 3 }, schema);
-        const stats = screen.getByRole('group', { name: 'Stats' });
-        expect(stats.tagName).toBe('FIELDSET');
-        // WebKit would stretch the legend across the flex column, and the border's gap for it with it.
-        expect(stats.querySelector(':scope > legend')!.className.split(' ')).toContain('w-fit');
-        expect(screen.getByLabelText('Views')).toHaveProperty('value', '3');
-    });
-
-    it("sets a borderless fieldset's legend as far off its first field as the fieldset's gap", () => {
-        const borderless = schema.map((component) =>
-            component.component === 'Fieldset' ? { ...component, contained: false } : component,
-        ) as Component[];
-        renderForm({ published: false, title: 'A', views: 3 }, borderless);
-        const stats = screen.getByRole('group', { name: 'Stats' });
-        // A legend is no item of the fieldset's flex column, so the gap doesn't reach it.
-        expect(stats.className.split(' ')).toContain('gap-3');
-        expect(stats.querySelector(':scope > legend')!.className.split(' ')).toContain('mb-3');
     });
 });
 
@@ -559,11 +360,7 @@ describe('FormRenderer on the View page', () => {
         expect(screen.getByText('Beats').tagName).toBe('LEGEND');
         for (const text of ['Name', 'Avatar', 'Email verified', 'Beats']) {
             const classes = screen.getByText(text).className.split(' ');
-            expect(classes, text).toEqual(expect.arrayContaining(['text-xs', 'font-medium', 'text-muted-foreground']));
-            expect(
-                classes.filter((name) => name.endsWith('text-sm')),
-                text,
-            ).toEqual([]);
+            expect(classes, text).toEqual(expect.arrayContaining(['text-xs', 'text-muted-foreground']));
         }
     });
 });

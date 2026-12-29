@@ -1,33 +1,31 @@
 <script setup lang="ts">
-import type { ToggleColumn } from '@halogenhq/core';
-import { computed } from 'vue';
-import type { ColumnCellProps } from '@/components/columns/column-cell';
-import CellControl from '@/components/columns/cell-control.vue';
-import { useCellWrite } from '@/components/columns/cell-write';
-import ToggleSwitch from '@/components/fields/toggle-switch.vue';
+import type { ResourceRecord, ToggleColumn } from '@halogenhq/core';
+import type { CellWrite } from '@halogenhq/core/table';
+import { CellControl, useCellWrite } from '@/components/columns/cell-write';
+import { ToggleSwitch } from '@/components/fields/toggle';
 
-const { column, value, write } = defineProps<ColumnCellProps<ToggleColumn>>();
+const { column, value, write } = defineProps<{
+    column: ToggleColumn;
+    value: unknown;
+    record: ResourceRecord;
+    write?: CellWrite | null;
+}>();
 
 const { error, save, disabled } = useCellWrite(() => write);
-
-// The look rides in one object, which the giant icon-name union survives only inside.
-const look = computed(() => ({
-    onIcon: column.onIcon,
-    offIcon: column.offIcon,
-    onColor: column.onColor,
-    offColor: column.offColor,
-}));
 </script>
 
 <template>
     <CellControl :error="error">
         <ToggleSwitch
-            :look="look"
             :checked="value === true"
             :disabled="disabled"
+            :on-icon="column.onIcon"
+            :off-icon="column.offIcon"
+            :on-color="column.onColor"
+            :off-color="column.offColor"
             :aria-label="column.label"
             :aria-invalid="!!error"
-            @checked-change="(checked: string | boolean) => save(checked === true)"
+            @update:checked="save"
         />
     </CellControl>
 </template>

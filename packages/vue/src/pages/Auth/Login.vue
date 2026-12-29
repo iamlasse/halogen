@@ -1,104 +1,141 @@
-<script setup lang="ts">
-import { frameDraft, type AuthLoginProps } from '@halogenhq/core';
-import { Link, router, usePage } from '@inertiajs/vue3';
-import { onBeforeMount, ref } from 'vue';
-import AuthLink from '@/components/auth-link.vue';
-import { AUTH_LINK } from '@/components/auth-link';
-import { controlSurface } from '@/components/fields/control-state';
-import RenderHook from '@/components/render-hook.vue';
-import SubmitButton from '@/components/submit-button.vue';
-import FormRenderer from '@/components/form/form-renderer.vue';
-import Icon from '@/components/icon.vue';
-import Button from '@/components/patterns/button.vue';
-import FieldGroup from '@/components/ui/field/field-group.vue';
-import FieldSeparator from '@/components/ui/field/field-separator.vue';
-import { useFormSelector, useFormStore } from '@/lib/use-form-store';
-import { useTranslator } from '@/lib/i18n';
+<script lang="ts">
+import { hasRoomForLink } from '@halogenhq/core/form-control';
 
 // The plain login form that the page draws before the bundle runs, which posts without it.
 const FRAME = 'form[data-halogen-login]';
+</script>
 
-const props = defineProps<AuthLoginProps>();
+<script setup lang="ts">
+import {
+    clearLoginError,
+    frameDraft,
+    translator,
+    withoutRequiredMarks,
+    type AuthLoginProps,
+    type SharedProps,
+} from '@halogenhq/core';
+import { isPasskeySupported } from '@halogenhq/core/multi-factor-authentication';
+import { Link, router } from '@inertiajs/vue3';
+import { computed, h, onBeforeMount, onMounted, ref } from 'vue';
+import { AuthLink, AUTH_LINK, ON_CARD, WRAPS } from '@/components/auth-link';
+import FormRenderer from '@/components/form/form-renderer.vue';
+import Icon from '@/components/icon.vue';
+import PasskeyLogin from '@/components/passkey-login.vue';
+import Banner from '@/components/patterns/banner.vue';
+import { Button } from '@/components/patterns/button';
+import { RenderHook } from '@/components/render-hook';
+import SubmitButton from '@/components/submit-button.vue';
+import { FieldDescription, FieldGroup, FieldSeparator } from '@/components/ui/field';
+import AuthLayout from '@/layouts/auth-layout.vue';
+import { useTranslator } from '@/lib/i18n';
+import { usePanel } from '@/lib/panel-context';
+import { useFormSelector, useFormStore } from '@/lib/use-form-store';
+import { useWhileMounted } from '@/lib/use-while-mounted';
+import type { PageLayout } from '@/types';
 
 // This form takes the plain form's place, with what the user typed there and the focus of the field they were in. A
 // button of the panel's social login is a plain link, since the redirect leaves the application.
+defineOptions({
+    layout: (props: SharedProps): PageLayout => [AuthLayout, { title: translator(props)('auth.login.title') }],
+});
+const {
+    form,
+    url,
+    idleTimeout,
+    requestPasswordResetUrl,
+    registrationUrl,
+    passkeyLoginUrl,
+    socialProviders = [],
+} = defineProps<AuthLoginProps>();
 const t = useTranslator();
-const page = usePage<{ panel: { loginField: string } }>();
-const store = useFormStore(() => ({ components: props.form.components, operation: 'create' }));
+const panel = usePanel();
+const passkeys = computed(() => !!passkeyLoginUrl && isPasskeySupported());
+const hasButtons = computed(() => passkeys.value || socialProviders.length > 0);
+// The login field's autofill offers the user's passkeys too.
+const components = computed(() => {
+    const shown = withoutRequiredMarks(form?.components ?? []);
+    return passkeys.value
+        ? shown.map((component) =>
+              component.component === 'TextInput' && 'name' in component && component.name === panel.value.loginField
+                  ? { ...component, autocomplete: 'username webauthn' }
+                  : component,
+          )
+        : shown;
+});
+const onLabel = computed(() => !!form?.components.some(hasRoomForLink));
+const labelLinks = computed(() => {
+    const href = requestPasswordResetUrl;
+    return onLabel.value && href
+        ? { password: () => h(AuthLink, { href }, () => t('auth.login.forgot_password')) }
+        : undefined;
+});
+const store = useFormStore(() => ({ components: components.value, operation: 'create' }));
 const processing = useFormSelector(store, (form) => form.processing);
-const frame = ref<{ focused?: string }>();
+useWhileMounted(() => clearLoginError(store, panel.value.loginField));
+const focused = ref<string>();
 
-// Before this form's first draw, so that nothing typed while it renders is lost: the plain form is read, and goes.
-const takeFrame = () => {
+const submit = () => url && store.submit('post', url, { onSuccess: () => router.flushAll() });
+const remembers = () => store.getSnapshot().values.remember === true;
+
+// Before the fields mount, whose autofocus would take the focus from the plain form's field.
+onBeforeMount(() => {
+    const active = document.activeElement;
+    if (active instanceof HTMLInputElement && active.closest(FRAME)) focused.value = active.name;
+});
+
+// As this form mounts, so that nothing typed while it renders is lost: the browser hands over no key before the render
+// that the new state starts is done.
+onMounted(() => {
     const plain = document.querySelector<HTMLFormElement>(FRAME);
     if (!plain) return;
-    const active = document.activeElement;
-    frame.value = {
-        focused: active instanceof HTMLInputElement && plain.contains(active) ? active.name : undefined,
-    };
     const { fields } = store.getSnapshot();
-    for (const [name, value] of Object.entries(frameDraft(new FormData(plain), page.props.panel.loginField))) {
+    for (const [name, value] of Object.entries(frameDraft(new FormData(plain), panel.value.loginField))) {
         if (fields.some((field) => field.name === name)) store.setValue(name, value);
     }
     plain.closest('[data-halogen-shell]')?.remove();
-};
-onBeforeMount(takeFrame);
-
-const submit = () => store.submit('post', props.url, { onSuccess: () => router.flushAll() });
+});
 </script>
 
 <template>
+    <Banner v-if="idleTimeout">{{ t('auth.login.idle', { count: Math.floor(idleTimeout / 60) }) }}</Banner>
     <RenderHook hook="loginFormBefore" />
-    <form novalidate @submit.prevent="submit">
+    <form v-if="form && url" novalidate @submit.prevent="submit">
         <FieldGroup>
-            <FormRenderer :store :resource-url="url" :columns="form.columns" :autofocus="frame?.focused" />
-            <SubmitButton :pending="processing" class="w-full">
-                {{ t('auth.login.actions.login') }}
-            </SubmitButton>
-            <AuthLink v-if="requestPasswordResetUrl" :href="requestPasswordResetUrl">
+            <FormRenderer
+                :store="store"
+                :resource-url="url"
+                :columns="form.columns"
+                :autofocus="focused"
+                :label-links="labelLinks"
+            />
+            <SubmitButton :pending="processing" class="w-full">{{ t('auth.login.actions.login') }}</SubmitButton>
+            <AuthLink v-if="!onLabel && requestPasswordResetUrl" :href="requestPasswordResetUrl">
                 {{ t('auth.login.forgot_password') }}
             </AuthLink>
         </FieldGroup>
     </form>
-    <!-- The separator carries negative margins, made to sit inside a flex gap, and as this block's first child its top
-         one joins the block's own margin (16 - 8), where a flex gap counts its bottom one (16 - 8): either way the
-         "Or" keeps 8px from the link above and the button below. -->
-    <div v-if="socialProviders?.length" class="mt-4 flex flex-col gap-4">
-        <FieldSeparator>{{ t('auth.login.or') }}</FieldSeparator>
-        <Button v-for="provider in socialProviders" :key="provider.name" variant="outline" :class="controlSurface">
-            <template #render="{ props }">
-                <a v-bind="props" :href="provider.url">
-                    <Icon v-if="provider.icon" :name="provider.icon" />
-                    {{ t('auth.login.continue_with', { provider: provider.label }) }}
-                </a>
-            </template>
-        </Button>
-    </div>
-    <p v-if="registrationUrl" class="mt-5 text-center text-sm text-muted-foreground">
+    <FieldDescription v-else-if="!hasButtons">{{ t('auth.login.unavailable') }}</FieldDescription>
+    <template v-if="hasButtons">
+        <FieldSeparator v-if="form" :class="ON_CARD">{{ t('auth.login.or') }}</FieldSeparator>
+        <div class="flex flex-col gap-2">
+            <PasskeyLogin
+                v-if="passkeys && passkeyLoginUrl"
+                :url="passkeyLoginUrl"
+                :remembers="remembers"
+                :has-field="!!form"
+            />
+            <Button v-for="provider in socialProviders" :key="provider.name" variant="outline" :class="WRAPS">
+                <template #render="{ props, children }">
+                    <a :href="provider.url" v-bind="props"><component :is="children" /></a>
+                </template>
+                <Icon v-if="provider.icon" :name="provider.icon" />
+                {{ t('auth.login.continue_with', { provider: provider.label }) }}
+            </Button>
+        </div>
+    </template>
+    <FieldDescription v-if="registrationUrl" class="text-center nth-last-2:mt-0">
         {{ t('auth.login.no_account') }}
         <Link :href="registrationUrl" :class="AUTH_LINK">{{ t('auth.login.sign_up') }}</Link>
-    </p>
+    </FieldDescription>
     <RenderHook hook="loginFormAfter" />
 </template>
-
-<script lang="ts">
-import { loginLabel, translator } from '@halogenhq/core';
-import type { LayoutProps } from '@/types';
-import AuthLayout from '@/layouts/auth-layout.vue';
-
-// The page's layout: the auth card, whose description names the field the panel logs in by.
-export default {
-    layout(props: AuthLoginProps & LayoutProps): [typeof AuthLayout, LayoutProps] {
-        const t = translator(props);
-        return [
-            AuthLayout,
-            {
-                title: t('auth.login.title'),
-                description: t('auth.login.description', {
-                    login: loginLabel(props.panel.loginField, t).toLowerCase(),
-                }),
-            },
-        ];
-    },
-};
-</script>

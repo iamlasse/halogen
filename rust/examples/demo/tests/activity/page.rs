@@ -6,18 +6,23 @@ use app::admin::actions::{Approve, ApproveSelected};
 use app::admin::pages::SettingsPage;
 use app::admin::profile::ProfilePage;
 use app::admin::resources::{CommentResource, PostResource, StaffResource, SubscriberResource};
-use app::models::{Post, Role, Subscriber, User};
+use app::models::{ActivityEntry, Post, Role, Subscriber, User};
 use halogen::action::DeleteAction;
+use halogen::activity_log::NewActivity;
+use halogen::form::{Form, TextInput};
+use halogen::store::ActivityLogStore;
+use halogen::table::{Table, TextColumn};
 use halogen::testing::AssertableHalogenPage;
 use halogen::testing::prelude::*;
+use laravel::auth::policy;
+use laravel::foundation::Providers;
 use laravel::mail;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::time::{Dates, ToSpan};
 use serde_json::{Value, json};
 
-use crate::edit_of;
-use crate::support::{Masthead, Queries, anvil, draft, forge, names, pending_comment, staff};
+use crate::support::{Masthead, Queries, anvil, draft, edit_of, forge, names, pending_comment, staff};
 
 /// The Activity page as `member` sees it with the query `pairs`, whose brackets the URL encodes.
 async fn activity(app: &Application, member: &User, pairs: &[(&str, String)]) -> AssertableHalogenPage {
@@ -123,15 +128,27 @@ async fn the_activity_page_filters_by_actor_resource_event_and_date(app: Applica
         ]
     );
 
-    // The search finds a record's entries by its key, as the link from its timeline does.
-    let posts = [
-        ("filter[resource][]", "posts".to_owned()),
-        ("search", post.id.to_string()),
-    ];
-    assert_eq!(
-        sorted(rows(&activity(&app, admin, &posts).await)),
-        [row("posts", "reindexed"), row("posts", "updated")]
-    );
+    // The search finds a record's entries by its key or by its title, and a timeline links to its record's alone.
+    for asked in [
+        [
+            ("filter[resource][]", "posts".to_owned()),
+            ("search", post.id.to_string()),
+        ],
+        [
+            ("filter[resource][]", "posts".to_owned()),
+            ("search", "IN+PRACTICE".to_owned()),
+        ],
+        [
+            ("filter[resource][]", "posts".to_owned()),
+            ("filter[record_key]", post.id.to_string()),
+        ],
+    ] {
+        assert_eq!(
+            sorted(rows(&activity(&app, admin, &asked).await)),
+            [row("posts", "reindexed"), row("posts", "updated")],
+            "{asked:?}"
+        );
+    }
     Ok(())
 }
 
@@ -316,7 +333,16 @@ async fn the_forge_never_lists_a_deleted_post_of_the_anvil(app: Application) -> 
         .collect();
     keys.dedup();
     assert_eq!(keys, [ours.id.to_string()]);
-    assert_eq!(sorted(rows(&page)), [row("posts", "delete"), row("posts", "deleted")]);
+    assert_eq!(rows(&page), [row("posts", "deleted")]);
+    let titles = |page: &AssertableHalogenPage<()>| -> Vec<Value> {
+        let rows = page.prop("records.data").and_then(Value::as_array).expect("the rows");
+        rows.iter().map(|row| row["record"].clone()).collect()
+    };
+    assert_eq!(titles(&page), ["Ours"]);
+    let found = activity(&app, &admin, &[("search", "ours".to_owned())]).await;
+    assert_eq!(titles(&found), ["Ours"]);
+    let elsewhere = activity(&app, &admin, &[("search", "theirs".to_owned())]).await;
+    assert_eq!(titles(&elsewhere), Vec::<Value>::new());
     Ok(())
 }
 
@@ -378,5 +404,234 @@ async fn a_page_shows_its_saves_to_who_may_open_it(app: Application) -> laravel:
         .await
         .assert_halogen();
     assert_eq!(rows(&elsewhere), []);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_titles_page_reads_its_own_entries_only(app: Application) -> laravel::Result<()> {
+    let (forge, anvil) = (forge().await?, anvil().await?);
+    let admin = staff(Role::Admin).await?;
+    let entry = |resource: &str| {
+        NewActivity::new("/admin", "indexed")
+            .resource(resource)
+            .record_key("1")
+            .tenant(forge.id)
+    };
+    // A member of the staff is every title's, and a post one's.
+    ActivityEntry::record(entry("staff").record_key(admin.id)).await?;
+    for _ in 0..250 {
+        ActivityEntry::record(entry("posts")).await?;
+    }
+
+    let reads = Queries::matching(|sql| names(sql, "activity_log") && sql.contains("order by"));
+    let page = app
+        .get(format!("/admin/{}/activity", anvil.slug))
+        .acting_as_past_challenge(&admin)
+        .await
+        .assert_halogen();
+    assert_eq!(rows(&page), [row("staff", "indexed")]);
+    assert_eq!(reads.count(), 1);
+    Ok(())
+}
+
+async fn log_in(user: Option<&User>, times: usize) -> laravel::Result<()> {
+    // The entries' IDs hold the time to the millisecond, so a later login has a greater one.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    for _ in 0..times {
+        ActivityEntry::record(NewActivity::new("/admin", "logged_in").user(json!(user.map(|user| user.id)))).await?;
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_titles_page_shows_the_logins_of_its_own_staff(app: Application) -> laravel::Result<()> {
+    let (forge, anvil) = (forge().await?, anvil().await?);
+    let admin = staff(Role::Admin).await?;
+    let author = staff(Role::Author).await?;
+    let editor = User::factory()
+        .role(Role::Editor)
+        .has(User::publications, &forge)
+        .has(User::publications, &anvil)
+        .create()
+        .await?;
+    log_in(Some(&editor), 26).await?;
+    log_in(Some(&author), 30).await?;
+    // The entry of an account that is gone.
+    log_in(None, 1).await?;
+
+    let (author, editor) = (author.id.to_string(), editor.id.to_string());
+    let mut everyone = vec![author.as_str(), editor.as_str()];
+    // As text, where "10" comes before "9".
+    everyone.sort_unstable();
+    // A page asks for the titles of the people whose logins it reads.
+    for (title, sizes, checks, users) in [
+        (&forge, [25, 25, 6], [1, 2, 2], everyone),
+        (&anvil, [25, 1, 0], [2, 2, 2], vec![editor.as_str()]),
+    ] {
+        let path = format!("/admin/{}/activity", title.slug);
+        let mut seen = Vec::new();
+        for ((number, size), checks) in (1..).zip(sizes).zip(checks) {
+            let asked = Queries::matching(|sql| names(sql, "publication_user"));
+            let page = app
+                .get(format!("{path}?filter%5Blogins%5D=1&page={number}"))
+                .acting_as_past_challenge(&admin)
+                .await
+                .assert_halogen();
+            assert_eq!(asked.count(), checks, "page {number} of {}", title.name);
+            let rows = page.prop("records.data").and_then(Value::as_array).expect("the rows");
+            assert_eq!(rows.len(), size, "page {number} of {}", title.name);
+            seen.extend(rows.iter().filter_map(|row| row["user_id"].as_str().map(str::to_owned)));
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, users, "the logins that {} shows", title.name);
+
+        let offered = async |query: &str| {
+            let options = app
+                .get(format!("{path}/filters/user_id/options?{query}"))
+                .acting_as_past_challenge(&admin)
+                .await;
+            options.assert_ok();
+            let options = options.json();
+            let keys = options.as_array().expect("the options").iter();
+            let mut keys: Vec<String> = keys
+                .filter_map(|option| option["value"].as_str().map(str::to_owned))
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(offered("").await, users, "the users that {} offers", title.name);
+        assert_eq!(offered(&format!("values[]={author}&values[]={editor}")).await, users);
+        assert_eq!(offered("search=nobody-has-this-name").await, Vec::<String>::new());
+        let shown = async |query: String| {
+            let page = app
+                .get(format!("{path}?{query}"))
+                .acting_as_past_challenge(&admin)
+                .await
+                .assert_halogen();
+            page.prop("records.data")
+                .and_then(Value::as_array)
+                .expect("the rows")
+                .len()
+        };
+        let by_author = if users.contains(&author.as_str()) { 25 } else { 0 };
+        assert_eq!(shown(format!("filter[user_id][]={author}")).await, by_author);
+        assert_eq!(shown("filter[user_id][]=999999".to_owned()).await, 0);
+        assert_eq!(
+            shown(format!("filter[user_id][]=999999&filter[user_id][]={editor}")).await,
+            25
+        );
+    }
+    Ok(())
+}
+
+/// Two hundred checks without anyone to offer don't end the search.
+#[laravel::test]
+async fn people_are_found_past_those_of_other_titles(app: Application) -> laravel::Result<()> {
+    let anvil = anvil().await?;
+    let admin = staff(Role::Admin).await?;
+    for _ in 0..205 {
+        let reporter = create!(User::factory() { name: "Reporter A" }).await?;
+        log_in(Some(&reporter), 1).await?;
+    }
+    let last = create!(User::factory() { name: "Reporter B" }).await?;
+    last.publications().attach(&anvil).await?;
+    log_in(Some(&last), 1).await?;
+
+    let offered = app
+        .get(format!(
+            "/admin/{}/activity/filters/user_id/options?search=reporter",
+            anvil.slug
+        ))
+        .acting_as_past_challenge(&admin)
+        .await;
+    offered.assert_ok();
+    let offered = offered.json();
+    let offered = offered.as_array().expect("the options");
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0]["value"], last.id.to_string());
+    Ok(())
+}
+
+pub struct ArchivePolicy;
+
+#[policy]
+impl ArchivePolicy {
+    pub fn view_any(_user: &User) -> bool {
+        true
+    }
+
+    pub fn view(_user: &User, _post: &Post) -> bool {
+        true
+    }
+
+    pub fn view_activity(user: &User, _post: &Post) -> bool {
+        user.is_admin()
+    }
+
+    pub fn create(_user: &User) -> bool {
+        false
+    }
+
+    pub fn update(_user: &User, _post: &Post) -> bool {
+        true
+    }
+
+    pub fn delete(_user: &User, _post: &Post) -> bool {
+        false
+    }
+}
+
+#[halogen::resource(model = Post, policy = ArchivePolicy, without_tenant_scope, user = User, slug = "archive")]
+impl halogen::ResourceHooks for ArchiveResource {
+    fn form(form: Form<Post>) -> Form<Post> {
+        form.components((TextInput::new(Post::title).required(),))
+    }
+
+    fn table(table: Table<Post>) -> Table<Post> {
+        table.columns((TextColumn::new(Post::title),))
+    }
+}
+
+fn with_archive() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            *providers = Providers::default();
+            providers.add(app::admin::panel().resource::<ArchiveResource>());
+            providers.add(app::write::panel());
+        })
+        .create()
+}
+
+#[laravel::test(app = with_archive)]
+async fn the_page_leaves_out_a_record_whose_history_the_policy_withholds(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let staff = Masthead::hire().await?;
+    let post = draft(&staff.author, "Field notes from Da Nang").await?;
+    app.halogen()
+        .tenant(&forge)
+        .update::<ArchiveResource>(post.id, FormData::new().set(Post::title, "Field notes from Hoi An"))
+        .acting_as_past_challenge(&staff.admin)
+        .await
+        .assert_redirect();
+
+    let entries = [("filter[resource][]", "archive".to_owned())];
+    for (reader, expected) in [
+        (&staff.admin, vec![row("archive", "updated")]),
+        (&staff.viewer, Vec::new()),
+    ] {
+        app.halogen()
+            .tenant(&forge)
+            .show::<ArchiveResource>(post.id)
+            .acting_as_past_challenge(reader)
+            .await
+            .assert_ok();
+        assert_eq!(
+            rows(&activity(&app, reader, &entries).await),
+            expected,
+            "{:?}",
+            reader.role
+        );
+    }
     Ok(())
 }

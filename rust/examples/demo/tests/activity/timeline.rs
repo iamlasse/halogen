@@ -22,8 +22,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::edit_of;
-use crate::support::{draft, forge, staff};
+use crate::support::{draft, edit_of, forge, staff};
 
 /// The timeline's entry of `event` in the page's `activity` prop.
 fn timeline_entry<'a>(timeline: &'a AssertableHalogenPage<()>, event: &str) -> &'a Value {
@@ -70,7 +69,7 @@ async fn a_writers_fee_is_in_the_admins_timeline_and_never_in_a_viewers_props(ap
     view.equals("hasActivity", true).missing("activity").equals(
         "activityUrl",
         format!(
-            "http://localhost/admin/forge/activity?filter[resource][]=posts&search={}",
+            "http://localhost/admin/forge/activity?filter[resource][]=posts&filter[record_key]={}",
             post.id
         ),
     );
@@ -149,7 +148,7 @@ async fn the_timeline_shows_the_writers_edit_and_the_editors_publish(app: Applic
     let published = timeline_entry(&timeline, "publish");
     assert_eq!(
         (&published["kind"], &published["label"]),
-        (&json!("action"), &json!("Publish"))
+        (&json!("action"), &json!("Published"))
     );
     assert_eq!(published["actor"]["id"], json!(editor.id));
     // The reindex that the save started is the job's own entry, under its own name.
@@ -167,25 +166,23 @@ async fn an_edit_through_claude_reads_via_claude_and_never_shows_its_token(app: 
 
     // The editor asked Claude, connected through the panel's MCP server, to tighten the title: the
     // write records the client that made it, which the MCP server keeps as the request's origin.
-    ActivityEntry::record(NewActivity {
-        user: json!(editor.id),
-        origin: Origin::Mcp {
-            client: "Claude".to_owned(),
-            token: token.to_owned(),
-        },
-        panel: "/admin".to_owned(),
-        resource: Some("posts".to_owned()),
-        record_key: Some(post.id.to_string()),
-        event: "updated".to_owned(),
-        batch: None,
-        tenant: Some(forge.id.to_string()),
-        changes: vec![FieldChange {
-            field: "title".to_owned(),
-            label: None,
-            old: json!(post.title),
-            new: json!("Async traits, one year on"),
-        }],
-    })
+    ActivityEntry::record(
+        NewActivity::new("/admin", "updated")
+            .user(json!(editor.id))
+            .origin(Origin::Mcp {
+                client: "Claude".to_owned(),
+                token: token.to_owned(),
+            })
+            .resource("posts")
+            .record_key(post.id)
+            .record_title(post.title.clone())
+            .tenant(forge.id)
+            .changes([FieldChange::new(
+                "title",
+                json!(post.title),
+                json!("Async traits, one year on"),
+            )]),
+    )
     .await?;
     app.halogen()
         .tenant(&forge)

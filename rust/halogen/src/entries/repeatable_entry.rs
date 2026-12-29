@@ -6,11 +6,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::infolist::{leave_out_rejectable, leave_out_rejected};
+use super::infolist::{layouts_of, leave_out_rejectable, leave_out_rejected};
 use super::relation::{Items, RelatedItems, related_items};
 use super::{
-    EntryBase, EntryRelationSpec, EntrySpec, InfolistAccess, InfolistComponent, InfolistComponentSpec, entry,
-    entry_component, entry_states,
+    EntryBase, EntryRelationSpec, EntrySpec, InfolistAccess, InfolistComponent, InfolistComponentSpec, PrivateFiles,
+    entry, entry_component, entry_states,
 };
 use crate::form::IntoComponents;
 use crate::i18n::Label;
@@ -58,7 +58,7 @@ struct RepeatableEntrySpec {
     grid: Responsive<u8>,
     table: Vec<TableColumn>,
     contained: bool,
-    max_items: Option<usize>,
+    max_items: usize,
 }
 
 impl<M, N> std::fmt::Debug for RepeatableEntry<M, N> {
@@ -101,8 +101,7 @@ pub struct TableColumn {
 }
 
 impl TableColumn {
-    /// A column headed `label`, as words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog).
+    /// A column headed `label`.
     pub fn new(label: impl Into<Label>) -> Self {
         Self {
             label: label.into(),
@@ -154,7 +153,7 @@ impl<M, N: Serialize + Send + Sync + 'static> RepeatableEntry<M, N> {
                 grid: Responsive::default(),
                 table: Vec::new(),
                 contained: true,
-                max_items: Some(MAX_ITEMS_FOR_PROCESSING),
+                max_items: MAX_ITEMS_FOR_PROCESSING,
             },
             model: PhantomData,
         }
@@ -229,13 +228,7 @@ impl<M: 'static, N: 'static> RepeatableEntry<M, N> {
 
     /// Sets how many items the entry processes, rather than [`MAX_ITEMS_FOR_PROCESSING`].
     pub fn max_items_for_processing(mut self, items: usize) -> Self {
-        self.spec.max_items = Some(items);
-        self
-    }
-
-    /// Processes every item, however many there are.
-    pub fn without_max_items_for_processing(mut self) -> Self {
-        self.spec.max_items = None;
+        self.spec.max_items = items;
         self
     }
 }
@@ -257,13 +250,13 @@ impl RepeatableEntrySpec {
     }
 
     fn states(&self, items: &dyn Items, access: &InfolistAccess) -> laravel::Result<Value> {
-        if self.max_items.is_some_and(|max| items.len() > max) {
+        if items.len() > self.max_items {
             return Err(laravel::abort_with(
                 413,
                 format!(
                     "The `{}` entry processes at most {} items.",
                     self.entry.name(),
-                    self.max_items.unwrap_or_default()
+                    self.max_items
                 ),
             ));
         }
@@ -368,14 +361,14 @@ impl EntrySpec for RepeatableEntrySpec {
         Ok(())
     }
 
-    fn resolve<'a>(&'a self, state: &'a mut Value) -> BoxFuture<'a, ()> {
+    fn resolve<'a>(&'a self, state: &'a mut Value, private_files: PrivateFiles) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let entries = self.item_entries();
             let items = state.as_array_mut().into_iter().flatten();
             for values in items.filter_map(|item| item.get_mut("values")) {
                 for entry in &entries {
                     if let Some(value) = values.get_mut(entry.base().name()) {
-                        entry.resolve(value).await?;
+                        entry.resolve(value, private_files).await?;
                     }
                 }
             }
@@ -383,11 +376,19 @@ impl EntrySpec for RepeatableEntrySpec {
         })
     }
 
+    fn has_private_files(&self) -> bool {
+        self.item_entries().into_iter().any(EntrySpec::has_private_files)
+    }
+
     fn relation(&self) -> Option<TypeId> {
         match self.source {
             Source::Relation(relation, _) => Some(relation),
             Source::Column(_) => None,
         }
+    }
+
+    fn opens_files(&self) -> bool {
+        self.item_entries().into_iter().any(EntrySpec::opens_files)
     }
 
     fn problems(&self) -> Vec<String> {
@@ -401,6 +402,13 @@ impl EntrySpec for RepeatableEntrySpec {
             ));
         }
         problems.extend(self.item_entries().into_iter().flat_map(EntrySpec::problems));
+        if layouts_of(&self.components).any(|layout| layout.asks_record || layout.has_form_actions) {
+            problems.push(format!(
+                "the `{}` entry's items hold a component with `visible_when`, `hidden_when` or form actions, which an \
+                 item doesn't answer: put it beside the entry",
+                self.entry.name(),
+            ));
+        }
         problems
     }
 
@@ -438,10 +446,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::entries::tests::{ready, record};
+    use crate::entries::tests::record;
     use crate::entries::{EntryRelation, Infolist, InfolistAccess, TextEntry};
     use crate::form::Section;
     use crate::model_column::fixtures::{Comment, Post};
+    use crate::ready::ready;
     use crate::table::{Table, TableSpec};
 
     static COMMENTS: [Comment; 3] = [Comment, Comment, Comment];
@@ -496,12 +505,8 @@ mod tests {
         let over = infolist(comments().max_items_for_processing(2));
         let error = states(&over, &Map::new()).expect_err("three comments are over the limit");
         assert_eq!(error.status().as_u16(), 413);
-        let unlimited = infolist(
-            comments()
-                .max_items_for_processing(2)
-                .without_max_items_for_processing(),
-        );
-        assert!(states(&unlimited, &Map::new()).is_ok());
+        let raised = infolist(comments().max_items_for_processing(3));
+        assert!(states(&raised, &Map::new()).is_ok());
     }
 
     #[test]

@@ -58,6 +58,7 @@ mod empty_state;
 mod entry;
 mod field;
 mod fieldset;
+mod file_entry;
 mod file_upload;
 mod flex;
 mod fused_group;
@@ -67,6 +68,7 @@ mod hidden;
 mod icon;
 mod icon_column;
 mod icon_entry;
+mod icon_picker;
 mod image;
 mod image_column;
 mod image_entry;
@@ -76,6 +78,8 @@ mod key_value_entry;
 mod markdown_editor;
 mod one_time_code_input;
 mod panel_user;
+mod phone_input;
+mod progress;
 mod radio;
 mod repeatable_entry;
 mod repeater;
@@ -85,6 +89,7 @@ mod section;
 mod select;
 mod select_column;
 mod slider;
+mod sparkline;
 mod table;
 mod tabs;
 mod tags_input;
@@ -124,6 +129,7 @@ pub use empty_state::EmptyState;
 pub use entry::{EntryAction, EntryBase, EntryStates};
 pub use field::{ColumnSpan, Derive, DeriveFrom, FieldBase, FieldSlot, FormAction, FormTransform, LiveField};
 pub use fieldset::Fieldset;
+pub use file_entry::FileEntry;
 pub use file_upload::{AspectRatio, FileUpload, ImageDimensions, PanelLayout};
 pub use flex::Flex;
 pub use fused_group::FusedGroup;
@@ -132,6 +138,7 @@ pub use group::{Group, LayoutRelationship, Visibility};
 pub use hidden::Hidden;
 pub use icon_column::{IconColumn, IconSize, ValueIcon};
 pub use icon_entry::IconEntry;
+pub use icon_picker::{IconOptions, IconPicker};
 pub use image_column::ImageColumn;
 pub use image_entry::ImageEntry;
 pub use key_binding::{Key, KeyBinding, KeyBindingError};
@@ -140,6 +147,8 @@ pub use key_value_entry::KeyValueEntry;
 pub use markdown_editor::{MarkdownEditor, MarkdownEditorTool};
 pub use one_time_code_input::OneTimeCodeInput;
 pub use panel_user::PanelUser;
+pub use phone_input::{PhoneFormat, PhoneInput};
+pub use progress::{ProgressColumn, ProgressEntry, ProgressThreshold, StatProgress};
 pub use radio::Radio;
 pub use repeatable_entry::{RepeatableEntry, RepeatableEntryColumn};
 pub use repeater::{Repeater, RepeaterColumn};
@@ -151,10 +160,12 @@ pub use rich_editor::{
 };
 pub use section::{Section, SectionAction, SectionFooterAction, SectionHeaderAction};
 pub use select::{
-    OptionForm, OptionGroup, OptionsFrom, Relationship, Select, SelectOption, SelectPosition, SelectTable,
+    CodeKind, OptionForm, OptionGroup, OptionModals, OptionsFrom, OptionsSource, Relationship, Select, SelectOption,
+    SelectPosition, SelectTable,
 };
 pub use select_column::SelectColumn;
 pub use slider::Slider;
+pub use sparkline::{SparklineColumn, SparklineEntry};
 pub use table::{ColumnGroup, ColumnLayout, EmptyStateComponent, RECORD_COLOR, RecordClick, VerticalAlignment};
 pub use tabs::{Tab, Tabs};
 pub use tags_input::{SplitKey, TagsInput};
@@ -171,8 +182,9 @@ pub use toggle_buttons::ToggleButtons;
 pub use toggle_column::ToggleColumn;
 pub use tree_select::TreeSelect;
 pub use widget::{
-    Chart, ChartDataset, ChartFilter, ChartFilterOption, ChartPoint, ChartType, Curve, Dashboard, FormattedValue,
-    Interval, Stat, StatComparison, StatsOverview, TableWidgetData, ValueFormat, Widget, WidgetEmptyState, WidgetLink,
+    Chart, ChartDataset, ChartFilter, ChartFilterOption, ChartPoint, ChartType, Curve, Dashboard, DashboardLayout,
+    DashboardLayoutWidget, DashboardLayoutWrite, FormattedValue, Interval, Stat, StatComparison, StatRange,
+    StatRangeError, StatsOverview, TableWidgetData, ValueFormat, Widget, WidgetEmptyState, WidgetLink,
 };
 pub use wizard::{Step, Wizard};
 
@@ -224,6 +236,10 @@ pub enum BuiltinComponent {
     KeyValue(KeyValue),
     /// A [`ColorPicker`].
     ColorPicker(ColorPicker),
+    /// An [`IconPicker`].
+    IconPicker(IconPicker),
+    /// A [`PhoneInput`].
+    PhoneInput(PhoneInput),
     /// A [`TimePicker`].
     TimePicker(TimePicker),
     /// A [`CheckboxList`].
@@ -292,6 +308,12 @@ pub enum BuiltinComponent {
     CodeEntry(CodeEntry),
     /// A [`OneTimeCodeInput`].
     OneTimeCodeInput(OneTimeCodeInput),
+    /// A [`ProgressEntry`].
+    ProgressEntry(ProgressEntry),
+    /// A [`SparklineEntry`].
+    SparklineEntry(SparklineEntry),
+    /// A [`FileEntry`].
+    FileEntry(FileEntry),
 }
 
 impl From<BuiltinComponent> for Component {
@@ -331,6 +353,10 @@ pub enum BuiltinColumn {
     SelectColumn(SelectColumn),
     /// A [`TextInputColumn`].
     TextInputColumn(TextInputColumn),
+    /// A [`ProgressColumn`].
+    ProgressColumn(ProgressColumn),
+    /// A [`SparklineColumn`].
+    SparklineColumn(SparklineColumn),
 }
 
 impl From<BuiltinColumn> for Column {

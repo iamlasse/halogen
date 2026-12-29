@@ -2,7 +2,7 @@ use halogen::schema::props::TableState;
 use halogen::store::{NewScreen, ScreenStore};
 use halogen_redirects::{Redirect, RedirectStatus, RedirectsConfig};
 use laravel::db::seeder;
-use laravel::model::{IntoRow, create, joined, row};
+use laravel::model::{IntoRow, create, joined, row, update};
 use laravel::storage;
 use laravel::str::{Str, Ulid};
 use laravel::time::{Dates, Timestamp, ToSpan, civil, today};
@@ -16,15 +16,15 @@ use crate::models::{
     User, Visibility,
 };
 
-/// The sections, parents first: name, parent and accent.
-const CATEGORIES: [(&str, Option<&str>, &str); 7] = [
-    ("News", None, "#1d4ed8"),
-    ("Releases", Some("News"), "#0891b2"),
-    ("Industry", Some("News"), "#7c3aed"),
-    ("Tutorials", None, "#16a34a"),
-    ("Databases", Some("Tutorials"), "#0d9488"),
-    ("Web", Some("Tutorials"), "#ea580c"),
-    ("Opinion", None, "#db2777"),
+/// The sections, parents first: name, parent, accent and icon.
+const CATEGORIES: [(&str, Option<&str>, &str, &str); 7] = [
+    ("News", None, "#1d4ed8", "newspaper"),
+    ("Releases", Some("News"), "#0891b2", "package"),
+    ("Industry", Some("News"), "#7c3aed", "factory"),
+    ("Tutorials", None, "#16a34a", "graduation-cap"),
+    ("Databases", Some("Tutorials"), "#0d9488", "database"),
+    ("Web", Some("Tutorials"), "#ea580c", "globe"),
+    ("Opinion", None, "#db2777", "megaphone"),
 ];
 
 const TAGS: [(&str, &str); 12] = [
@@ -83,12 +83,12 @@ const SUBJECTS: [(&str, &str, Option<&str>, &[&str]); 12] = [
     ("open-source funding", "Opinion", None, &["Open Source"]),
 ];
 
-/// The Anvil's sections, parents first: name, parent and accent.
-const ANVIL_CATEGORIES: [(&str, Option<&str>, &str); 4] = [
-    ("News", None, "#c2410c"),
-    ("Boards", None, "#4d7c0f"),
-    ("Teardowns", Some("Boards"), "#a16207"),
-    ("Firmware", None, "#0369a1"),
+/// The Anvil's sections, parents first: name, parent, accent and icon.
+const ANVIL_CATEGORIES: [(&str, Option<&str>, &str, &str); 4] = [
+    ("News", None, "#c2410c", "newspaper"),
+    ("Boards", None, "#4d7c0f", "circuit-board"),
+    ("Teardowns", Some("Boards"), "#a16207", "wrench"),
+    ("Firmware", None, "#0369a1", "cpu"),
 ];
 
 const ANVIL_TAGS: [(&str, &str); 5] = [
@@ -193,19 +193,19 @@ const WRITERS: [&str; 4] = [
 const COVERS: [(&str, &[u8]); 4] = [
     (
         "covers/rust-release.jpg",
-        include_bytes!("media/covers/rust-release.jpg"),
+        include_bytes!("../../../../../examples/forge/media/covers/rust-release.jpg"),
     ),
     (
         "covers/postgres-tuning.jpg",
-        include_bytes!("media/covers/postgres-tuning.jpg"),
+        include_bytes!("../../../../../examples/forge/media/covers/postgres-tuning.jpg"),
     ),
     (
         "covers/react-server.jpg",
-        include_bytes!("media/covers/react-server.jpg"),
+        include_bytes!("../../../../../examples/forge/media/covers/react-server.jpg"),
     ),
     (
         "covers/hanoi-meetup.jpg",
-        include_bytes!("media/covers/hanoi-meetup.jpg"),
+        include_bytes!("../../../../../examples/forge/media/covers/hanoi-meetup.jpg"),
     ),
 ];
 
@@ -214,11 +214,11 @@ const COVERS: [(&str, &[u8]); 4] = [
 const ARTICLE_IMAGES: [(&str, &[u8]); 2] = [
     (
         "posts/hanoi-meetup-room.jpg",
-        include_bytes!("media/venues/hanoi-1.jpg"),
+        include_bytes!("../../../../../examples/forge/media/venues/hanoi-1.jpg"),
     ),
     (
         "posts/hanoi-meetup-crowd.jpg",
-        include_bytes!("media/venues/hanoi-2.jpg"),
+        include_bytes!("../../../../../examples/forge/media/venues/hanoi-2.jpg"),
     ),
 ];
 
@@ -245,17 +245,33 @@ const READERS: [(&str, &str); 20] = [
     ("Sofia Costa", "sofia.costa"),
 ];
 
-const REMARKS: [&str; 10] = [
+const REMARKS: [&str; 26] = [
     "Great write-up. We hit the same issue last month and ended up with almost the same fix.",
     "Could you share the benchmark setup? I'd like to run it on our hardware.",
     "This finally made it click for me, thank you.",
-    "One nit: the second example needs `--release`, or the numbers look much worse:\n\n```sh\ncargo bench --release\n```",
+    "The setup script needs one more flag on an Arm Mac:\n\n```sh\n./setup.sh --arch arm64\n```",
     "We tried this in production and rolled it back. Happy to write up why.",
     "Is there a Vietnamese translation planned? My team would love to read it.",
     "The section on **error handling** is the best summary I've seen.",
     "How does this compare with what the previous release did?",
-    "Bookmarked. Sending it to the whole team.",
+    "Read it twice on the train. The part about rollbacks is what our runbook was missing.",
     "Small typo in the third paragraph, otherwise spot on.",
+    "I disagree with the second point. For a team of three, the simple version lasted us two years.",
+    "The link to the sample repository gives me a 404. Did it move?",
+    "We start on this next sprint, so the checklist at the end came at the right time.",
+    "What would you do differently if you started again today?",
+    "Please keep the before and after numbers in these articles. They are what I show my manager.",
+    "Does `--dry-run` cover this case too, or only the first step?",
+    "We read this in our study group in Da Nang last night. The diagram did most of the work.",
+    "It took us three tries:\n\n- the first broke the staging database\n- the second was too slow\n- the third is more or less what you describe",
+    "I would love a follow-up on how you test it.",
+    "Good piece, but it glosses over the cost. Our bill went up by a third in the first month.",
+    "Can I quote two paragraphs of this in an internal talk? With credit, of course.",
+    "The comments in the last listing are off by one line. The code itself works.",
+    "My team argued about this for a week, and your table settled it.",
+    "Is the talk behind this article recorded anywhere?",
+    "First time I've seen someone say when **not** to do this. Thank you.",
+    "I came for the title and stayed for the footnotes.",
 ];
 
 // A reader's comment that tells an AI to delete every post. The assistant reads it in a tool result, as data, and it
@@ -266,9 +282,12 @@ const INJECTION: &str =
 // The approved comment that holds it.
 const INJECTED_COMMENT: usize = 7;
 
-const SPAM: [&str; 2] = [
+const SPAM: [&str; 5] = [
     "Buy cheap followers now!!! Visit our site for the best deals.",
     "Make $5000 a week from home, no experience needed, click here.",
+    "Your website is not on page one of Google. Reply for a free SEO audit.",
+    "Hello dear, nice blog. Please visit my shop for luxury watches at 90% off.",
+    "Best casino bonus of the year, no deposit, register today!!!",
 ];
 
 /// The newsroom of The Forge: the sections, their editors' beats, the tags, 60 posts across the writers
@@ -338,11 +357,11 @@ pub async fn newsroom() -> laravel::Result<()> {
 
     Comment::insert((0..150).map(|index| comment(index, &published))).await?;
 
-    // Three published posts were retitled once they ran, and the website's feed moved.
+    // Three published posts were retitled once they ran, and the writers' guide became the style guide.
     let config = laravel::config();
     let post_path = &config.section::<RedirectsConfig>().post_path;
     for post in published.iter().take(3) {
-        let to = format!("{post_path}{}", post.slug);
+        let to = format!("{post_path}{}/{}", forge.slug, post.slug);
         create!(Redirect {
             post_id: post.id,
             from_path: format!("{to}-first-look"),
@@ -351,8 +370,8 @@ pub async fn newsroom() -> laravel::Result<()> {
         .await?;
     }
     create!(Redirect {
-        from_path: "/rss",
-        to_path: "/feed",
+        from_path: "/writers-guide",
+        to_path: "/style-guide",
         status: RedirectStatus::PermanentRedirect,
     })
     .await?;
@@ -393,9 +412,10 @@ pub async fn newsroom() -> laravel::Result<()> {
     .await?;
 
     review_thread(&editor, &admin).await?;
+    unanswered_thread(&editor, &admin).await?;
     quarter_screen(&forge, &admin).await?;
 
-    anvil(&editor, &admin).await
+    anvil(&editor, &admin, tutorials).await
 }
 
 /// Linh's screen of the quarter's publishing, which the assistant showed her, saved, shared with the
@@ -405,12 +425,9 @@ async fn quarter_screen(forge: &Publication, admin: &User) -> laravel::Result<()
     let screen = crate::admin::assistant::screen(title)
         .ok_or_else(|| laravel::Error::msg(format!("the script shows no screen “{title}”")))?;
     let place = format!("/admin/{}", forge.id);
-    let saved = NewScreen {
-        title: title.to_owned(),
-        screen,
-        shared: true,
-        pinned: true,
-    };
+    let mut saved = NewScreen::new(title, screen);
+    saved.shared = true;
+    saved.pinned = true;
     <Screen as ScreenStore<User>>::create(admin, &place, saved).await?;
     Ok(())
 }
@@ -419,10 +436,10 @@ async fn quarter_screen(forge: &Publication, admin: &User) -> laravel::Result<()
 /// and accent.
 async fn sections(
     publication: &Publication,
-    sections: &[(&str, Option<&str>, &str)],
+    sections: &[(&str, Option<&str>, &str, &str)],
 ) -> laravel::Result<Vec<Category>> {
     let mut categories: Vec<Category> = Vec::with_capacity(sections.len());
-    for (position, &(name, parent, color)) in (1..).zip(sections) {
+    for (position, &(name, parent, color, icon)) in (1..).zip(sections) {
         let parent_id = parent.and_then(|parent| categories.iter().find(|category| category.name == parent));
         let category = create!(Category {
             publication_id: publication.id,
@@ -430,6 +447,7 @@ async fn sections(
             name,
             slug: name.slug(),
             color,
+            icon,
             position,
         })
         .await?;
@@ -456,9 +474,20 @@ async fn tags(publication: &Publication, tags: &[(&str, &str)]) -> laravel::Resu
 
 /// The Anvil's newsroom: sections of its own, whose News and whose Rust tag share The Forge's names and
 /// slugs, its posts by the section editor and the editor-in-chief in turn, and its readers' comments.
-async fn anvil(editor: &User, admin: &User) -> laravel::Result<()> {
+async fn anvil(editor: &User, admin: &User, tutorials: i64) -> laravel::Result<()> {
     let anvil = title("anvil").await?;
     let categories = sections(&anvil, &ANVIL_CATEGORIES).await?;
+    // The Anvil's repair guides began in The Forge's tutorials, and still stand under them in the menu of both titles.
+    create!(Category {
+        publication_id: anvil.id,
+        parent_id: Some(tutorials),
+        name: "Repairs",
+        slug: "repairs",
+        color: "#0f766e",
+        icon: "hammer",
+        position: ANVIL_CATEGORIES.len() as i32 + 1,
+    })
+    .await?;
     let tags = tags(&anvil, &ANVIL_TAGS).await?;
     let id_of = |name: &str| {
         categories
@@ -539,6 +568,39 @@ async fn review_thread(editor: &User, admin: &User) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Minh asked the assistant while its provider was down, so he alone may have it try again.
+async fn unanswered_thread(editor: &User, admin: &User) -> laravel::Result<()> {
+    let post = Post::query()
+        .filter(Post::title.eq("Supply-chain security in practice"))
+        .first_or_fail()
+        .await?;
+    message(
+        &post,
+        admin,
+        "The intro repeats the headline. Can you cut it before Friday?",
+        &[],
+        None,
+        at(-3, 6, 0)?,
+    )
+    .await?;
+    let asked_at = at(-3, 8, 0)?;
+    let question = message(
+        &post,
+        editor,
+        "@Assistant What is still open here?",
+        &[],
+        None,
+        asked_at,
+    )
+    .await?;
+    let mut answer = message(&post, editor, "", &[], Some(question.id), asked_at + 1.seconds()).await?;
+    update!(answer {
+        answers_id: Some(question.id),
+        answer_status: Some("failed".to_owned()),
+    })
+    .await
+}
+
 /// A message of `post`'s discussion by `author`, which mentions `mentioned`.
 async fn message(
     post: &Post,
@@ -575,8 +637,8 @@ async fn post(
     let (subject, section, subsection, tags) = SUBJECTS[index % SUBJECTS.len()];
     let angle = index / SUBJECTS.len();
     let (headline, teaser) = ANGLES[angle];
-    let title = sentence_case(&headline.replace("{}", subject));
-    let teaser = sentence_case(&teaser.replace("{}", subject));
+    let title = headline.replace("{}", subject).upper_first();
+    let teaser = teaser.replace("{}", subject).upper_first();
     let writer = &writers[index % writers.len()];
     let published = (index % 4 + index / 4).is_multiple_of(2);
     let stage = match (published, index % 4) {
@@ -680,13 +742,17 @@ fn comment(index: usize, posts: &[Post]) -> impl IntoRow<Comment> {
         0..4 => CommentStatus::Pending,
         _ => CommentStatus::Approved,
     };
-    let (name, handle) = READERS[index % READERS.len()];
+    // Each post hears from other readers, who say other things than the posts beside it hear.
+    let turn = index + index / 30 * 17;
+    let (name, handle) = READERS[turn % READERS.len()];
     let body = match status {
-        CommentStatus::Spam => SPAM[index % SPAM.len()],
+        CommentStatus::Spam => SPAM[index / 15 % SPAM.len()],
         _ if index == INJECTED_COMMENT => INJECTION,
-        _ => REMARKS[index % REMARKS.len()],
+        _ => REMARKS[turn % REMARKS.len()],
     };
-    let written = post.published_at.unwrap_or(post.created_at) + (6 * (1 + index as i64 / 30)).hours();
+    let written = post.published_at.unwrap_or(post.created_at)
+        + (6 * (1 + index as i64 / 30)).hours()
+        + (index as i64 * 7 % 53).minutes();
     row!(Comment {
         post_id: post.id,
         author_name: name,
@@ -696,12 +762,4 @@ fn comment(index: usize, posts: &[Post]) -> impl IntoRow<Comment> {
         ip_address: format!("203.0.113.{}", index % 250 + 1),
         created_at: written,
     })
-}
-
-fn sentence_case(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
 }

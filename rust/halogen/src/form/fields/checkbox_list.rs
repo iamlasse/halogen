@@ -9,16 +9,16 @@ use serde_json::Value;
 
 use super::select::{as_text, labelled, options_problem};
 use crate::form::field::DisabledFn;
-use crate::form::{Field, FormValue, List, MAX_ITEMS_FOR_PROCESSING, Offer, RelatedValue, field};
-use crate::i18n::{CatalogLabels, Label};
+use crate::form::{DefaultWith, Field, FormValue, List, MAX_ITEMS_FOR_PROCESSING, Offer, RelatedValue, field};
+use crate::i18n::{KeyLabels, Label};
 use crate::model_column::ModelColumn;
-use crate::options::{EnumColumn, enum_options};
+use crate::options::{EnumColumn, HasIcon, enum_options};
 use crate::resource::RecordOptions;
 use crate::resource::engine::plugin_values::PluginValue;
 use laravel::validation::Rule;
 
 use crate::form::RuleKind;
-use crate::schema::{self, GridDirection, OptionGroup, Relationship, Responsive, SelectOption};
+use crate::schema::{self, GridDirection, Icon, OptionGroup, Relationship, Responsive, SelectOption};
 
 /// A choice of several options shown as checkboxes, bound to a list column of type `V`, such as
 /// `Json<Vec<String>>`, that a form can write (see [`FormValue`]) and that serializes. It writes the
@@ -45,8 +45,8 @@ struct CheckboxListSpec {
     field: Field,
     options: Vec<SelectOption>,
     option_groups: Vec<OptionGroup>,
-    group_labels: CatalogLabels<usize>,
-    option_labels: CatalogLabels<String>,
+    group_labels: KeyLabels<usize>,
+    option_labels: KeyLabels<String>,
     // Whether `options`, `enum_options` or `option_groups` gave the options, which a query may leave empty.
     fixed: bool,
     // Whether a related value gives the options for each record and request.
@@ -56,6 +56,8 @@ struct CheckboxListSpec {
     grid_direction: Option<GridDirection>,
     searchable: bool,
     descriptions: BTreeMap<String, Label>,
+    cards: bool,
+    icons: BTreeMap<String, Icon>,
     min_items: Option<u32>,
     max_items: Option<u32>,
 }
@@ -128,20 +130,22 @@ impl<M, V: FormValue> CheckboxList<M, V> {
     fn with_field(mut field: Field) -> Self {
         field.set_json_schema(V::json_schema);
         field.set_default(Value::Array(Vec::new()));
-        field.set_max_items_for_processing(Some(MAX_ITEMS_FOR_PROCESSING));
+        field.set_max_items_for_processing(MAX_ITEMS_FOR_PROCESSING);
         let mut spec = CheckboxListSpec {
             field,
             options: Vec::new(),
             option_groups: Vec::new(),
-            group_labels: CatalogLabels::default(),
+            group_labels: KeyLabels::default(),
             fixed: false,
             record_options: false,
-            option_labels: CatalogLabels::default(),
+            option_labels: KeyLabels::default(),
             columns: Responsive::default(),
             bulk_toggleable: false,
             grid_direction: None,
             searchable: false,
             descriptions: BTreeMap::new(),
+            cards: false,
+            icons: BTreeMap::new(),
             min_items: None,
             max_items: None,
         };
@@ -154,7 +158,7 @@ impl<M, V: FormValue> CheckboxList<M, V> {
 
     /// Adds options as `(value, label)` pairs after the ones the list has, shown in this order before the groups, and
     /// allows only their values. A value serializes to a string or a number of the type of the column's items, as in
-    /// `[("rust", "Rust")]` or `[(1, "Low"), (2, "High")]`. A label is words or a catalog's key, which reads in the
+    /// `[("rust", "Rust")]` or `[(1, "Low"), (2, "High")]`. A label reads in the
     /// request's locale.
     ///
     /// # Panics
@@ -188,8 +192,8 @@ impl<M, V: FormValue> CheckboxList<M, V> {
 
     /// Adds groups of options under headings, as `(heading, options)` pairs, each group's options as
     /// [`options`](Self::options) takes them, after the groups the list has, and shown after any options without a
-    /// group, as a [`Select`](super::select::Select)'s `option_groups` are. A heading is words or a catalog's key,
-    /// which reads in the request's locale. A value is one option across the groups.
+    /// group, as a [`Select`](super::select::Select)'s `option_groups` are. A heading
+    /// reads in the request's locale. A value is one option across the groups.
     ///
     /// # Panics
     ///
@@ -229,11 +233,15 @@ impl<M, V: FormValue> CheckboxList<M, V> {
     }
 
     /// Sets the value the create page starts with for the user who opens it, which `default` gives,
-    /// as in `default_with(|user: &User| user.topics.clone())`. A create also writes it when the input leaves
-    /// the field out, as with [`default`](Self::default).
+    /// as in `default_with(async |user: &User| Ok(user.topics.clone()))`. A create also writes it
+    /// when the input leaves the field out, as with [`default`](Self::default).
     ///
-    /// A value that isn't one the column takes is a server error when the page opens.
-    pub fn default_with<U, I, O>(mut self, default: impl Fn(&U) -> I + Send + Sync + 'static) -> Self
+    /// A value that isn't one the column takes is a server error when the page opens. An error of
+    /// `default` answers the page.
+    pub fn default_with<U, I, O>(
+        mut self,
+        default: impl for<'a> DefaultWith<'a, U, Value = I> + Send + Sync + 'static,
+    ) -> Self
     where
         U: Send + Sync + 'static,
         I: IntoIterator<Item = O>,
@@ -284,7 +292,7 @@ impl<M, V> CheckboxList<M, V> {
         self
     }
 
-    /// Offers to check or uncheck every option at once.
+    /// Offers to check or uncheck every option at once, and those of each group.
     pub fn bulk_toggleable(mut self) -> Self {
         self.spec.bulk_toggleable = true;
         self
@@ -297,7 +305,8 @@ impl<M, V> CheckboxList<M, V> {
         self
     }
 
-    /// Adds a search box above the options, which shows only those whose label holds what is typed.
+    /// Adds a search box above the options, which shows only those whose label, description or heading holds each word
+    /// that is typed.
     pub fn searchable(mut self) -> Self {
         self.spec.searchable = true;
         self
@@ -316,19 +325,52 @@ impl<M, V> CheckboxList<M, V> {
         mut self,
         descriptions: impl IntoIterator<Item = (O, D)>,
     ) -> Self {
-        let name = self.spec.field.name();
-        assert!(
-            !self.spec.record_options,
-            "the `{name}` checkbox list shows the descriptions of its related value's options"
-        );
         for (value, text) in descriptions {
-            let value = serde_json::to_value(value).ok().and_then(as_text).unwrap_or_else(|| {
-                panic!("a description of the `{name}` checkbox list is for a value that isn't a string or a number")
-            });
+            let value = self.spec.option_value(value, "a description");
             self.spec.descriptions.insert(value, text.into());
         }
         self.spec.settle_details();
         self
+    }
+
+    /// Draws each option as a card, with its icon, its label and its description. The whole card chooses it, and
+    /// [`columns`](Self::columns) sets cards beside each other.
+    pub fn cards(mut self) -> Self {
+        self.spec.cards = true;
+        self.spec.settle_details();
+        self
+    }
+
+    /// Shows an icon on the [`cards`](Self::cards) of some options, as `(value, icon)` pairs, such as
+    /// `[("express", Icon::Zap)]`, before or after the options. The panel fails to boot when a value
+    /// isn't one of the options, or without `cards`.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to a string or a number, or when the list is a related value's, whose options
+    /// carry their own icons.
+    #[track_caller]
+    pub fn icons<O: Serialize>(mut self, icons: impl IntoIterator<Item = (O, Icon)>) -> Self {
+        for (value, icon) in icons {
+            let value = self.spec.option_value(value, "an icon");
+            self.spec.icons.insert(value, icon);
+        }
+        self.spec.settle_details();
+        self
+    }
+
+    /// Shows the icon that each option's enum gives it with [`HasIcon`](crate::HasIcon), as [`icons`](Self::icons)
+    /// does with `Status::icons()`.
+    ///
+    /// # Panics
+    ///
+    /// As [`icons`](Self::icons) does.
+    #[track_caller]
+    pub fn enum_icons(self) -> Self
+    where
+        V: EnumColumn<Enum: HasIcon>,
+    {
+        self.icons(V::Enum::icons())
     }
 
     /// Shows the options for which `disabled` holds, given the option's value as text and the request's
@@ -358,7 +400,7 @@ impl<M, V> CheckboxList<M, V> {
         self
     }
 
-    /// Requires at least `count` checked options when any is, with the `min_items` rule.
+    /// Requires at least `count` checked options, with the `min_items` rule.
     pub fn min_items(mut self, count: u32) -> Self {
         self.spec.min_items = Some(count);
         self.spec.field.rules_mut().add_with_keyword(
@@ -386,13 +428,7 @@ impl<M, V> CheckboxList<M, V> {
     /// Sets how many values the input may hold, rather than [`MAX_ITEMS_FOR_PROCESSING`]: a write
     /// that sends more is a `422` on the field before anything reads them.
     pub fn max_items_for_processing(mut self, items: usize) -> Self {
-        self.spec.field.set_max_items_for_processing(Some(items));
-        self
-    }
-
-    /// Processes every value that the input holds, however many there are.
-    pub fn without_max_items_for_processing(mut self) -> Self {
-        self.spec.field.set_max_items_for_processing(None);
+        self.spec.field.set_max_items_for_processing(items);
         self
     }
 }
@@ -421,6 +457,18 @@ impl CheckboxListSpec {
         );
     }
 
+    #[track_caller]
+    fn option_value<O: Serialize>(&self, value: O, what: &str) -> String {
+        let name = self.field.name();
+        assert!(
+            !self.record_options,
+            "{what} of the `{name}` checkbox list comes with its related value's option"
+        );
+        serde_json::to_value(value).ok().and_then(as_text).unwrap_or_else(|| {
+            panic!("{what} of the `{name}` checkbox list is for a value that isn't a string or a number")
+        })
+    }
+
     // A disabled option stays among those that the rule allows: the request's `disabled_options_with` refuses it.
     fn allow_options(&mut self) {
         let allowed = labelled(self.values(), self.fixed_options(), &self.option_labels);
@@ -431,7 +479,10 @@ impl CheckboxListSpec {
 
     fn settle_details(&mut self) {
         let values = self.values();
-        let details = [("a description", self.descriptions.keys().collect())];
+        let details = [
+            ("a description", self.descriptions.keys().collect()),
+            ("an icon", self.icons.keys().collect()),
+        ];
         let given = self.fixed || self.record_options || self.field.relationship().is_some();
         let problem = options_problem(
             &self.field,
@@ -471,6 +522,12 @@ impl CheckboxListSpec {
                 .iter()
                 .map(|(value, text)| (value.clone(), text.text()))
                 .collect(),
+            cards: self.cards,
+            icons: if self.cards {
+                self.icons.clone()
+            } else {
+                BTreeMap::new()
+            },
             // The request's `FieldAccess` gives those of `disabled_options_with`.
             disabled_options: Vec::new(),
             min_items: self.min_items,
@@ -497,9 +554,6 @@ fn list_value<V: FormValue, O: Serialize>(values: impl IntoIterator<Item = O>) -
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use laravel::db::Json;
     use laravel::validation::{InvalidInput, Rule, Rules, ValidationError};
     use serde_json::{Map, json};
@@ -507,6 +561,7 @@ mod tests {
     use super::*;
     use crate::form::{FieldAccess, Form, FormComponentSpec, FormInput, Operation, SchemaError};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
     use crate::resource::{Write, WriteKind};
     use crate::schema::ContainerSize;
 
@@ -591,14 +646,6 @@ mod tests {
     #[should_panic(expected = "the default of the `ids` checkbox list isn't a value of its column")]
     fn a_default_is_a_list_of_values() {
         let _ = CheckboxList::<Post, _>::new(IDS).default(["x"]);
-    }
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
     }
 
     fn errors<V: 'static>(list: CheckboxList<Post, V>, value: Value) -> Vec<String> {
@@ -848,12 +895,6 @@ mod tests {
         assert_eq!(error.status().as_u16(), 422);
         assert_eq!(error.to_string(), "The tags field has more than 500 items.");
         assert!(write(tags().max_items_for_processing(2), 3).is_err());
-        assert!(
-            write(
-                tags().max_items_for_processing(2).without_max_items_for_processing(),
-                600
-            )
-            .is_ok()
-        );
+        assert!(write(tags().max_items_for_processing(600), 600).is_ok());
     }
 }

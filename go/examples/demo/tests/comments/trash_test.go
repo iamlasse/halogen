@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"go.laravel.com/eventtest"
 	"go.laravel.com/model"
+	"go.laravel.com/webtest"
 
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/halogentest"
@@ -33,7 +35,7 @@ func TestAnApprovalIsUndoneOnceByItsModerator(t *testing.T) {
 	tests.As(t, client, models.RoleEditor).PostJSON(undo, map[string]any{}).AssertNotFound()
 	admin.PostJSON(strings.Replace(undo, "/comments/", "/posts/", 1), map[string]any{}).AssertNotFound()
 	admin.From(queue).WithoutRedirects().PostJSON(undo, map[string]any{}).AssertFound()
-	halogentest.AssertNotified(t, admin.Get(queue).AssertOK(), schema.StatusSuccess, "Undone.")
+	halogentest.AssertNotified(t, admin.Get(queue).AssertOK(), schema.StatusSuccess, "Change undone")
 	halogentest.AssertWriteEvent(t, events, func(e halogen.RecordUpdated) bool {
 		return e.Resource == "comments" && len(e.Changes) == 1 && e.Changes[0].Field == "status"
 	})
@@ -44,6 +46,19 @@ func TestAnApprovalIsUndoneOnceByItsModerator(t *testing.T) {
 	admin.PostJSON(undo, map[string]any{}).AssertNotFound()
 }
 
+func TestAnExpiredUndoLeavesTheApprovalInPlace(t *testing.T) {
+	client := tests.New(t)
+	admin := tests.As(t, client, models.RoleAdmin)
+	halogentest.CallAction(admin.From(queue).WithoutRedirects(), queue+"/1", "approve", nil).AssertFound()
+	undo := halogentest.UndoURL(t, admin.Get(queue).AssertOK())
+
+	client.Travel(10*time.Minute + time.Second)
+	admin.PostJSON(undo, map[string]any{}).AssertNotFound()
+	if comment := client.Find[models.Comment](1); comment.Status != models.CommentStatusApproved {
+		t.Errorf("the expired undo left the comment %s", comment.Status)
+	}
+}
+
 func TestABulkUndoKeepsALaterDecisionAndClosingForgetsIt(t *testing.T) {
 	client := tests.New(t)
 	admin := tests.As(t, client, models.RoleAdmin)
@@ -51,7 +66,7 @@ func TestABulkUndoKeepsALaterDecisionAndClosingForgetsIt(t *testing.T) {
 	undo := halogentest.UndoURL(t, admin.Get(queue).AssertOK())
 	halogentest.CallAction(admin.From(queue).WithoutRedirects(), queue+"/2", "mark-as-spam", nil).AssertFound()
 	admin.From(queue).WithoutRedirects().PostJSON(undo, map[string]any{}).AssertFound()
-	halogentest.AssertNotified(t, admin.Get(queue).AssertOK(), schema.StatusWarning, "Undone.")
+	halogentest.AssertNotified(t, admin.Get(queue).AssertOK(), schema.StatusWarning, "Undone")
 	for id, want := range map[int]models.CommentStatus{1: models.CommentStatusPending, 2: models.CommentStatusSpam} {
 		c := client.Find[models.Comment](id)
 		if c.Status != want {
@@ -76,7 +91,7 @@ func TestBulkRestoreAndErasureReportWrites(t *testing.T) {
 	halogentest.AssertWriteEvent(t, events, func(e halogen.RecordDeleted) bool { return e.Resource == "comments" && fmt.Sprint(e.Key) == "1" })
 	undo := halogentest.UndoURL(t, admin.Get(queue+"?filter[trashed]=0").AssertOK())
 	admin.From(queue).WithoutRedirects().PostJSON(undo, map[string]any{}).AssertFound()
-	halogentest.AssertNotified(t, admin.Get(queue).AssertOK(), schema.StatusSuccess, "Undone.")
+	halogentest.AssertNotified(t, admin.Get(queue).AssertOK(), schema.StatusSuccess, "Undone")
 	halogentest.AssertWriteEvent(t, events, func(e halogen.RecordUpdated) bool { return e.Resource == "comments" && fmt.Sprint(e.Key) == "2" })
 	run("delete")
 	run("restore")
@@ -90,6 +105,41 @@ func TestBulkRestoreAndErasureReportWrites(t *testing.T) {
 	run("force-delete")
 	admin.Get(queue + "/1/edit").AssertNotFound()
 	admin.Get(queue + "/2/edit").AssertNotFound()
+}
+
+func TestTheTrashKeepsACommentsScreenshotsUntilItIsEmptied(t *testing.T) {
+	client := tests.New(t)
+	admin := tests.As(t, client, models.RoleAdmin)
+	public := client.Disk("public")
+	keys, screenshots := []any{"1", "2"}, []string{}
+	for _, key := range keys {
+		token := admin.WithHeader("Accept", "application/json").
+			Upload("/admin/forge/uploads?resource=comments&field=body", nil, webtest.FakeImage("file", "panic.png", 64, 48)).
+			AssertOK().
+			JSON[map[string]string]()["token"]
+		comment := client.Find[models.Comment](key)
+		admin.From(queue).WithoutRedirects().PatchJSON(fmt.Sprintf("%s/%v", queue, key), map[string]any{
+			"post_id": comment.PostID, "author_name": comment.AuthorName, "author_email": comment.AuthorEmail, "status": comment.Status,
+			"body": "It panics here:\n\n![The panic](" + token + ")", "lock_version": comment.LockVersion,
+		}).AssertFound()
+		_, path, ok := strings.Cut(client.Find[models.Comment](key).Body, "/storage/")
+		if !ok {
+			t.Fatalf("comment %v holds no screenshot", key)
+		}
+		screenshots = append(screenshots, strings.TrimSuffix(path, ")"))
+	}
+
+	halogentest.CallBulkAction(admin.From(queue).WithoutRedirects(), queue, "delete", keys, nil).AssertFound()
+	undo := halogentest.UndoURL(t, admin.Get(queue+"?filter[trashed]=0").AssertOK())
+	public.AssertExists(screenshots[0]).AssertExists(screenshots[1])
+	admin.From(queue).WithoutRedirects().PostJSON(undo, map[string]any{}).AssertFound()
+	halogentest.CallBulkAction(admin.From(queue).WithoutRedirects(), queue, "delete", keys, nil).AssertFound()
+	public.AssertExists(screenshots[0]).AssertExists(screenshots[1])
+
+	halogentest.CallAction(admin.From(queue).WithoutRedirects(), queue+"/1", "force-delete", nil).AssertFound()
+	public.AssertMissing(screenshots[0]).AssertExists(screenshots[1])
+	halogentest.CallBulkAction(admin.From(queue).WithoutRedirects(), queue, "force-delete", keys[1:], nil).AssertFound()
+	public.AssertMissing(screenshots[1])
 }
 
 func TestTheModeratorWorksUnderThePostsViewPolicy(t *testing.T) {
@@ -131,7 +181,7 @@ func TestThePostsThreadLeavesOutDeletedComments(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := admin.Get(fmt.Sprintf("/admin/forge/posts/%d", c.PostID)).AssertOK()
-	comments := view.ReloadOnly("lazyEntries.dates-words-and-comments").AssertOK().Prop[[]map[string]any]("lazyEntries.dates-words-and-comments.values.comments")
+	comments := view.ReloadOnly("lazyEntries.comments").AssertOK().Prop[[]map[string]any]("lazyEntries.comments.values.comments")
 	if len(comments) != want {
 		t.Errorf("the post shows %d comments, want %d", len(comments), want)
 	}

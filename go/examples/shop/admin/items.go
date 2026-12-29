@@ -1,6 +1,6 @@
 package admin
 
-//#region tutorial/view-page/5
+//#region getting-started/tutorial-orders/view-page-5
 import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/form"
@@ -20,7 +20,7 @@ func OrderItemsManager() *halogen.RelationManager[models.Order, models.OrderItem
 		Form(func(i *models.OrderItem) *form.Form {
 			return form.New(
 				form.NewSelect(&i.ProductID).
-					Relationship(&i.Product, "name").
+					Relationship(&i.Product, &i.Product.Name).
 					Label("Product").
 					Searchable().
 					Required(),
@@ -30,11 +30,11 @@ func OrderItemsManager() *halogen.RelationManager[models.Order, models.OrderItem
 		}).
 		Table(func(i *models.OrderItem) *table.Table {
 			return table.New(
-				table.NewRelationshipTextColumn(&i.Product, "name").Label("Product"),
+				table.NewTextColumn(&i.Product.Name).Label("Product"),
 				table.NewTextColumn(&i.Quantity).Numeric(0),
 				table.NewTextColumn(&i.UnitPrice).Money("USD"),
 			)
 		})
 }
 
-//#endregion tutorial/view-page/5
+//#endregion getting-started/tutorial-orders/view-page-5

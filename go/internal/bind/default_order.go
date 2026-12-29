@@ -43,7 +43,7 @@ type orderIndex struct {
 // have key and whose deletedAt, unless it is "", is NULL outside the trash,
 // with the indexes that the table has in the database on ctx. It returns
 // nil for an order that no index can hold: the key's own, or one by a
-// relationship's column, a count, a group's labels or a function.
+// relationship's column, a total, a group's labels or a function.
 func (t *Table) DefaultOrder(ctx context.Context, key, deletedAt string) (*DefaultOrder, error) {
 	connection := db.From(ctx)
 	order := t.defaultOrder(connection.Dialect(), key, deletedAt)
@@ -81,7 +81,7 @@ func (t *Table) DefaultOrder(ctx context.Context, key, deletedAt string) (*Defau
 func (t *Table) defaultOrder(d db.Dialect, key, deletedAt string) *DefaultOrder {
 	query := ParseQuery("", t)
 	// The order alone: a search and a page change nothing of it.
-	terms := t.order(d, schema.TableQuery{Sort: query.Sort, Group: query.Group}, key, nil)
+	terms := t.order(d, schema.TableQuery{Sort: query.Sort, Group: query.Group}, key, Totals{})
 	order := &DefaultOrder{dialect: d, key: key}
 	if deletedAt != "" {
 		order.null = []string{deletedAt}
@@ -89,7 +89,7 @@ func (t *Table) defaultOrder(d db.Dialect, key, deletedAt string) *DefaultOrder 
 	table := strings.ToLower(TableOf(t.Model)) + "."
 	for _, term := range terms {
 		sql := comparable(term.sql + term.column)
-		if term.join != nil || term.sub != nil || term.count != "" || term.named != nil || term.values != nil {
+		if len(term.joins) > 0 || term.sub != nil || term.count != "" || term.named != nil || term.values != nil {
 			return nil
 		}
 		part := newOrderPart(d, strings.TrimPrefix(sql, table), term.descending)
@@ -220,7 +220,7 @@ func holdsColumn(parts []orderPart, column string) bool {
 	return slices.ContainsFunc(parts, func(part orderPart) bool { return part.sql == column })
 }
 
-// Laravel for Go's schema inspection leaves out the direction of an index's parts, and its expressions.
+// Laravel Go's schema inspection leaves out the direction of an index's parts, and its expressions.
 func orderIndexes(ctx context.Context, connection *db.DB, table string) ([]orderIndex, error) {
 	var query string
 	switch connection.Dialect() {

@@ -1,5 +1,6 @@
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
+use syn::Ident;
 use syn::spanned::Spanned;
 
 use super::Context;
@@ -17,14 +18,74 @@ pub(super) struct Nesting {
     pub(super) boot_checks: TokenStream,
 }
 
+/// The records of a nested resource outside a request that binds its parent: those under a record of `parent`, the
+/// parent resource, whose policy lets `user` `view` it.
+pub(crate) struct UnderParents {
+    /// The query, which keeps to the parent resource's scope.
+    pub(crate) records: TokenStream,
+    /// The call that loads the parents.
+    pub(crate) load: TokenStream,
+    /// Passes over `model` in a loop when the policy refuses its parent, `owner`.
+    pub(crate) check: TokenStream,
+}
+
+pub(crate) fn under_parents(relation: &Ident) -> UnderParents {
+    UnderParents {
+        records: quote! {{
+            let parents: ::laravel::db::Builder<ParentModel> = parent
+                .authorization()
+                .scope(
+                    ::core::option::Option::Some(user),
+                    ::halogen::ModelQuery::new(<ParentModel>::query()),
+                )
+                .downcast();
+            narrow(ResourceModel::query(), ::core::option::Option::Some(user)).filter(
+                ::laravel::model::Relation::exists_where(
+                    ResourceModel::#relation,
+                    <ParentModel as ::laravel::model::Model>::META
+                        .key
+                        .is_in(parents.select_column(<ParentModel as ::laravel::model::Model>::META.key)),
+                ),
+            )
+        }},
+        load: quote!(with(ResourceModel::#relation)),
+        // `Into` reads the parent of a `BelongsTo<Parent>` and of a `BelongsTo<Option<Parent>>` alike.
+        check: quote! {
+            let ::core::option::Option::Some(owner) = model
+                .#relation
+                .try_loaded()
+                .and_then(::core::convert::Into::<::core::option::Option<&ParentModel>>::into)
+            else {
+                continue;
+            };
+            let erased = ::halogen::ErasedRecord::new(parent.identity().slug(), owner);
+            if !parent.authorization().access(user, &erased, ::halogen::RecordAbility::View).await?.allowed() {
+                continue;
+            }
+        },
+    }
+}
+
 pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
     let Context {
         resource,
         model,
         user,
         labels,
+        navigation_icon,
         ..
     } = *context;
+    let (model_field, model_value) = &context.model_marker;
+    // A resource over a model that is one of the host's parameters holds its type.
+    let (typed_unit, typed_unit_value) = match model_field {
+        Some(field) => (quote!(struct Typed { #field }), quote!(Typed { #model_value })),
+        None => (
+            quote!(
+                struct Typed;
+            ),
+            quote!(Typed),
+        ),
+    };
     let (Some(parent), Some(relation)) = (&args.parent, &args.parent_relationship) else {
         // A simple resource's list opens its create and edit modals.
         let (page_url, simple) = if args.simple {
@@ -43,7 +104,7 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
                 #[derive(Clone, Copy, Default)]
                 struct Scope<'a>(::core::marker::PhantomData<&'a ()>);
 
-                struct Typed;
+                #typed_unit
 
                 impl Typed {
                     fn current_scope(&self) -> Scope<'_> {
@@ -76,6 +137,7 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
 
                 struct Typed {
                     configuration: #configuration,
+                    #model_field
                 }
 
                 impl Typed {
@@ -110,6 +172,25 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
                     page.#page_url::<#user, W>(&#labels.slug)
                 }
 
+                /// The URL of the page that lists the relation of the manager `M` for the record whose route
+                /// key is `key`, in the panel `Admin`, as in
+                /// `CustomerResource::relation_url::<OrdersRelationManager>(&customer.id)`. The resource's
+                /// `record_sub_navigation` adds the page.
+                pub fn relation_url<M: ::halogen::relation_manager::OwnedBy<#model>>(
+                    key: &RouteKey,
+                ) -> ::laravel::Result<::std::string::String> {
+                    Self::relation_url_in::<::halogen::Admin, M>(key)
+                }
+
+                /// The URL of that page in the panel `W`, as in
+                /// `CustomerResource::relation_url_in::<Support, OrdersRelationManager>(&customer.id)`.
+                pub fn relation_url_in<W: ::halogen::PanelId, M: ::halogen::relation_manager::OwnedBy<#model>>(
+                    key: &RouteKey,
+                ) -> ::laravel::Result<::std::string::String> {
+                    let view = Self::url_in::<W>(::halogen::ResourcePage::View(key))?;
+                    ::core::result::Result::Ok(::halogen::macro_support::relation_url(&view, M::RELATIONSHIP))
+                }
+
                 /// The URL of the create page, starting the fields that `fill` sets with its values, as in
                 /// `CommentResource::create_url_with(|data| data.insert(Comment::post_id, post.id))`. The page
                 /// leaves out a value for a field that the user may not see or change.
@@ -128,7 +209,14 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
                 /// route key is `key`, as in `PostResource::action_url::<Publish>(&post.id)`: the list
                 /// opens it once the server authorizes it as it would the run, and opens nothing for an
                 /// action without a modal, so that a link never runs one.
-                pub fn action_url<A: ::halogen::Action<Self>>(key: &RouteKey) -> ::laravel::Result<::std::string::String> {
+                pub fn action_url<A>(key: &RouteKey) -> ::laravel::Result<::std::string::String>
+                where
+                    A: ::halogen::action::ActionOf<
+                            Self,
+                            Model = <Self as ::halogen::ModelResource>::Model,
+                            User = <Self as ::halogen::ModelResource>::User,
+                        >,
+                {
                     ::core::result::Result::Ok(::halogen::macro_support::action_url(
                         ::halogen::ResourcePage::<RouteKey>::Index.url::<#user, ::halogen::Admin>(&#labels.slug)?,
                         A::NAME,
@@ -148,14 +236,18 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
             },
             typed: quote!(Typed),
             typed_value: match &args.configuration {
-                Some(_) => quote!(Typed { configuration }),
-                None => quote!(Typed),
+                Some(_) => quote!(Typed {
+                    configuration,
+                    #model_value
+                }),
+                None => typed_unit_value,
             },
             typed_methods: TokenStream::new(),
             boot_checks: TokenStream::new(),
         };
     };
     let parent_model = quote_spanned!(parent.span()=> <#parent as ::halogen::ModelResource>::Model);
+    // A nested resource joins no cluster and takes no configuration, so its slug is the one it declares.
     Nesting {
         scope_items: quote! {
             type ParentModel = #parent_model;
@@ -163,6 +255,20 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
 
             impl ::halogen::NestedResource for #resource {
                 type Parent = #parent;
+
+                fn relation() -> &'static str {
+                    static RELATION: ::std::sync::LazyLock<::std::string::String> =
+                        ::std::sync::LazyLock::new(|| (#labels).slug.replace('-', "_"));
+                    &RELATION
+                }
+
+                fn tab_label() -> ::halogen::i18n::Label {
+                    (#labels).navigation_label
+                }
+
+                fn tab_icon() -> ::core::option::Option<::halogen::Icon> {
+                    #navigation_icon
+                }
             }
 
             /// A nested resource reaches the records of its `query` that belong to the parent record
@@ -230,6 +336,17 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
                 let index = <#parent as ::halogen::ModelResource>::page_url(::halogen::ResourcePage::Index)?;
                 ::core::result::Result::Ok(page.nested_url(&index, parent, &#labels.slug))
             }
+
+            /// The URL of the page that lists the relation of the manager `M` for the record whose route
+            /// key is `key`, under the parent record whose route key is `parent`. The resource's
+            /// `record_sub_navigation` adds the page.
+            pub fn relation_url<M: ::halogen::relation_manager::OwnedBy<#model>>(
+                parent: &ParentKey,
+                key: &RouteKey,
+            ) -> ::laravel::Result<::std::string::String> {
+                let view = Self::url(parent, ::halogen::ResourcePage::View(key))?;
+                ::core::result::Result::Ok(::halogen::macro_support::relation_url(&view, M::RELATIONSHIP))
+            }
         },
         page_url: quote! {
             /// The page under the parent record that binds the resource in the current request.
@@ -250,6 +367,27 @@ pub(super) fn nesting(args: &Args, context: &Context) -> Nesting {
                 ::core::result::Result::Ok(::std::sync::Arc::new(Typed {
                     parent: ::core::option::Option::Some(parent.downcast()?),
                 }))
+            }
+
+            fn scope_under(
+                &self,
+                user: ::core::option::Option<&#user>,
+                query: ::halogen::ModelQuery,
+                parent: &dyn ::halogen::Resource<#user>,
+                owner: &::halogen::ErasedRecord<'_>,
+            ) -> ::halogen::ModelQuery {
+                let key = <ParentModel as ::laravel::model::Model>::META.key;
+                let parents: ::laravel::db::Builder<ParentModel> = parent
+                    .authorization()
+                    .scope(user, ::halogen::ModelQuery::new(<ParentModel>::query()))
+                    .downcast();
+                let mut reached = key.is_in(parents.select_column(key));
+                // The user is on the owner's page, which the parents' scope leaves out while it is in the trash.
+                if let ::core::result::Result::Ok(owner) = owner.downcast_ref::<ParentModel>() {
+                    reached |= key.eq(::core::clone::Clone::clone(key.get(owner)));
+                }
+                let under_parents = ::laravel::model::Relation::exists_where(ResourceModel::#relation, reached);
+                ::halogen::ModelQuery::new(untrashed(narrow(query.downcast(), user)).filter(under_parents))
             }
         },
         boot_checks: quote! {

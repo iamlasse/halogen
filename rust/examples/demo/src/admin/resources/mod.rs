@@ -1,6 +1,7 @@
 mod agenda_items;
 mod categories;
 mod comments;
+mod deliveries;
 mod issues;
 mod media;
 mod meetups;
@@ -13,12 +14,14 @@ mod venues;
 pub use agenda_items::AgendaItemResource;
 pub use categories::CategoryResource;
 pub use comments::CommentResource;
+pub use deliveries::{DeliveryResource, DeliveryStats, ReportedDelivery};
 pub use issues::IssueResource;
 pub(super) use issues::meetup_time;
 pub use media::MediaResource;
-pub use meetups::MeetupResource;
+pub use meetups::{MeetupResource, week_badge};
 pub use posts::{PostResource, Shelf};
-pub use staff::{StaffInput, StaffResource, time_zone_label, time_zones_matching};
+pub(crate) use posts::{reading_time_filter, unique_slug};
+pub use staff::{StaffInput, StaffResource};
 pub use subscribers::{
     SubscriberExportOptions, SubscriberImportOptions, SubscriberInput, SubscriberResource, confirmation_email,
 };

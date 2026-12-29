@@ -9,10 +9,14 @@ import {
     type FormStore,
     type FormValues,
     type UploadTarget,
+    modalWidth,
+    focusFirstEmpty,
+    resetFailedParts,
+    hasWizard,
 } from '@halogenhq/core';
+import { actionLabel, modalText, alignmentOf } from '@halogenhq/core/action-items';
 import { runBody, runUrl } from '@halogenhq/core/action-run';
 import { usePage } from '@inertiajs/react';
-import { LoaderCircleIcon } from 'lucide-react';
 import {
     useEffect,
     useEffectEvent,
@@ -25,16 +29,17 @@ import {
     type RefObject,
 } from 'react';
 import { ActionModal, succeeded, type ModalProps } from '@/components/actions/action-modal';
-import { alignmentOf, ModalIcon, modalText, optimistically } from '@/components/actions/action-modal-header';
+import { DescriptionSkeleton, ModalIcon, optimistically } from '@/components/actions/action-modal-header';
 import type { UploadOwner } from '@/components/actions/action-runner';
+import { FormSkeleton } from '@/components/actions/form-skeleton';
 import { DisabledTrigger } from '@/components/actions/action-trigger';
-import { ActionIcon, actionLabel } from '@/components/actions/builtin-actions';
-import { controlSurface } from '@/components/fields/control-state';
+import { ActionIcon } from '@/components/actions/builtin-actions';
 import { FormRenderer } from '@/components/form/form-renderer';
 import { InfolistRenderer } from '@/components/infolist-renderer';
-import { hasWizard, WizardActions } from '@/components/layouts/wizard-actions';
+import { MODAL_FOOTER, WizardActions } from '@/components/layouts/wizard-actions';
 import {
     DIALOG_BODY,
+    PHONE_FOOTER,
     ResponsiveDialog,
     ResponsiveDialogContent,
     SHEET_BODY,
@@ -42,24 +47,16 @@ import {
 import { Toolbar, type ToolbarItem } from '@/components/patterns/toolbar';
 import { RenderHook } from '@/components/render-hook';
 import { SubmitButton } from '@/components/submit-button';
-import {
-    AlertDialog,
-    AlertDialogAction,
-    AlertDialogCancel,
-    AlertDialogContent,
-    AlertDialogDescription,
-    AlertDialogFooter,
-    AlertDialogHeader,
-    AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { FieldGroup } from '@/components/ui/field';
 import { SheetContent } from '@/components/patterns/sheet';
 import { Sheet, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useIsBelow } from '@/hooks/use-breakpoint';
+import { HostFormProvider } from '@/hooks/use-form-context';
 import { useFormSelector, useFormStore } from '@/hooks/use-form-store';
+import { DiscardDialog } from '@/components/actions/discard-dialog';
 import { useUnsavedChanges } from '@/hooks/use-unsaved-changes';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
@@ -70,11 +67,12 @@ import { toast } from '@/lib/toast';
 export function FormModal(props: ModalProps) {
     const { action, options, loaded, open, onOpenChange, finalFocus, onClosed } = props;
     const t = useTranslator();
-    const alerts = usePage().props.panel.unsavedChangesAlerts ?? false;
+    const alerts = !usePage().props.panel.withoutUnsavedChangesAlerts;
     const narrow = useIsBelow('sm');
     const store = useRef<FormStore>(null);
     const [asking, setAsking] = useState(false);
     const text = modalText(action, options, t, loaded.modal);
+    const waits = action.recordModal === true && loaded.loading;
     const alignment = alignmentOf(action);
     const heading = useRef<HTMLHeadingElement>(null);
     const submitButton = useRef<HTMLButtonElement>(null);
@@ -83,11 +81,17 @@ export function FormModal(props: ModalProps) {
     const confirms = fields.length === 0 && action.color !== 'danger';
     const initialFocus = () =>
         (autofocus ? document.getElementById(autofocus) : null) ??
-        (confirms ? submitButton.current : null) ??
+        (confirms && !loaded.loading ? submitButton.current : null) ??
         heading.current;
-    // A modal that loads the record opens on its heading, and moves to its button once the button shows.
+    // A modal that loads the record opens on its heading, and moves on once the record is there, unless the user did. The
+    // form that arrives takes the place of the one that waited, with the button that held the focus.
+    const waited = useRef(loaded.loading);
     const focusLoaded = () => {
-        if (confirms && document.activeElement === heading.current) submitButton.current?.focus();
+        if (!waited.current) return;
+        const { activeElement } = document;
+        if (activeElement !== heading.current && activeElement !== document.body) return;
+        if (confirms) submitButton.current?.focus();
+        else if (!focusFirstEmpty(store.current)) heading.current?.focus();
     };
     const close = (next: boolean) => {
         if (!next && alerts && store.current?.getSnapshot().isDirty) {
@@ -112,29 +116,26 @@ export function FormModal(props: ModalProps) {
             }}
         />
     );
-    const content = (className: string, footer: (buttons: ReactNode) => ReactNode, stacks = false) =>
-        loaded.loading ? (
-            <div className="flex justify-center py-6" aria-busy>
-                <LoaderCircleIcon className="animate-spin text-muted-foreground" />
-                <span className="sr-only">{t('actions.modal.loading', { label: text.heading })}</span>
-            </div>
-        ) : (
-            <ActionForm
-                {...props}
-                submit={text.submit}
-                submitButton={submitButton}
-                onShown={focusLoaded}
-                className={className}
-                footer={footer}
-                stacks={stacks}
-                close={close}
-                storeRef={store}
-            />
-        );
+    const content = (className: string, footer: (buttons: ReactNode) => ReactNode, stacks = false) => (
+        // Its store starts from what the server answers.
+        <ActionForm
+            key={loaded.loading ? 'loading' : 'loaded'}
+            {...props}
+            heading={text.heading}
+            submit={text.submit}
+            submitButton={submitButton}
+            onShown={focusLoaded}
+            className={className}
+            footer={footer}
+            stacks={stacks}
+            close={close}
+            storeRef={store}
+        />
+    );
 
     if (action.slideOver) {
         const rtl = document.documentElement.dir === 'rtl';
-        const side = (action.slideOverPosition === 'start') !== rtl ? 'left' : 'right';
+        const side = rtl ? 'left' : 'right';
         return (
             <Sheet {...root}>
                 <SheetContent
@@ -148,7 +149,11 @@ export function FormModal(props: ModalProps) {
                             <ModalIcon action={action} />
                             {text.heading}
                         </SheetTitle>
-                        {text.description && <SheetDescription>{text.description}</SheetDescription>}
+                        {text.description ? (
+                            <SheetDescription>{text.description}</SheetDescription>
+                        ) : (
+                            waits && <DescriptionSkeleton />
+                        )}
                     </SheetHeader>
                     {content(SHEET_BODY, (buttons) => (
                         <SheetFooter>{buttons}</SheetFooter>
@@ -158,12 +163,10 @@ export function FormModal(props: ModalProps) {
             </Sheet>
         );
     }
-    const sticky = action.stickyModalHeader || action.stickyModalFooter;
     return (
         <ResponsiveDialog {...root}>
             <ResponsiveDialogContent
                 className={cn('@container', modalWidth(action.modalWidth, '2xl'))}
-                data-body-scrolls={sticky ? '' : undefined}
                 initialFocus={initialFocus}
                 finalFocus={finalFocus}
             >
@@ -172,12 +175,16 @@ export function FormModal(props: ModalProps) {
                         <ModalIcon action={action} />
                         {text.heading}
                     </DialogTitle>
-                    {text.description && <DialogDescription>{text.description}</DialogDescription>}
+                    {text.description ? (
+                        <DialogDescription>{text.description}</DialogDescription>
+                    ) : (
+                        waits && <DescriptionSkeleton />
+                    )}
                 </DialogHeader>
                 {content(
-                    sticky ? DIALOG_BODY : '',
+                    DIALOG_BODY,
                     (buttons) => (
-                        <DialogFooter>{buttons}</DialogFooter>
+                        <DialogFooter className={PHONE_FOOTER}>{buttons}</DialogFooter>
                     ),
                     narrow,
                 )}
@@ -187,42 +194,22 @@ export function FormModal(props: ModalProps) {
     );
 }
 
-function DiscardDialog({ open, onKeep, onDiscard }: { open: boolean; onKeep: () => void; onDiscard: () => void }) {
-    const t = useTranslator();
-    return (
-        <AlertDialog open={open} onOpenChange={(next) => !next && onKeep()}>
-            <AlertDialogContent data-halogen-modal="" className="modal">
-                <AlertDialogHeader>
-                    <AlertDialogTitle>{t('actions.modal.unsaved.heading')}</AlertDialogTitle>
-                    <AlertDialogDescription>{t('actions.modal.unsaved.description')}</AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                    <AlertDialogCancel className={cn('h-control', controlSurface)}>
-                        {t('actions.modal.unsaved.keep')}
-                    </AlertDialogCancel>
-                    <AlertDialogAction variant="destructive" className="h-control" onClick={onDiscard}>
-                        {t('actions.modal.unsaved.discard')}
-                    </AlertDialogAction>
-                </AlertDialogFooter>
-            </AlertDialogContent>
-        </AlertDialog>
-    );
-}
-
 type ActionFormProps = ModalProps & {
+    heading: string;
     submit: string;
     submitButton: RefObject<HTMLButtonElement | null>;
     // Runs once the form shows, after the record that the modal loads has arrived.
     onShown: () => void;
     className: string;
     footer: (buttons: ReactNode) => ReactNode;
-    // As a bottom sheet's footer stacks them, rather than in one row.
+    // As a bottom sheet's footer wraps them, rather than in one row.
     stacks: boolean;
     close: (open: boolean) => void;
     storeRef: Ref<FormStore>;
 };
 
-type Stacked = { action: Action; input: FormValues; trigger: HTMLElement };
+// `opening` is a key that draws the modal anew where the last one's code didn't load, which left it open.
+type Stacked = { action: Action; input: FormValues; trigger: HTMLElement; opening: number };
 
 const NONE: Component[] = [];
 
@@ -239,6 +226,7 @@ function ActionForm(props: ActionFormProps) {
         options,
         loaded,
         onOpenChange,
+        heading,
         submit,
         submitButton,
         onShown,
@@ -264,9 +252,12 @@ function ActionForm(props: ActionFormProps) {
             }),
         },
         live: { url: `${url}/form-state` },
+        runs: action,
+        signal: loaded.signal,
     });
     const [stacked, setStacked] = useState<Stacked | null>(null);
     const [stackedOpen, setStackedOpen] = useState(false);
+    const { loading } = loaded;
     const content = loaded.modal?.content;
     const processing = useFormSelector(store, (form) => form.processing);
     const busy = useFormSelector(store, (form) => form.processing || form.validating);
@@ -276,14 +267,17 @@ function ActionForm(props: ActionFormProps) {
     // The modal asks before it closes by the form as it is then, not as it was last drawn.
     useImperativeHandle(storeRef, () => store, [store]);
     const shown = useEffectEvent(onShown);
-    useEffect(() => shown(), []);
+    useEffect(() => {
+        if (!loading) shown();
+    }, [loading]);
 
     const openFooter = (footerAction: Action, trigger: HTMLElement) => {
         const denial = loaded.modal?.footerActions?.[footerAction.name]?.authorizationNotification;
         if (denial) return void toast({ status: 'danger', title: denial });
         const { fields, submitted: input } = store.getSnapshot();
         const opened = () => {
-            setStacked({ action: footerAction, input, trigger });
+            resetFailedParts();
+            setStacked((last) => ({ action: footerAction, input, trigger, opening: (last?.opening ?? 0) + 1 }));
             setStackedOpen(true);
         };
         if (fields.length === 0) return opened();
@@ -294,13 +288,7 @@ function ActionForm(props: ActionFormProps) {
     };
 
     const cancel = (
-        <Button
-            type="button"
-            variant="outline"
-            className={cn('h-control', controlSurface)}
-            disabled={processing}
-            onClick={() => close(false)}
-        >
+        <Button type="button" variant="outline" disabled={processing} onClick={() => close(false)}>
             {t('actions.cancel')}
         </Button>
     );
@@ -310,7 +298,7 @@ function ActionForm(props: ActionFormProps) {
             ref={submitButton}
             className={action.color ? colorClass(action.color, 'solid') : undefined}
             pending={processing}
-            disabled={busy}
+            disabled={busy || loading}
         >
             {label}
         </SubmitButton>
@@ -348,8 +336,7 @@ function ActionForm(props: ActionFormProps) {
                 key={footerAction.name}
                 type="button"
                 variant="outline"
-                className={cn('h-control', controlSurface)}
-                disabled={busy || loaded.loading}
+                disabled={busy || loading}
                 onClick={(event) => openFooter(footerAction, event.currentTarget)}
             >
                 {content}
@@ -362,7 +349,9 @@ function ActionForm(props: ActionFormProps) {
             {submitControl(label)}
         </>
     );
+    // A wizard draws the footer's buttons itself, in the modal's footer.
     const wizard = hasWizard(components);
+    const [wizardFooter, setWizardFooter] = useState<HTMLDivElement | null>(null);
     // The row under a modal without a wizard keeps Cancel longest, then the footer actions, and always the action's own.
     const items: ToolbarItem[] = [
         {
@@ -379,7 +368,7 @@ function ActionForm(props: ActionFormProps) {
             control: footerControl(footerAction),
             menuItem: (
                 <DropdownMenuItem
-                    disabled={busy || loaded.loading || disabledReason(footerAction) !== undefined}
+                    disabled={busy || loading || disabledReason(footerAction) !== undefined}
                     onClick={(event) => openFooter(footerAction, event.currentTarget)}
                 >
                     <ActionIcon action={footerAction} />
@@ -388,14 +377,15 @@ function ActionForm(props: ActionFormProps) {
             ),
         })),
     ];
-    // A bottom sheet's footer runs its column in reverse, so the action's own button stacks on top.
+    const primary = submitControl(wizard ? t('forms.wizard.next') : undefined);
     const buttons = stacks ? (
         <>
             {cancel}
-            {run()}
+            {footerActions.map(footerControl)}
+            {primary}
         </>
     ) : (
-        <Toolbar items={items} primary={submitControl()} className={cn('w-full', alignmentOf(action).footer)} />
+        <Toolbar items={items} primary={primary} className={cn('w-full', alignmentOf(action).footer)} />
     );
 
     return (
@@ -405,6 +395,7 @@ function ActionForm(props: ActionFormProps) {
                 noValidate
                 onSubmit={(event) => {
                     event.preventDefault();
+                    if (loading) return;
                     if (options.optimistic) return optimistically(props, t);
                     store.submit(
                         'post',
@@ -419,8 +410,23 @@ function ActionForm(props: ActionFormProps) {
                     );
                 }}
             >
-                <FieldGroup className={className}>
-                    <RenderHook hook="actionModalContentBefore" />
+                <FieldGroup className={className} aria-busy={loading || undefined}>
+                    <HostFormProvider value={store}>
+                        <RenderHook hook="actionModalContentBefore" />
+                    </HostFormProvider>
+                    {loading && (
+                        <>
+                            <span className="sr-only">{t('actions.modal.loading', { label: heading })}</span>
+                            {action.modalContent && (
+                                <FormSkeleton
+                                    components={action.modalContent.components}
+                                    columns={action.modalContent.columns}
+                                    operation="view"
+                                />
+                            )}
+                            {components.length > 0 && <FormSkeleton components={components} operation="create" />}
+                        </>
+                    )}
                     {action.modalContent && content && (
                         <InfolistRenderer
                             infolist={action.modalContent}
@@ -428,22 +434,27 @@ function ActionForm(props: ActionFormProps) {
                             entryUrls={content.urls}
                         />
                     )}
-                    <WizardActions value={{ submit: run, cancel, local: true }}>
-                        <FormRenderer
-                            store={store}
-                            resourceUrl={resourceUrl}
-                            optionsUrl={url}
-                            optionLabels={loaded.modal?.optionLabels}
-                            columns={{}}
-                            files={target && { target }}
-                        />
-                    </WizardActions>
-                    <RenderHook hook="actionModalContentAfter" />
+                    {!loading && (
+                        <WizardActions value={{ submit: run, cancel, local: true, footer: wizardFooter }}>
+                            <FormRenderer
+                                store={store}
+                                resourceUrl={resourceUrl}
+                                optionsUrl={url}
+                                optionLabels={loaded.modal?.optionLabels}
+                                columns={{}}
+                                files={target && { target }}
+                            />
+                        </WizardActions>
+                    )}
+                    <HostFormProvider value={store}>
+                        <RenderHook hook="actionModalContentAfter" />
+                    </HostFormProvider>
                 </FieldGroup>
-                {!wizard && footer(buttons)}
+                {footer(wizard && !loading ? <div ref={setWizardFooter} className={MODAL_FOOTER} /> : buttons)}
             </form>
             {stacked && (
                 <ActionModal
+                    key={stacked.opening}
                     action={stacked.action}
                     url={`${url}.${encodeURIComponent(stacked.action.name)}`}
                     name={`${name}.${stacked.action.name}`}

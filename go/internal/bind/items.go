@@ -3,6 +3,7 @@ package bind
 import (
 	"context"
 	"encoding/json/jsontext"
+	"fmt"
 	"iter"
 	"reflect"
 	"strconv"
@@ -31,8 +32,8 @@ type Items struct {
 	// whose data the form of its type fills.
 	Blocks bool
 	// MaxItemsForProcessing is how many items a write reads at most, past
-	// which it fails with a 413 before any item is read, or 0 for any.
-	MaxItemsForProcessing int
+	// which it fails with a 413 before any item is read, or nil for any.
+	MaxItemsForProcessing *int
 }
 
 // ItemKind is a kind of item of a list: the form that its values fill.
@@ -42,9 +43,9 @@ type ItemKind struct {
 	// Label is the block's label, which an error over the list names in the
 	// request's locale.
 	Label i18n.Label
-	// MaxItems is how many blocks of the type the list takes at most, or 0
+	// MaxItems is how many blocks of the type the list takes at most, or nil
 	// for any.
-	MaxItems int
+	MaxItems *int
 	// Inputs are the fields of the kind's form.
 	Inputs []Input
 }
@@ -96,24 +97,101 @@ type Item struct {
 // function. Its fields are named by their JSON names, as the item's values
 // are, since an item is no row of a table.
 func ItemProbeOf(t reflect.Type) *Probe {
-	var fields []db.Field
+	value := reflect.New(t)
 	if t.Kind() == reflect.Struct {
-		for _, field := range reflect.VisibleFields(t) {
-			if !field.IsExported() || field.Anonymous {
-				continue
-			}
-			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-			switch name {
-			case "-":
-				continue
-			case "":
-				name = field.Name
-			}
-			fields = append(fields, db.Field{Column: name, Index: field.Index})
+		allocateRelated(value.Elem())
+		allocateLists(value.Elem())
+	}
+
+	return itemProbe(value)
+}
+
+// ItemProbeOver returns a probe of item, a pointer to an item of a list,
+// whose fields a related record's columns name, or else their JSON names.
+func ItemProbeOver(item any, isRecord bool) *Probe {
+	if isRecord {
+		return ProbeOf(item)
+	}
+
+	return itemProbe(reflect.ValueOf(item))
+}
+
+func itemProbe(value reflect.Value) *Probe {
+	t := value.Type().Elem()
+	probe := &Probe{value: value, model: t}
+	if t.Kind() != reflect.Struct {
+		return probe
+	}
+	for _, field := range reflect.VisibleFields(t) {
+		if !field.IsExported() || field.Anonymous {
+			continue
+		}
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		switch name {
+		case "-":
+			continue
+		case "":
+			name = field.Name
+		}
+		probe.fields = append(probe.fields, db.Field{Column: name, Index: field.Index})
+	}
+
+	return probe
+}
+
+// Holds reports whether ptr points into the probe's value.
+func (p *Probe) Holds(ptr any) bool {
+	target := reflect.ValueOf(ptr)
+	if target.Kind() != reflect.Pointer {
+		return false
+	}
+	start := p.value.Pointer()
+
+	return target.Pointer() >= start && target.Pointer() < start+p.model.Size()
+}
+
+// List resolves list, a pointer to a slice of items: the relationship of a
+// has-many repeater, or the list of a JSON column, which may be the V of a
+// db.JSON. It returns the name of the field that repeats it.
+func (p *Probe) List(list any) (name string, isRelation bool, err error) {
+	for _, probe := range []*Probe{p, p.extra} {
+		if name, ok := probe.jsonList(reflect.ValueOf(list)); ok {
+			return name, false, nil
+		}
+	}
+	found, err := p.Relation(list)
+	if err != nil {
+		return "", false, err
+	}
+	if found.Kind != "has_many" {
+		return "", false, fmt.Errorf("the %s relationship is a %s: Items reads the items of a NewHasManyRepeater or a NewRepeater", found.Name, found.Kind)
+	}
+
+	return found.Name, true, nil
+}
+
+func (p *Probe) jsonList(list reflect.Value) (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	for _, field := range p.fields {
+		value, err := p.value.Elem().FieldByIndexErr(field.Index)
+		if err != nil {
+			continue
+		}
+		if value.Kind() == reflect.Pointer && !value.IsNil() {
+			value = value.Elem()
+		}
+		if value.Addr().UnsafePointer() != list.UnsafePointer() {
+			continue
+		}
+		// The V of a db.JSON is its only field, at its own address.
+		if t := value.Type(); t == list.Type().Elem() || holdsList(t) && t.Field(0).Type == list.Type().Elem() {
+			return field.Column, true
 		}
 	}
 
-	return &Probe{value: reflect.New(t), model: t, fields: fields}
+	return "", false
 }
 
 // ProbeValue returns the value of probe, a probe of an I, which its fields

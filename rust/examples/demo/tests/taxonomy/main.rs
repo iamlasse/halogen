@@ -5,5 +5,7 @@
 mod support;
 
 mod categories;
+mod related_posts;
 mod reordering;
 mod tags;
+mod tree;

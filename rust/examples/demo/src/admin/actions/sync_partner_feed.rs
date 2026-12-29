@@ -4,9 +4,9 @@ use laravel::auth::Access;
 use laravel::config::Section;
 use laravel::db;
 use laravel::http::client;
+use laravel::lang;
 use serde::Deserialize;
 
-use crate::admin::newsroom::Newsroom;
 use crate::admin::resources::PostResource;
 use crate::models::{Post, PostPolicy, Publication, User};
 
@@ -38,9 +38,10 @@ impl ResourceAction<PostResource> for SyncPartnerFeed {
 
     fn definition(definition: ActionDefinition<(), ()>) -> ActionDefinition<(), ()> {
         definition
-            .label(Newsroom::PostsSyncFeed)
+            .label("Sync partner feed")
+            .past_label("Synced the partner feed")
             .requires_confirmation()
-            .modal_description("New articles become drafts, and those already filed take the feed's title and teaser.")
+            .modal_description("New articles become drafts. Existing titles and excerpts are overwritten.")
     }
 
     async fn authorize(user: &User) -> laravel::Result<Access> {
@@ -57,9 +58,9 @@ impl ResourceAction<PostResource> for SyncPartnerFeed {
             Ok(articles) => articles,
             Err(error) => {
                 laravel::report(error);
-                return Ok(ActionResult::danger(
-                    "The partners' feed doesn't answer. Try again later.",
-                ));
+                return Ok(ActionResult::danger(lang::get!(
+                    "The partners' feed doesn't answer. Try again later."
+                )));
             }
         };
         // The partner syndicates to the title whose posts the editor syncs.
@@ -99,8 +100,10 @@ impl ResourceAction<PostResource> for SyncPartnerFeed {
             Ok((filed, updated))
         })
         .await?;
-        Ok(ActionResult::success(format!(
-            "Synced the partner feed: {filed} new, {updated} updated."
+        Ok(ActionResult::success(lang::get!(
+            "Synced the partner feed: :filed new, :updated updated",
+            filed = filed,
+            updated = updated
         )))
     }
 }

@@ -3,9 +3,13 @@ package bind
 import (
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 
+	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/icons"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -14,6 +18,10 @@ import (
 type Entry struct {
 	// Name is the entry's key in the record.
 	Name string
+	// Label is the entry's label, and LabelKey reads it in each request's
+	// language.
+	Label    string
+	LabelKey *i18n.Label
 	// Type is the Go type of its state, or nil for one that a function
 	// computes and for a relationship's records themselves.
 	Type reflect.Type
@@ -26,6 +34,12 @@ type Entry struct {
 	VisibleFor *Ability
 	// VisibleOn, when set, reports whether it shows on record.
 	VisibleOn func(record any) bool
+	// Conditional is whether an expression over a form's values shows or
+	// hides one of its layouts.
+	Conditional bool
+	// HTML is whether it shows its value as HTML, and File whether its value
+	// is the paths of files.
+	HTML, File bool
 	// Relations is the relationships whose records its state reads, which
 	// the page loads with the record through their related models'
 	// resources.
@@ -34,7 +48,7 @@ type Entry struct {
 	// receives them, are attributes.
 	State func(ctx context.Context, record any, attributes schema.ResourceRecord) (any, error)
 	// URL, when set, returns the URL that it links to on record, or "".
-	URL func(record any) string
+	URL func(ctx context.Context, record any) (string, error)
 	// SuffixAction is the type of the resource's record action that follows
 	// its value, if any.
 	SuffixAction reflect.Type
@@ -43,6 +57,18 @@ type Entry struct {
 	// Aggregate, when set, is the aggregate of related records that it
 	// shows, which the page computes with the record.
 	Aggregate *Aggregate
+	// Trend, when set, is what a sparkline draws of related records, which
+	// the page computes with the record in place of State.
+	Trend *Trend
+	// OpensFiles is whether the entry opens files over the page, which only
+	// the View page's infolist has.
+	OpensFiles bool
+	// Peek, when set, is the related record that its value opens a card of.
+	Peek *RelatedPeek
+	// Maximum, when set, is what fills a progress entry's bar on record.
+	Maximum *Maximum
+	// Currency, when set, gives the currency of the amount on record, or "".
+	Currency func(record any) string
 	// Items are the entries of each item of the list that it repeats, which
 	// Repeated returns from record, whose attributes, as the browser receives
 	// them, are attributes.
@@ -74,7 +100,7 @@ func TranslatableEntries(entries []Entry) []string {
 // IsComputed reports whether a function computes the entry's state, whatever
 // column has its name.
 func (e Entry) IsComputed() bool {
-	return e.Type == nil && len(e.Relations) == 0 && e.Aggregate == nil
+	return e.Type == nil && len(e.Relations) == 0 && e.Aggregate == nil && e.Trend == nil
 }
 
 // IsHiddenOn reports whether the page of operation leaves the entry out.
@@ -88,23 +114,17 @@ func (e Entry) IsHiddenOn(operation schema.Operation) bool {
 	return false
 }
 
-// EntryBinder is an entry, which binds itself where place says and records
-// itself on the probe with AddEntry. props, when set, returns the props that
-// it takes for each request, such as its label in the request's locale.
-type EntryBinder interface {
-	BindEntry(probe *Probe, place EntryPlace) (component schema.Component, props func(ctx context.Context) (map[string]any, error), err error)
-}
-
 // EntryPlace is where an entry binds: the pages that its layouts leave out,
 // the users whom they show to, the records that they show on, the lazy
 // section that holds it and whether it is an infolist's rather than a
-// form's.
+// form's, whose layouts an expression over its values may hide.
 type EntryPlace struct {
-	HiddenOn   []schema.Operation
-	VisibleFor []*Ability
-	VisibleOn  []func(record any) bool
-	Lazy       string
-	Infolist   bool
+	HiddenOn    []schema.Operation
+	VisibleFor  []*Ability
+	VisibleOn   []func(record any) bool
+	Conditional bool
+	Lazy        string
+	Infolist    bool
 }
 
 // Infolist is a bound infolist: its schema, its entries, and what its
@@ -113,6 +133,18 @@ type Infolist struct {
 	Schema      schema.Infolist
 	Entries     []Entry
 	Adjustments []Adjustment
+	// Icons are the icon entries whose values name their icons.
+	Icons []icons.Entry
+}
+
+// ConditionProblem refuses the VisibleWhen and the HiddenWhen of an infolist
+// that the browser gets before the record it shows.
+func (i Infolist) ConditionProblem(what string) error {
+	if slices.ContainsFunc(i.Adjustments, func(adjustment Adjustment) bool { return adjustment.ReadsRecord }) {
+		return fmt.Errorf("%s has a component with VisibleWhen or HiddenWhen, which read the record of a View page: show it in the resource's Infolist", what)
+	}
+
+	return nil
 }
 
 // AddEntry records entry, which the form or the infolist that binds it
@@ -176,7 +208,7 @@ func HideRefused(entries []Entry, record any, whole, values schema.ResourceRecor
 		}
 		var items []any
 		var wholes []schema.ResourceRecord
-		if (own || sameJSON(values[entry.Name], whole[entry.Name])) && json.Unmarshal(whole[entry.Name], &wholes) == nil {
+		if (own || SameJSON(values[entry.Name], whole[entry.Name])) && json.Unmarshal(whole[entry.Name], &wholes) == nil {
 			var err error
 			if items, err = entry.Repeated(record, whole); err != nil {
 				return err

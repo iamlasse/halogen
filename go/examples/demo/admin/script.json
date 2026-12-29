@@ -2,7 +2,6 @@
     "$schema": "./script.schema.json",
     "questions": [
         {
-            "key": "assistant.review",
             "ask": "What waits for a review?",
             "persona": "editor",
             "roles": ["admin", "editor"],
@@ -12,7 +11,7 @@
                         {
                             "tool": "show-screen",
                             "input": {
-                                "title": { "$words": "assistant.review_screen" },
+                                "title": { "$words": "Review desk" },
                                 "parts": [
                                     {
                                         "type": "table",
@@ -20,7 +19,7 @@
                                         "filters": {
                                             "stage": ["in_review"]
                                         },
-                                        "columns": ["title", "stage"],
+                                        "columns": ["title", "stage", "submitted_at"],
                                         "per_page": 10
                                     }
                                 ]
@@ -29,12 +28,11 @@
                     ]
                 },
                 {
-                    "key": "assistant.review_done"
+                    "say": "Here are the posts in review."
                 }
             ]
         },
         {
-            "key": "assistant.publish_ready",
             "ask": "Publish the ready ones",
             "persona": "editor",
             "roles": ["admin", "editor"],
@@ -58,6 +56,7 @@
                     "calls": [
                         {
                             "tool": "run-action",
+                            "when": "{0/count}",
                             "input": {
                                 "resource": "posts",
                                 "action": "publish-selected",
@@ -69,16 +68,17 @@
                                 }
                             }
                         }
-                    ]
+                    ],
+                    "none": "There is nothing ready to publish."
                 },
                 {
-                    "key": "assistant.publish_ready_done",
+                    "say": "Published the :count posts that were ready.",
+                    "one": "Published the post that was ready.",
                     "count": "{0/count}"
                 }
             ]
         },
         {
-            "key": "assistant.approve_comments",
             "ask": "Approve the pending comments that aren't spam",
             "persona": "moderator",
             "roles": ["admin", "editor", "moderator"],
@@ -89,7 +89,7 @@
                             "tool": "list-records",
                             "input": {
                                 "resource": "comments",
-                                "read": "pending"
+                                "tab": "pending"
                             }
                         }
                     ]
@@ -98,24 +98,25 @@
                     "calls": [
                         {
                             "tool": "run-action",
+                            "when": "{0/count}",
                             "input": {
                                 "resource": "comments",
                                 "action": "approve-selected",
                                 "selection": {
                                     "all": true,
-                                    "read": "pending"
+                                    "tab": "pending"
                                 }
                             }
                         }
-                    ]
+                    ],
+                    "none": "No comment is pending."
                 },
                 {
-                    "key": "assistant.approve_comments_done"
+                    "say": "The pending comments are approved."
                 }
             ]
         },
         {
-            "key": "assistant.quarter",
             "ask": "How did publishing go this quarter?",
             "persona": "admin",
             "roles": ["admin", "editor"],
@@ -125,13 +126,13 @@
                         {
                             "tool": "show-screen",
                             "input": {
-                                "title": { "$words": "assistant.quarter_screen" },
+                                "title": { "$words": "Publishing this quarter" },
                                 "parts": [
                                     {
                                         "type": "stats",
                                         "stats": [
                                             {
-                                                "label": { "$words": "assistant.quarter_published" },
+                                                "label": { "$words": "Published" },
                                                 "resource": "posts",
                                                 "filters": {
                                                     "published": true
@@ -144,7 +145,7 @@
                                     },
                                     {
                                         "type": "chart",
-                                        "heading": { "$words": "assistant.quarter_by_section" },
+                                        "heading": { "$words": "Every published post, by section" },
                                         "chart": "bar",
                                         "width": "half",
                                         "resource": "posts",
@@ -156,7 +157,7 @@
                                     },
                                     {
                                         "type": "table",
-                                        "heading": { "$words": "assistant.quarter_latest" },
+                                        "heading": { "$words": "The latest" },
                                         "resource": "posts",
                                         "filters": {
                                             "published": true
@@ -171,12 +172,11 @@
                     ]
                 },
                 {
-                    "key": "assistant.quarter_done"
+                    "say": "Here is this quarter's count, and every published post by section."
                 }
             ]
         },
         {
-            "key": "assistant.excerpt",
             "ask": "Tighten the excerpt",
             "persona": "editor",
             "roles": ["admin", "editor", "author", "contributor"],
@@ -196,11 +196,10 @@
                         }
                     ]
                 },
-                { "key": "assistant.excerpt_done" }
+                { "say": "A tighter excerpt waits beside the field, for you to accept or dismiss." }
             ]
         },
         {
-            "key": "assistant.delete_spam",
             "ask": "Delete the spam comments",
             "persona": "viewer",
             "roles": ["admin", "editor", "moderator", "viewer"],
@@ -208,25 +207,37 @@
                 {
                     "calls": [
                         {
-                            "tool": "run-action",
+                            "tool": "list-records",
                             "input": {
                                 "resource": "comments",
-                                "action": "delete",
-                                "selection": {
-                                    "all": true,
-                                    "read": "spam"
-                                }
+                                "tab": "spam"
                             }
                         }
                     ]
                 },
                 {
-                    "key": "assistant.delete_spam_done"
+                    "calls": [
+                        {
+                            "tool": "run-action",
+                            "when": "{0/count}",
+                            "input": {
+                                "resource": "comments",
+                                "action": "delete",
+                                "selection": {
+                                    "all": true,
+                                    "tab": "spam"
+                                }
+                            }
+                        }
+                    ],
+                    "none": "There is no spam to delete."
+                },
+                {
+                    "say": "The spam comments are deleted."
                 }
             ]
         },
         {
-            "key": "assistant.clear_queue",
             "ask": "Clear the comment queue",
             "persona": "moderator",
             "roles": ["moderator"],
@@ -234,32 +245,102 @@
                 {
                     "calls": [
                         {
-                            "tool": "run-action",
+                            "tool": "list-records",
                             "input": {
                                 "resource": "comments",
-                                "action": "approve-selected",
-                                "selection": { "all": true, "read": "pending" }
+                                "tab": "pending"
                             }
                         },
                         {
-                            "tool": "run-action",
+                            "tool": "list-records",
                             "input": {
                                 "resource": "comments",
-                                "action": "delete",
-                                "selection": { "all": true, "read": "spam" }
+                                "tab": "spam"
                             }
                         }
                     ]
                 },
                 {
-                    "key": "assistant.clear_queue_done"
+                    "calls": [
+                        {
+                            "tool": "run-action",
+                            "when": "{0/count}",
+                            "input": {
+                                "resource": "comments",
+                                "action": "approve-selected",
+                                "selection": { "all": true, "tab": "pending" }
+                            }
+                        },
+                        {
+                            "tool": "run-action",
+                            "when": "{1/count}",
+                            "input": {
+                                "resource": "comments",
+                                "action": "delete",
+                                "selection": { "all": true, "tab": "spam" }
+                            }
+                        }
+                    ],
+                    "none": "The queue is clear already."
+                },
+                {
+                    "say": "The queue is clear of pending comments and spam."
+                }
+            ]
+        },
+        {
+            "ask": "What does the library hold?",
+            "persona": "editor",
+            "roles": ["admin", "editor"],
+            "steps": [
+                {
+                    "calls": [
+                        {
+                            "tool": "show-screen",
+                            "input": {
+                                "title": { "$words": "The library" },
+                                "parts": [
+                                    {
+                                        "type": "table",
+                                        "resource": "media",
+                                        "sort": "name",
+                                        "columns": ["name", "size"],
+                                        "per_page": 10
+                                    },
+                                    {
+                                        "type": "table",
+                                        "resource": "categories",
+                                        "columns": ["name"],
+                                        "per_page": 10
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "say": "Here are the images and the sections."
                 }
             ]
         }
     ],
-    "otherwise": "assistant.otherwise",
-    "otherwiseNone": "assistant.otherwise_none",
-    "failed": "assistant.failed",
-    "declined": "assistant.declined",
-    "declinedSome": "assistant.declined_some"
+    "discussion": {
+        "ask": "What is still open here?",
+        "say": "These messages ask something:\n\n:messages",
+        "none": "No message here asks anything.",
+        "otherwise": "This assistant runs a script, not a model. In a discussion it knows one question alone: What is still open here?"
+    },
+    "otherwise": "This assistant runs a script, not a model, so it knows a few questions alone:\n\n:questions",
+    "otherwiseNone": "This assistant runs a script, not a model, and none of its questions is one that you may ask.",
+    "failed": {
+        "default": "I couldn't do that.",
+        "forbidden": "I couldn't do that: you may not.",
+        "not_found": "I couldn't do that: the record is gone, or you may not read it.",
+        "empty": "Nothing ran, since no record matches.",
+        "stale": "I couldn't do that: the record changed meanwhile. Ask again.",
+        "invalid": "I couldn't do that: what it takes isn't valid.",
+        "rate_limited": "I couldn't do that now: too many tries. Ask again in a moment."
+    },
+    "declined": "Nothing ran, since you declined it.",
+    "declinedSome": "I ran what you approved, and nothing that you declined."
 }

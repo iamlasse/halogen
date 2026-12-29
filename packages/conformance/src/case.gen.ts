@@ -1,8 +1,12 @@
 import type {
     ActionItem,
     AiAccessState,
+    BoardColumnRecords,
     ColumnSummaries,
     Dashboard,
+    FileDetailsByPath,
+    FileUrls,
+    FilterIndicator,
     Form,
     Infolist,
     LiveEndpoint,
@@ -10,9 +14,11 @@ import type {
     Notification,
     Operation,
     OptionLabels,
+    PageComponent,
     Paginator,
     RecordActionState,
     RecordGroup,
+    RecordParents,
     RenderHook,
     RenderHookComponent,
     Resource,
@@ -53,13 +59,13 @@ export type CorpusCase = {
  */
 export type CorpusScene = FormScene | InfolistScene | ListScene | WidgetsScene | DashboardScene;
 /**
- * A scene outside the corpus, which the element suite and the docs' previews render: a render hook's components, a custom page, an action's modal, the user and tenant menus, a resource's whole page and a notification's toasts.
+ * A scene outside the corpus, which the element suite and the docs' previews render: a render hook's components, a custom page, an action's modal, the user and tenant menus, a resource's whole page, any other page and a notification's toasts.
  *
  * This interface was referenced by `HalogenConformanceCases`'s JSON-Schema
  * via the `definition` "PreviewScene".
  */
 export type PreviewScene =
-    RenderHookScene | CustomPageScene | ActionScene | MenuScene | ResourcePageScene | NotificationScene;
+    RenderHookScene | CustomPageScene | ActionScene | MenuScene | ResourcePageScene | PageScene | NotificationScene;
 /**
  * What a case expects the page to show, as Testing Library queries it: an element of a role, with its name or not, a control by its label, or a text, its own or the panel's; or an element that carries one of the renderer contract's `data-halogen-*` hooks, with `text` as its whole text, where the hook itself is what the case checks.
  *
@@ -115,12 +121,22 @@ export interface ActionScene {
     props?: SceneProps;
 }
 /**
- * The page's props beside a scene's schema, each a prop of the page that holds the scene, with the shape that the page's props give it: the entries' URLs, the labels of the options that a select shows, the errors of a failed save, what the form's actions that run on the server are for the user, and the endpoint that a live field sends the form's state to; for a list, what its query applies over the first page and the page size, the groups of its records, the summaries of its columns, the values of its lazy columns by route key, how many records each tab with a badge keeps, the numbered page that its records are, without its `data`, when they aren't all the records on one page, whether its search engine found more records than the list reads, and the user's saved views of it with whether they may share theirs; for a form that places the user's AI access, its state; and the render hooks' components that the panel shares, which render in the places of the parts that the scene draws.
+ * The page's props beside a scene's schema, each a prop of the page that holds the scene, with the shape that the page's props give it: the entries' URLs, the URLs of a form's files and of their downloads, the files that its fields open, the labels of the options that a select shows, the errors of a failed save, what the form's actions that run on the server are for the user, and the endpoint that a live field sends the form's state to; for a list, what its query applies over the first page and the page size, what its custom filters keep, the groups of its records, the columns of their board, the summaries of its columns, the values of its lazy columns by route key, how many records each tab with a badge keeps, the numbered page that its records are, without its `data`, when they aren't all the records on one page, whether its search engine found more records than the list reads, and the user's saved views of it with whether they may share theirs; for a form that places the user's AI access, its state; the render hooks' components that the panel shares, which render in the places of the parts that the scene draws; and any other prop of the page that the scene sets.
  *
  * This interface was referenced by `HalogenConformanceCases`'s JSON-Schema
  * via the `definition` "SceneProps".
  */
 export interface SceneProps {
+    /**
+     * What the page that holds the scene has over the props that the scene gives it, each as the server sends it, with `panel`'s over the panel's, and the page's `url`.
+     */
+    page?: Record<string, unknown>;
+    /**
+     * The accessible names, in `en`, of the buttons that the scene presses in order once it has drawn, such as `Filters`. The scene shows what the last one opens.
+     *
+     * @minItems 1
+     */
+    press?: [string, ...string[]];
     /**
      * The user's AI access, which a form's `AiAccess` component shows.
      */
@@ -129,6 +145,18 @@ export interface SceneProps {
      * The URLs that the entries link to, by name.
      */
     entryUrls?: Record<string, string>;
+    /**
+     * The URLs of the files that the record's file fields hold.
+     */
+    fileUrls?: FileUrls;
+    /**
+     * The URLs that download the files of the record's `downloadable` fields.
+     */
+    downloadUrls?: FileUrls;
+    /**
+     * The files that the record's `openable` fields open over the page.
+     */
+    fileDetails?: FileDetailsByPath;
     /**
      * The labels of the records that the relationship fields have chosen.
      */
@@ -150,9 +178,21 @@ export interface SceneProps {
      */
     query?: Partial<TableQuery>;
     /**
+     * What the custom filters that the query sets keep, by filter name.
+     */
+    filterIndicators?: Record<string, FilterIndicator[]>;
+    /**
      * The groups of the page's records, in order.
      */
     groups?: RecordGroup[];
+    /**
+     * The columns of the records' board, in order.
+     */
+    boardColumns?: BoardColumnRecords[];
+    /**
+     * The parent of each record that has one, in a table that shows as a tree.
+     */
+    recordParents?: RecordParents | null;
     /**
      * The summaries of the page's records, when they aren't all that match.
      */
@@ -227,6 +267,10 @@ export interface FormScene {
      * The record that the form shows, as the page receives it.
      */
     record: ResourceRecord;
+    /**
+     * The name of the field whose list the scene opens, such as a select's.
+     */
+    open?: string;
     props?: SceneProps;
 }
 /**
@@ -295,6 +339,7 @@ export interface DashboardScene {
      * Each widget's data, by its name, its kind's own.
      */
     data: Record<string, unknown>;
+    props?: SceneProps;
 }
 /**
  * A custom page of the panel, `component` as the server's `CustomPage` names it, at `url`, in the panel's layout, with its title, its content's width, its `Props` and the header actions that the user may see, which run at `{url}/actions/{name}`.
@@ -313,6 +358,7 @@ export interface CustomPageScene {
             headerActions: ActionItem[];
         };
     };
+    props?: SceneProps;
 }
 /**
  * The user menu of a logged-in user, with a group of links, or the tenant menu of the user's tenant, with an item and no switcher, each where the top bar places it, closed until its trigger opens it.
@@ -332,6 +378,20 @@ export interface MenuScene {
  */
 export interface NotificationScene {
     toasts: Notification[];
+}
+/**
+ * Any page that Halogen renders, by its Inertia component, in its own layout, but the error page, whose layout depends on who sees it. The props that the server sends it are its `props.page`, `url` among them where the page has one. It has no navigation or top bar unless its `panel` gives them.
+ *
+ * This interface was referenced by `HalogenConformanceCases`'s JSON-Schema
+ * via the `definition` "PageScene".
+ */
+export interface PageScene {
+    component: Exclude<PageComponent, 'Halogen/Error'>;
+    /**
+     * The page's address, `/admin` unless it says.
+     */
+    address?: string;
+    props: SceneProps;
 }
 /**
  * The panel's components of the render hook `hook`, as its shared `panel.renderHooks` lists them.

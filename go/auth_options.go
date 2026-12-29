@@ -1,12 +1,10 @@
 package halogen
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"time"
 
 	"go.laravel.com/auth"
@@ -26,50 +24,13 @@ type accountOptions struct {
 	requestPasswordReset       *accountsession.Page[accounts.RequestPasswordResetFields]
 	resetPassword              *accountsession.Page[accounts.ResetPasswordFields]
 	pages                      accountPages
-	loginSlug                  string
-	requestPasswordResetSlug   string
-	resetPasswordSlug          string
-	registrationSlug           string
 	timebox                    time.Duration
 	withoutRevealablePasswords bool
 	emailVerification          bool
 	withoutLogin               bool
-}
-
-// LoginRouteSlug sets the login page's path segment, login unless set, as
-// LoginRouteSlug("sign-in") serves it at {panel}/sign-in.
-func (p *Panel[U]) LoginRouteSlug(slug string) *Panel[U] {
-	p.engine.checks.sets("LoginRouteSlug")
-	p.engine.account.loginSlug = p.engine.accountSlug(slug)
-
-	return p
-}
-
-// RequestPasswordResetRouteSlug sets the path segment of the page that asks
-// for a reset link, forgot-password unless set.
-func (p *Panel[U]) RequestPasswordResetRouteSlug(slug string) *Panel[U] {
-	p.engine.checks.sets("RequestPasswordResetRouteSlug")
-	p.engine.account.requestPasswordResetSlug = p.engine.accountSlug(slug)
-
-	return p
-}
-
-// ResetPasswordRouteSlug sets the path segment of the page that sets a new
-// password, reset-password unless set: the link opens {panel}/{slug}/{token}.
-func (p *Panel[U]) ResetPasswordRouteSlug(slug string) *Panel[U] {
-	p.engine.checks.sets("ResetPasswordRouteSlug")
-	p.engine.account.resetPasswordSlug = p.engine.accountSlug(slug)
-
-	return p
-}
-
-// RegistrationRouteSlug sets the path segment of the sign-up page that
-// Registration offers, register unless set.
-func (p *Panel[U]) RegistrationRouteSlug(slug string) *Panel[U] {
-	p.engine.checks.sets("RegistrationRouteSlug")
-	p.engine.account.registrationSlug = p.engine.accountSlug(slug)
-
-	return p
+	passkeyLogin               bool
+	passkeyEndpoints           bool
+	idleTimeout                time.Duration
 }
 
 // Timebox sets how long the login and a request for a reset link take at
@@ -81,7 +42,7 @@ func (p *Panel[U]) RegistrationRouteSlug(slug string) *Panel[U] {
 // at the application's bcrypt cost with the user's queries. A request that
 // takes longer answers at once and logs a warning with its budget and the
 // time it took. A throttled attempt answers at once, since the throttle
-// counts by address and login whether or not the account exists.
+// counts by network and login whether or not the account exists.
 func (p *Panel[U]) Timebox(budget time.Duration) *Panel[U] {
 	p.engine.checks.sets("Timebox")
 	if budget < time.Millisecond {
@@ -113,12 +74,30 @@ func (p *Panel[U]) WithoutLogin() *Panel[U] {
 	return p
 }
 
-// Registration offers sign-up on the login page, at {panel}/register unless
-// RegistrationRouteSlug sets another path, with page's form and the two
-// password fields that the panel adds.
+// WithoutPasswordLogin takes no password: the login page shows the buttons
+// of SocialLogin and PasskeyLogin alone, and the profile has no form that
+// changes the password. A user confirms it's them with their second factor,
+// or else by logging in again.
+//
+// Only the host sets it. The panel fails to boot beside PasswordReset,
+// Registration, Login and WithoutLogin, and without a social or a passkey
+// login. A panel shares its session with the application, so one that
+// another login page of the same users lets in is let in here.
+func (p *Panel[U]) WithoutPasswordLogin() *Panel[U] {
+	p.engine.checks.hostOnly("WithoutPasswordLogin")
+	p.engine.accounts.WithoutPasswordLogin = true
+
+	return p
+}
+
+// Registration offers sign-up on the login page, at {panel}/register, with
+// page's form and the two password fields that the panel adds.
 func (p *Panel[U]) Registration(page *accounts.Registration[U]) *Panel[U] {
 	p.engine.checks.sets("Registration")
-	p.engine.accounts.Registration = page.BindRegistration()
+	p.engine.accounts.Registration = nil
+	if page != nil {
+		p.engine.accounts.Registration = page.BindRegistration()
+	}
 
 	return p
 }
@@ -174,7 +153,7 @@ func (p *Panel[U]) EmailChangeVerification() *Panel[U] {
 }
 
 // PasswordConfirmation sets how long a user's password confirmation lasts,
-// three hours unless set, for every change of their second factors and for
+// three hours unless set and at least a second, for every change of their second factors and for
 // the pages and actions that require one. A user with a second factor
 // confirms with it, and one whose AuthPassword is empty and who has no
 // second factor by logging in.
@@ -190,7 +169,7 @@ func (p *panel) loginPath() string {
 		return p.path
 	}
 
-	return strings.TrimSuffix(p.path, "/") + "/" + p.loginSlug()
+	return p.basePath() + "/login"
 }
 
 func (p *panel) loginURL(ctx context.Context) string {
@@ -212,49 +191,31 @@ func (p *panel) loginProblems() []error {
 	return problems
 }
 
-func (p *panel) accountSlug(slug string) string {
-	segment := slug != "" && strings.Trim(slug, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == ""
-	if !segment {
-		p.checks.problem(fmt.Errorf("the login page's slug %q isn't one path segment of letters, digits, - and _", slug))
+func (p *panel) passwordlessProblems() []error {
+	if !p.accounts.WithoutPasswordLogin {
+		return nil
+	}
+	var problems []error
+	for _, conflict := range []struct {
+		has  bool
+		says string
+	}{
+		{p.account.withoutLogin, "has no login page of its own: drop WithoutPasswordLogin or WithoutLogin"},
+		{p.account.login != nil, "never shows the form of its Login page: drop Login"},
+		{p.passwordReset, "resets a password that it never asks for: drop PasswordReset"},
+		{p.accounts.Registration != nil, "asks for a password at the sign-up: drop Registration"},
+		{!p.accounts.HasSocialProviders() && !p.account.passkeyLogin, "has no way to log in: add SocialLogin or PasskeyLogin"},
+	} {
+		if conflict.has {
+			problems = append(problems, fmt.Errorf("halogen: the %s panel has WithoutPasswordLogin and %s", p.id, conflict.says))
+		}
 	}
 
-	return slug
-}
-
-func (p *panel) loginSlug() string {
-	if p.account.loginSlug == "" {
-		return "login"
-	}
-
-	return p.account.loginSlug
-}
-
-func (p *panel) requestPasswordResetSlug() string {
-	if p.account.requestPasswordResetSlug == "" {
-		return "forgot-password"
-	}
-
-	return p.account.requestPasswordResetSlug
-}
-
-func (p *panel) resetPasswordSlug() string {
-	if p.account.resetPasswordSlug == "" {
-		return "reset-password"
-	}
-
-	return p.account.resetPasswordSlug
-}
-
-func (p *panel) accountSlugs() []string {
-	return []string{p.loginSlug(), p.requestPasswordResetSlug(), p.resetPasswordSlug(), p.registrationSlug()}
-}
-
-func (p *panel) registrationSlug() string {
-	return cmp.Or(p.account.registrationSlug, "register")
+	return problems
 }
 
 func (p *panel) accountProblems() []error {
-	return slices.Concat(p.passwordResetProblems(), p.emailVerificationProblems(), p.accountPageProblems(), p.loginProblems())
+	return slices.Concat(p.passwordResetProblems(), p.emailVerificationProblems(), p.accountPageProblems(), p.loginProblems(), p.passwordlessProblems())
 }
 
 // The sign-up page's password fields, beside the host's own.

@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/db"
 	"go.laravel.com/validation"
+	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/form"
@@ -81,9 +83,20 @@ func sent(t *testing.T, body string) map[string]jsontext.Value {
 	return values
 }
 
+// modal checks values as the modal of inputs, as the panel checks an action's, and fills an I with them.
+func modal[I any](ctx context.Context, values map[string]jsontext.Value, inputs []bind.Input) (I, error) {
+	var input I
+	checked, err := validate.Check(ctx, validate.Form{Inputs: inputs, Operation: schema.OperationCreate, Values: values})
+	if err == nil {
+		err = checked.Into(&input)
+	}
+
+	return input, err
+}
+
 func TestAModalPassesOnWhatTheUserMayWriteAlone(t *testing.T) {
 	body := `{"title":" Rust ","fee":500,"desk":"Opinion","tags":["go","rust"],"reviewed":false,"reviewer":"Ana","secret":"forged"}`
-	input, err := validate.Input[pitch](run("").Context(), sent(t, body), pitches(t))
+	input, err := modal[pitch](run("").Context(), sent(t, body), pitches(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +109,7 @@ func TestAModalPassesOnWhatTheUserMayWriteAlone(t *testing.T) {
 
 func TestAModalFailsUnderTheFieldsThatItRequires(t *testing.T) {
 	inputs := pitches(t)
-	_, err := validate.Input[pitch](run("").Context(), sent(t, `{"title":"","reviewed":true}`), inputs)
+	_, err := modal[pitch](run("").Context(), sent(t, `{"title":"","reviewed":true}`), inputs)
 	invalid, ok := errors.AsType[*web.InputError](err)
 	if !ok {
 		t.Fatalf("an invalid modal answers %v", err)
@@ -109,7 +122,7 @@ func TestAModalFailsUnderTheFieldsThatItRequires(t *testing.T) {
 		t.Errorf("the errors are under %v, not the title and the reviewer", fields)
 	}
 
-	input, err := validate.Input[pitch](run("").Context(), sent(t, `{"title":"Rust","tags":["go"],"reviewed":true,"reviewer":"Ana","fee":5}`), inputs)
+	input, err := modal[pitch](run("").Context(), sent(t, `{"title":"Rust","tags":["go"],"reviewed":true,"reviewer":"Ana","fee":5}`), inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,16 +131,51 @@ func TestAModalFailsUnderTheFieldsThatItRequires(t *testing.T) {
 	}
 }
 
+type point struct {
+	Lat float64 `json:"lat"`
+	Lng float64 `json:"lng"`
+}
+
+func (p *point) Rules() validation.Rules {
+	return validation.For(p, rule.Field(&p.Lat, rule.Required), rule.Field(&p.Lng, rule.Required))
+}
+
+type stop struct {
+	Place *db.JSON[point] `json:"place"`
+}
+
+func TestTheErrorOfAnObjectsMemberIsTheFields(t *testing.T) {
+	probe, s := bind.NewProbe[stop]()
+	bound, err := form.New(form.NewCustomField(&s.Place, "MapPicker")).BindForm(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"place":{"lat":21.0245}}`, `{"place":{"lat":null,"lng":105.8532}}`} {
+		_, err := modal[stop](run("").Context(), sent(t, body), bound.Inputs)
+		invalid, ok := errors.AsType[*web.InputError](err)
+		if !ok {
+			t.Errorf("%s answers %v", body, err)
+			continue
+		}
+		if len(invalid.Fields) != 1 || invalid.Fields[0].Field != "place" {
+			t.Errorf("%s fails under %v, not the place alone", body, invalid.Fields)
+		}
+	}
+}
+
 func TestAPagesFormValidatesAsTheRecordsDoes(t *testing.T) {
 	stored := schema.ResourceRecord{"title": jsontext.Value(`"Rust"`), "reviewed": jsontext.Value("true"), "reviewer": jsontext.Value(`"Ana"`)}
 	ana, ctx := "Ana", run("").Context()
-	save := func(ctx context.Context, body string) (pitch, []string) {
+	save := func(asked *validate.Precognition, body string) (pitch, []string) {
 		saved := pitch{Title: "Rust", Reviewed: true, Reviewer: &ana}
 		values, err := validate.Values(run(body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = validate.Fill(ctx, values, pitches(t), schema.OperationEdit, &saved, stored)
+		checked, err := validate.Check(ctx, validate.Form{Inputs: pitches(t), Operation: schema.OperationEdit, Values: values, Stored: stored, Asked: asked})
+		if err == nil {
+			err = checked.Into(&saved)
+		}
 		invalid, ok := errors.AsType[*web.InputError](err)
 		if err != nil && !ok {
 			t.Fatal(err)
@@ -142,39 +190,46 @@ func TestAPagesFormValidatesAsTheRecordsDoes(t *testing.T) {
 	}
 
 	// The form shows the reviewer of a pitch that the save leaves reviewed, and requires one.
-	if _, failed := save(ctx, `{"title":"","reviewer":null}`); !slices.Equal(failed, []string{"title", "reviewer"}) {
+	if _, failed := save(nil, `{"title":"","reviewer":null}`); !slices.Equal(failed, []string{"title", "reviewer"}) {
 		t.Errorf("a save without its title and its reviewer fails on %v", failed)
 	}
-	if saved, failed := save(ctx, `{"title":"Rust 2026","reviewer":"Linh"}`); failed != nil || saved.Title != "Rust 2026" || *saved.Reviewer != "Linh" || !saved.Reviewed {
+	if saved, failed := save(nil, `{"title":"Rust 2026","reviewer":"Linh"}`); failed != nil || saved.Title != "Rust 2026" || *saved.Reviewer != "Linh" || !saved.Reviewed {
 		t.Errorf("the save leaves %+v, failing on %v", saved, failed)
 	}
 
-	asked := validate.WithPrecognition(ctx, validate.Precognition{Only: []string{"reviewer"}, Named: true})
+	asked := &validate.Precognition{Only: []string{"reviewer"}, Named: true}
 	if _, failed := save(asked, `{"title":"","reviewer":null}`); !slices.Equal(failed, []string{"reviewer"}) {
 		t.Errorf("a check of the reviewer alone fails on %v", failed)
 	}
 }
 
 type invoice struct {
-	Cents int64    `json:"cents"`
-	Codes []string `json:"codes"`
+	Cents int64           `json:"cents"`
+	Codes []string        `json:"codes"`
+	Lines db.JSON[[]line] `json:"lines"`
+}
+
+type line struct {
+	Cents int64 `json:"cents"`
 }
 
 func TestANumberKeepsEveryDigitAndEachTextOfAListIsCleaned(t *testing.T) {
 	probe, v := bind.NewProbe[invoice]()
-	bound, err := form.New(form.NewTextInput(&v.Cents), form.NewTagsInput(&v.Codes)).BindForm(probe)
+	bound, err := form.New(form.NewTextInput(&v.Cents), form.NewTagsInput(&v.Codes), form.NewRepeater(&v.Lines).Schema(func(l *line) []form.Component {
+		return []form.Component{form.NewTextInput(&l.Cents)}
+	})).BindForm(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
-	values, err := validate.Values(run(`{"cents":9007199254740993,"codes":[" vat ","eu"]}`))
+	values, err := validate.Values(run(`{"cents":9007199254740993,"codes":[" vat ","eu"],"lines":[{"cents":9007199254740993}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := validate.Input[invoice](run("").Context(), values, bound.Inputs)
+	input, err := modal[invoice](run("").Context(), values, bound.Inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if input.Cents != 9007199254740993 || !slices.Equal(input.Codes, []string{"vat", "eu"}) {
+	if input.Cents != 9007199254740993 || !slices.Equal(input.Codes, []string{"vat", "eu"}) || !slices.Equal(input.Lines.V, []line{{9007199254740993}}) {
 		t.Errorf("the modal passes on %+v", input)
 	}
 }
@@ -202,7 +257,7 @@ func (k reachable) Validate(_ context.Context, field validation.Field) error {
 
 func TestAModalsRelationshipSelectKeepsToTheRecordsThatItsContextLetsTheUserReach(t *testing.T) {
 	probe, h := bind.NewProbe[handover]()
-	bound, err := form.New(form.NewSelect(&h.WriterID).Relationship(&h.Writer, "name").Required()).BindForm(probe)
+	bound, err := form.New(form.NewSelect(&h.WriterID).Relationship(&h.Writer, &h.Writer.Name).Required()).BindForm(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,11 +268,11 @@ func TestAModalsRelationshipSelectKeepsToTheRecordsThatItsContextLetsTheUserReac
 		return reachable("3"), nil
 	})
 
-	_, err = validate.Input[handover](scoped, sent(t, `{"writer_id":9}`), bound.Inputs)
+	_, err = modal[handover](scoped, sent(t, `{"writer_id":9}`), bound.Inputs)
 	if invalid, ok := errors.AsType[*web.InputError](err); !ok || len(invalid.Fields) != 1 || invalid.Fields[0].Field != "writer_id" {
 		t.Fatalf("a writer out of the user's reach answers %v", err)
 	}
-	input, err := validate.Input[handover](scoped, sent(t, `{"writer_id":3}`), bound.Inputs)
+	input, err := modal[handover](scoped, sent(t, `{"writer_id":3}`), bound.Inputs)
 	if err != nil || input.WriterID != 3 {
 		t.Fatalf("a writer within the user's reach passes on %+v, %v", input, err)
 	}
@@ -236,7 +291,7 @@ type bulletin struct {
 
 func TestAWriteChecksAMorphsKeyAgainstTheTypeThatItLeavesTheRecordWith(t *testing.T) {
 	probe, b := bind.NewProbe[bulletin]()
-	bound, err := form.New(form.NewMorphToSelect(&b.Lead, form.NewMorphToSelectType[writer]("name"))).BindForm(probe)
+	bound, err := form.New(form.NewMorphToSelect(&b.Lead, form.NewMorphToSelectType(func(w *writer) *string { return &w.Name }))).BindForm(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +318,86 @@ func TestAWriteChecksAMorphsKeyAgainstTheTypeThatItLeavesTheRecordWith(t *testin
 		invalid, ok := errors.AsType[*web.InputError](err)
 		if test.valid && err != nil || !test.valid && (!ok || invalid.Fields[0].Field != "lead_id") {
 			t.Errorf("%s answers %v", name, err)
+		}
+	}
+}
+
+func TestEachBlockChecksItsMorphsKeyAgainstItsOwnType(t *testing.T) {
+	type pick struct {
+		LeadType *string `json:"lead_type"`
+		LeadID   *int64  `json:"lead_id"`
+
+		Lead leadable `json:"lead,omitzero" model:"morph_to"`
+	}
+	type block struct {
+		Type string         `json:"type"`
+		Data jsontext.Value `json:"data"`
+	}
+	type rundown struct {
+		Sections db.JSON[[]block] `json:"sections"`
+	}
+	probe, r := bind.NewProbe[rundown]()
+	bound, err := form.New(form.NewBuilder(&r.Sections).Block(form.NewBuilderBlock("pick", func(p *pick) []form.Component {
+		return []form.Component{form.NewMorphToSelect(&p.Lead, form.NewMorphToSelectType(func(w *writer) *string { return &w.Name }))}
+	}))).BindForm(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := validate.WithOffers(t.Context(), func(_ context.Context, of bind.MorphType, key string) (bool, error) {
+		return of.Name == "writer" && key == "3", nil
+	})
+	picked := func(kind, key any) map[string]any {
+		return map[string]any{"type": "pick", "data": map[string]any{"lead_type": kind, "lead_id": key}}
+	}
+	stored := schema.ResourceRecord{"sections": jsontext.Value(`[{"type":"pick","data":{"lead_type":"writer","lead_id":9}}]`)}
+	for name, test := range map[string]struct {
+		sections []any
+		stored   schema.ResourceRecord
+		invalid  string
+	}{
+		"a record that the type offers":         {[]any{picked("writer", 3.0)}, nil, ""},
+		"another record":                        {[]any{picked("writer", 4.0)}, nil, "sections.0.data.lead_id"},
+		"a type that the field doesn't offer":   {[]any{picked("writer", 3.0), picked("banner", 3.0)}, nil, "sections.1.data.lead_id"},
+		"neither":                               {[]any{picked(nil, nil)}, nil, ""},
+		"the record's own, which a block keeps": {[]any{picked("writer", 3.0), picked("writer", "9")}, stored, ""},
+		"the record's key under another type":   {[]any{picked("banner", 9.0)}, stored, "sections.0.data.lead_id"},
+	} {
+		err := validate.Choices(ctx, bound.Inputs, map[string]any{"sections": test.sections}, test.stored)
+		invalid, ok := errors.AsType[*web.InputError](err)
+		if test.invalid == "" && err != nil || test.invalid != "" && (!ok || invalid.Fields[0].Field != test.invalid) {
+			t.Errorf("%s answers %v", name, err)
+		}
+	}
+}
+
+func TestAnItemsChoiceIsCheckedByThePagesOwnSelect(t *testing.T) {
+	type guest struct {
+		Role string `json:"role"`
+	}
+	type gig struct {
+		Guests db.JSON[[]guest] `json:"guests"`
+	}
+	probe, g := bind.NewProbe[gig]()
+	bound, err := form.New(form.NewRepeater(&g.Guests).Schema(func(g *guest) []form.Component {
+		of := func(role string) *form.Select {
+			offered := []schema.SelectOption{{Value: role, Label: role}}
+			return form.NewSelect(&g.Role).
+				SearchResultsFunc(func(context.Context, string) ([]schema.SelectOption, error) { return offered, nil }).
+				OptionLabelsFunc(func(context.Context, []string) ([]schema.SelectOption, error) { return offered, nil })
+		}
+		return []form.Component{of("member").HiddenOn(schema.OperationEdit), of("owner").HiddenOn(schema.OperationCreate)}
+	})).BindForm(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for operation, own := range map[schema.Operation]string{schema.OperationCreate: "member", schema.OperationEdit: "owner"} {
+		for _, role := range []string{"member", "owner"} {
+			values := sent(t, fmt.Sprintf(`{"guests":[{"role":%q}]}`, role))
+			_, err := validate.Check(run("").Context(), validate.Form{Inputs: bound.Inputs, Operation: operation, Values: values})
+			invalid, ok := errors.AsType[*web.InputError](err)
+			if role == own && err != nil || role != own && (!ok || invalid.Fields[0].Field != "guests.0.role") {
+				t.Errorf("%s on %s answers %v", role, operation, err)
+			}
 		}
 	}
 }

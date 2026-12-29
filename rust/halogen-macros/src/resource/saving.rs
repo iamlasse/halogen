@@ -1,6 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
+use syn::ext::IdentExt;
 
 use super::Declaration;
 use super::has_many::HasManyCode;
@@ -8,7 +9,7 @@ use super::lifecycle::Lifecycle;
 use super::links::Links;
 use super::version::Version;
 use super::writes::write;
-use crate::relation_manager::Manager;
+use crate::relation_manager::{Link, Manager};
 
 pub(super) struct Saving {
     pub(super) model_create: TokenStream,
@@ -45,6 +46,7 @@ impl Saving {
         // A relation manager creates through its relation, which fills the owner's key in, and for a
         // `#[belongs_to_many]` relation, attaches the record to the owner. A nested resource creates under
         // the parent record that binds it, and the resource that none binds creates nothing.
+        let fill_create = super::pageless::fill(declaration, &quote!(create));
         let create = match &manager {
             None => match &args.parent_relationship {
                 Some(relation) => write(
@@ -55,12 +57,14 @@ impl Saving {
                     }))?),
                     columns,
                     related,
+                    &fill_create,
                 ),
                 None => write(
                     quote!(create),
                     quote!(tenant_fill(ResourceModel::create())?),
                     columns,
                     related,
+                    &fill_create,
                 ),
             },
             Some(Manager { relation, .. }) => write(
@@ -68,16 +72,20 @@ impl Saving {
                 quote!(tenant_fill(OwnerModel::#relation(scope.owner).create())?),
                 columns,
                 related,
+                &fill_create,
             ),
         };
-        let update = write(quote!(update), quote!(record.update()), columns, related);
+        let fill_update = super::pageless::fill(declaration, &quote!(update));
+        let update = write(quote!(update), quote!(record.update()), columns, related, &fill_update);
         // A record that a replaced create returns in a relation manager is the owner's: the owner's key
         // goes into the data for the manager's `foreign_key`, and a `#[belongs_to_many]` relation, which
         // its manager attaches through, attaches it unless the replacement returned a record that the
-        // owner has already. A manager with neither can't relate it, which `new` reports.
+        // owner has already, as a `#[morph_many]` relation's `morph_to` associates it. A manager with
+        // none of them can't relate it, which `new` reports, unless its relation is a
+        // `#[has_many_through]`, which relates nothing.
         let (relate_data, relate_created, relates_created) = match &manager {
-            None => (TokenStream::new(), TokenStream::new(), true),
-            Some(Manager { uses, foreign_key, .. }) => match (uses.attach, foreign_key) {
+            None => (TokenStream::new(), TokenStream::new(), quote!(true)),
+            Some(Manager { uses, link, .. }) => match (uses.attach, link) {
                 (Some(_), _) => (
                     TokenStream::new(),
                     quote! {
@@ -87,9 +95,9 @@ impl Saving {
                             attach(scope.owner, &record).await?;
                         }
                     },
-                    true,
+                    quote!(true),
                 ),
-                (None, Some(column)) => (
+                (None, Some(Link::ForeignKey(column))) => (
                     quote! {
                         let mut values = ::halogen::macro_support::form_values(data);
                         values.insert(
@@ -100,17 +108,31 @@ impl Saving {
                         let data = ::halogen::macro_support::form_data::<ResourceModel>(values);
                     },
                     TokenStream::new(),
-                    true,
+                    quote!(true),
+                ),
+                (None, Some(Link::MorphTo(_))) => (
+                    TokenStream::new(),
+                    quote! {
+                        let key = model_facts().key_column().eq(key_of(&record));
+                        let related = related_query(scope.owner).filter(key).exists().await?;
+                        let mut record = record;
+                        if !related {
+                            associate(scope.owner, &mut record).await?;
+                        }
+                    },
+                    quote!(true),
                 ),
                 (None, None) => (
                     TokenStream::new(),
                     quote! {
-                        ::core::result::Result::<(), ::laravel::Error>::Err(::laravel::Error::msg(::std::format!(
-                            "{} can't relate the record that its replaced create returns to the owner",
-                            ::core::stringify!(#resource),
-                        )))?;
+                        if !is_through() {
+                            ::core::result::Result::<(), ::laravel::Error>::Err(::laravel::Error::msg(::std::format!(
+                                "{} can't relate the record that its replaced create returns to the owner",
+                                ::core::stringify!(#resource),
+                            )))?;
+                        }
                     },
-                    false,
+                    quote!(is_through()),
                 ),
             },
         };
@@ -161,7 +183,22 @@ impl Saving {
                 ::core::option::Option::None
             })
         };
-        let edit_write_check = (!edits_in_modal).then(|| {
+        let input = &lifecycle.input;
+        let edit_write_check = if edits_in_modal {
+            quote! {{
+                let edit = record_actions.find(::halogen::schema::BuiltinActionName::Edit.as_str()).ok();
+                let mismatch = edit
+                    .and_then(|action| action.replaced_save())
+                    .and_then(|write| write.mismatched_input::<#input>());
+                if let ::core::option::Option::Some(taken) = mismatch {
+                    problems.push(::std::format!(
+                        "{}'s `EditAction::save_with` takes a `&{taken}`, but its form's extra input is `{}`",
+                        ::core::stringify!(#resource),
+                        ::core::stringify!(#input),
+                    ));
+                }
+            }}
+        } else {
             quote! {
                 let edit = ::halogen::schema::BuiltinActionName::Edit.as_str();
                 let replaced = [&record_actions, &edit_actions, &view_actions]
@@ -175,9 +212,10 @@ impl Saving {
                     ));
                 }
             }
-        });
-        let create_write_checks = manager.as_ref().map(|_| {
+        };
+        let create_write_checks = manager.as_ref().map(|Manager { relation, .. }| {
             let replaces = replaced_create.is_some();
+            let relation = relation.unraw().to_string();
             quote! {
                 let create = header_actions
                     .iter()
@@ -189,11 +227,31 @@ impl Saving {
                         ::core::stringify!(#user),
                     ));
                 }
+                let mismatch = create
+                    .and_then(|entry| entry.replaced_create::<#user>())
+                    .and_then(|write| write.mismatched_input::<#input>());
+                if let ::core::option::Option::Some(taken) = mismatch {
+                    problems.push(::std::format!(
+                        "{}'s `CreateAction::create_with` takes a `&{taken}`, but its form's extra input is `{}`",
+                        ::core::stringify!(#resource),
+                        ::core::stringify!(#input),
+                    ));
+                }
                 if !#relates_created && (#replaces || create.is_some_and(|entry| entry.has_replaced_write())) {
                     problems.push(::std::format!(
                         "{} can't relate the record that its replaced create returns to the owner: offer \
-                         `AttachAction` for a `#[belongs_to_many]` relation, or name the relation's `foreign_key`",
+                         `AttachAction` for a `#[belongs_to_many]` relation, name the relation's `foreign_key` for a \
+                         `#[has_many]` one, or its `morph_to` for a `#[morph_many]` one",
                         ::core::stringify!(#resource),
+                    ));
+                }
+                if is_through() && !#replaces && create.is_some_and(|entry| !entry.has_replaced_write()) {
+                    problems.push(::std::format!(
+                        "{} can't create through `{}`, a `#[has_many_through]` relation, which only reads: replace the \
+                         create with `CreateAction::create_with` or `create_record`, or leave `CreateAction` out of \
+                         `header_actions`",
+                        ::core::stringify!(#resource),
+                        #relation,
                     ));
                 }
             }
@@ -216,11 +274,31 @@ impl Saving {
                 create.await
             },
         };
-        let translations = write(quote!(update), quote!(record.update()), columns, &[]);
-        let model_translations = quote! {
-            #translations
-            update.await?;
-            ::core::result::Result::Ok(())
+        // A model that is one of the host's parameters has no setter for each column, so its resource's own
+        // `save_record` writes the translations, as it writes a save.
+        let model_translations = match (declaration.generic_model, replaced_save) {
+            (true, Some(call)) => quote! {
+                let mut form = form;
+                let data = form.take_data::<ResourceModel>();
+                form.finish()?;
+                *record = #call?;
+                ::core::result::Result::Ok(())
+            },
+            _ => {
+                let translations = write(
+                    quote!(update),
+                    quote!(record.update()),
+                    columns,
+                    &[],
+                    &TokenStream::new(),
+                );
+                quote! {
+                    let _ = user;
+                    #translations
+                    update.await?;
+                    ::core::result::Result::Ok(())
+                }
+            }
         };
         let model_update = match &replaced_save {
             Some(call) => quote! {
@@ -253,6 +331,8 @@ impl Saving {
 }
 
 pub(super) struct Facts<'a> {
+    pub(super) generic_model: bool,
+    pub(super) representation: Option<&'a syn::Path>,
     pub(super) declared_transactions: &'a TokenStream,
     pub(super) has_tree: bool,
     pub(super) lifecycle: &'a Lifecycle,
@@ -267,6 +347,8 @@ pub(super) struct Facts<'a> {
 // What the engine knows of the resource's writes.
 pub(super) fn write_facts(facts: Facts) -> TokenStream {
     let Facts {
+        generic_model,
+        representation,
         declared_transactions,
         has_tree,
         lifecycle,
@@ -277,30 +359,44 @@ pub(super) fn write_facts(facts: Facts) -> TokenStream {
         children,
         trash,
     } = facts;
-    let (has_form_locked, creates_itself) = (lifecycle.has_form_locked, saving.creates_itself);
+    let (has_form_locked, has_fill, creates_itself) =
+        (lifecycle.has_form_locked, lifecycle.has_fill, saving.creates_itself);
     let (version_check, version_column) = (version.is_checked, &version.column);
     let (links, children) = (&links.facts, &children.facts);
+    let representation = match representation {
+        Some(representation) => quote!(::core::option::Option::Some(
+            ::halogen::macro_support::represent::<ResourceModel, #representation>
+        )),
+        None => quote!(::core::option::Option::None),
+    };
+    let kept = super::engine::kept_facts(
+        generic_model,
+        quote!(::halogen::macro_support::WriteFacts),
+        quote! {
+            || ::halogen::macro_support::WriteFacts {
+                database_transactions: #declared_transactions,
+                has_tree: #has_tree,
+                has_form_locked: #has_form_locked,
+                has_fill: #has_fill,
+                creates_itself: #creates_itself,
+                version_check: #version_check,
+                version_column: #version_column,
+                // D25: a write event masks the values of the columns whose type keeps them secret.
+                changed: ::std::vec![#(
+                    (::laravel::model::Column::name(&ResourceModel::#columns), (&Mask(ResourceModel::#columns)).is_masked())
+                ),*],
+                links: ::std::vec![#(#links),*],
+                children: ::std::vec![#(#children),*],
+                trash: #trash,
+                representation: #representation,
+            }
+        },
+    );
     quote! {
         fn write_facts() -> &'static ::halogen::macro_support::WriteFacts {
             #[allow(unused_imports)]
             use ::halogen::macro_support::{Mask, PlainColumn as _, SecretColumn as _};
-            static FACTS: ::std::sync::LazyLock<::halogen::macro_support::WriteFacts> =
-                ::std::sync::LazyLock::new(|| ::halogen::macro_support::WriteFacts {
-                    database_transactions: #declared_transactions,
-                    has_tree: #has_tree,
-                    has_form_locked: #has_form_locked,
-                    creates_itself: #creates_itself,
-                    version_check: #version_check,
-                    version_column: #version_column,
-                    // D25: a write event masks the values of the columns whose type keeps them secret.
-                    changed: ::std::vec![#(
-                        (::laravel::model::Column::name(&ResourceModel::#columns), (&Mask(ResourceModel::#columns)).is_masked())
-                    ),*],
-                    links: ::std::vec![#(#links),*],
-                    children: ::std::vec![#(#children),*],
-                    trash: #trash,
-                });
-            &FACTS
+            #kept
         }
     }
 }
@@ -308,6 +404,7 @@ pub(super) fn write_facts(facts: Facts) -> TokenStream {
 // A save of one record, with the resource's hooks and the extra input that it took from the form.
 pub(super) fn save_items(declaration: &Declaration, lifecycle: &Lifecycle, saving: &Saving) -> TokenStream {
     let Declaration { user, .. } = *declaration;
+    let (model_field, _) = declaration.model_marker();
     let Lifecycle {
         input,
         before_create,
@@ -367,6 +464,7 @@ pub(super) fn save_items(declaration: &Declaration, lifecycle: &Lifecycle, savin
             scope: Scope<'a>,
             replaceable: bool,
             input: #input,
+            #model_field
         }
 
         impl ::halogen::macro_support::RecordSave for Save<'_> {
@@ -389,10 +487,10 @@ pub(super) fn save_items(declaration: &Declaration, lifecycle: &Lifecycle, savin
                 ::std::boxed::Box::pin(async move {
                     let (scope, user) = (self.scope, self.user);
                     let using = #create_using;
-                    let mut record = create_record(form, scope, user, using).await?;
+                    let mut record = create_record(form, &self.input, scope, user, using).await?;
                     if let ::core::option::Option::Some(translations) = translations {
                         let form = translations.input(&::halogen::ErasedRecord::new(self.slug, &record)).await?;
-                        write_translations(&mut record, form).await?;
+                        write_translations(&mut record, form, &self.input, user).await?;
                     }
                     tenant_created(&record, #creates_itself || using.is_some()).await?;
                     ::core::result::Result::Ok(::halogen::ErasedRecord::owned(self.slug, record))
@@ -428,14 +526,18 @@ pub(super) fn save_items(declaration: &Declaration, lifecycle: &Lifecycle, savin
                 &'a self,
                 record: &'a mut ::halogen::ErasedRecord<'static>,
                 form: ::halogen::macro_support::FormInput,
-            ) -> ::halogen::macro_support::BoxFuture<'a, ()> {
+                version: ::core::option::Option<&'a Value>,
+            ) -> ::halogen::macro_support::BoxFuture<'a, ::halogen::macro_support::Saved> {
+                // A model's save checked the version under the row's lock before it.
+                let _ = version;
                 ::std::boxed::Box::pin(async move {
                     let (resource, user) = (self.resource, self.user);
                     let _ = resource;
                     let using = #edit_using;
                     let record = record.downcast_mut::<ResourceModel>()?;
-                    update_record(record, form, user, using).await?;
-                    tenant_saved(record).await
+                    update_record(record, form, &self.input, user, using).await?;
+                    tenant_saved(record).await?;
+                    ::core::result::Result::Ok(::halogen::macro_support::Saved::Written)
                 })
             }
 

@@ -56,7 +56,8 @@ pub enum CardRole {
     Title,
     /// A line of text under the title.
     Description,
-    /// A badge at the card's end, beside the title.
+    /// A badge at the card's end, beside the title. Of several, the first with a value, and the others join the
+    /// facts at the foot.
     Badge,
     /// A short value in the row of facts at the card's foot.
     Meta,
@@ -80,6 +81,9 @@ pub struct CellState {
     pub tooltip: Option<String>,
     /// The color of the cell's value.
     pub color: Option<Color>,
+    /// The ISO 4217 code of the currency of the record's own amount, as in `"JPY"`, which wins over
+    /// the column's.
+    pub currency: Option<String>,
     /// The icon of the cell's value.
     pub icon: Option<Icon>,
     /// The text shown, smaller, below the value.
@@ -93,6 +97,9 @@ pub struct CellState {
     pub label: Option<String>,
     /// The URL that the cell's value links to, in place of the row's link.
     pub url: Option<String>,
+    /// The URL that answers the [`RecordPeek`](crate::props::RecordPeek) of the cell's related record,
+    /// which a card beside the value shows. None where the user may not view the record.
+    pub peek: Option<String>,
 }
 
 impl CellState {

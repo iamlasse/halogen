@@ -2,7 +2,8 @@ use std::error::Error;
 use std::fmt;
 
 use crate::form::expr::expression_cycle;
-use crate::form::{Field, FormSpec, Operation};
+use crate::form::field::NewTags;
+use crate::form::{Field, FormSpec, Items, OUTER, Operation};
 
 impl FormSpec {
     /// Checks that the form can be submitted, when the panel boots:
@@ -22,15 +23,54 @@ impl FormSpec {
     ///   [`Hidden::fill_on_create`](crate::form::Hidden::fill_on_create), gives it one. A field hidden, disabled or read-only on create isn't written there, and
     ///   neither is one that an expression or a policy method can hide or lock, so its `default` only
     ///   states that a `creating` hook gives the column a value.
+    /// - Each field that an item reads with [`outer_field`](crate::form::outer_field) is one of the form
+    ///   around it, and not the list that holds the item.
     /// - No field is [`distinct`](crate::form::TextInput::distinct), which only a list checks across
     ///   its items.
+    /// - A [`SaveButton`](crate::form::SaveButton) has a name of its own, and sets fields that a save
+    ///   writes: no password, file, list of items or translatable field.
     /// - A [`translatable`](crate::form::TextInput::translatable) field writes a JSON column, a text
     ///   field writes a JSON column only when translatable, and no translatable field is unique.
     pub fn check(&self, required: &[&str]) -> Result<(), SchemaError> {
         if let Some(field) = self.fields().find(|field| field.is_distinct()) {
             return Err(SchemaError::DistinctOutsideList { field: [field.name()] });
         }
-        self.check_fields(required)
+        self.check_fields(required)?;
+        self.check_outer_fields(&mut Vec::new())
+    }
+
+    // `around` holds each form around this one, from the outermost, with its field that holds the items. An item's form
+    // is built before those around it, so only a form of its own can check them all.
+    fn check_outer_fields<'a>(&'a self, around: &mut Vec<(&'a FormSpec, &'static str)>) -> Result<(), SchemaError> {
+        for (field, name) in self.names_read() {
+            let outer = name.trim_start_matches(OUTER);
+            let forms = (name.len() - outer.len()) / OUTER.len();
+            if forms == 0 {
+                continue;
+            }
+            let problem = match around.len().checked_sub(forms).map(|level| around[level]) {
+                None => "no form is that far around it",
+                Some((_, list)) if list == outer => "that field holds the item itself",
+                Some((form, _)) if form.fields().all(|field| field.name() != outer) => {
+                    "the form around it has no such field"
+                }
+                Some(_) => continue,
+            };
+            let list = around.last().map_or("", |(_, list)| list);
+            return Err(SchemaError::OuterField {
+                field: [field.unwrap_or(list)],
+                name: name.to_owned(),
+                problem,
+            });
+        }
+        for field in self.fields() {
+            for kind in field.items().into_iter().flat_map(Items::kinds) {
+                around.push((self, field.name()));
+                kind.form.check_outer_fields(around)?;
+                around.pop();
+            }
+        }
+        Ok(())
     }
 
     // As `check`, of the related record that a layout edits, whose fields no `distinct` compares.
@@ -42,6 +82,22 @@ impl FormSpec {
         self.check_fields(&[])
     }
 
+    /// The columns of `required` that this form writes on a create and `shorter`, a form that creates
+    /// in its place, doesn't.
+    pub(crate) fn left_out_of(&self, shorter: &FormSpec, required: &[&str]) -> Vec<&'static str> {
+        let mut missing: Vec<&'static str> = Vec::new();
+        for field in self.fields().filter(|field| field.is_writable_on(Operation::Create)) {
+            let name = field.name();
+            if required.contains(&name)
+                && !missing.contains(&name)
+                && !shorter.fields().any(|field| field.name() == name)
+            {
+                missing.push(name);
+            }
+        }
+        missing
+    }
+
     fn check_fields(&self, required: &[&str]) -> Result<(), SchemaError> {
         let fields: Vec<&Field> = self.fields().collect();
         if let Some(cycle) = expression_cycle(&fields) {
@@ -51,12 +107,21 @@ impl FormSpec {
             if let Some(problem) = field.option_problem() {
                 return Err(problem.clone());
             }
+            if let Some(value) = field.default_value().and_then(|default| field.unoffered(default)) {
+                return Err(SchemaError::UnofferedDefault {
+                    field: [field.name()],
+                    value,
+                });
+            }
             if let Some((pattern, error)) = field.field_rules().invalid_pattern() {
                 return Err(SchemaError::InvalidRegex {
                     field: [field.name()],
                     pattern: pattern.clone(),
                     error: error.clone(),
                 });
+            }
+            if field.field_rules().is_in_minor_units() && field.field_rules().currency_hint().is_none() {
+                return Err(SchemaError::MinorUnitsWithoutCurrency { field: [field.name()] });
             }
             if field.is_translatable() && !field.writes_locale_map() {
                 return Err(SchemaError::UntranslatableColumn { field: [field.name()] });
@@ -70,6 +135,16 @@ impl FormSpec {
             if field.search_options().is_some_and(|options| !options.is_labelled()) {
                 return Err(SchemaError::UnlabelledSearchResults([field.name()]));
             }
+            if let Some(tags) = field.suggested_tags()
+                && !matches!(tags.new_tags, NewTags::Added)
+                && tags.tags.is_empty()
+                && field.search_options().is_none()
+            {
+                return Err(SchemaError::NoOptions {
+                    field: [field.name()],
+                    sources: "`suggestions` or a related value that searches",
+                });
+            }
             if let Some(names) = field.upload().and_then(|upload| upload.names_field())
                 && !fields.iter().any(|other| other.name() == names)
             {
@@ -79,6 +154,7 @@ impl FormSpec {
                 });
             }
         }
+        self.check_save_buttons()?;
         // A column that one of its fields gives a value without the user, such as a
         // `Hidden::fill_on_create` beside a select that the create page hides, needs no other.
         let given: Vec<&str> = fields
@@ -118,6 +194,11 @@ pub enum SchemaError {
         /// Why it doesn't compile.
         error: String,
     },
+    /// The field reads an amount in the minor unit of a currency that it doesn't name.
+    MinorUnitsWithoutCurrency {
+        /// The field.
+        field: [&'static str; 1],
+    },
     /// The select finds its options as the user types, and labels no chosen value, which the edit
     /// page and a save need.
     UnlabelledSearchResults([&'static str; 1]),
@@ -127,6 +208,16 @@ pub enum SchemaError {
         field: [&'static str; 1],
         /// The column of the names.
         names: &'static str,
+    },
+    /// The field, or a component of its items, reads a field of the form around with
+    /// [`outer_field`](crate::form::outer_field), which isn't there to read.
+    OuterField {
+        /// The field.
+        field: [&'static str; 1],
+        /// The name that it reads, with a `../` for each form out.
+        name: String,
+        /// Why it can't, as "no form is that far around it".
+        problem: &'static str,
     },
     /// The field is distinct, which only a list's items can be.
     DistinctOutsideList {
@@ -160,6 +251,44 @@ pub enum SchemaError {
         /// The value.
         value: String,
     },
+    /// The select offers a code that its standard doesn't have, such as `vn` for a country.
+    UnknownCode {
+        /// The field.
+        field: [&'static str; 1],
+        /// The code.
+        code: String,
+        /// What the code should be, as "an ISO 3166-1 country code".
+        standard: &'static str,
+    },
+    /// The select names a code twice.
+    RepeatedCode {
+        /// The field.
+        field: [&'static str; 1],
+        /// The code.
+        code: String,
+        /// The setter that names it, as "only".
+        setter: &'static str,
+    },
+    /// The phone input's default country is none of those that `only` names.
+    UnofferedCountry {
+        /// The field.
+        field: [&'static str; 1],
+        /// The country.
+        country: String,
+    },
+    /// The phone input's `only` names no country, so that it takes no number.
+    NoCountries {
+        /// The field.
+        field: [&'static str; 1],
+    },
+    /// The choice field starts with a value that the user can't choose, so that a create which leaves
+    /// the field as it is would fail.
+    UnofferedDefault {
+        /// The field.
+        field: [&'static str; 1],
+        /// The value.
+        value: String,
+    },
     /// The toggle buttons hide their labels, and the option has no icon or no tooltip to show
     /// instead.
     HiddenButtonLabel {
@@ -168,12 +297,28 @@ pub enum SchemaError {
         /// The option's value.
         value: String,
     },
+    /// The slider's lowest value isn't below its highest.
+    EmptySlider {
+        /// The field.
+        field: [&'static str; 1],
+        /// Its lowest value.
+        min: String,
+        /// Its highest value.
+        max: String,
+    },
     /// The choice field names no source of options, so no value of it can be saved.
     NoOptions {
         /// The field.
         field: [&'static str; 1],
         /// The setters that give it options, as "`options` or `enum_options`".
         sources: &'static str,
+    },
+    /// A save button of the form can't save what it says.
+    SaveButton {
+        /// The button's name.
+        button: String,
+        /// What is wrong with it.
+        problem: String,
     },
 }
 
@@ -182,15 +327,24 @@ impl SchemaError {
     pub fn fields(&self) -> &[&'static str] {
         match self {
             Self::RequiredColumns(fields) | Self::ExpressionCycle(fields) => fields,
+            Self::SaveButton { .. } => &[],
             Self::InvalidRegex { field, .. }
             | Self::MissingFileNames { field, .. }
+            | Self::MinorUnitsWithoutCurrency { field }
             | Self::UnlabelledSearchResults(field)
+            | Self::OuterField { field, .. }
             | Self::DistinctOutsideList { field }
             | Self::UntranslatableColumn { field }
             | Self::UntranslatedColumn { field }
             | Self::UniqueTranslations { field }
             | Self::UnmatchedOption { field, .. }
+            | Self::UnknownCode { field, .. }
+            | Self::RepeatedCode { field, .. }
+            | Self::UnofferedCountry { field, .. }
+            | Self::NoCountries { field }
+            | Self::UnofferedDefault { field, .. }
             | Self::HiddenButtonLabel { field, .. }
+            | Self::EmptySlider { field, .. }
             | Self::NoOptions { field, .. } => field,
         }
     }
@@ -206,6 +360,7 @@ impl fmt::Display for SchemaError {
                 .join(separator)
         };
         match self {
+            Self::SaveButton { button, problem } => write!(f, "the save button `{button}` {problem}"),
             Self::RequiredColumns(fields) => write!(
                 f,
                 "a create could leave out {}, whose column the model requires: show the field on create, with no \
@@ -226,6 +381,11 @@ impl fmt::Display for SchemaError {
             Self::InvalidRegex { field, pattern, error } => {
                 write!(f, "`{}` has an invalid regex `{pattern}`: {error}", field[0])
             }
+            Self::MinorUnitsWithoutCurrency { field } => write!(
+                f,
+                "`{}` has `minor_units()` without a currency, whose digits the amount needs: call `money(..)` too",
+                field[0]
+            ),
             Self::UnlabelledSearchResults(field) => write!(
                 f,
                 "`{}` finds its options with `search_results_with` and labels none of its values: add \
@@ -236,6 +396,12 @@ impl fmt::Display for SchemaError {
                 f,
                 "`{}` keeps its files' names in `{names}`, which no field of the form writes: add \
                  `Hidden::new(..)` of that column beside it",
+                field[0]
+            ),
+            Self::OuterField { field, name, problem } => write!(
+                f,
+                "`{}` reads `{name}` with `outer_field`, but {problem}: read a field of the form that holds the \
+                 item's list, and call `outer()` once for each form further out",
                 field[0]
             ),
             Self::DistinctOutsideList { field } => write!(
@@ -267,10 +433,39 @@ impl fmt::Display for SchemaError {
                 "`{}` gives {detail} to `{value}`, which none of its options holds: add the option, or drop the value",
                 field[0]
             ),
+            Self::UnknownCode { field, code, standard } => {
+                write!(f, "`{}` offers `{code}`, which isn't {standard}", field[0])
+            }
+            Self::RepeatedCode { field, code, setter } => {
+                write!(f, "`{}` names `{code}` twice in `{setter}`: keep one", field[0])
+            }
+            Self::UnofferedCountry { field, country } => write!(
+                f,
+                "`{}` has the default country `{country}`, which `only` leaves out: add it to `only`, or pick another",
+                field[0]
+            ),
+            Self::NoCountries { field } => {
+                write!(
+                    f,
+                    "`{}` takes no country's numbers: name one in `only`, or drop it",
+                    field[0]
+                )
+            }
+            Self::UnofferedDefault { field, value } => write!(
+                f,
+                "`{}` starts with `{value}`, which is none of the options that it can choose: add the option, or \
+                 start with another",
+                field[0]
+            ),
             Self::HiddenButtonLabel { field, value } => write!(
                 f,
                 "`{}` hides its buttons' labels, and its option `{value}` has no icon or no tooltip to show instead: \
                  give it both with `icons` and `tooltips`",
+                field[0]
+            ),
+            Self::EmptySlider { field, min, max } => write!(
+                f,
+                "`{}` slides from {min} to {max}: set a `min_value` below its `max_value`",
                 field[0]
             ),
             Self::NoOptions { field, sources } => {

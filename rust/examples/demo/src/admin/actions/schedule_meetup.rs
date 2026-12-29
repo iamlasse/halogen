@@ -1,10 +1,11 @@
 use halogen::form::{DateTimePicker, Step, TextInput, ToggleButtons};
-use halogen::{Action, ActionDefinition, ActionResult, HasColor, HasIcon, HasOptions, Input, ResourcePage};
+use halogen::{Action, ActionDefinition, ActionResult, Input, ResourcePage};
 use laravel::auth::Access;
+use laravel::lang;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::admin::resources::{MeetupResource, VenueResource};
+use crate::admin::resources::MeetupResource;
 use crate::models::{Meetup, MeetupKind, MeetupPolicy, User, Venue};
 
 /// Meetups run on Hanoi time, whatever the organiser's own zone.
@@ -24,7 +25,9 @@ pub struct ScheduleMeetupInput {
     pub ends_at: Option<Timestamp>,
 }
 
-impl Action<VenueResource> for ScheduleMeetup {
+impl Action for ScheduleMeetup {
+    type Model = Venue;
+    type User = User;
     type Input = ScheduleMeetupInput;
 
     fn definition(
@@ -32,13 +35,14 @@ impl Action<VenueResource> for ScheduleMeetup {
     ) -> ActionDefinition<Venue, ScheduleMeetupInput> {
         definition
             .label("Schedule a meetup")
+            .past_label("Scheduled a meetup")
             .steps([
                 Step::new("Event").schema((
                     TextInput::new(ScheduleMeetupInput::title).required().max_length(255),
                     ToggleButtons::new(ScheduleMeetupInput::kind)
-                        .options(MeetupKind::options())
-                        .colors(MeetupKind::colors())
-                        .icons(MeetupKind::icons())
+                        .enum_options()
+                        .enum_colors()
+                        .enum_icons()
                         .default(MeetupKind::Talk)
                         .required()
                         .grouped(),
@@ -52,7 +56,7 @@ impl Action<VenueResource> for ScheduleMeetup {
                         .after(ScheduleMeetupInput::starts_at),
                 )),
             ])
-            .modal_submit_action_label("Schedule")
+            .modal_submit_action_label("Schedule meetup")
     }
 
     async fn authorize(user: &User, _venue: &Venue) -> laravel::Result<Access> {
@@ -68,6 +72,7 @@ impl Action<VenueResource> for ScheduleMeetup {
             .ends_at(input.ends_at)
             .capacity(Some(venue.capacity))
             .await?;
-        Ok(ActionResult::success("Meetup scheduled.").redirect(MeetupResource::url(ResourcePage::Edit(&meetup.id))?))
+        Ok(ActionResult::success(lang::get!("Meetup scheduled"))
+            .redirect(MeetupResource::url(ResourcePage::Edit(&meetup.id))?))
     }
 }

@@ -2,6 +2,7 @@ package form
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
@@ -29,16 +30,26 @@ type choices struct {
 	// query may leave empty.
 	fixed         bool
 	boolean       bool
-	disabledFunc  func(value string) bool
+	disabledFunc  func(ctx context.Context, value string) bool
 	columns       *schema.Responsive[int]
 	gridDirection schema.GridDirection
 }
 
 // enumOption returns value's option, which writes its text and shows its
-// label, and keeps a catalog's label in keys for each request to read in its
+// label, and keeps the labels in keys for each request to read in its
 // locale.
-func enumOption[E Labeled[T], T i18n.Words](value E, keys *messages.Labels) schema.SelectOption {
+func enumOption[E i18n.Labeled[T], T i18n.Words](value E, keys *messages.Labels) schema.SelectOption {
 	return keys.Option(fmt.Sprint(value), i18n.LabelOf(value.Label()))
+}
+
+// byOption returns what of gives each of values, by the option that holds it.
+func byOption[E comparable, V any](values []E, of func(E) V) map[string]V {
+	all := make(map[string]V, len(values))
+	for _, value := range values {
+		all[fmt.Sprint(value)] = of(value)
+	}
+
+	return all
 }
 
 func (c *choices) optionLabels() messages.Labels {
@@ -58,13 +69,50 @@ func (c *choices) values() []string {
 	return values
 }
 
-func (c *choices) disabledValues() []string {
-	if c.disabledFunc == nil {
-		return nil
+// A disabling is the options that a DisabledOptionsFunc shows without
+// letting a request's user choose them, among those of values.
+type disabling struct {
+	values   []string
+	disabled func(ctx context.Context, value string) bool
+}
+
+func (d disabling) in(ctx context.Context) []string {
+	return slices.DeleteFunc(slices.Clone(d.values), func(value string) bool { return !d.disabled(ctx, value) })
+}
+
+// props returns own with the options that the request disables beside its
+// props.
+func (d disabling) props(own func(ctx context.Context) (map[string]any, error)) func(ctx context.Context) (map[string]any, error) {
+	if d.disabled == nil {
+		return own
 	}
 
-	return slices.DeleteFunc(c.values(), func(value string) bool { return !c.disabledFunc(value) })
+	return func(ctx context.Context) (map[string]any, error) {
+		props := map[string]any{}
+		if own != nil {
+			var err error
+			if props, err = own(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if disabled := d.in(ctx); len(disabled) > 0 {
+			props["disabledOptions"] = disabled
+		}
+
+		return props, nil
+	}
 }
+
+// Validate checks the field's value against the options that ctx's user may
+// choose, as In does.
+func (d disabling) Validate(ctx context.Context, field validation.Field) error {
+	disabled := d.in(ctx)
+
+	return in(slices.DeleteFunc(slices.Clone(d.values), func(value string) bool { return slices.Contains(disabled, value) })...).Validate(ctx, field)
+}
+
+// Implicit runs the rule on a text of spaces, as listIn does.
+func (disabling) Implicit() bool { return true }
 
 func (c *choices) check(column string, t reflect.Type, keyed map[string]map[string]bool) []error {
 	var problems []error
@@ -90,29 +138,91 @@ func (c *choices) check(column string, t reflect.Type, keyed map[string]map[stri
 	return problems
 }
 
-func (c *choices) rule() validation.Rule {
-	disabled := c.disabledValues()
+// defaultProblem reports a fixed default, the JSON start, that chooses something other than values, which no create could
+// save.
+func defaultProblem(column string, start jsontext.Value, values []string) error {
+	if start == nil || start.Kind() == 'n' {
+		return nil
+	}
+	items := []jsontext.Value{start}
+	if start.Kind() == '[' {
+		if err := json.Unmarshal(start, &items); err != nil {
+			return err
+		}
+	}
+	for _, item := range items {
+		text := item.String()
+		if item.Kind() == '"' {
+			if err := json.Unmarshal(item, &text); err != nil {
+				return err
+			}
+		}
+		if !slices.Contains(values, text) {
+			return fmt.Errorf("the %s field starts with %q, which is none of the options that it can choose: add the option, or start with another", column, text)
+		}
+	}
 
-	return in(slices.DeleteFunc(c.values(), func(value string) bool { return slices.Contains(disabled, value) })...)
+	return nil
 }
 
-// Laravel for Go's rule.In refuses an empty list, which Laravel's in rule passes.
+func (c *choices) rule() validation.Rule {
+	if c.disabledFunc == nil {
+		return in(c.values()...)
+	}
+
+	return disabling{c.values(), c.disabledFunc}
+}
+
+func (c *choices) booleanRules() []validation.Rule {
+	if c.disabledFunc == nil {
+		return []validation.Rule{sentBoolean}
+	}
+
+	return []validation.Rule{sentBoolean, c.rule()}
+}
+
+// Laravel Go's rule.In refuses an empty list, which Laravel's in rule passes.
 func in(values ...string) validation.Rule {
-	return listIn{in: rule.In(values...)}
+	return listIn{in: rule.In(values...), empty: slices.Contains(values, "")}
 }
 
 type listIn struct {
 	in validation.Rule
+	// empty is whether an empty text is one of the values, which In refuses whatever they are.
+	empty bool
 }
 
-// Validate passes an empty list, and checks any other value with In.
+// Validate passes no choice, which is null or an empty list, and checks any
+// other value with In.
 func (l listIn) Validate(ctx context.Context, field validation.Field) error {
 	value := reflect.ValueOf(field.Value)
-	if (value.Kind() == reflect.Slice || value.Kind() == reflect.Map) && value.Len() == 0 {
+	if !value.IsValid() || (value.Kind() == reflect.Slice || value.Kind() == reflect.Map) && value.Len() == 0 {
+		return nil
+	}
+	if l.empty && field.Value == "" {
 		return nil
 	}
 
 	return l.in.Validate(ctx, field)
+}
+
+// Implicit runs the rule on a text of spaces, which Laravel skips as blank.
+func (listIn) Implicit() bool {
+	return true
+}
+
+// An empty text chooses nothing, unless an option has it for its value: the field reads it as null, which only a
+// nullable column holds.
+func withoutEmptyChoice(input *bind.Input, column reflect.Type, options []string) {
+	if bind.IsList(column) || slices.Contains(options, "") {
+		return
+	}
+	input.Clean = func(_ context.Context, value any) any {
+		if value == "" {
+			return nil
+		}
+		return value
+	}
 }
 
 func holds(t reflect.Type, value string) bool {
@@ -191,8 +301,8 @@ func (c itemsCap) Validate(ctx context.Context, field validation.Field) error {
 }
 
 // optionTexts are texts of options by value, such as the lines under their
-// labels: words, with the catalog's labels among them, which each request
-// reads in its locale, in the prop that names them.
+// labels, which each request reads in its language, in the prop that names
+// them.
 type optionTexts struct {
 	prop  string
 	words map[string]string
@@ -216,8 +326,7 @@ func (o optionTexts) in(ctx context.Context) map[string]string {
 	return words
 }
 
-// requestOwnProps returns the texts in the request's locale, where a catalog
-// gives some.
+// requestOwnProps returns the texts in the request's language.
 func (o optionTexts) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
 	if len(o.keys) == 0 {
 		return nil

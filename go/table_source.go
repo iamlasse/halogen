@@ -96,10 +96,10 @@ func newSourceTable[R any, U auth.Authenticatable](source TableSource[R, U], key
 
 // NewSourceTable builds a table over rows of R. Every paginated sort ends with the key.
 func NewSourceTable[R any, U auth.Authenticatable, K any, T TableSchema](source TableSource[R, U], key func(*R) *K, build func(*R) T) *SourceTable[R, U] {
+	keyColumn, keyErr := bind.ColumnBy(key)
 	probe, p := bind.NewProbe[R]()
-	field, keyErr := probe.Resolve(key(p))
-	list, err := build(p).BindTable(probe, field.Column)
-	t := newSourceTable(source, field.Column, list)
+	list, err := bind.Declared(func() (bind.Table, error) { return build(p).BindTable(probe, keyColumn) })
+	t := newSourceTable(source, keyColumn, list)
 	var expansion error
 	if list.Expansion != nil {
 		expansion = errors.New("a page's source table has no endpoint that reads a row's expansion, so remove Expand")
@@ -121,6 +121,9 @@ func (t *sourceTable) check(c SourceCapabilities) error {
 	}{
 		{len(list.Tabs) > 0, "tabs, which narrow a model's query"},
 		{len(list.Groups) > 0, "groups, which order a model's query"},
+		{list.Board != nil, "a Board, which groups a model's query"},
+		{list.Calendar != nil, "a Calendar, which narrows a model's query"},
+		{list.Tree != nil, "a Tree, which reads a relationship of a model"},
 		{list.Reorder != nil, "Reorderable, which writes the positions through a model's query"},
 	} {
 		if modelOnly.has {
@@ -151,8 +154,8 @@ func (t *sourceTable) check(c SourceCapabilities) error {
 			problems = append(problems, fmt.Errorf("the source cannot apply filter %s", filter.Name))
 		}
 	}
-	for column := range list.Summaries {
-		problems = append(problems, fmt.Errorf("the source cannot summarize %s", column))
+	for _, name := range bind.CustomSummaries(list.Summaries) {
+		problems = append(problems, fmt.Errorf("the source has no query for the aggregate of the custom summary %s", name))
 	}
 	return errors.Join(problems...)
 }
@@ -182,7 +185,7 @@ func (t *SourceTable[R, U]) Query(r *web.Request) schema.TableQuery {
 
 func (t *sourceTable) query(list *bind.Table, hidden []string, q schema.TableQuery) SourceQuery {
 	asked := SourceQuery{Page: max(1, int(optional.Value(q.Page))), PerPage: list.PageSizes[0], Filters: map[string]schema.FilterValue{}}
-	if size := int(optional.Value(q.PerPage)); slices.Contains(list.PageSizes, size) {
+	if size := int(optional.Value(q.PerPage)); size > 0 {
 		asked.PerPage = size
 	}
 	if len(list.Searchable) > 0 {
@@ -211,15 +214,19 @@ func (t *sourceTable) query(list *bind.Table, hidden []string, q schema.TableQue
 	return asked
 }
 
-func (t *sourceTable) read(r *web.Request, seen *userTable, query schema.TableQuery, name string) (recordList, error) {
+// read is the page that query asks for, or the first limit rows where it isn't 0.
+func (t *sourceTable) read(r *web.Request, seen *userTable, query schema.TableQuery, limit int) (recordList, error) {
 	list := seen.list
 	asked := t.query(list, seen.hidden, query)
+	if limit > 0 {
+		asked.Page, asked.PerPage = 1, limit
+	}
 	rows, total, err := t.records(r, asked)
 	if err != nil {
 		return recordList{}, err
 	}
 	columns := indexColumns(t.key, "", seen.settings)
-	page := r.PageNamed(name, asked.PerPage)
+	page := listPage(r, asked.PerPage, "page")
 	page.Number = asked.Page
 	blank := make([]schema.ResourceRecord, len(rows))
 	var paginator json.Marshaler = pagination.NewSimple(blank, page).WithQueryString()
@@ -245,7 +252,9 @@ func (t *sourceTable) addTitle(ctx context.Context, row schema.ResourceRecord, r
 	return err
 }
 
-// Table places a source table below the page's form. Its query lives under table.
+// Table places a source table below the page's form. Its query lives under
+// table. An image on a private disk shows to nobody, since no policy says who
+// may view a row.
 func (pg *Page[D, U]) Table[R any](t *SourceTable[R, U]) *Page[D, U] {
 	pg.engine.table = t.engine
 
@@ -261,9 +270,42 @@ func (pg *schemaPage) tableData(r *web.Request) (schema.TableWidgetData, error) 
 	if err != nil {
 		return schema.TableWidgetData{}, err
 	}
-	query := bind.ParseQuery(namespaced(r, "table").URL.RawQuery, &pg.table.list)
+	asked := namespaced(r, "table")
+	query := bind.ParseQuery(asked.URL.RawQuery, &pg.table.list)
 	declared.IconNodes = icons.Of(declared)
-	listing, err := pg.table.read(r, seen, query, "table[page]")
+	listing, err := pg.table.read(asked, seen, query, 0)
+	if err != nil {
+		return schema.TableWidgetData{}, err
+	}
+	if err := imageURLs(r, seen.list.Images, pg.table.key, &listing.Records, nil); err != nil {
+		return schema.TableWidgetData{}, err
+	}
+	data := schema.TableWidgetData{Resource: declared, Records: listing.Records, RecordIconNodes: icons.Named(listing.CellIcons...), Query: query, Can: schema.RecordAbilities{}, RecordActions: schema.RecordActionStates{}, Paginated: !optional.Value(declared.Table.WithoutPagination)}
+	if link := seen.list.RecordURL; link != nil && len(listing.Rows) > 0 {
+		data.RecordURLs = schema.RecordURLs{}
+		for i, row := range recordRows(listing.Records) {
+			if data.RecordURLs[keyOf(row[pg.table.key])], err = safeLink(r, link, listing.Rows[i]); err != nil {
+				return schema.TableWidgetData{}, err
+			}
+		}
+	}
+	if len(seen.list.Summaries) > 0 {
+		data.Summaries, err = sourceSummaries(seen.list, listing)
+	}
 
-	return schema.TableWidgetData{Resource: declared, Records: listing.Records, RecordIconNodes: icons.Named(listing.CellIcons...), Query: query, Can: schema.RecordAbilities{}, RecordActions: schema.RecordActionStates{}, Paginated: !optional.Value(declared.Table.WithoutPagination)}, err
+	return data, err
+}
+
+// sourceSummaries sums up the page of a source's rows: every row of the
+// query when the page holds them all, else the page's alone.
+func sourceSummaries(list *bind.Table, listing recordList) (*schema.TableSummaries, error) {
+	summed, err := summarizeRecords(list.Summaries, recordRows(listing.Records))
+	if err != nil {
+		return nil, err
+	}
+	if isPaged(listing.Records) {
+		return &schema.TableSummaries{All: schema.Null[schema.ColumnSummaries](), Page: summed}, nil
+	}
+
+	return &schema.TableSummaries{All: schema.NewNullable(summed)}, nil
 }

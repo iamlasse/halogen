@@ -3,10 +3,10 @@ use laravel::config::social::Credentials;
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 
-use crate::auth::social::Provider;
-use crate::auth::{HasSocialLogin, confirmation, multi_factor_authentication};
-use crate::events::{LoggedIn, dispatch_security};
-use crate::http::handlers::auth::Attempt;
+use crate::accounts::social::Provider;
+use crate::accounts::{HasSocialLogin, multi_factor_authentication};
+use crate::events::{LoggedIn, LoginFailure, dispatch_security};
+use crate::http::handlers::auth::{Attempt, log_in};
 use crate::http::handlers::{dashboard, multi_factor_challenge};
 use crate::panel::AnyPanel;
 use crate::{Notification, Panel, Status};
@@ -45,16 +45,16 @@ pub(crate) async fn callback<U: HasSocialLogin, I: PanelId>(
         }
         Err(error) => return Err(error.into()),
     };
-    let ip = request.ip().to_string();
     let account = format!("{}:{}", profile.provider, profile.id);
     let attempt = Attempt {
         panel: &panel.path,
         login: &account,
         ip: request.ip(),
     };
+    let network = request.ip_network();
     let buckets = [
-        (format!("halogen.login:{account}|{ip}"), LOGIN_LIMIT),
-        (format!("halogen.login.ip:{ip}"), panel.auth.login_rate_limit),
+        (format!("halogen.login:{account}|{network}"), LOGIN_LIMIT),
+        (format!("halogen.login.ip:{network}"), panel.auth.login_rate_limit),
     ];
     for (key, limit) in &buckets {
         if let Err(too_many) = rate_limit::check(key, *limit).await? {
@@ -70,7 +70,8 @@ pub(crate) async fn callback<U: HasSocialLogin, I: PanelId>(
             for (key, limit) in &buckets {
                 rate_limit::hit(key, *limit).await?;
             }
-            attempt.fail(denied).await;
+            let reason = LoginFailure::of(denied.as_ref());
+            attempt.fail(denied, reason).await;
             notify(&panel, "auth.social.failed")?;
             return Ok(Redirect::to(login));
         }
@@ -83,12 +84,11 @@ pub(crate) async fn callback<U: HasSocialLogin, I: PanelId>(
         multi_factor_authentication::begin(request.session()?, &panel.path, &user, false)?;
         return Ok(Redirect::to(panel.url(multi_factor_challenge::PATH)));
     }
-    auth.login(&user).await?;
-    confirmation::record_login(request.session()?, &user)?;
+    log_in::<U, I>(&auth, request.session()?, &user, false).await?;
     dispatch_security(LoggedIn {
         panel: panel.path.to_string(),
         actor: serde_json::to_value(user.auth_id())?,
-        ip,
+        ip: request.ip().to_string(),
         remembered: false,
     })
     .await;

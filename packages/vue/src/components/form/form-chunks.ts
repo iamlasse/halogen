@@ -1,0 +1,39 @@
+import { startControls, type Component, type FormPart, type Operation } from '@halogenhq/core';
+
+// The controls that weigh less than a request, which are the text input, the textarea, the checkbox, its list, the radio
+// and the toggle, render with the form, as do the light layouts and the content. Every other control, the tabs and the
+// wizard load on first use, each from a chunk of its own, as do the entries and the View page's values, so that a form
+// loads only what its schema draws. `preload` starts every chunk that a form draws as it mounts, nested ones included,
+// so that a field inside a lazy layout doesn't wait for the layout's chunk first.
+export const chunks = {
+    Select: () => import('@/components/fields/select/select-field.vue'),
+    TreeSelect: () => import('@/components/fields/tree-select.vue'),
+    DateTimePicker: () => import('@/components/fields/date-time-picker/date-time-picker.vue'),
+    DateRangePicker: () => import('@/components/fields/date-range-picker.vue'),
+    TimePicker: () => import('@/components/fields/time-picker.vue'),
+    ToggleButtons: () => import('@/components/fields/toggle-buttons.vue'),
+    TagsInput: () => import('@/components/fields/tags-input.vue'),
+    KeyValue: () => import('@/components/fields/key-value.vue'),
+    ColorPicker: () => import('@/components/fields/color-picker.vue'),
+    IconPicker: () => import('@/components/fields/icon-picker.vue'),
+    PhoneInput: () => import('@/components/fields/phone-input.vue'),
+    OneTimeCodeInput: () => import('@/components/fields/one-time-code-input.vue'),
+    Slider: () => import('@/components/fields/slider.vue'),
+    FileUpload: () => import('@/components/fields/file-upload/file-upload.vue'),
+    Repeater: () => import('@/components/fields/repeater/repeater-field.vue'),
+    Builder: () => import('@/components/fields/builder/builder-field.vue'),
+    // TipTap and ProseMirror, marked and DOMPurify, and CodeMirror bring their weight to these.
+    RichEditor: () => import('@/components/fields/rich-editor/rich-editor.vue'),
+    MarkdownEditor: () => import('@/components/fields/markdown-editor/markdown-editor.vue'),
+    CodeEditor: () => import('@/components/fields/code-editor.vue'),
+    Tabs: () => import('@/components/layouts/tabs.vue'),
+    Wizard: () => import('@/components/layouts/wizard/wizard.vue'),
+    // Only the profile places the user's AI access.
+    AiAccess: () => import('@/components/ai-access.vue'),
+    entry: () => import('@/components/entries/entry/entry.vue'),
+    value: () => import('@/components/entries/field-value.vue'),
+} satisfies Partial<Record<FormPart, () => Promise<unknown>>>;
+
+export function preload(components: Component[], operation: Operation): Promise<unknown> {
+    return startControls(chunks, components, operation);
+}

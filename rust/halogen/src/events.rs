@@ -24,6 +24,9 @@
 //! resource. Only the panel's own writes dispatch them, and those always write one record at a time:
 //! a bulk action, such as the bulk delete, writes each record on its own.
 //!
+//! A delete for good takes the files of the record's file fields with it once it commits, and
+//! [`FilesNotDeleted`] follows with those that the disk kept.
+//!
 //! [`PageSaved`] follows the save of a schema page's form, such as the application's settings, in the
 //! same way, and the run of an action on no record dispatches [`ResourceActionRan`], [`PageActionRan`]
 //! or [`PanelActionRan`], by where the action shows.
@@ -39,12 +42,18 @@
 //!
 //! | Event | When | Logged at |
 //! |---|---|---|
-//! | [`LoginFailed`] | A login with a wrong password or an unknown login, or by a user the panel denies | `warn` |
-//! | [`Lockout`] | A login over the throttle of its login or of its address | `warn` |
+//! | [`LoginFailed`] | A login that the panel refused, for its [`LoginFailure`] | `warn` |
+//! | [`SecondFactorFailed`] | A wrong code, recovery code or passkey at the login's second step | `warn` |
+//! | [`SecondFactorChanged`] | A user turned a second factor on or off, or added or removed a passkey | `info` |
+//! | [`RecoveryCodesRegenerated`] | A user replaced their recovery codes | `info` |
+//! | [`Lockout`] | A login over the throttle of its login or of its network | `warn` |
 //! | [`LoggedIn`] | A login, or a remember cookie that logged its user in again | `info` |
 //! | [`LoggedOut`] | A logout | `info` |
 //! | [`PasswordResetRequested`] | A request for a reset link, whether or not the address has an account | `info` |
 //! | [`PasswordReset`] | A new password set through a reset link | `info` |
+//! | [`PasswordChanged`] | A user changed their password on the profile | `info` |
+//! | [`LoggedOutForInactivity`] | A user who did nothing for as long as the panel allows, once their browser asks for a page again | `info` |
+//! | [`OtherDevicesLoggedOut`] | A user logged out their other devices on the profile | `info` |
 //! | [`AuthorizationDenied`] | A `403` to a logged-in user, or a denied save that goes back to its form | `warn` |
 //! | [`ExportDownloaded`] | The download of a streamed export or of a queued export's file | `info` |
 //! | [`ImportStarted`] | An import that the panel queued | `info` |
@@ -55,6 +64,7 @@
 //! | [`EmailChangeReverted`] | The old address's link that undid or blocked a change | `warn` |
 //! | [`ImpersonationStarted`] | A user who began to act as another | `warn` |
 //! | [`ImpersonationStopped`] | A user who stopped acting as another | `info` |
+//! | [`AccountDeleted`] | A user who deleted their own account from the profile | `warn` |
 //! | [`AccessTokenCreated`] | A user created a personal access token | `info` |
 //! | [`AccessTokenRevoked`] | A user, or an admin, revoked a personal access token | `info` |
 //! | [`AiClientAuthorized`] | A user, or an organization's identity provider, granted an AI client access | `info` |
@@ -63,7 +73,9 @@
 //! | [`AiGrantRefused`] | The authorization server refused an identity provider's grant | `warn` |
 //!
 //! They run their listeners as they are dispatched, outside any transaction. A listener that fails
-//! is reported, and the request goes on.
+//! is reported, and the request goes on. [`AccountDeleted`] is the exception: the deletion's
+//! transaction dispatches it before the user's row goes, so that a listener marked
+//! `#[listener(at_dispatch)]` still finds the user, and the others run once it commits.
 //!
 //! Beside them, the panel dispatches Laravel's own events, `laravel::auth::events`, once for each
 //! login, sign-up and reset, so that a listener of the application's hears the panel's as it hears the
@@ -77,6 +89,8 @@
 //! - Starting and stopping an impersonation dispatch `LoggedIn`, as any use of Laravel's guard does.
 //!   The hidden context holds [`ACTOR`] then, and at no other login of the panel's.
 
+use std::collections::BTreeMap;
+
 use laravel::context::Context;
 use laravel::event::Event;
 use laravel::queue::Queueable;
@@ -87,6 +101,7 @@ use serde_json::Value;
 use crate::ai::Grant;
 use crate::i18n::Label;
 use crate::macro_support::dispatch;
+use crate::schema::SelectOption;
 
 /// The hidden [context](laravel::context) value that holds the key of the user a panel request is
 /// for, as JSON. `Authenticate` adds it, so the jobs and workflows that a resource's hooks start
@@ -100,6 +115,17 @@ pub const PANEL: &str = "halogen.panel";
 /// panel's MCP server, its HTTP API and its assistant keep for their calls, so the jobs and
 /// workflows that a write starts read it too. Without one, the writes are the panel's own.
 pub const ORIGIN: &str = "halogen.origin";
+
+const IP: &str = "halogen.ip";
+
+pub(crate) fn enter_ip(request: &laravel::http::Request) {
+    laravel::context::add_hidden(IP, request.ip().to_string());
+}
+
+// For what a host's own code may call outside a request too.
+pub(crate) fn current_ip() -> Option<String> {
+    Context::current().and_then(|_| laravel::context::get_hidden(IP))
+}
 
 /// Where a write comes from (D25, D49): the panel's own pages, an AI client through the panel's MCP
 /// server, a client of its HTTP API, or the panel's assistant. The write events and
@@ -159,7 +185,8 @@ pub const MASKED: &str = "[redacted]";
 /// `null`. A `#[belongs_to_many]` field's values are the keys of the records it links, as text.
 ///
 /// The activity log keeps an action's [`ActionChange`] as one too, under the change's name and with its label.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FieldChange {
     /// The field's name.
     pub field: String,
@@ -171,6 +198,22 @@ pub struct FieldChange {
     pub old: Value,
     /// The value after the write.
     pub new: Value,
+    /// The titles of the records that either value names, as the writer's form showed them, by the field or by the path
+    /// of a select in a list's items. The activity log keeps them, and an event has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, Vec<SelectOption>>,
+}
+
+impl FieldChange {
+    /// The change of `field` from `old` to `new`.
+    pub fn new(field: impl Into<String>, old: impl Into<Value>, new: impl Into<Value>) -> Self {
+        Self {
+            field: field.into(),
+            old: old.into(),
+            new: new.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// What an action changed beyond its record's columns, such as the roles that it gave a user through another
@@ -181,6 +224,7 @@ pub struct FieldChange {
 /// action::changed(ActionChange::new("roles", "Roles", json!(before), json!(after)))?;
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ActionChange {
     /// What changed, such as `roles`.
     pub name: String,
@@ -193,7 +237,7 @@ pub struct ActionChange {
 }
 
 impl ActionChange {
-    /// The change of `name`, labelled `label`, words or a catalog's key, from `old` to `new`.
+    /// The change of `name`, labelled `label`, from `old` to `new`.
     pub fn new(name: impl Into<String>, label: impl Into<Label>, old: impl Into<Value>, new: impl Into<Value>) -> Self {
         Self {
             name: name.into(),
@@ -219,6 +263,7 @@ macro_rules! write_event {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+        #[non_exhaustive]
         pub struct $name {
             /// The path of the panel, such as `/admin`.
             pub panel: String,
@@ -226,6 +271,10 @@ macro_rules! write_event {
             pub resource: String,
             /// The record's key, such as `42`.
             pub key: Value,
+            /// The record's title, which its resource gives it. None without one, and for a column whose type or
+            /// whose model keeps its value secret.
+            #[serde(default)]
+            pub title: Option<String>,
             /// The key of the user who wrote the record.
             pub actor: Value,
             /// Where the write comes from.
@@ -260,10 +309,18 @@ write_event!(
     RecordDeleted
 );
 
+write_event!(
+    /// Files of a record that a panel deleted stay on their disk, since the disk refused to delete them or the database
+    /// couldn't tell whether another record holds them. Its changes hold the paths of each field, in the items of a
+    /// list as the record held them. The panel dispatches it once the delete commits, and reports each error.
+    FilesNotDeleted
+);
+
 macro_rules! action_event {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+        #[non_exhaustive]
         pub struct $name {
             /// The path of the panel, such as `/admin`.
             pub panel: String,
@@ -271,6 +328,10 @@ macro_rules! action_event {
             pub resource: String,
             /// The record's key, such as `42`.
             pub key: Value,
+            /// The record's title, which its resource gives it. None without one, and for a column whose type or
+            /// whose model keeps its value secret.
+            #[serde(default)]
+            pub title: Option<String>,
             /// The key of the user who ran the action.
             pub actor: Value,
             /// Where the run comes from.
@@ -312,6 +373,7 @@ action_event!(
 
 /// A user ran an action of a resource on no record, such as one of its list's header.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct ResourceActionRan {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -329,6 +391,7 @@ impl WriteEvent for ResourceActionRan {}
 
 /// A user ran a header action of a schema page, a custom page or a dashboard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PageActionRan {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -347,6 +410,7 @@ impl WriteEvent for PageActionRan {}
 
 /// A user ran an action of the panel itself, such as one of its user menu.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PanelActionRan {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -367,6 +431,7 @@ impl WriteEvent for PanelActionRan {}
 /// hold one, and the user's current password isn't among them. A save that changes no field dispatches
 /// none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PageSaved {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -400,27 +465,142 @@ pub trait SecurityEvent: std::fmt::Debug + Send + Sync + 'static {
     fn log(&self);
 }
 
-/// A login failed: a wrong password, a login that no account has, or a user whom the panel's access
-/// rule denies, which the login page answers alike. Logged at `warn`.
+/// Why the panel refused a login. The login page never says which, so that it tells no one who has an
+/// account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoginFailure {
+    /// A wrong password, or a login, a social account or a passkey that no user has.
+    Credentials,
+    /// The user proved who they are, and the panel's access rule denies them.
+    PanelAccess,
+    /// The login page's own check refused the login before its password was checked.
+    LoginPage,
+}
+
+impl LoginFailure {
+    // `denied` proved who they are.
+    pub(crate) fn of<U>(denied: Option<&U>) -> Self {
+        denied.map_or(Self::Credentials, |_| Self::PanelAccess)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Credentials => "credentials",
+            Self::PanelAccess => "panel_access",
+            Self::LoginPage => "login_page",
+        }
+    }
+}
+
+/// The panel refused a login, for its [`LoginFailure`]. Logged at `warn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct LoginFailed {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
-    /// The login typed, such as an email address.
+    /// The login typed, such as an email address, a social account's, such as `github:1234`, or `passkey` for a
+    /// login with a passkey, which names none.
     pub login: String,
+    /// Why the login was refused.
+    pub reason: LoginFailure,
     /// The client's IP address.
     pub ip: String,
 }
 
 impl SecurityEvent for LoginFailed {
     fn log(&self) {
-        tracing::warn!(panel = %self.panel, login = %self.login, ip = %self.ip, "Panel login failed");
+        tracing::warn!(
+            panel = %self.panel,
+            login = %self.login,
+            reason = self.reason.as_str(),
+            ip = %self.ip,
+            "Panel login failed"
+        );
+    }
+}
+
+/// A user turned one of their second factors on or off, or added or removed a passkey. Logged at
+/// `info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct SecondFactorChanged {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The user's key.
+    pub actor: Value,
+    /// `app`, `email` or `passkey`.
+    pub factor: String,
+    /// Whether the user turned it on, or added the passkey.
+    pub enabled: bool,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for SecondFactorChanged {
+    fn log(&self) {
+        tracing::info!(
+            panel = %self.panel,
+            actor = %self.actor,
+            factor = %self.factor,
+            enabled = self.enabled,
+            ip = %self.ip,
+            "Panel second factor changed"
+        );
+    }
+}
+
+/// A user replaced the recovery codes of their authenticator app, which the event never holds. The old
+/// codes stopped working. Logged at `info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct RecoveryCodesRegenerated {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The user's key.
+    pub actor: Value,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for RecoveryCodesRegenerated {
+    fn log(&self) {
+        tracing::info!(panel = %self.panel, actor = %self.actor, ip = %self.ip, "Panel recovery codes regenerated");
+    }
+}
+
+/// The panel refused an answer to the login's second step. Logged at `warn`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct SecondFactorFailed {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The key of the user whose login asked for it.
+    pub actor: Value,
+    /// The ID of the factor, such as `app`, `email` or `passkey`, or `recovery_code`. It is empty for one that the
+    /// user hasn't turned on.
+    pub factor: String,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for SecondFactorFailed {
+    fn log(&self) {
+        tracing::warn!(
+            panel = %self.panel,
+            actor = %self.actor,
+            factor = %self.factor,
+            ip = %self.ip,
+            "Panel second factor failed"
+        );
     }
 }
 
 /// A login was refused before its password was checked, because the attempts of its login from the
-/// address, or of the address whatever the login, are over the throttle. Logged at `warn`.
+/// network, or of the network whatever the login, are over the throttle. Logged at `warn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct Lockout {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -439,6 +619,7 @@ impl SecurityEvent for Lockout {
 /// A user logged in to the panel, or came back to it with a remember cookie after their session ended.
 /// Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct LoggedIn {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -465,6 +646,7 @@ impl SecurityEvent for LoggedIn {
 
 /// A user logged out of the panel. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct LoggedOut {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -481,6 +663,7 @@ impl SecurityEvent for LoggedOut {
 /// A guest asked for a password reset link for an email address, which the panel answers alike whether
 /// or not an account has it. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PasswordResetRequested {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -496,9 +679,10 @@ impl SecurityEvent for PasswordResetRequested {
     }
 }
 
-/// A user set a new password through a reset link, which logged them out of their other sessions.
-/// Logged at `info`.
+/// A user set a new password through a reset link, which logs them out of their other sessions and
+/// ends their access tokens and connected clients. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PasswordReset {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -514,10 +698,68 @@ impl SecurityEvent for PasswordReset {
     }
 }
 
+/// A user changed their password on the profile, which asks for the old one. Logged at `info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct PasswordChanged {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The user's key.
+    pub actor: Value,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for PasswordChanged {
+    fn log(&self) {
+        tracing::info!(panel = %self.panel, actor = %self.actor, ip = %self.ip, "Panel password changed");
+    }
+}
+
+/// A user logged out every device but the one they are on from the profile, which asks for their
+/// password. Logged at `info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct OtherDevicesLoggedOut {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The user's key.
+    pub actor: Value,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for OtherDevicesLoggedOut {
+    fn log(&self) {
+        tracing::info!(panel = %self.panel, actor = %self.actor, ip = %self.ip, "Panel other devices logged out");
+    }
+}
+
+/// The panel logged a user out because they did nothing for as long as its
+/// [`idle_timeout`](crate::Panel::idle_timeout) allows. It is dispatched as their browser next asks for
+/// a page or saves, so a browser that never comes back dispatches none. Logged at `info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct LoggedOutForInactivity {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The user's key, or the key of the one who acted as them.
+    pub actor: Value,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for LoggedOutForInactivity {
+    fn log(&self) {
+        tracing::info!(panel = %self.panel, actor = %self.actor, ip = %self.ip, "Panel logout for inactivity");
+    }
+}
+
 /// The panel denied a logged-in user's request: a `403` from its access rule, a policy, a field they
 /// may not change or a signed link that doesn't hold, or a save that the policy denies, which goes
 /// back to its form with the denial as a toast. Logged at `warn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AuthorizationDenied {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -554,6 +796,7 @@ impl SecurityEvent for AuthorizationDenied {
 /// A user downloaded an export: the CSV file of a streamed one, or the file of a queued one, which
 /// `file` names. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct ExportDownloaded {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -582,6 +825,7 @@ impl SecurityEvent for ExportDownloaded {
 /// How an import ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ImportEnd {
     /// Each row of the file was written or refused.
     Finished,
@@ -594,6 +838,7 @@ pub enum ImportEnd {
 /// An import ended, with the rows that it wrote and refused by then. Logged at `info`, or at `warn`
 /// when it failed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct ImportEnded {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -636,6 +881,7 @@ impl SecurityEvent for ImportEnded {
 
 /// A user started an import, which the panel queued. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct ImportStarted {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -662,6 +908,7 @@ impl SecurityEvent for ImportStarted {
 
 /// A guest signed up through the panel's registration, which logged them in. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct Registered {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -681,21 +928,25 @@ impl SecurityEvent for Registered {
 /// one a notice with a link to revert the change. The address stays as it was until the new one is
 /// verified. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct EmailChangeRequested {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
     /// The user's key.
     pub actor: Value,
+    /// The client's IP address, or `None` outside a request.
+    pub ip: Option<String>,
 }
 
 impl SecurityEvent for EmailChangeRequested {
     fn log(&self) {
-        tracing::info!(panel = %self.panel, actor = %self.actor, "Panel email change requested");
+        tracing::info!(panel = %self.panel, actor = %self.actor, ip = self.ip.as_deref(), "Panel email change requested");
     }
 }
 
 /// A user verified their new email address through its link, which made it theirs. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct EmailChanged {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -714,6 +965,7 @@ impl SecurityEvent for EmailChanged {
 /// The old address's link undid an email change, or blocked one that waited for its verification.
 /// Logged at `warn`, since the owner of the old address didn't want the change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct EmailChangeReverted {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -729,8 +981,28 @@ impl SecurityEvent for EmailChangeReverted {
     }
 }
 
+/// A user deleted their own account from the profile. The deletion's transaction dispatches it
+/// before the user's row goes, and logs it at `warn` once it commits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
+pub struct AccountDeleted {
+    /// The path of the panel, such as `/admin`.
+    pub panel: String,
+    /// The key of the user whose account it was.
+    pub actor: Value,
+    /// The client's IP address.
+    pub ip: String,
+}
+
+impl SecurityEvent for AccountDeleted {
+    fn log(&self) {
+        tracing::warn!(panel = %self.panel, actor = %self.actor, ip = %self.ip, "Panel account deleted");
+    }
+}
+
 /// A user began to act as another, whom the panel then shows them as. Logged at `warn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct ImpersonationStarted {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -756,6 +1028,7 @@ impl SecurityEvent for ImpersonationStarted {
 
 /// A user stopped acting as another, and is themselves again. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct ImpersonationStopped {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -763,6 +1036,8 @@ pub struct ImpersonationStopped {
     pub actor: Value,
     /// The key of the user impersonated.
     pub impersonated: Value,
+    /// The client's IP address.
+    pub ip: String,
 }
 
 impl SecurityEvent for ImpersonationStopped {
@@ -771,6 +1046,7 @@ impl SecurityEvent for ImpersonationStopped {
             panel = %self.panel,
             actor = %self.actor,
             impersonated = %self.impersonated,
+            ip = %self.ip,
             "Panel impersonation stopped"
         );
     }
@@ -779,6 +1055,7 @@ impl SecurityEvent for ImpersonationStopped {
 /// A user confirmed it's them on the confirm page, with their password or their second factor,
 /// before an action that requires it. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PasswordConfirmed {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -797,6 +1074,7 @@ impl SecurityEvent for PasswordConfirmed {
 /// A user answered the confirm page wrong: a password that isn't theirs, or a second factor's code
 /// or passkey that doesn't pass. Logged at `warn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct PasswordConfirmationFailed {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -814,6 +1092,7 @@ impl SecurityEvent for PasswordConfirmationFailed {
 
 /// A user created a personal access token, whose plain text the event never holds. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AccessTokenCreated {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -827,6 +1106,8 @@ pub struct AccessTokenCreated {
     pub grant: Grant,
     /// When the token stops working.
     pub expires_at: Timestamp,
+    /// The client's IP address, or `None` outside a request.
+    pub ip: Option<String>,
 }
 
 impl SecurityEvent for AccessTokenCreated {
@@ -837,14 +1118,16 @@ impl SecurityEvent for AccessTokenCreated {
             token = %self.token,
             grant = %self.grant,
             expires_at = %self.expires_at,
+            ip = self.ip.as_deref(),
             "Panel access token created"
         );
     }
 }
 
-/// A user revoked one of their personal access tokens, or an admin revoked another user's. Logged at
-/// `info`.
+/// A user revoked one of their personal access tokens, or ended it with a reset of their password, or
+/// an admin revoked another user's. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AccessTokenRevoked {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -854,6 +1137,10 @@ pub struct AccessTokenRevoked {
     pub user: Value,
     /// The token's ID.
     pub token: String,
+    /// The token's name, such as `Claude Code`.
+    pub name: String,
+    /// The client's IP address, or `None` outside a request.
+    pub ip: Option<String>,
 }
 
 impl SecurityEvent for AccessTokenRevoked {
@@ -863,6 +1150,7 @@ impl SecurityEvent for AccessTokenRevoked {
             actor = %self.actor,
             user = %self.user,
             token = %self.token,
+            ip = self.ip.as_deref(),
             "Panel access token revoked"
         );
     }
@@ -871,6 +1159,7 @@ impl SecurityEvent for AccessTokenRevoked {
 /// An AI client gained access to a user's account: the user allowed it on the consent page, or an
 /// organization's identity provider granted it, which `issuer` names. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AiClientAuthorized {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -882,6 +1171,10 @@ pub struct AiClientAuthorized {
     pub grant: Grant,
     /// The identity provider that granted the access, or `None` for the user's consent.
     pub issuer: Option<String>,
+    /// The name that the client gives itself, such as `Claude`.
+    pub name: String,
+    /// The client's IP address, or `None` outside a request.
+    pub ip: Option<String>,
 }
 
 impl SecurityEvent for AiClientAuthorized {
@@ -892,14 +1185,16 @@ impl SecurityEvent for AiClientAuthorized {
             client = %self.client,
             grant = %self.grant,
             issuer = self.issuer.as_deref(),
+            ip = self.ip.as_deref(),
             "Panel AI client authorized"
         );
     }
 }
 
-/// A user revoked an AI client's access to their account, or an admin revoked it, which revoked the
-/// client's tokens. Logged at `info`.
+/// A user revoked an AI client's access to their account, or ended it with a reset of their password,
+/// or an admin revoked it, which revoked the client's tokens. Logged at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AiClientRevoked {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -909,6 +1204,10 @@ pub struct AiClientRevoked {
     pub user: Value,
     /// The client's ID.
     pub client: String,
+    /// The name that the client gives itself, such as `Claude`.
+    pub name: String,
+    /// The client's IP address, or `None` outside a request.
+    pub ip: Option<String>,
 }
 
 impl SecurityEvent for AiClientRevoked {
@@ -918,6 +1217,7 @@ impl SecurityEvent for AiClientRevoked {
             actor = %self.actor,
             user = %self.user,
             client = %self.client,
+            ip = self.ip.as_deref(),
             "Panel AI client revoked"
         );
     }
@@ -926,6 +1226,7 @@ impl SecurityEvent for AiClientRevoked {
 /// A user granted an AI client scopes that its earlier consent left out, as a step-up asks. Logged
 /// at `info`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AiScopeElevated {
     /// The path of the panel, such as `/admin`.
     pub panel: String,
@@ -935,6 +1236,10 @@ pub struct AiScopeElevated {
     pub client: String,
     /// The scopes that the step-up added.
     pub added: Grant,
+    /// The name that the client gives itself, such as `Claude`.
+    pub name: String,
+    /// The client's IP address, or `None` outside a request.
+    pub ip: Option<String>,
 }
 
 impl SecurityEvent for AiScopeElevated {
@@ -944,6 +1249,7 @@ impl SecurityEvent for AiScopeElevated {
             actor = %self.actor,
             client = %self.client,
             added = %self.added,
+            ip = self.ip.as_deref(),
             "Panel AI scope elevated"
         );
     }
@@ -952,6 +1258,7 @@ impl SecurityEvent for AiScopeElevated {
 /// The panel's authorization server refused an identity provider's grant for an AI client, and
 /// issued nothing. It carries the reason, never the assertion. Logged at `warn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event, Queueable)]
+#[non_exhaustive]
 pub struct AiGrantRefused {
     /// The path of the panel, such as `/admin`.
     pub panel: String,

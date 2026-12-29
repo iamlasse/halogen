@@ -1,12 +1,11 @@
 use laravel::prelude::*;
 
-use crate::form::Field;
-use crate::form::options::OptionsQuery;
+use crate::http::handlers::option_forms::{OfType, of_schema, related_to};
 use crate::panel::AnyPanel;
-use crate::relation_manager::bind;
+use crate::relation_manager::bind_for;
 use crate::resource::Narrowing;
 use crate::resource::select_table::select_table;
-use crate::schema::SelectTable;
+use crate::schema::{BuiltinActionName, SelectTable};
 use crate::tenancy::{FiveSegments, Segments};
 use crate::{Panel, PanelId, PanelUser, Resource};
 
@@ -28,23 +27,10 @@ async fn of_field<U: PanelUser>(
     field: &str,
     request: &Request,
 ) -> laravel::Result<Json<SelectTable>> {
-    let access = resource.schema().form_access(user).await?;
-    if !access.select_modals(field).table_select {
-        return Err(laravel::abort(403));
-    }
-    let related = panel
-        .related(user, resource, field)
-        .await?
-        .ok_or_else(|| laravel::abort(403))?;
-    let mut options = resource
-        .schema()
-        .form_fields()
-        .into_iter()
-        .filter(|candidate| candidate.name() == field)
-        .find_map(Field::relationship)
-        .cloned()
-        .ok_or_else(|| laravel::abort(404))?;
-    options.set_except(OptionsQuery::of(request).record.as_deref());
+    let of = OfType::asked_by(request);
+    let mut options = of_schema(resource, user, field, &of).await?;
+    let related = related_to(panel, user, &options, options.has_table_select()).await?;
+    options.set_except(of.record.as_deref());
     let query = request.uri().query().unwrap_or_default();
     Ok(Json(
         select_table(panel, user, related, Narrowing::of_choices(options), query).await?,
@@ -60,7 +46,14 @@ pub(crate) mod relation_managers {
         Params(Segments((slug, key, relation, field))): Params<Segments<(String, String, String, String)>>,
         request: Request,
     ) -> laravel::Result<Json<SelectTable>> {
-        let manager = bind(&panel, &user, &slug, &key, &relation).await?;
+        let manager = bind_for(
+            &panel,
+            &user,
+            &slug,
+            (&key, &relation),
+            BuiltinActionName::Edit.as_str(),
+        )
+        .await?;
         of_field(&panel, &user, &*manager, &field, &request).await
     }
 }
@@ -78,7 +71,7 @@ pub(crate) mod relation_manager_actions {
         if field != LINKED {
             return Err(laravel::abort(404));
         }
-        let manager = bind(&panel, &user, &slug, &key, &relation).await?;
+        let manager = bind_for(&panel, &user, &slug, (&key, &relation), &action).await?;
         let narrowing = manager.linkable_table(&user, &action).await?;
         let related = panel
             .resource_of(manager.identity().model())

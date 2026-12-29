@@ -8,17 +8,20 @@ use serde_json::{Map, Value};
 use super::form::field_problems;
 use super::{AnyPage, Navigation, PageOptions, PageTable, PanelPage, navigation, unique_in};
 use crate::action::{ActionResult, Input, PageActions, form_action};
-use crate::activity_log::timeline::Narrowing;
+use crate::activity_log::timeline::{Narrowing, RunLabel};
 use crate::cluster::ClusterInfo;
 use crate::form::options::{related_models, related_resources};
+use crate::form::save_buttons_problem;
 use crate::form::state::{after_validation_problem, live_fields_problem};
 use crate::form::{FileRules, Form, FormInput, FormSpec, ItemKeys, Operation, StoredFiles, UploadTarget, store_files};
 use crate::http::user_decisions::decided_once;
 use crate::i18n::Label;
 use crate::macro_support::hooked;
+use crate::model_type::ModelType;
 use crate::navigation::Badge;
 use crate::panel::{AbilityList, AnyPanel, Decider};
-use crate::resource::{BoxFuture, Write, WriteKind};
+use crate::resource::engine::record_files::FileHolders;
+use crate::resource::{BoxFuture, Write};
 use crate::schema::{self, Version, Width};
 use crate::widgets::{WidgetConfiguration, Widgets};
 use crate::{Admin, PanelId};
@@ -170,7 +173,7 @@ pub trait Page: PanelPage {
         actions
     }
 
-    /// Handles the form's validated `data`: the toast that the result names, or else "Saved.", and the
+    /// Handles the form's validated `data`: the toast that the result names, or else "Saved", and the
     /// page it leads to, or else the page itself. A client error such as `laravel::abort_with(409, "..")`
     /// shows its message as a danger toast, and the form keeps what the user typed. It runs in a
     /// database transaction when the panel's [`database_transactions`](crate::Panel::database_transactions)
@@ -326,6 +329,11 @@ impl<P: Page> Registered<P> {
                 ));
             }
         }
+        problems.extend(crate::widgets::hidden_by_default_problems(
+            name,
+            self.header_widgets.iter().chain(&self.footer_widgets),
+            "a dashboard",
+        ));
         if let Some(table) = P::table() {
             problems.extend(table.problems(&format!("{name}'s table")));
         }
@@ -335,12 +343,6 @@ impl<P: Page> Registered<P> {
         if P::HAS_VERSION && self.form.fields().any(|field| field.name() == VERSION) {
             problems.push(format!(
                 "{name} has a `version`, which its form sends under the name of its field `version`: rename the field"
-            ));
-        }
-        if !P::HAS_SUBMIT && !P::HAS_ACTIVITY_LOG && self.actions.is_empty() {
-            problems.push(format!(
-                "{name} has no `submit` and no header actions, so the activity log records nothing of it: remove its \
-                 `without_activity_log`"
             ));
         }
         if !P::HAS_SUBMIT {
@@ -360,6 +362,7 @@ impl<P: Page> Registered<P> {
                 &format!("{name}'s read-only form"),
             ));
         }
+        problems.extend(save_buttons_problem(&self.form, &format!("{name}'s form")));
         problems.extend(field_problems(name, &self.form));
         problems
     }
@@ -407,7 +410,7 @@ impl<P: Page> Registered<P> {
         &self,
         panel: &AnyPanel<P::User>,
         user: &P::User,
-        input: Map<String, Value>,
+        write: Write,
         mounted: Option<Map<String, Value>>,
     ) -> laravel::Result<(P::Data, StoredFiles)> {
         let operation = Self::operation(mounted.is_some(), true);
@@ -416,7 +419,7 @@ impl<P: Page> Registered<P> {
             &self.form,
             operation,
             user,
-            Write::sent(WriteKind::Form, input),
+            write,
             mounted.as_ref(),
             rules,
             &[],
@@ -425,14 +428,14 @@ impl<P: Page> Registered<P> {
         .await?;
         let related = related_resources(panel, &self.form);
         validated
-            .check_relationships(&self.form, user, &related, mounted.as_ref(), None)
+            .check_relationships(&self.form, user, &related, mounted.as_ref(), None, operation)
             .await?;
         validated
             .stop_precognition_after_step(&self.form, operation, user)
             .await?;
         let mut values = validated.into_values();
         let stored = mounted.clone().map(Value::Object);
-        let files = store_files(
+        let mut files = store_files(
             &self.form,
             &UploadTarget::Page(self.path.clone()),
             &mut values,
@@ -441,6 +444,7 @@ impl<P: Page> Registered<P> {
             &ItemKeys::default(),
         )
         .await?;
+        files.keep_held(FileHolders::of(panel.edit_forms()));
         for (name, value) in mounted.into_iter().flatten() {
             values.entry(name).or_insert(value);
         }
@@ -479,6 +483,10 @@ impl<P: Page> AnyPage<P::User> for Registered<P> {
 
     fn slug(&self) -> &str {
         &self.path
+    }
+
+    fn read_labels(&self) {
+        drop(self.schema());
     }
 
     fn navigation(&self) -> Option<Navigation> {
@@ -535,11 +543,11 @@ impl<P: Page> AnyPage<P::User> for Registered<P> {
         self.options.title_or(P::title).text()
     }
 
-    fn narrowing<'a>(&'a self, user: &'a P::User) -> BoxFuture<'a, Narrowing> {
+    fn narrowing<'a>(&'a self, user: &'a P::User) -> BoxFuture<'a, Narrowing<'a>> {
         Box::pin(Narrowing::of_page(self.title(), &self.form, self.action_labels(), user))
     }
 
-    fn action_labels(&self) -> Vec<(String, String)> {
+    fn action_labels(&self) -> Vec<(String, RunLabel)> {
         let mut labels = self.actions.labels();
         labels.extend(crate::activity_log::timeline::form_action_labels(self.form.actions()));
         labels
@@ -568,7 +576,13 @@ impl<P: Page> AnyPage<P::User> for Registered<P> {
         input: Map<String, Value>,
         transactions: bool,
     ) -> BoxFuture<'a, ActionResult> {
-        Box::pin(self.actions.run(user, self.slug(), action, input, transactions))
+        Box::pin(self.actions.run(
+            user,
+            self.slug(),
+            action,
+            crate::action::run::RunInput::new(input),
+            transactions,
+        ))
     }
 
     fn upload_rules<'a>(
@@ -592,7 +606,7 @@ impl<P: Page> AnyPage<P::User> for Registered<P> {
         })
     }
 
-    fn related_models(&self) -> Vec<(&'static str, TypeId)> {
+    fn related_models(&self) -> Vec<(&'static str, ModelType)> {
         related_models(&self.form)
     }
 

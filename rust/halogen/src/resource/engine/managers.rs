@@ -6,15 +6,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use laravel::validation::{Rule, Rules};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+use super::relations::RelatedPeek;
 use crate::action::form_action::form_actions_problem;
+use crate::action::run::RunInput;
 use crate::action::{ActionsSpec, BulkActionsSpec, RecordLessAction};
+use crate::form::save_buttons_problem;
 use crate::form::state::{after_validation_problem, live_fields_problem};
 use crate::form::{FormInput, FormSpec, Operation, has_uploads, item_form_fields};
+use crate::model_type::ModelType;
 use crate::panel::AbilityList;
 use crate::relation_manager::HeaderActions;
-use crate::resource::{BoxFuture, ErasedRecord, ModelResource, Narrowing, RecordOptions, Resource, Write, WriteKind};
+use crate::resource::{BoxFuture, ErasedRecord, ModelResource, Narrowing, Resource, Write, WriteKind};
 use crate::schema::Icon;
 use crate::schema::{ActionItem, BuiltinActionName, SelectOption};
 use crate::table::TableSpec;
@@ -31,7 +35,7 @@ pub trait ManagesRelation<U>: Send + Sync + 'static {
     fn owner_model(&self) -> TypeId;
 
     /// The related model, whose resource in the panel scopes and authorizes the manager's records.
-    fn related_model(&self) -> TypeId;
+    fn related_model(&self) -> ModelType;
 
     /// What keeps the manager from booting, each naming the manager: the panel reports them at boot.
     fn problems(&self) -> &[String];
@@ -54,11 +58,35 @@ pub trait ManagesRelation<U>: Send + Sync + 'static {
     /// panel's boot asks for.
     fn queued_actions(&self) -> Vec<String>;
 
+    /// The form that creates and edits the manager's records, whose selects' option forms the panel's
+    /// boot checks. None by default.
+    fn form(&self) -> Option<&FormSpec> {
+        None
+    }
+
     /// The forms of the modals of the actions of the manager's rows and toolbar, their footer actions'
     /// included, by the action's name: the panel's boot asks for the resource of each model that their
     /// relationship selects choose records of. None by default.
     fn modal_forms(&self) -> Vec<(&str, &FormSpec)> {
         Vec::new()
+    }
+
+    /// The forms of the filters of the manager's table, by filter name, whose relationship selects need
+    /// their models' resources as the modals' do. None by default.
+    fn filter_forms(&self) -> Vec<(&str, &FormSpec)> {
+        Vec::new()
+    }
+
+    /// The actions that link records to the owner or unlink them, among `attach`, `associate`,
+    /// `detach` and `dissociate`, that the manager's header, rows and toolbar offer. None by default.
+    fn link_actions(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// The JSON Schema of the join row's values that an attach writes, its `join_row_form`'s, which a
+    /// client that attaches without the panel's pages fills in. None by default, as without one.
+    fn join_row_schema(&self) -> Option<Value> {
+        None
     }
 
     /// Lists in `list` what the manager's parts check, which the panel lists under its owner's
@@ -70,7 +98,12 @@ pub trait ManagesRelation<U>: Send + Sync + 'static {
 
     /// The columns of the manager's table that link to their related record, each with the related
     /// model, whose resource the panel's boot asks for. None by default.
-    fn related_links(&self) -> Vec<(&'static str, TypeId)> {
+    fn related_links(&self) -> Vec<(&'static str, ModelType)> {
+        Vec::new()
+    }
+
+    /// The columns of the manager's table that peek at their related record. None by default.
+    fn peeks(&self) -> Vec<RelatedPeek<'_>> {
         Vec::new()
     }
 
@@ -111,6 +144,13 @@ pub trait ManagesRelation<U>: Send + Sync + 'static {
         false
     }
 
+    /// Whether the manager lists a resource nested under the owner's
+    /// ([`RelationManagers::resource`](crate::relation_manager::RelationManagers::resource)), which the panel's
+    /// resource of the related model must then be. False by default.
+    fn lists_nested_resource(&self) -> bool {
+        false
+    }
+
     /// The manager of `owner`'s related records, which `related`, the related model's resource,
     /// scopes and authorizes. `owner` is the owner's record, which its resource found and authorized
     /// (see [`ResourceAuthorization::owner`](crate::resource::ResourceAuthorization::owner)), and which the
@@ -118,8 +158,34 @@ pub trait ManagesRelation<U>: Send + Sync + 'static {
     fn bind<'a>(
         &'a self,
         owner: &ErasedRecord<'_>,
-        related: &'a dyn Resource<U>,
+        related: RelatedResource<'a, U>,
     ) -> laravel::Result<Box<dyn BoundRelation<U> + 'a>>;
+}
+
+/// The panel's resource of a manager's related records, with the resource that it nests under, if any.
+pub struct RelatedResource<'a, U> {
+    /// The resource of the related model.
+    pub resource: &'a dyn Resource<U>,
+    /// The resource whose records' pages hold its own, for a nested one.
+    pub parent: Option<&'a dyn Resource<U>>,
+}
+
+impl<U> Clone for RelatedResource<'_, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<U> Copy for RelatedResource<'_, U> {}
+
+impl<U> std::fmt::Debug for RelatedResource<'_, U> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RelatedResource")
+            .field("resource", &self.resource.identity().slug())
+            .field("parent", &self.parent.map(|parent| parent.identity().slug()))
+            .finish()
+    }
 }
 
 /// A relation manager bound to its owner record: a [`Resource`] of the owner's related records,
@@ -142,13 +208,7 @@ pub trait BoundRelation<U>: Resource<U> {
     /// doesn't have is a `404`, one the user may not run a `403`, and a record it can't link a `422`.
     /// An attach writes each join row with the values of the manager's `join_row_form` in `input`,
     /// the modal's, once they pass its fields' rules.
-    fn link<'a>(
-        &'a self,
-        user: &'a U,
-        action: &'a str,
-        keys: &'a [String],
-        input: &'a Map<String, Value>,
-    ) -> BoxFuture<'a, ()>;
+    fn link<'a>(&'a self, user: &'a U, action: &'a str, keys: &'a [String], input: &'a RunInput) -> BoxFuture<'a, ()>;
 
     /// The records that the header action named `action` may link, at most
     /// [`OPTIONS_LIMIT`](crate::form::OPTIONS_LIMIT) of them: those of the related resource's query
@@ -232,7 +292,7 @@ pub fn add_join_rows(page: &mut Value, route_key: &str, table: &TableSpec, join_
 
 /// The built-in Export and Import that a relation manager with `fn export` and `fn import` shows in
 /// its header, to the users whom `exports` and `imports` tell.
-pub fn exchange_actions(exports: bool, imports: bool) -> Vec<ActionItem> {
+pub(crate) fn exchange_actions(exports: bool, imports: bool) -> Vec<ActionItem> {
     [
         (exports, BuiltinActionName::Export),
         (imports, BuiltinActionName::Import),
@@ -244,18 +304,19 @@ pub fn exchange_actions(exports: bool, imports: bool) -> Vec<ActionItem> {
 }
 
 /// The input that `user` gave the fields of `form`, a manager's `join_row_form`, in `input`, the
-/// attach modal's, once it passes the fields' rules, for the attach to take column by column.
+/// attach modal's, once it passes the fields' rules, for the attach to take column by column. A check
+/// keeps the errors of the fields that it asks about.
 pub async fn validate_join_row<U: Send + Sync + 'static>(
     form: &FormSpec,
     user: &U,
-    input: &Map<String, Value>,
+    input: &RunInput,
 ) -> laravel::Result<FormInput> {
     let unique = |_| -> Rule { unreachable!("the boot check refuses a join-row form's unique field") };
     FormInput::validate(
         form,
         Operation::Create,
         user,
-        Write::sent(WriteKind::Form, input.clone()),
+        Write::sent(WriteKind::Form, input.values.clone(), input.check.clone()),
         None,
         Rules::new(),
         &[],
@@ -278,6 +339,7 @@ pub fn join_row_problems(manager: &str, row: &str, form: &FormSpec, columns: &[&
     problems.extend(live_fields_problem(form, &modal));
     problems.extend(after_validation_problem(form, &modal));
     problems.extend(form_actions_problem(form, &modal));
+    problems.extend(save_buttons_problem(form, &modal));
     for field in form.fields() {
         let name = field.name();
         if !columns.contains(&name) {
@@ -318,16 +380,23 @@ pub fn join_row_problems(manager: &str, row: &str, form: &FormSpec, columns: &[&
     problems
 }
 
-/// The selects of `form`, `manager`'s, that have an option form, which only a resource's own form
-/// serves. A manager's form serves their options and their `table_select`.
-pub fn option_form_problems(manager: &str, form: &FormSpec) -> Vec<String> {
-    form.fields()
-        .filter(|field| field.relationship().is_some_and(RecordOptions::opens_option_form))
-        .map(|field| {
+/// What keeps `manager`'s rows from offering a copy, which the related resource makes through its own create.
+fn copy_problem<U: Send + Sync + 'static>(manager: &str, record_actions: &ActionsSpec<U>) -> Option<String> {
+    record_actions.copies_records().then(|| {
+        format!(
+            "{manager}'s `record_actions` shows `ReplicateAction`, which copies a record through its resource's \
+             create: show it on the related resource's own pages"
+        )
+    })
+}
+
+/// What keeps `manager`'s rows and toolbar from offering a file, whose link is a route of the related resource's own.
+fn download_problems<'a>(manager: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    names
+        .map(|name| {
             format!(
-                "{manager}'s form opens no option form: drop `create_option_form` and `edit_option_form` from its \
-                 `{}` select, which the resource's form can have",
-                field.name(),
+                "{manager}'s action `{name}` downloads a file, which a relation manager's can't: show it on the related \
+                 resource's own pages"
             )
         })
         .collect()
@@ -335,7 +404,7 @@ pub fn option_form_problems(manager: &str, form: &FormSpec) -> Vec<String> {
 
 /// What keeps `manager`'s actions from linking and unlinking records: `#[halogen::relation_manager]`
 /// compiles the writes of `compiled`, the actions that the manager's own functions name, and an
-/// action that another function adds to their lists shows without its write.
+/// action that another function adds to their lists shows without its write. A manager copies no record and downloads no file either.
 pub fn link_problems<M: ModelResource>(
     manager: &str,
     header_actions: &HeaderActions<M>,
@@ -367,7 +436,40 @@ pub fn link_problems<M: ModelResource>(
              compile its write: name `{action}` in `{place}` itself"
         )
     })
+    .chain(copy_problem(manager, record_actions))
+    .chain(download_problems(
+        manager,
+        record_actions.download_names().chain(toolbar_actions.download_names()),
+    ))
     .collect()
+}
+
+/// The actions among `attach`, `associate`, `detach` and `dissociate` that a manager offers: attach and associate when
+/// its header has them, and detach and dissociate when its rows or its toolbar do, as `places` list them.
+pub fn link_actions(attaches: bool, associates: bool, places: &[Vec<ActionItem>]) -> Vec<&'static str> {
+    let declared = |name: BuiltinActionName| {
+        places
+            .iter()
+            .flatten()
+            .flat_map(ActionItem::actions)
+            .any(|action| action.name == name.as_str())
+    };
+    [
+        (BuiltinActionName::Attach, attaches),
+        (BuiltinActionName::Associate, associates),
+        (BuiltinActionName::Detach, declared(BuiltinActionName::Detach)),
+        (BuiltinActionName::Dissociate, declared(BuiltinActionName::Dissociate)),
+    ]
+    .into_iter()
+    .filter(|(_, offered)| *offered)
+    .map(|(name, _)| name.as_str())
+    .collect()
+}
+
+/// The JSON Schema of the join row's values that `form`, a manager's `join_row_form`, takes on an attach.
+pub fn join_row_schema(form: &FormSpec) -> Value {
+    form.json_schema(Operation::Create, &crate::form::FieldAccess::default())
+        .to_value()
 }
 
 #[cfg(test)]
@@ -375,6 +477,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    use crate::ready::ready;
 
     #[laravel::model::join_row(table = "category_tag")]
     struct Beat {
@@ -388,14 +492,6 @@ mod tests {
 
     fn read_notes(editor: &Editor) -> bool {
         editor.is_admin
-    }
-
-    fn ready<T>(future: impl Future<Output = T>) -> T {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match std::pin::pin!(future).poll(&mut context) {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future isn't ready"),
-        }
     }
 
     #[test]

@@ -39,10 +39,7 @@ impl TableSource<User> for Parcels {
     const SORTABLE: &'static [&'static str] = &["name"];
 
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Parcel>> {
-        Ok(SourcePage {
-            rows: Vec::new(),
-            total: Some(0),
-        })
+        Ok(SourcePage::new(Vec::new()).total(0))
     }
 }
 
@@ -155,7 +152,9 @@ fn stamps(user: &User) -> Access {
 #[derive(Action)]
 pub struct Stamp;
 
-impl Action<ParcelResource> for Stamp {
+impl Action for Stamp {
+    type Model = Parcel;
+    type User = User;
     type Input = StampInput;
 
     fn definition(definition: ActionDefinition<Parcel, StampInput>) -> ActionDefinition<Parcel, StampInput> {
@@ -171,7 +170,9 @@ impl Action<ParcelResource> for Stamp {
     }
 }
 
-impl BulkAction<ParcelResource> for Stamp {
+impl BulkAction for Stamp {
+    type Model = Parcel;
+    type User = User;
     type Input = StampInput;
 
     fn definition(definition: ActionDefinition<Parcel, StampInput>) -> ActionDefinition<Parcel, StampInput> {
@@ -222,7 +223,9 @@ impl PanelAction<User> for Stamp {
 #[derive(Action)]
 pub struct StampInstead;
 
-impl Action<ParcelResource> for StampInstead {
+impl Action for StampInstead {
+    type Model = Parcel;
+    type User = User;
     type Input = StampInput;
 
     fn definition(definition: ActionDefinition<Parcel, StampInput>) -> ActionDefinition<Parcel, StampInput> {
@@ -239,8 +242,6 @@ impl Action<ParcelResource> for StampInstead {
 }
 
 impl FooterAction<StampInput> for StampInstead {
-    type Resource = ParcelResource;
-
     fn fill(_parcel: &Parcel, _user: &User, parent: StampInput) -> StampInput {
         parent
     }

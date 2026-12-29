@@ -71,8 +71,7 @@ async fn the_login_form_shows_its_fields(app: Application) -> laravel::Result<()
         .equals("form.components.0.autocomplete", "username")
         .equals("form.components.1.name", "password")
         .equals("form.components.1.revealable", true)
-        .equals("form.components.1.autocomplete", "current-password")
-        .equals("form.components.2.name", "remember");
+        .equals("form.components.1.autocomplete", "current-password");
     Ok(())
 }
 
@@ -88,7 +87,6 @@ async fn the_login_page_draws_a_plain_form_before_the_bundle_runs(app: Applicati
         .assert_see_html(r#"<label for="halogen-login-email">Email address</label>"#)
         .assert_see_html(r#"name="email" type="email" autocomplete="username" required autofocus"#)
         .assert_see_html(r#"name="password" type="password" autocomplete="current-password" required>"#)
-        .assert_see_html(r#"<input name="remember" type="checkbox" value="1">"#)
         .assert_see_html(r#"<button type="submit">Log in</button>"#);
     Ok(())
 }
@@ -112,7 +110,9 @@ async fn a_refused_plain_form_comes_back_with_its_error_and_the_login(app: Appli
         .with_cookies_from(&refused)
         .await
         .assert_see_html(r#"aria-invalid="true" aria-describedby="halogen-login-error""#)
-        .assert_see_html(r#"<p id="halogen-login-error" class="error">These credentials do not match our records.</p>"#)
+        .assert_see_html(
+            r#"<p id="halogen-login-error" class="error">Your login details are wrong. Check them and try again.</p>"#,
+        )
         .assert_see_html(&format!(r#"value="{}""#, editor.email));
     Ok(())
 }
@@ -245,7 +245,7 @@ async fn make_halogen_user_creates_a_staff_member_who_logs_in(app: Application) 
     ])
     .await
     .assert_successful()
-    .assert_error_output_contains("Created linh@theforge.example.");
+    .assert_error_output_contains("User linh@theforge.example created. Log in at ");
     // The new editor logs in, and sets up a second factor before anything else.
     let login = app
         .post("/admin/login")
@@ -262,7 +262,7 @@ async fn make_halogen_user_creates_a_staff_member_who_logs_in(app: Application) 
         .expects_question("Name", "Minh Pham")
         .expects_question("Email address", "minh@theforge.example")
         .expects_password("Password", "another secret")
-        .expects_choice("Role", Role::Moderator)
+        .expects_choice("Role", 4_usize)
         .await
         .assert_successful();
     let minh = User::query()

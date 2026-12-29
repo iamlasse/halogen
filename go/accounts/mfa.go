@@ -3,7 +3,6 @@ package accounts
 import (
 	"context"
 	"encoding/json/jsontext"
-	"fmt"
 	"slices"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 
 	"halogenhq.dev/halogen/internal/accountsession"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/schema"
 )
@@ -20,6 +20,8 @@ import (
 // host's and the plugins' own providers, to a panel's users, which
 // halogen.Panel.MultiFactorAuthentication turns on.
 type MultiFactorAuthentication struct {
+	factorsBinding
+
 	app       *AppAuthentication
 	email     *EmailAuthentication
 	passkeys  *PasskeyAuthentication
@@ -32,8 +34,18 @@ type MultiFactorAuthentication struct {
 // NewMultiFactorAuthentication returns a second step for users who enable a
 // provider.
 func NewMultiFactorAuthentication() *MultiFactorAuthentication {
-	return &MultiFactorAuthentication{}
+	m := &MultiFactorAuthentication{}
+	m.factorsBinding = m.bindMultiFactorAuthentication
+
+	return m
 }
+
+// Their own names keep the bindings' and the binder's types out of the
+// documentation.
+type (
+	factorsBinding    = accountsession.FactorsBinding
+	panelActionBinder = bind.PanelActionBinder
+)
 
 // App offers codes from an authenticator app.
 func (m *MultiFactorAuthentication) App(app *AppAuthentication) *MultiFactorAuthentication {
@@ -89,9 +101,7 @@ func (m *MultiFactorAuthentication) Provider[U auth.Authenticatable](provider Mu
 	return m
 }
 
-// BindMultiFactorAuthentication hands the panel the settings, which it
-// checks against the user's model when it boots.
-func (m *MultiFactorAuthentication) BindMultiFactorAuthentication() accountsession.Factors {
+func (m *MultiFactorAuthentication) bindMultiFactorAuthentication() accountsession.Factors {
 	factors := accountsession.Factors{
 		Passkeys: m.passkeys != nil, Providers: slices.Clone(m.providers), Order: slices.Clone(m.order), Required: m.required, Users: m.users,
 	}
@@ -194,17 +204,22 @@ type Passkey struct {
 	Credential jsontext.Value `json:"credential"`
 }
 
-// EmailAuthenticationCode is the queued mail that carries a sign-in code.
+// EmailAuthenticationCode is the queued mail that carries a sign-in code, in
+// the reader's language.
 type EmailAuthenticationCode struct {
 	Code             string
 	ExpiresInMinutes int
 }
 
 // Build returns the sign-in mail.
-func (e EmailAuthenticationCode) Build() mail.Message {
+func (e EmailAuthenticationCode) Build(ctx context.Context) mail.Message {
 	return mail.Message{
-		Subject: "Your sign-in code",
-		Text:    fmt.Sprintf("Enter %s to finish signing in. The code expires in %d minutes. If you didn't try to sign in, change your password.", e.Code, e.ExpiresInMinutes),
+		Subject: messages.Message(ctx, "mail.sign_in_code.subject"),
+		Text: paragraphs(
+			mailText(ctx, "mail.sign_in_code.intro", ""),
+			e.Code,
+			mailExpiry(ctx, "mail.sign_in_code.expiry", e.ExpiresInMinutes)+" "+messages.Message(ctx, "mail.sign_in_code.unexpected"),
+		),
 	}
 }
 
@@ -258,7 +273,7 @@ type MultiFactorAuthenticationProviderActions interface {
 // PanelAction is an action of the panel, which runs for the logged-in user
 // on no record.
 type PanelAction interface {
-	BindPanelAction(target bind.ActionTarget) (*bind.Action, error)
+	panelActionBinder
 }
 
 // Challenge is the challenge of a user whose password passed, with what

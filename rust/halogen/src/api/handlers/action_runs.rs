@@ -43,6 +43,17 @@ pub(crate) async fn store<U: PanelUser>(
         .bulk_actions()
         .contains(&name.as_str());
     let records = call.records();
+    if !is_bulk && selected.as_ref().is_some_and(Selected::names_records) {
+        match records.action(&name, &RunTarget::Resource).await {
+            Ok(_) => {
+                return Err(InvalidInput::new()
+                    .with("selection", "This action runs on no record: name none.")
+                    .into());
+            }
+            Err(ResourceError::NotFound) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let run = run_on(is_bulk, selected)?;
     let action = match records.action(&name, &run).await {
         Ok(action) => action,
@@ -81,13 +92,16 @@ pub(crate) async fn store<U: PanelUser>(
         RunTarget::Record { key, version: Some(_) } => Some(key.clone()),
         _ => None,
     };
-    let ran = match records.run_action(&action, run, keys.clone(), input).await {
+    let ran = match records
+        .run_action(&action, run, keys.clone(), input, call.reads())
+        .await
+    {
         Ok(ran) => ran,
         // Another run changed a record between the check and its lock.
-        Err(error @ (ResourceError::Stale(_) | ResourceError::Refused(_))) => {
+        Err(ResourceError::Stale(stale)) => {
             return match stale_key {
                 Some(key) => call.stale(&key).await,
-                None => Err(laravel::abort_with(412, error.to_string())),
+                None => Err(laravel::abort_with(412, stale.to_string())),
             };
         }
         Err(error) => return Err(problem::under("input", error.into())),
@@ -138,13 +152,18 @@ struct Selected {
     except: Vec<String>,
     filters: Map<String, Value>,
     search: Option<String>,
-    read: Option<String>,
+    tab: Option<String>,
+    lens: Option<String>,
 }
 
 impl Selected {
-    fn of(body: &Map<String, Value>) -> laravel::Result<Self> {
+    fn names_records(&self) -> bool {
+        self.all || !self.keys.is_empty()
+    }
+
+    fn of(body: &Map<String, Value>) -> laravel::Result<Option<Self>> {
         let selection = match body.get("selection") {
-            None | Some(Value::Null) => return Ok(Self::default()),
+            None | Some(Value::Null) => return Ok(None),
             Some(Value::Object(selection)) => selection,
             Some(_) => {
                 return Err(InvalidInput::new()
@@ -168,8 +187,9 @@ impl Selected {
                 ("all", Value::Bool(all)) => selected.all = *all,
                 ("filters", Value::Object(filters)) => selected.filters = filters.clone(),
                 ("search", Value::String(search)) => selected.search = Some(search.clone()),
-                ("read", Value::String(read)) => selected.read = Some(read.clone()),
-                ("all" | "filters" | "search" | "read", _) => {
+                ("tab", Value::String(tab)) => selected.tab = Some(tab.clone()),
+                ("lens", Value::String(lens)) => selected.lens = Some(lens.clone()),
+                ("all" | "filters" | "search" | "tab" | "lens", _) => {
                     invalid.add(format!("selection.{name}"), "It isn't of the type that it takes.");
                 }
                 _ => {
@@ -181,22 +201,32 @@ impl Selected {
             }
         }
         if invalid.is_empty() {
-            Ok(selected)
+            Ok(Some(selected))
         } else {
             Err(invalid.into())
         }
     }
 }
 
-fn run_on(is_bulk: bool, selected: Selected) -> laravel::Result<RunTarget> {
+fn run_on(is_bulk: bool, selected: Option<Selected>) -> laravel::Result<RunTarget> {
     if is_bulk {
-        let narrows = selected.read.is_some()
+        let Some(selected) = selected else {
+            return Err(InvalidInput::new()
+                .with(
+                    "selection",
+                    "This action runs on a selection of records: send their `keys`, or `all`.",
+                )
+                .into());
+        };
+        let narrows = selected.tab.is_some()
+            || selected.lens.is_some()
             || selected.search.is_some()
             || !selected.filters.is_empty()
             || !selected.except.is_empty();
         let selection = match (selected.all, selected.keys.is_empty()) {
             (true, true) => RecordSelection::All {
-                read: selected.read,
+                tab: selected.tab,
+                lens: selected.lens,
                 search: selected.search,
                 filters: selected.filters,
                 except: selected.except,
@@ -206,7 +236,7 @@ fn run_on(is_bulk: bool, selected: Selected) -> laravel::Result<RunTarget> {
                 return Err(InvalidInput::new()
                     .with(
                         "selection",
-                        "A selection is `keys`, or `all` with an optional `read`, `search`, `filters` and `except`.",
+                        "A selection is `keys`, or `all` with an optional `tab` or `lens`, `search`, `filters` and `except`.",
                     )
                     .into());
             }
@@ -216,6 +246,7 @@ fn run_on(is_bulk: bool, selected: Selected) -> laravel::Result<RunTarget> {
             versions: BTreeMap::new(),
         });
     }
+    let selected = selected.unwrap_or_default();
     if selected.all || selected.keys.len() > 1 {
         return Err(InvalidInput::new()
             .with("selection.keys", "This action runs on one record: name its key alone.")
@@ -298,18 +329,18 @@ mod tests {
 
     #[test]
     fn a_selection_is_keys_or_every_record_but_some() {
-        let body = json!({ "selection": { "all": true, "read": "pending", "except": ["7", 8], "search": "spam" } });
-        let selected = Selected::of(body.as_object().unwrap()).unwrap();
+        let body = json!({ "selection": { "all": true, "tab": "pending", "except": ["7", 8], "search": "spam" } });
+        let selected = Selected::of(body.as_object().unwrap()).unwrap().unwrap();
         assert!(selected.all);
         assert_eq!(selected.except, ["7", "8"]);
         let RunTarget::Records {
-            selection: RecordSelection::All { read, search, .. },
+            selection: RecordSelection::All { tab, search, .. },
             ..
-        } = run_on(true, selected).unwrap()
+        } = run_on(true, Some(selected)).unwrap()
         else {
             panic!("a bulk run on every record");
         };
-        assert_eq!((read.as_deref(), search.as_deref()), (Some("pending"), Some("spam")));
+        assert_eq!((tab.as_deref(), search.as_deref()), (Some("pending"), Some("spam")));
 
         let body = json!({ "selection": { "keys": "7", "everything": true } });
         let error = Selected::of(body.as_object().unwrap()).unwrap_err();
@@ -320,7 +351,7 @@ mod tests {
         for selection in [
             json!({ "keys": ["7"], "all": true }),
             json!({ "keys": ["7"], "except": ["8"] }),
-            json!({ "keys": ["7"], "read": "pending" }),
+            json!({ "keys": ["7"], "tab": "pending" }),
         ] {
             let body = json!({ "selection": selection });
             let selected = Selected::of(body.as_object().unwrap()).unwrap();
@@ -333,18 +364,40 @@ mod tests {
     }
 
     #[test]
+    fn a_bulk_run_tells_an_empty_selection_from_none() {
+        for body in [json!({ "selection": { "keys": [] } }), json!({ "selection": {} })] {
+            let selected = Selected::of(body.as_object().unwrap()).unwrap();
+            let RunTarget::Records {
+                selection: RecordSelection::Keys(keys),
+                ..
+            } = run_on(true, selected).unwrap()
+            else {
+                panic!("{body} selects keys");
+            };
+            assert!(keys.is_empty());
+        }
+        for body in [json!({}), json!({ "selection": null })] {
+            let error = run_on(true, Selected::of(body.as_object().unwrap()).unwrap()).unwrap_err();
+            let invalid = error.downcast_ref::<InvalidInput>().unwrap();
+            assert!(invalid.errors().contains_key("selection"), "{body}");
+        }
+    }
+
+    #[test]
     fn an_action_of_one_record_takes_one_key_or_none() {
         let one = Selected {
             keys: vec!["7".into()],
             ..Selected::default()
         };
-        assert!(matches!(run_on(false, one).unwrap(), RunTarget::Record { .. }));
-        assert_eq!(run_on(false, Selected::default()).unwrap(), RunTarget::Resource);
+        assert!(matches!(run_on(false, Some(one)).unwrap(), RunTarget::Record { .. }));
+        for none in [None, Some(Selected::default())] {
+            assert_eq!(run_on(false, none).unwrap(), RunTarget::Resource);
+        }
         let two = Selected {
             keys: vec!["7".into(), "8".into()],
             ..Selected::default()
         };
-        assert!(run_on(false, two).is_err());
+        assert!(run_on(false, Some(two)).is_err());
     }
 
     #[test]

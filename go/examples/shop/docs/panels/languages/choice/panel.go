@@ -1,8 +1,7 @@
-// Package admin holds the panel that offers a choice of languages, of the Go
-// edition's page "Translate a panel" (docs/go/panels/languages.md).
+// Package admin holds the panel that offers a choice of languages for
+// docs/panels/languages.md.
 package admin
 
-//#region panels/languages/7
 import (
 	"context"
 
@@ -23,7 +22,8 @@ import (
 func Panel() *halogen.Panel[models.User] {
 	return halogen.NewPanel("admin", policies.ViewPanel).
 		Renderer(react.New()).
-		Translations("es", []byte(`{"resources.created": "Creado."}`)).
+		//#region panels/languages/7
+		Translations("es", []byte(`{"resources.created": "Creado"}`)).
 		Locales("en", "es").
 		// The member's saved choice, or else the one this browser keeps.
 		LocaleFunc(func(r *web.Request, user *models.User) (string, error) {
@@ -35,6 +35,5 @@ func Panel() *halogen.Panel[models.User] {
 		OnLocaleChanged(func(ctx context.Context, user *models.User, locale string) error {
 			return model.Update(ctx, user, db.Values{"locale": locale})
 		})
+	//#endregion panels/languages/7
 }
-
-//#endregion panels/languages/7

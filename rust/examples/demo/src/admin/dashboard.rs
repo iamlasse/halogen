@@ -2,17 +2,16 @@ use std::time::Duration;
 
 use halogen::action::{PageAction, PageActions};
 use halogen::form::{DateRangePicker, Form, Select};
-use halogen::i18n::Catalog;
-use halogen::i18n::Label;
+use halogen::i18n::{Label, timezone};
 use halogen::widgets::{ContainerSize, Widgets};
 use halogen::{Action, ActionDefinition, ActionResult, Dashboard, Icon, PanelPage, ability};
 use halogen_health::HealthSummary;
 use laravel::auth::Access;
-use laravel::time::{ToSpan, civil, today};
+use laravel::lang;
+use laravel::time::{Timestamp, ToSpan, civil};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::navigation::Desk;
-use crate::admin::newsroom::Newsroom;
 use crate::admin::widgets::{
     AudienceOverview, NewSubscribers, NextMeetup, PendingComments, PostsByCategory, WriterFees,
 };
@@ -26,7 +25,7 @@ use crate::models::{
 pub struct DashboardFilters {
     /// The first day: 29 days before the last, unless set.
     pub from: Option<civil::Date>,
-    /// The last day: today, unless set.
+    /// The last day: today in the reader's time zone, unless set.
     pub to: Option<civil::Date>,
     /// The section whose posts the charts count, by subsection: every section, unless set.
     pub category_id: Option<i64>,
@@ -35,7 +34,9 @@ pub struct DashboardFilters {
 impl DashboardFilters {
     /// The days that the filters name, or else the last 30.
     pub fn days(&self) -> laravel::Result<(civil::Date, civil::Date)> {
-        let to = self.to.unwrap_or_else(today);
+        let to = self
+            .to
+            .unwrap_or_else(|| laravel::now().with_time_zone(timezone()).date());
         let from = match self.from {
             Some(from) => from.min(to),
             None => to.checked_sub(29.days())?,
@@ -44,12 +45,17 @@ impl DashboardFilters {
     }
 }
 
+/// The first moment of `day` in the reader's time zone.
+pub fn start_of_day(day: civil::Date) -> laravel::Result<Timestamp> {
+    Ok(day.to_zoned_datetime(timezone())?.start_of_day()?.timestamp())
+}
+
 /// The days on one calendar, from and to, which ends no earlier than it starts.
 fn days() -> DateRangePicker<DashboardFilters, Option<civil::Date>, Option<civil::Date>> {
     DateRangePicker::new(DashboardFilters::from, DashboardFilters::to)
-        .label(Newsroom::Days)
-        .start_label(Newsroom::From)
-        .end_label(Newsroom::To)
+        .label("Days")
+        .start_label("From")
+        .end_label("To")
 }
 
 /// The panel's home page: the editor-in-chief's morning.
@@ -71,8 +77,8 @@ impl Dashboard for AdminDashboard {
         form.columns(2).components((
             days(),
             Select::relationship(DashboardFilters::category_id, Category::name)
-                .label(Newsroom::DashboardSection)
-                .placeholder(Newsroom::DashboardEverySection)
+                .label("Section")
+                .placeholder("Every section")
                 .visible_for(ability!(CategoryPolicy::view_any)),
         ))
     }
@@ -120,7 +126,7 @@ impl PanelPage for AudienceDashboard {
 
     // The item leads its desk, whose name it would repeat.
     fn navigation_label() -> Label {
-        Newsroom::Overview.into()
+        "Overview".into()
     }
 }
 
@@ -137,7 +143,7 @@ impl Dashboard for AudienceDashboard {
     }
 
     fn filters(form: Form<DashboardFilters>) -> Form<DashboardFilters> {
-        form.components((days(),))
+        form.components([days()])
     }
 
     fn widgets(widgets: Widgets<User, DashboardFilters>) -> Widgets<User, DashboardFilters> {
@@ -162,9 +168,10 @@ impl PageAction<AudienceDashboard> for RemoveBouncedReaders {
 
     fn definition(definition: ActionDefinition<(), ()>) -> ActionDefinition<(), ()> {
         definition
-            .label(Newsroom::RemoveBounced)
+            .label("Remove bounced readers")
+            .past_label("Removed bounced readers")
             .requires_confirmation()
-            .modal_description(Newsroom::RemoveBouncedDescription)
+            .modal_description("Readers with bounced addresses are removed for good")
     }
 
     async fn authorize(user: &User) -> laravel::Result<Access> {
@@ -177,8 +184,10 @@ impl PageAction<AudienceDashboard> for RemoveBouncedReaders {
             .filter(Subscriber::status.eq(SubscriberStatus::Bounced))
             .delete()
             .await?;
-        Ok(ActionResult::success(
-            Newsroom::BouncedRemoved.message_count(removed, &[]),
-        ))
+        Ok(ActionResult::success(lang::choice!(
+            removed,
+            "One bounced reader was removed",
+            ":count bounced readers were removed"
+        )))
     }
 }

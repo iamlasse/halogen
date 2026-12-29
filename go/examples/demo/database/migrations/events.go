@@ -18,9 +18,10 @@ func createVenuesTable(ctx context.Context) error {
 		table.String("website").Nullable()
 		table.Integer("capacity")
 		table.JSON("amenities").Default("[]")
-		table.JSON("details").Default("{}")
+		table.JSON("details").Default("[]")
 		table.JSON("photos").Default("[]")
-		table.JSON("location").Nullable()
+		table.Double("latitude").Nullable()
+		table.Double("longitude").Nullable()
 		table.Timestamps()
 
 		// The Venues list's sorts.
@@ -33,7 +34,7 @@ func createVenuesTable(ctx context.Context) error {
 func createMeetupsTable(ctx context.Context) error {
 	return schema.Create(ctx, "meetups", func(table *schema.Blueprint) {
 		table.ID()
-		table.ForeignID("venue_id").Nullable().References("venues").NullOnDelete()
+		table.ForeignID("venue_id").Nullable().References("venues").RestrictOnDelete()
 		table.String("title")
 		table.String("kind").Default("talk")
 		table.String("level").Default("open")

@@ -4,12 +4,15 @@
 
 pub(crate) mod actions;
 pub(crate) mod aggregates;
+mod board;
 pub(crate) mod boot;
 pub(crate) mod children;
 pub(crate) mod columns;
 pub(crate) mod conditions;
+mod cursor;
 pub(crate) mod deletes;
 pub(crate) mod export;
+pub(crate) mod facts;
 pub(crate) mod finders;
 #[cfg(test)]
 pub(super) mod fixtures;
@@ -26,11 +29,14 @@ pub(crate) mod order;
 mod pages;
 pub(crate) mod plugin_values;
 pub(crate) mod query;
+pub(crate) mod record_files;
+pub(crate) mod record_navigation;
 pub(crate) mod records;
 pub(crate) mod related;
 pub(crate) mod related_values;
 pub(crate) mod relations;
 mod search;
+pub(crate) mod source;
 pub(crate) mod viewer;
 pub(crate) mod writer;
 pub(crate) mod writes;
@@ -39,14 +45,13 @@ use std::collections::BTreeMap;
 
 use laravel::auth::Access;
 use laravel::validation::{Rules, Unique};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use self::deletes::{DeleteWrite, RecordDelete};
-use self::model::ModelFacts;
-use self::query::ModelQuery;
 use self::records::Records;
+use self::source::{ModelSource, RecordSource};
 use self::viewer::Viewer;
-use self::writes::{EditForm, RecordSave, SavedPage, changes};
+use self::writes::{EditForm, RecordSave, SavedPage};
 use super::{Abilities, BoxFuture, ErasedRecord};
 use crate::events::FieldChange;
 use crate::form::input::FormInput;
@@ -63,11 +68,25 @@ pub trait ResourceEngine: Send + Sync {
     /// The table as declared, which [`Viewer::table`] gives as the viewer sees it.
     fn table(&self) -> &TableSpec;
 
-    /// What the engine knows of the resource's model.
-    fn model(&self) -> &'static ModelFacts;
+    /// Where the records come from.
+    fn source(&self) -> &dyn RecordSource;
+
+    /// The model's query that the records come from, for what only a query does.
+    ///
+    /// # Errors
+    ///
+    /// A `500` for records that come from no model's query, whose resource's boot refuses what only a query does.
+    fn query(&self) -> laravel::Result<&ModelSource<'_>> {
+        self.source().query().ok_or_else(|| {
+            laravel::Error::msg(format!(
+                "the records of the resource `{}` come from no model's query",
+                self.slug()
+            ))
+        })
+    }
 
     /// The attributes that a row may carry, or `None` for a resource whose rows carry them all.
-    fn index_attributes(&self) -> Option<&'static [&'static str]>;
+    fn index_attributes(&self) -> Option<&[&'static str]>;
 
     /// The attribute that titles a record.
     fn title_attribute(&self) -> Option<&'static str>;
@@ -77,9 +96,6 @@ pub trait ResourceEngine: Send + Sync {
 
     /// Who reads the records.
     fn viewer(&self) -> &dyn Viewer;
-
-    /// The records that the viewer may reach, those in the trash included.
-    fn scoped(&self) -> ModelQuery;
 
     /// Which of the table's actions take the version of the record that they run on.
     fn versions(&self) -> VersionedActions;
@@ -106,6 +122,10 @@ pub trait ResourceEngine: Send + Sync {
     /// Why the resource's `form_locked` locks the form of `record` for the viewer, if it does.
     fn form_locked<'a>(&'a self, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, Option<String>>;
 
+    /// Changes `values`, the form's values of `record`, as the resource's `mutate_before_fill` does
+    /// before the viewer sees them.
+    fn fill_form<'a>(&'a self, record: &'a ErasedRecord<'a>, values: &'a mut Map<String, Value>) -> BoxFuture<'a, ()>;
+
     /// The rules of a save of `record`, or of a create: the resource's `rules` for the viewer, with
     /// an `exists` rule for the key of each relationship.
     fn rules(&self, record: Option<&ErasedRecord<'_>>) -> laravel::Result<Rules>;
@@ -115,6 +135,18 @@ pub trait ResourceEngine: Send + Sync {
 
     /// Takes the values of the form's columns from `form`, decoded as a save takes them.
     fn decode(&self, form: &mut FormInput);
+
+    /// Checks `values` as the whole input of a resource without pages, by the input's own rules and
+    /// the resource's `rules` for `record`, and decodes them as the save will: `None` for a resource
+    /// whose form validates its values.
+    fn check_input<'a>(
+        &'a self,
+        values: &'a Map<String, Value>,
+        record: Option<&'a ErasedRecord<'a>>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        let _ = (values, record);
+        None
+    }
 
     /// The viewer's save of a record, with the extra input that it takes from `form`, where an
     /// action's replaced write writes in place of the model when `replaceable`.
@@ -157,15 +189,29 @@ pub trait ResourceEngine: Send + Sync {
         None
     }
 
+    /// Tells the timeline of a relation manager's owner of the records whose keys are `keys`, which a run detached.
+    fn tell_detached(&self, keys: Vec<Value>) -> BoxFuture<'_, ()> {
+        let _ = keys;
+        Box::pin(async { Ok(()) })
+    }
+
     /// The version of `record` that a run keeps for its undo, by the rule of the resource whose events
     /// it dispatches.
     ///
     /// # Errors
     ///
     /// When the record isn't one of the resource's, or doesn't serialize.
-    fn reported_version(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
-        self.edit_form().current_version(record)
+    fn reported_version<'a>(&'a self, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(async move { self.edit_form().current_version(record).await })
     }
+
+    /// The title of `record` as the events of the resource that a write dispatches carry it, which leaves out a secret
+    /// column's value.
+    ///
+    /// # Errors
+    ///
+    /// When the record isn't one of the resource's, or doesn't serialize.
+    fn reported_title(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<String>>;
 
     /// What a run changed in `record` since `before`, as the events of the resource that it
     /// dispatches carry it.
@@ -178,18 +224,17 @@ pub trait ResourceEngine: Send + Sync {
         before: &ErasedRecord<'_>,
         record: &ErasedRecord<'_>,
     ) -> laravel::Result<Vec<FieldChange>> {
-        let EditForm { model, writes, .. } = self.edit_form();
-        changes(model, writes, Some(before), Some(record))
+        self.edit_form().changes(Some(before), Some(record))
     }
 }
 
 /// The places of a table's actions that take the version of the record that they run on.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct VersionedActions {
     /// An action of the rows does.
     pub record_actions: bool,
-    /// An action of the toolbar does.
-    pub toolbar_actions: bool,
+    /// The names of the toolbar's bulk actions that do.
+    pub toolbar_actions: Vec<String>,
 }
 
 /// What the viewer may do with a row's record.

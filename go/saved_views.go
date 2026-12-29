@@ -25,12 +25,19 @@ import (
 // package savedviews implements over a table of the application's database:
 // the views of one list, by the panel's scope and the resource's slug, and
 // the default view of each user. A user is their key as text.
+//
+// An application may implement one of its own. Halogen adds no method to it:
+// what a later release asks of a store is an interface of its own, which a
+// store may implement too.
 type SavedViewStore interface {
 	// HasTable reports whether the database has the store's table.
 	HasTable(ctx context.Context) (bool, error)
 	// List returns the views of the list that user sees: their own, and
 	// those that the team shares.
 	List(ctx context.Context, user, scope, resource string) ([]schema.SavedView, error)
+	// ListAll returns the views that user sees of every list of scope, in the
+	// order of List.
+	ListAll(ctx context.Context, user, scope string) ([]savedviews.Listed, error)
 	// Default returns user's default view of the list, or false without one.
 	Default(ctx context.Context, user, scope, resource string) (schema.SavedView, bool, error)
 	// Create stores view as one of user's views of the list and returns its
@@ -134,7 +141,7 @@ func (pg *resourcePages) storeView(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	view := savedviews.View{Name: strings.TrimSpace(input.Name), State: state, Shared: input.Shared, IsDefault: input.IsDefault}
-	if _, err := pg.panel.savedViews.Create(r, auth.ID(r), viewScope(r, pg.panel.path), pg.viewSlug(), view); err != nil {
+	if _, err := pg.panel.savedViews.Create(r, auth.ID(r), viewScope(r, pg.panel.rowsPath()), pg.viewSlug(), view); err != nil {
 		return web.Fail(err)
 	}
 
@@ -179,7 +186,7 @@ func (pg *resourcePages) updateView(r *web.Request) *web.Response {
 	if isDefault, ok := input.IsDefault.Get(); ok {
 		changes.IsDefault = &isDefault
 	}
-	found, err := pg.panel.savedViews.Update(r, auth.ID(r), viewScope(r, pg.panel.path), pg.viewSlug(), r.PathValue("view"), changes)
+	found, err := pg.panel.savedViews.Update(r, auth.ID(r), viewScope(r, pg.panel.rowsPath()), pg.viewSlug(), r.PathValue("view"), changes)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -194,7 +201,7 @@ func (pg *resourcePages) destroyView(r *web.Request) *web.Response {
 	if _, err := pg.viewedList(r); err != nil {
 		return web.Fail(err)
 	}
-	found, err := pg.panel.savedViews.Delete(r, auth.ID(r), viewScope(r, pg.panel.path), pg.viewSlug(), r.PathValue("view"))
+	found, err := pg.panel.savedViews.Delete(r, auth.ID(r), viewScope(r, pg.panel.rowsPath()), pg.viewSlug(), r.PathValue("view"))
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -246,7 +253,7 @@ func (pg *resourcePages) savedViewsProp(r *web.Request, table schema.Table) *ine
 	}
 
 	return inertia.Lazy(func(ctx context.Context) (schema.SavedViews, error) {
-		views, err := pg.panel.savedViews.List(ctx, auth.ID(r), viewScope(ctx, pg.panel.path), pg.viewSlug())
+		views, err := pg.panel.savedViews.List(ctx, auth.ID(r), viewScope(ctx, pg.panel.rowsPath()), pg.viewSlug())
 		if err != nil {
 			return schema.SavedViews{}, err
 		}
@@ -261,13 +268,86 @@ func (pg *resourcePages) savedViewsProp(r *web.Request, table schema.Table) *ine
 	})
 }
 
+// savedViewLinks answers the command palette. The route passes the panel's own subscription gate alone.
+func (p *panel) savedViewLinks(r *web.Request) *web.Response {
+	kept, err := p.savedViews.ListAll(r, auth.ID(r), viewScope(r, p.rowsPath()))
+	if err != nil {
+		return web.Fail(err)
+	}
+	links := []schema.SavedViewLink{}
+	if len(kept) > 0 {
+		lists, err := p.viewedLists(r, kept)
+		if err != nil {
+			return web.Fail(err)
+		}
+		for _, view := range kept {
+			list, ok := lists[view.Resource]
+			if !ok {
+				continue
+			}
+			state, err := list.resource.viewState(r, view.View.State)
+			if err != nil {
+				return web.Fail(err)
+			}
+			links = append(links, schema.SavedViewLink{
+				ID: view.View.ID, IsOwn: view.View.IsOwn, ListLabel: list.label, ListURL: list.url, Name: view.View.Name, State: state,
+			})
+		}
+	}
+
+	return web.JSON(links).WithHeader("Cache-Control", "no-store")
+}
+
+type viewedList struct {
+	resource   *resource
+	label, url string
+}
+
+// The lists of views that the user may open, by the path that a view keeps.
+func (p *panel) viewedLists(r *web.Request, views []savedviews.Listed) (map[string]viewedList, error) {
+	resources, err := p.subscribedTo(r, slices.DeleteFunc(slices.Clone(p.resources), func(resource *resource) bool { return resource.isNested() || !resource.hasPages() }))
+	if err != nil {
+		return nil, err
+	}
+	lists := make(map[string]viewedList)
+	for _, resource := range resources {
+		for _, list := range resource.everyList() {
+			path := list.listPath()
+			if !slices.ContainsFunc(views, func(view savedviews.Listed) bool { return view.Resource == path }) {
+				continue
+			}
+			opens, err := isAllowed(list.authorizeViewAny(r))
+			if err != nil {
+				return nil, err
+			}
+			if !opens {
+				continue
+			}
+			table, err := list.tableFor(r)
+			if err != nil {
+				return nil, err
+			}
+			if optional.Value(table.settings.WithoutSavedViews) {
+				continue
+			}
+			label := list.Labels().In(r).NavigationLabel
+			if list.lens != nil {
+				label = message(r, list.lens.label, list.lens.labelKey)
+			}
+			lists[path] = viewedList{resource: list, label: label, url: p.base(r) + "/" + path}
+		}
+	}
+
+	return lists, nil
+}
+
 // A partial reload keeps its URL.
 func (pg *resourcePages) defaultView(r *web.Request, table schema.Table) (*web.Response, error) {
 	if pg.panel.savedViews == nil || optional.Value(table.WithoutSavedViews) || r.URL.RawQuery != "" || r.Header.Get("X-Inertia-Partial-Component") != "" {
 		return nil, nil
 	}
 	slug := pg.viewSlug()
-	view, found, err := pg.panel.savedViews.Default(r, auth.ID(r), viewScope(r, pg.panel.path), slug)
+	view, found, err := pg.panel.savedViews.Default(r, auth.ID(r), viewScope(r, pg.panel.rowsPath()), slug)
 	if err != nil || !found {
 		return nil, err
 	}

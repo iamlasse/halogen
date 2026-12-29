@@ -1,28 +1,33 @@
-import { type Select, type SelectOption } from '@halogenhq/core';
-import { ComboboxClear, ComboboxInput, ComboboxStatus } from '@ui-sdk/react/combobox';
+import type { SelectOption } from '@halogenhq/core';
+import { ComboboxClear, ComboboxInput } from '@ui-sdk/react/combobox';
 import { type ListData } from '@ui-sdk/react/select';
-import { ArrowDownIcon, ArrowUpIcon, XIcon } from 'lucide-react';
-import type { ComponentProps, ReactNode, RefObject } from 'react';
-import { chipsBox, controlState, groupControlState } from '@/components/fields/control-state';
-import type { Choice, ListProps } from '@/components/fields/select';
+import { XIcon } from 'lucide-react';
+import { Fragment, useRef, type ComponentProps, type ReactNode, type RefObject } from 'react';
+import type { Choice } from '@/components/fields/select';
+import { InsideLabel } from '@/components/fields/field-label';
+import { CHIPS_BOX, ValueChips } from '@/components/fields/value-chips';
 import { Icon } from '@/components/icon';
-import { ChipRemove } from '@/components/patterns/chip-remove';
-import { Button } from '@/components/ui/button';
+import { ComboboxEmpty, ComboboxNote } from '@/components/patterns/combobox-empty';
 import {
-    ComboboxChip,
     ComboboxChips,
     ComboboxChipsInput,
     ComboboxContent,
-    ComboboxEmpty,
     ComboboxGroup,
     ComboboxItem,
     ComboboxLabel,
     ComboboxList,
+    ComboboxSeparator,
     ComboboxTrigger,
-    ComboboxValue,
 } from '@/components/ui/combobox';
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
-import { SelectGroup, SelectItem, SelectLabel, SelectTrigger } from '@/components/ui/select';
+import { FieldLabel } from '@/components/ui/field';
+import {
+    InputGroup,
+    InputGroupAddon,
+    InputGroupButton,
+    InputGroupInput,
+    InputGroupText,
+} from '@/components/ui/input-group';
+import { SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger } from '@/components/ui/select';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
@@ -33,7 +38,13 @@ export function labelOf(options: SelectOption[], key: string) {
 
 // UI SDK's list knows every label from it before it first opens.
 export function listData(choice: Choice, isDisabled: (key: string) => boolean): ListData {
-    const item = ({ value, label }: SelectOption) => ({ value, label, disabled: isDisabled(value) });
+    const item = ({ value, label }: SelectOption) => ({
+        value,
+        label,
+        disabled: isDisabled(value),
+        // A user may know a country by its code.
+        keywords: choice.codes ? [value] : undefined,
+    });
     if (choice.groups === null) return choice.options.map(item);
     return choice.groups.flatMap((group): ListData =>
         group.label === ''
@@ -42,9 +53,21 @@ export function listData(choice: Choice, isDisabled: (key: string) => boolean): 
     );
 }
 
-// A read-only or disabled select reads as text: its state's edge and no chevron, which offers nothing to open.
-export function Trigger({ choice, className, children }: { choice: Choice; className?: string; children: ReactNode }) {
-    return (
+// A select that can't change shows no chevron, which offers nothing to open.
+export function Trigger({
+    choice,
+    clears,
+    className,
+    children,
+}: {
+    choice: Choice;
+    // Whether a `ClearButton` sits before the chevron.
+    clears?: boolean;
+    className?: string;
+    children: ReactNode;
+}) {
+    const { labelInside } = choice;
+    const trigger = (
         <SelectTrigger
             id={choice.id}
             onBlur={choice.onBlur}
@@ -52,31 +75,47 @@ export function Trigger({ choice, className, children }: { choice: Choice; class
             aria-describedby={choice.describedBy}
             className={cn(
                 // The input's text size on a phone, where a smaller one would zoom the page on focus.
-                'w-full data-[size=default]:h-control max-md:text-base dark:hover:bg-transparent',
-                controlState(choice),
+                'w-full max-md:text-base',
                 isLocked(choice) && '[&>svg:last-child]:hidden',
                 className,
             )}
         >
-            {children}
+            <span className={cn('flex min-w-0 flex-1 items-center gap-2', clears && 'pe-8')}>
+                {labelInside && (
+                    <span aria-hidden="true" className="min-w-0 truncate font-medium text-foreground">
+                        {labelInside}
+                    </span>
+                )}
+                <Prefix choice={choice} />
+                {children}
+                <Suffix choice={choice} />
+            </span>
         </SelectTrigger>
+    );
+    if (!labelInside) return trigger;
+    // A button holds no label, so the one tied to it is for screen readers.
+    return (
+        <>
+            <FieldLabel htmlFor={choice.id} className="sr-only" data-field-control={choice.id}>
+                {labelInside}
+            </FieldLabel>
+            {trigger}
+        </>
     );
 }
 
 // A plain select and a tree have button triggers, so the clear must be a sibling of the trigger.
-export function ClearButton({ className, ...props }: ComponentProps<typeof Button>) {
+export function ClearButton({ className, ...props }: ComponentProps<typeof InputGroupButton>) {
     const t = useTranslator();
     return (
-        <Button
-            type="button"
-            variant="ghost"
+        <InputGroupButton
             size="icon-xs"
             aria-label={t('actions.clear')}
             className={cn('absolute end-9 top-1/2 -translate-y-1/2 text-muted-foreground', className)}
             {...props}
         >
-            <XIcon aria-hidden="true" className="size-4" />
-        </Button>
+            <XIcon aria-hidden="true" />
+        </InputGroupButton>
     );
 }
 
@@ -85,45 +124,76 @@ export function isLocked(choice: Pick<Choice, 'disabled' | 'readOnly'>) {
     return choice.disabled || choice.readOnly;
 }
 
-// The input of a single combobox, after it its clear button and then its chevron, with `actions` before them. The
-// registry's input fades a disabled control, so the group is composed here to draw the field's own states.
+// Selects the chosen label as the list opens and once it closes, so that what the user types replaces it.
+export function useSelectedLabel() {
+    const input = useRef<HTMLInputElement>(null);
+    return {
+        input,
+        onOpenChange: (open: boolean, { reason }: { reason: string }) => {
+            if (open && reason !== 'input-change') input.current?.select();
+        },
+        onOpenChangeComplete: (open: boolean) => {
+            if (!open && document.activeElement === input.current) input.current?.select();
+        },
+    };
+}
+
+// The input of a single combobox, after it its clear button and then its chevron, with `actions` before them, which the
+// registry's own input has no place for.
 export function SearchInput({
+    ref,
+    anchor,
     choice,
-    placeholder = choice.placeholder ?? choice.messages.searchPrompt,
+    placeholder = choice.placeholder,
     actions,
 }: {
+    ref: RefObject<HTMLInputElement | null>;
+    // The box, which the list opens beside, as wide as it.
+    anchor: RefObject<HTMLDivElement | null>;
     choice: Choice;
     placeholder?: string;
     actions?: ReactNode;
 }) {
     const t = useTranslator();
     return (
-        <InputGroup className={cn('h-control', controlState(choice))}>
+        <InputGroup ref={anchor}>
+            {choice.labelInside && <InsideLabel label={choice.labelInside} id={choice.id} />}
+            {hasPrefix(choice) && (
+                <InputGroupAddon align="inline-start">
+                    <Prefix choice={choice} />
+                </InputGroupAddon>
+            )}
             <ComboboxInput
+                ref={ref}
                 id={choice.id}
                 disabled={choice.disabled}
                 onBlur={choice.onBlur}
                 aria-invalid={choice.invalid}
                 aria-describedby={choice.describedBy}
                 placeholder={isLocked(choice) && !choice.waiting ? undefined : placeholder}
-                render={<InputGroupInput className={groupControlState(choice)} />}
+                render={<InputGroupInput className="text-ellipsis" />}
             />
-            {!isLocked(choice) && (
+            {(!isLocked(choice) || hasSuffix(choice)) && (
                 <InputGroupAddon align="inline-end">
-                    {actions}
-                    {choice.clearable && (
-                        <ComboboxClear
-                            aria-label={t('actions.clear')}
-                            render={<InputGroupButton size="icon-xs" variant="ghost" />}
-                        >
-                            <XIcon className="pointer-events-none size-4" />
-                        </ComboboxClear>
+                    <Suffix choice={choice} />
+                    {!isLocked(choice) && (
+                        <>
+                            {actions}
+                            {choice.clearable && (
+                                <ComboboxClear
+                                    aria-label={t('actions.clear')}
+                                    render={<InputGroupButton size="icon-xs" variant="ghost" />}
+                                >
+                                    <XIcon />
+                                </ComboboxClear>
+                            )}
+                            <ComboboxTrigger
+                                render={<InputGroupButton size="icon-xs" variant="ghost" />}
+                                aria-label={t('forms.fields.select.show_options')}
+                                className="data-pressed:bg-transparent"
+                            />
+                        </>
                     )}
-                    <ComboboxTrigger
-                        render={<InputGroupButton size="icon-xs" variant="ghost" />}
-                        aria-label={t('forms.fields.select.show_options')}
-                        className="data-pressed:bg-transparent"
-                    />
                 </InputGroupAddon>
             )}
         </InputGroup>
@@ -136,27 +206,28 @@ export function Chips({
     label,
     placeholder,
     actions,
+    onReorder,
 }: {
     choice: Choice;
     anchor: RefObject<HTMLDivElement | null>;
     label: (key: string) => string;
     placeholder?: string;
     actions?: ReactNode;
+    // In a select whose choices the user orders.
+    onReorder?: (keys: string[]) => void;
 }) {
     const t = useTranslator();
     const locked = isLocked(choice);
     return (
-        <ComboboxChips ref={anchor} className={cn(chipsBox, controlState(choice))}>
-            <ComboboxValue>
-                {(chosen: string[]) =>
-                    chosen.map((key) => (
-                        <ComboboxChip key={key} value={key} showRemove={false} className="bg-secondary">
-                            {label(key)}
-                            {!locked && <ChipRemove label={t('forms.fields.select.remove', { label: label(key) })} />}
-                        </ComboboxChip>
-                    ))
-                }
-            </ComboboxValue>
+        <ComboboxChips ref={anchor} className={cn(CHIPS_BOX, choice.disabled && 'opacity-50')}>
+            <Prefix choice={choice} />
+            <ValueChips
+                nameOf={label}
+                removeLabel={locked ? undefined : (name) => t('forms.fields.select.remove', { label: name })}
+                onReorder={locked ? undefined : onReorder}
+                buttons
+                suppressHydrationWarning={choice.codes}
+            />
             <ComboboxChipsInput
                 id={choice.id}
                 disabled={choice.disabled}
@@ -164,25 +235,37 @@ export function Chips({
                 aria-invalid={choice.invalid}
                 aria-describedby={choice.describedBy}
                 placeholder={locked && !choice.waiting ? undefined : placeholder}
-                className="bg-transparent placeholder:text-muted-foreground max-md:text-base"
+                className="placeholder:text-muted-foreground max-md:text-base"
             />
             {!locked && actions}
+            <Suffix choice={choice} />
         </ComboboxChips>
     );
 }
 
 export function SelectOptions({ choice, isDisabled }: { choice: Choice; isDisabled: (key: string) => boolean }) {
+    const isPictured = choice.options.some(({ image }) => image);
     const item = (option: SelectOption) => (
         <SelectItem key={option.value} value={option.value} disabled={isDisabled(option.value)}>
-            <OptionContent option={option} wrap={choice.wrap} />
+            <OptionContent option={option} isPictured={isPictured} />
         </SelectItem>
     );
+    if (choice.options.length === 0) {
+        return (
+            <SelectItem value="" disabled>
+                {choice.messages.empty}
+            </SelectItem>
+        );
+    }
     if (choice.groups === null) return choice.options.map(item);
-    return choice.groups.map((group) =>
+    return choice.groups.map((group, index) =>
         group.label === '' ? (
-            group.items.map(item)
+            <Fragment key={index}>
+                {index > 0 && <SelectSeparator />}
+                {group.items.map(item)}
+            </Fragment>
         ) : (
-            <SelectGroup key={group.label}>
+            <SelectGroup key={group.label} className="p-0 not-first:mt-1.5">
                 <SelectLabel>{group.label}</SelectLabel>
                 {group.items.map(item)}
             </SelectGroup>
@@ -199,50 +282,40 @@ export function Options({
     isDisabled,
     anchor,
     failed,
-    searched,
     total,
     create,
 }: {
     choice: Choice;
     options: SelectOption[];
     isDisabled: (key: string) => boolean;
-    anchor?: RefObject<HTMLDivElement | null>;
+    anchor: RefObject<HTMLDivElement | null>;
     failed?: boolean;
-    // Without it, a list that hides every option was searched.
-    searched?: boolean;
     // How many records the server's search finds, when it sends them a page at a time.
     total?: number;
     create?: ReactNode;
 }) {
     const t = useTranslator();
     const { messages } = choice;
-    const isSearch = searched ?? options.length > 0;
+    const isPictured = options.some(({ image }) => image);
     const item = (option: SelectOption) => (
         <ComboboxItem key={option.value} value={option.value} label={option.label} disabled={isDisabled(option.value)}>
-            <OptionContent option={option} wrap={choice.wrap} />
+            <OptionContent option={option} isPictured={isPictured} />
         </ComboboxItem>
     );
     return (
         <ComboboxContent anchor={anchor} side={choice.side}>
             <ComboboxEmpty>
-                {(state) =>
-                    state.loading
-                        ? isSearch
-                            ? messages.searching
-                            : messages.loading
-                        : failed
-                          ? messages.failed
-                          : isSearch
-                            ? messages.noSearchResults
-                            : messages.noOptions
-                }
+                {(state) => (state.loading ? messages.loading : failed ? messages.failed : messages.empty)}
             </ComboboxEmpty>
             <ComboboxList>
                 {choice.groups === null
                     ? options.map(item)
-                    : choice.groups.map((group) =>
+                    : choice.groups.map((group, index) =>
                           group.label === '' ? (
-                              group.items.map(item)
+                              <Fragment key={index}>
+                                  {index > 0 && <ComboboxSeparator />}
+                                  {group.items.map(item)}
+                              </Fragment>
                           ) : (
                               <ComboboxGroup key={group.label}>
                                   <ComboboxLabel>{group.label}</ComboboxLabel>
@@ -252,95 +325,65 @@ export function Options({
                       )}
                 {create}
             </ComboboxList>
-            {total !== undefined && total > options.length && (
-                <ComboboxStatus className="border-t border-border px-2 py-1.5 text-xs text-muted-foreground">
+            {failed && options.length > 0 && <ComboboxNote>{messages.failed}</ComboboxNote>}
+            {!failed && total !== undefined && total > options.length && (
+                <ComboboxNote>
                     {(state) =>
                         state.loading ? null : t('forms.fields.select.showing', { count: state.count, total })
                     }
-                </ComboboxStatus>
+                </ComboboxNote>
             )}
         </ComboboxContent>
     );
 }
 
-function OptionContent({ option, wrap }: { option: SelectOption; wrap: boolean }) {
-    if (!option.image && !option.icon && !option.description) {
-        return wrap ? option.label : <span className="truncate">{option.label}</span>;
-    }
+type OptionContentProps = {
+    option: SelectOption;
+    // Whether an option of the list has a picture, whose place the others keep empty.
+    isPictured: boolean;
+};
+
+function OptionContent({ option, isPictured }: OptionContentProps) {
+    if (!isPictured && !option.icon && !option.description) return option.label;
     return (
         <span className="flex min-w-0 items-center gap-2">
-            {option.image && <img src={option.image} alt="" className="size-6 shrink-0 rounded-full object-cover" />}
+            {option.image ? (
+                <img src={option.image} alt="" className="size-6 shrink-0 rounded-full object-cover" />
+            ) : (
+                isPictured && <span className="size-6 shrink-0" />
+            )}
             {option.icon && <Icon name={option.icon} aria-hidden="true" className="size-4 shrink-0" />}
             <span className="flex min-w-0 flex-col">
-                <span className={wrap ? undefined : 'truncate'}>{option.label}</span>
+                <span>{option.label}</span>
                 {option.description && <span className="text-xs text-muted-foreground">{option.description}</span>}
             </span>
         </span>
     );
 }
 
-// The prefix and the suffix aren't part of the select's value.
-export function Affixes({ component, children }: { component: Select; children: ReactNode }) {
-    const { prefix, suffix, prefixIcon, suffixIcon } = component;
-    if (!prefix && !suffix && !prefixIcon && !suffixIcon) return children;
+const hasPrefix = ({ affixes }: Choice) => !!(affixes?.prefix || affixes?.prefixIcon);
+
+const hasSuffix = ({ affixes }: Choice) => !!(affixes?.suffix || affixes?.suffixIcon);
+
+// Inside the control's box, as a text input's are. They aren't part of the select's value.
+function Prefix({ choice }: { choice: Choice }) {
+    if (!hasPrefix(choice)) return null;
+    const { prefix, prefixIcon } = choice.affixes!;
     return (
-        <div className="flex items-center gap-2">
-            {(prefix || prefixIcon) && (
-                <span className="flex shrink-0 items-center gap-1.5 text-sm text-muted-foreground">
-                    {prefix}
-                    {prefixIcon && <Icon name={prefixIcon} aria-hidden="true" className="size-4" />}
-                </span>
-            )}
-            <div className="min-w-0 flex-1">{children}</div>
-            {(suffix || suffixIcon) && (
-                <span className="flex shrink-0 items-center gap-1.5 text-sm text-muted-foreground">
-                    {suffixIcon && <Icon name={suffixIcon} aria-hidden="true" className="size-4" />}
-                    {suffix}
-                </span>
-            )}
-        </div>
+        <InputGroupText className="shrink-0">
+            {prefix && <bdi>{prefix}</bdi>}
+            {prefixIcon && <Icon name={prefixIcon} aria-hidden="true" />}
+        </InputGroupText>
     );
 }
 
-// In the order that the field writes.
-export function Reorder({ choice, value, onChange }: ListProps) {
-    const t = useTranslator();
-    if (isLocked(choice) || value.length < 2) return null;
-    const move = (from: number, to: number) => {
-        const next = [...value];
-        next.splice(to, 0, ...next.splice(from, 1));
-        onChange(next);
-    };
+function Suffix({ choice }: { choice: Choice }) {
+    if (!hasSuffix(choice)) return null;
+    const { suffix, suffixIcon } = choice.affixes!;
     return (
-        <ol className="flex flex-col gap-1">
-            {value.map((key, index) => {
-                const label = labelOf(choice.options, key);
-                return (
-                    <li key={key} className="flex items-center gap-1 rounded-md border border-border ps-3 pe-1 text-sm">
-                        <span className="min-w-0 flex-1 truncate">{label}</span>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={t('forms.fields.select.move_up', { label })}
-                            disabled={index === 0}
-                            onClick={() => move(index, index - 1)}
-                        >
-                            <ArrowUpIcon />
-                        </Button>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={t('forms.fields.select.move_down', { label })}
-                            disabled={index === value.length - 1}
-                            onClick={() => move(index, index + 1)}
-                        >
-                            <ArrowDownIcon />
-                        </Button>
-                    </li>
-                );
-            })}
-        </ol>
+        <InputGroupText className="shrink-0">
+            {suffixIcon && <Icon name={suffixIcon} aria-hidden="true" />}
+            {suffix && <bdi>{suffix}</bdi>}
+        </InputGroupText>
     );
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -25,6 +26,7 @@ import (
 	"go.laravel.com/queue"
 	"go.laravel.com/rate"
 	"go.laravel.com/routing"
+	"go.laravel.com/validation"
 	"go.laravel.com/web"
 	"go.laravel.com/webtest"
 
@@ -34,7 +36,7 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/navigation"
-	"halogenhq.dev/halogen/schema"
+	"halogenhq.dev/halogen/table"
 )
 
 // colleague logs in with a username and gets their email elsewhere, which The Forge's staff don't.
@@ -45,7 +47,12 @@ type colleague struct {
 	OutsideTeam   bool   `json:"-"`
 	Password      string `json:"-"`
 	RememberToken string `json:"-"`
+
+	TwoFactor *auth.TwoFactorCredentials `json:"-"`
 }
+
+func (c colleague) TwoFactorAccount() string                         { return c.Username }
+func (c colleague) TwoFactorCredentials() *auth.TwoFactorCredentials { return c.TwoFactor }
 
 func (c colleague) AuthIdentifier() string     { return strconv.FormatInt(c.ID, 10) }
 func (c colleague) AuthPassword() string       { return c.Password }
@@ -60,6 +67,8 @@ func (*colleague) FindForSocialLogin(_ context.Context, profile *social.Profile)
 		return eve(), nil
 	case "3":
 		return sam(), nil
+	case "4":
+		return mia(), nil
 	}
 	return nil, nil
 }
@@ -88,6 +97,23 @@ func sam() *colleague {
 	return sam
 }
 
+var miasCredentials = sync.OnceValue(func() *auth.TwoFactorCredentials {
+	credentials, err := auth.GenerateTwoFactorCredentials(context.Background())
+	if err != nil {
+		panic(err)
+	}
+
+	return &credentials
+})
+
+// mia turned on Laravel's own second factor.
+func mia() *colleague {
+	mia := newColleague(4, "mia")
+	mia.TwoFactor = miasCredentials()
+
+	return mia
+}
+
 // logOutOtherDevices logs the colleague out of their other devices, once they confirmed it's them.
 type logOutOtherDevices struct{}
 
@@ -109,6 +135,47 @@ func singleSignOn(r *web.Request) *web.Response {
 	accounts.RecordLogin(r, sam())
 
 	return web.Redirect("/admin")
+}
+
+// showTwoFactorChallenge is the application's page that asks for the code of Laravel's own second factor.
+func showTwoFactorChallenge(r *web.Request) *web.Response {
+	user, err := auth.ChallengedUser[colleague](r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(user)
+}
+
+func twoFactorChallenge(r *web.Request) *web.Response {
+	input, err := r.Bind[struct {
+		Code string `json:"code"`
+	}]()
+	if err != nil {
+		return web.Fail(err)
+	}
+	if err := auth.CompleteTwoFactorChallenge(r, input.Code); err != nil {
+		return web.Fail(err)
+	}
+	accounts.RecordLogin(r, auth.User[colleague](r))
+
+	return auth.RedirectIntended("/")
+}
+
+// applicationLogin is the application's own login page.
+func applicationLogin(r *web.Request) *web.Response {
+	input, err := r.Bind[struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}]()
+	if err != nil {
+		return web.Fail(err)
+	}
+	if err := auth.Attempt(r, input.Username, input.Password, false); err != nil {
+		return web.Fail(err)
+	}
+
+	return web.Redirect("/")
 }
 
 // colleagues keeps the users in memory.
@@ -134,6 +201,10 @@ func (c *colleagues) Find(_ context.Context, id string) (*colleague, error) {
 }
 
 func (c *colleagues) FindForLogin(_ context.Context, login string) (*colleague, error) {
+	// As Laravel refuses the credentials in its later versions.
+	if login == "gus" {
+		return nil, &web.InputError{Fields: validation.Errors{{Field: "username", Messages: []string{"These credentials do not match our records."}}}}
+	}
 	return c.find(func(row *colleague) bool { return row.Username == login })
 }
 
@@ -162,6 +233,14 @@ func (c *colleagues) UpdateRememberToken(_ context.Context, user *colleague, tok
 	return c.change(user, func(row *colleague) { row.RememberToken = token })
 }
 
+func (c *colleagues) UpdateTwoFactor(ctx context.Context, user *colleague, update auth.TwoFactorUpdate) (*colleague, error) {
+	if err := c.change(user, func(row *colleague) { row.TwoFactor = update.Credentials() }); err != nil {
+		return nil, err
+	}
+
+	return c.Find(ctx, user.AuthIdentifier())
+}
+
 type signUp struct {
 	Username string `json:"username"`
 }
@@ -184,6 +263,9 @@ func twoPanels(t *testing.T, change ...func(admin *halogen.Panel[colleague])) *l
 	registration := accounts.NewRegistration(
 		func(p *signUp) *form.Form { return form.New(form.NewTextInput(&p.Username).Required()) },
 		func(_ context.Context, data signUp, _ string) (*colleague, error) {
+			if data.Username == "mia" {
+				return mia(), nil
+			}
 			return newColleague(9, data.Username), nil
 		},
 	)
@@ -199,8 +281,13 @@ func twoPanels(t *testing.T, change ...func(admin *halogen.Panel[colleague])) *l
 
 	return laraveltest.New(t, laravel.Options{
 		Packages: []laravel.Package{admin, site},
-		Routes:   laravel.Routes{Web: func(route *routing.Router, _ *config.Config) { route.Get("/sso/callback", singleSignOn) }},
-		Users:    []laravel.UserProvider{laravel.Users[colleague](&colleagues{rows: []*colleague{newColleague(1, "ada"), eve(), sam()}})},
+		Routes: laravel.Routes{Web: func(route *routing.Router, _ *config.Config) {
+			route.Get("/sso/callback", singleSignOn)
+			route.Post("/login", applicationLogin)
+			route.Get("/two-factor-challenge", showTwoFactorChallenge).Name("two-factor.challenge")
+			route.Post("/two-factor-challenge", twoFactorChallenge)
+		}},
+		Users: []laravel.UserProvider{laravel.Users[colleague](&colleagues{rows: []*colleague{newColleague(1, "ada"), eve(), sam(), mia()}})},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			m.Web = append(m.Web, auth.Session[colleague]{Username: "username", RememberFor: 30 * 24 * time.Hour})
 		},
@@ -233,7 +320,7 @@ func TestALoginsOtherSpellingsShareItsLimit(t *testing.T) {
 	if sixth := logIn(guest, "admin", "ada", "password", false); !isThrottled(sixth) {
 		t.Errorf("the sixth attempt answers %d: %s", sixth.Status, sixth.Body)
 	}
-	logIn(guest, "admin", "eve", "wrong", false).AssertInvalidMessage("username", "These credentials do not match our records.")
+	logIn(guest, "admin", "eve", "wrong", false).AssertInvalidMessage("username", "Your login details are wrong. Check them and try again.")
 }
 
 func TestAResetsAndASignUpsOtherSpellingsShareTheirLimit(t *testing.T) {
@@ -315,7 +402,7 @@ func TestARightConfirmationCountsAgainstNeitherLimit(t *testing.T) {
 			user = newColleague(100+i, "staff")
 		}
 		browser := client.Client.NewBrowser().WithContext(func(ctx context.Context) context.Context { return auth.WithUser(ctx, user) })
-		halogentest.ConfirmPassword(browser, "/admin", "password").AssertRedirect("/admin")
+		halogentest.ConfirmPassword(browser, "/admin", "password").AssertCreated()
 	}
 }
 
@@ -339,6 +426,103 @@ func TestARecentLoginConfirmsItsAColleagueWithoutAPasswordAlone(t *testing.T) {
 		browser.Get("/admin/confirm-password").AssertOK().AssertProp("providers", []any{}).AssertProp("hasPassword", false)
 		halogentest.ConfirmPassword(browser, "/admin", "").AssertInvalid("password")
 	}
+}
+
+// leaveTeam asks for the colleague's password in its modal.
+type leaveTeam struct{}
+
+type leaving struct {
+	Password string `json:"password"`
+}
+
+func (leaveTeam) Definition(d *action.Definition[struct{}, leaving]) *action.Definition[struct{}, leaving] {
+	return d.Schema(func(p *leaving) []form.Component {
+		return []form.Component{form.NewTextInput(&p.Password).Password().CurrentPassword().Required()}
+	})
+}
+
+func (leaveTeam) Authorize(context.Context, *colleague) error { return nil }
+
+func (leaveTeam) Handle(context.Context, *colleague, leaving) (*action.Result, error) {
+	return action.Success("Left."), nil
+}
+
+func TestAnActionTakesTheCurrentPasswordAlone(t *testing.T) {
+	client := twoPanels(t, func(admin *halogen.Panel[colleague]) {
+		admin.UserMenuItems(navigation.NewActionMenuItem(action.NewPanelAction(leaveTeam{})))
+	}).Freeze()
+	browser := client.Client.NewBrowser().WithoutRedirects()
+	logIn(browser, "admin", "ada", "password", false).AssertRedirect("/admin")
+	leave := func(password string) *webtest.Response {
+		return browser.From("/admin").PostJSON("/admin/user-menu/actions/leave-team", map[string]string{"password": password})
+	}
+
+	leave("password").AssertRedirect("/admin")
+	for range 4 {
+		leave("wrong").AssertInvalid("password")
+	}
+	leave("password").AssertStatus(http.StatusTooManyRequests)
+	client.Travel(time.Minute)
+	leave("password").AssertRedirect("/admin")
+}
+
+type payslip struct {
+	Month string `json:"month"`
+}
+
+type payslips struct{}
+
+func (payslips) Capabilities() halogen.SourceCapabilities {
+	return halogen.SourceCapabilities{Sortable: []string{"month"}}
+}
+
+func (payslips) Records(context.Context, halogen.SourceQuery, *colleague) (halogen.SourcePage[payslip], error) {
+	return halogen.SourcePage[payslip]{Rows: []payslip{{Month: "june"}}, Total: new(1)}, nil
+}
+
+func (payslips) Find(_ context.Context, key string, _ *colleague) (*payslip, error) {
+	return &payslip{Month: key}, nil
+}
+
+// downloadPayslip asks for the colleague's password before it links to the file.
+type downloadPayslip struct{}
+
+func (downloadPayslip) Definition(d *action.Definition[payslip, leaving]) *action.Definition[payslip, leaving] {
+	return d.Downloads().Schema(func(p *leaving) []form.Component {
+		return []form.Component{form.NewTextInput(&p.Password).Password().CurrentPassword().Required()}
+	})
+}
+
+func (downloadPayslip) Authorize(context.Context, *colleague, *payslip) error { return nil }
+
+func (downloadPayslip) Handle(_ context.Context, p *payslip, _ *colleague, _ leaving) (*action.Result, error) {
+	return action.Download(p.Month+".txt", func(w io.Writer) error {
+		_, err := io.WriteString(w, "The payslip of "+p.Month)
+		return err
+	}), nil
+}
+
+func TestADownloadsLinkSpendsNoTryOfTheCurrentPassword(t *testing.T) {
+	client := twoPanels(t, func(admin *halogen.Panel[colleague]) {
+		admin.Resources(halogen.NewStoreResource(payslips{}, func(p *payslip) *string { return &p.Month }).
+			Policy(halogen.Policy[payslip, colleague]{ViewAny: func() auth.Ability[colleague] {
+				return func(context.Context, *colleague) error { return nil }
+			}}).
+			WithoutCreatePage().WithoutEditPage().WithoutViewPage().
+			RecordActions(action.NewRecordAction(downloadPayslip{})).
+			Table(func(p *payslip) *table.Table { return table.New(table.NewTextColumn(&p.Month).Sortable()) }))
+	}).Freeze()
+	browser := client.Client.NewBrowser().WithoutRedirects()
+	logIn(browser, "admin", "ada", "password", false).AssertRedirect("/admin")
+	download := func(password string) *webtest.Response {
+		return browser.From("/admin").PostJSON("/admin/payslips/june/actions/download-payslip", map[string]string{"password": password})
+	}
+
+	for range 4 {
+		download("wrong").AssertInvalid("password")
+	}
+	link := download("password").AssertStatus(http.StatusFound).Header.Get("Location")
+	browser.Get(link).AssertOK().AssertDownload("june.txt")
 }
 
 func TestAColleagueWhoLogsInByUsernameResetsTheirPasswordByEmail(t *testing.T) {
@@ -413,10 +597,15 @@ func TestALinkThatCantBeQueuedAnswersAsOneThatWas(t *testing.T) {
 	guest := client.Client.NewBrowser()
 	for _, email := range []string{"nobody@example.com", "ada@example.com"} {
 		answer := guest.From(page).PostJSON(page, map[string]any{"email": email}).AssertOK()
-		halogentest.AssertNotified(t, answer, schema.StatusSuccess, "If an account matches, we've emailed it a link to reset its password.")
+		halogentest.AssertNotNotified(t, answer)
 	}
 	client.AssertReported(errQueueDown)
 	events.AssertNotDispatched[auth.PasswordResetLinkSent[colleague]]()
+}
+
+func refusedFor(t *testing.T, events *eventtest.Fake, login string, reason halogen.LoginFailure) {
+	t.Helper()
+	halogentest.AssertSecurityEvent(t, events, func(e halogen.LoginFailed) bool { return e.Login == login && e.Reason == reason })
 }
 
 func TestALoginDispatchesLaravelsEventsOnceEach(t *testing.T) {
@@ -433,6 +622,7 @@ func TestALoginDispatchesLaravelsEventsOnceEach(t *testing.T) {
 	if len(failed) != 1 || failed[0].Login != "ada" || failed[0].User != nil {
 		t.Errorf("the failures are %+v", failed)
 	}
+	refusedFor(t, events, "ada", halogen.LoginFailureCredentials)
 
 	// A right password that the panel's access ability refuses.
 	logIn(guest, "admin", "eve", "password", false).AssertUnprocessable()
@@ -440,6 +630,7 @@ func TestALoginDispatchesLaravelsEventsOnceEach(t *testing.T) {
 	if len(failed) != 2 || failed[1].User == nil || failed[1].User.ID != 2 {
 		t.Errorf("the failures are %+v", failed)
 	}
+	refusedFor(t, events, "eve", halogen.LoginFailurePanelAccess)
 	events.AssertNotDispatched[auth.LoggedIn[colleague]]()
 
 	logIn(guest, "admin", "ada", "password", true).AssertRedirect("/admin")
@@ -499,6 +690,8 @@ func TestASocialLoginDispatchesLaravelsEventsOnceEach(t *testing.T) {
 			return failed.Login == "github:"+id && (failed.User == nil) == (user == 0) && cmp.Or(failed.User, &colleague{}).ID == user
 		})
 	}
+	refusedFor(t, events, "github:99", halogen.LoginFailureCredentials)
+	refusedFor(t, events, "github:2", halogen.LoginFailurePanelAccess)
 	callback("1").AssertRedirect("/admin")
 	events.AssertDispatchedTimes[auth.LoginFailed[colleague]](2)
 	events.AssertDispatchedTimes[auth.AttemptingLogin](3)
@@ -511,6 +704,36 @@ func TestASocialLoginDispatchesLaravelsEventsOnceEach(t *testing.T) {
 	blocked := events.Dispatched[auth.LoginThrottled]()
 	if len(blocked) != 1 || blocked[0].Login != "github:1" {
 		t.Errorf("the throttled logins are %+v", blocked)
+	}
+}
+
+func TestTheLoginsOfOneNetworkShareItsLimitAndTheTrailKeepsEachAddress(t *testing.T) {
+	client := twoPanels(t)
+	events := eventtest.New(client)
+	callback := func(id, ip string) *webtest.Response {
+		guest := client.NewBrowser().WithoutRedirects().WithIP(ip)
+		return guest.FakeSocial(social.GitHub, &social.Profile{ID: id, Provider: social.GitHub}).Get("/admin/auth/github/callback")
+	}
+	for host := range 5 {
+		callback(fmt.Sprintf("9%d", host), fmt.Sprintf("2001:db8:0:1::%d", host+1)).AssertRedirect("/admin/login")
+	}
+	events.AssertNotDispatched[auth.LoginThrottled]()
+
+	callback("1", "2001:db8:0:1::6").AssertRedirect("/admin/login")
+	guest := client.Client.NewBrowser()
+	if refused := logIn(guest.WithIP("2001:db8:0:1::7"), "admin", "ada", "password", false); !isThrottled(refused) {
+		t.Errorf("the seventh login from the network answers %d: %s", refused.Status, refused.Body)
+	}
+	events.AssertDispatchedTimes[auth.LoginThrottled](2)
+
+	callback("1", "2001:db8:0:2::1").AssertRedirect("/admin")
+	logIn(guest.WithIP("2001:db8:0:2::2"), "admin", "ada", "password", false).AssertRedirect("/admin")
+	var addresses []string
+	for _, login := range events.Dispatched[halogen.LoggedIn]() {
+		addresses = append(addresses, login.IP)
+	}
+	if want := []string{"2001:db8:0:2::1", "2001:db8:0:2::2"}; !slices.Equal(addresses, want) {
+		t.Errorf("the logins come from %v, want %v", addresses, want)
 	}
 }
 
@@ -582,4 +805,90 @@ func TestEachPanelNamesItsOwnCallbackForAProviderTheyShare(t *testing.T) {
 			t.Errorf("the client is %s", query.Get("client_id"))
 		}
 	}
+}
+
+func TestAColleagueWithLaravelsSecondFactorLogsInOnceTheApplicationHasTheirCode(t *testing.T) {
+	client := twoPanels(t, aGenerousAddress)
+	events := eventtest.New(client)
+	signUp := url.Values{"username": {"mia"}, "password": {"a-new-password"}, "password_confirmation": {"a-new-password"}}
+	for way, enter := range map[string]func(guest *laraveltest.Client) *webtest.Response{
+		"password": func(guest *laraveltest.Client) *webtest.Response {
+			return guest.Post("/admin/login", url.Values{"username": {"mia"}, "password": {"password"}})
+		},
+		"social account": func(guest *laraveltest.Client) *webtest.Response {
+			return guest.FakeSocial(social.GitHub, &social.Profile{ID: "4", Provider: social.GitHub}).Get("/admin/auth/github/callback")
+		},
+		"sign-up": func(guest *laraveltest.Client) *webtest.Response {
+			return guest.Post("/admin/register", signUp)
+		},
+	} {
+		t.Run(way, func(t *testing.T) {
+			guest := client.NewBrowser().WithoutRedirects()
+			enter(guest).AssertRedirect("/two-factor-challenge")
+			events.AssertNotDispatched[auth.LoggedIn[colleague]]()
+			events.AssertNotDispatched[halogen.LoggedIn]()
+			guest.Get("/admin").AssertRedirect("/admin/login")
+		})
+	}
+
+	guest := client.NewBrowser().WithoutRedirects()
+	guest.Get("/admin").AssertRedirect("/admin/login")
+	guest.Post("/admin/login", url.Values{"username": {"mia"}, "password": {"password"}}).AssertRedirect("/two-factor-challenge")
+	guest.PostJSON("/two-factor-challenge", map[string]any{"code": miasCredentials().CurrentCode(client.Context())}).AssertRedirect("/admin")
+	guest.Get("/admin").AssertOK()
+	events.AssertDispatchedTimes[auth.LoggedIn[colleague]](1)
+}
+
+func TestAnInertiaLoginLoadsTheApplicationsChallengePageWhole(t *testing.T) {
+	guest := twoPanels(t).Client.NewBrowser().WithoutRedirects().WithHeader("X-Inertia", "true")
+
+	asked := guest.Post("/admin/login", url.Values{"username": {"mia"}, "password": {"password"}})
+	if location := asked.Header.Get("X-Inertia-Location"); asked.Status != http.StatusConflict || !strings.HasSuffix(location, "/two-factor-challenge") {
+		t.Errorf("the login answers %d to %q", asked.Status, location)
+	}
+}
+
+func TestAScriptsLoginIsToldOfTheApplicationsChallenge(t *testing.T) {
+	guest := twoPanels(t).Client.NewBrowser()
+
+	if asked := logIn(guest, "admin", "mia", "password", false).AssertOK(); !strings.Contains(asked.Body, `"two_factor":true`) {
+		t.Errorf("the login answers %s", asked.Body)
+	}
+	guest.WithoutRedirects().Get("/admin").AssertRedirect("/admin/login")
+}
+
+func TestALoginThatLaravelRefusesOnItsFieldFailsAsAWrongPasswordDoes(t *testing.T) {
+	client := twoPanels(t)
+	guest := client.Client.NewBrowser()
+	events := eventtest.New(client)
+
+	for range 5 {
+		logIn(guest, "admin", "gus", "wrong", false).AssertInvalid("username")
+	}
+	events.AssertDispatchedTimes[halogen.LoginFailed](5)
+	events.AssertNotDispatched[halogen.Lockout]()
+
+	throttled := logIn(guest, "admin", "gus", "wrong", false).AssertInvalid("username")
+	if !strings.Contains(throttled.Body, "Too many") {
+		t.Errorf("the sixth login answers %s", throttled.Body)
+	}
+	events.AssertDispatchedTimes[halogen.LoginFailed](5)
+	events.AssertDispatchedTimes[halogen.Lockout](1)
+}
+
+func TestFailuresOnTheApplicationsLoginPageLockThePanels(t *testing.T) {
+	client := twoPanels(t)
+	guest := client.Client.NewBrowser()
+	for range 5 {
+		guest.PostJSON("/login", map[string]any{"username": "ada", "password": "wrong"})
+	}
+	events := eventtest.New(client)
+
+	throttled := logIn(guest, "admin", "ada", "password", false).AssertInvalid("username")
+	if throttled.Status != http.StatusUnprocessableEntity || !strings.Contains(throttled.Body, "Too many") {
+		t.Errorf("the login answers %d: %s", throttled.Status, throttled.Body)
+	}
+	events.AssertDispatchedTimes[halogen.Lockout](1)
+	events.AssertDispatchedTimes[auth.LoginThrottled](1)
+	events.AssertNotDispatched[halogen.LoginFailed]()
 }

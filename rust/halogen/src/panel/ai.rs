@@ -8,11 +8,13 @@ use serde_json::{Map, Value};
 use super::pages::PageActionRunner;
 use super::{AnyPanel, Panel};
 use crate::PanelUser;
+use crate::action::run::RunInput;
 use crate::action::{ActionResult, AnyPanelAction, PanelAction, QueuedRun};
 use crate::ai::oauth::enterprise::EnterpriseAuthorization;
 use crate::ai::{AccessTokens, Mcp, Oauth};
 use crate::api::Api;
 use crate::assistant::{Assistant, ConversationStore, Conversations};
+use crate::mcp::ScreenDocuments;
 use crate::page::AnyPage;
 use crate::panel_id::PanelId;
 use crate::records::ExposedAction;
@@ -29,6 +31,7 @@ pub(crate) struct Ai<U> {
     pub(crate) has_registration: bool,
     pub(crate) api: Option<Api>,
     pub(crate) openapi: Arc<OnceLock<String>>,
+    pub(crate) screen_documents: Arc<ScreenDocuments>,
 }
 
 impl<U> Default for Ai<U> {
@@ -43,6 +46,7 @@ impl<U> Default for Ai<U> {
             has_registration: false,
             api: None,
             openapi: Arc::default(),
+            screen_documents: Arc::default(),
         }
     }
 }
@@ -59,6 +63,7 @@ impl<U> Clone for Ai<U> {
             has_registration: self.has_registration,
             api: self.api.clone(),
             openapi: Arc::clone(&self.openapi),
+            screen_documents: Arc::clone(&self.screen_documents),
         }
     }
 }
@@ -81,7 +86,7 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// CSRF token: the resource server authenticates each request, and answers a client without a
     /// credential with MCP's `401` challenge rather than the login page. The protected resource's
     /// metadata answers at `/.well-known/oauth-protected-resource{panel}/mcp`. Each resource opens
-    /// what its [`AiAccess`](crate::ai::AiAccess) declares, its reads by default.
+    /// what its [`AiAccess`](crate::ai::AiAccess) declares, nothing by default.
     pub fn mcp(mut self, mcp: Mcp) -> Self {
         self.checks.sets("mcp");
         self.ai.mcp = Some(mcp);
@@ -135,13 +140,13 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         self
     }
 
-    /// Adds the action `A` to the panel, which no page and no menu shows, for the panel's API and MCP
-    /// server to run on no record: `.action::<RebuildIndex>().api(Api::new().action::<RebuildIndex>())`.
+    /// Adds the action `A` to the panel, which no page and no menu shows, for the panel's API, MCP
+    /// server and assistant to run on no record: `.action::<RebuildIndex>().api(Api::new().action::<RebuildIndex>())`.
     /// A panel [`without_ui`](Self::without_ui) has no other action than its resources'. One with pages
     /// opens a page's header action the same way, without adding it here.
     ///
-    /// The panel fails to boot when neither its API nor its MCP server opens `A`, and when it adds `A`
-    /// twice.
+    /// The panel fails to boot when none of its API, its MCP server and its assistant opens `A`, and when
+    /// it adds `A` twice.
     ///
     /// # Panics
     ///
@@ -217,6 +222,22 @@ impl<U: PanelUser> AnyPanel<U> {
     }
 }
 
+impl<U: PanelUser> AnyPanel<U> {
+    /// Why the context's tenant can't run `action`, whose page or else the panel needs its subscription.
+    pub(crate) async fn unsubscribed_from(&self, action: &OpenAction<'_, U>) -> laravel::Result<Option<String>> {
+        if self.gates(action) {
+            self.unsubscribed().await
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn gates(&self, action: &OpenAction<'_, U>) -> bool {
+        let own = action.page(self).and_then(|page| page.requires_tenant_subscription());
+        own.unwrap_or(self.tenancy.requires_subscription)
+    }
+}
+
 impl<U: PanelUser> OpenAction<'_, U> {
     // The page whose header holds the action, or none for the panel's own.
     pub(crate) fn page<'p>(&self, panel: &'p AnyPanel<U>) -> Option<&'p dyn AnyPage<U>> {
@@ -242,7 +263,7 @@ impl<U: PanelUser> OpenAction<'_, U> {
         panel: &AnyPanel<U>,
         user: &U,
         name: &str,
-        input: Map<String, Value>,
+        input: RunInput,
     ) -> laravel::Result<ActionResult> {
         match self {
             Self::OfPage(runner) => (runner.run)(panel, user, name, input).await,
@@ -258,7 +279,7 @@ impl<U: PanelUser> OpenAction<'_, U> {
         name: &str,
         input: Map<String, Value>,
     ) -> laravel::Result<OpenRun> {
-        let mut result = self.run(panel, user, name, input).await?;
+        let mut result = self.run(panel, user, name, RunInput::new(input)).await?;
         let (Some(page), Some(pending)) = (self.page(panel), result.take_pending_queue()) else {
             return Ok(OpenRun::Ran(Box::new(result)));
         };
@@ -312,6 +333,19 @@ fn assistant_problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
                 .to_owned(),
         ),
         None => {}
+    }
+    if panel.ai.assistant.is_none() {
+        let asking = panel
+            .resources
+            .iter()
+            .filter(|resource| resource.schema().ai_access().discussion_fields().is_some());
+        problems.extend(asking.map(|resource| {
+            format!(
+                "its `{}` resource lets people ask an assistant that the panel lacks: add `.assistant(Assistant::new())`, \
+                 or drop `discussion_fields`",
+                resource.identity().slug()
+            )
+        }));
     }
     problems
 }

@@ -30,7 +30,7 @@ type UntranslatedFilter struct{ filter }
 //
 //	table.NewUntranslatedFilter(&p.Summary).Label("Summary not translated into")
 func NewUntranslatedFilter[V any](field *V) *UntranslatedFilter {
-	return &UntranslatedFilter{filter{ptr: field}}
+	return &UntranslatedFilter{newFieldFilter(field)}
 }
 
 // Name sets the query parameter under filter. It defaults to the column's
@@ -45,6 +45,10 @@ func (f *UntranslatedFilter) Label[T i18n.Words](label T) *UntranslatedFilter {
 
 // AlwaysVisible keeps the filter on the list.
 func (f *UntranslatedFilter) AlwaysVisible() *UntranslatedFilter { f.alwaysOn = true; return f }
+
+// Promoted shows the filter as a button of its own beside the list's search,
+// as a select filter's Promoted does.
+func (f *UntranslatedFilter) Promoted() *UntranslatedFilter { f.promoted = true; return f }
 
 func (f *UntranslatedFilter) bind(probe *bind.Probe) (schema.Filter, bind.Filter, error) {
 	field, err := probe.Resolve(f.ptr)

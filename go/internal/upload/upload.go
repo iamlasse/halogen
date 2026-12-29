@@ -34,9 +34,9 @@ import (
 // rules, such as cover, a repeater item's speakers.headshot or a builder
 // block's sections.sponsor.logo, which the user on ctx may write on
 // operation's page: a 404 when path names no such field, and a 403 when the
-// user may not change it, or the list that holds it.
+// user may not change it, or a list that holds it.
 func FieldAt(ctx context.Context, inputs []bind.Input, path string, operation schema.Operation) (bind.Input, error) {
-	owner, field, ok := locateField(inputs, path, operation)
+	owner, field, ok := bind.Find(inputs, path, writtenOn(operation))
 	if _, takes := field.UploadRules(); !ok || !takes {
 		return bind.Input{}, web.Errorf(http.StatusNotFound, "Not Found")
 	}
@@ -44,55 +44,21 @@ func FieldAt(ctx context.Context, inputs []bind.Input, path string, operation sc
 	if err != nil {
 		return bind.Input{}, err
 	}
-	if access.IsLocked(owner.Field.Column) || !owner.Writes(operation) || !field.Writes(operation) {
+	if _, locked := access.At(path); locked || !owner.Writes(operation) || !field.Writes(operation) {
 		return bind.Input{}, web.Errorf(http.StatusForbidden, "This action is unauthorized.")
 	}
 
 	return field, nil
 }
 
-func locateField(inputs []bind.Input, path string, operation schema.Operation) (owner, field bind.Input, found bool) {
-	head, rest, nested := strings.Cut(path, ".")
-	owner, found = InputAt(inputs, head, operation)
-	field = owner
-	for found && nested {
-		if field.Items == nil {
-			return owner, field, false
-		}
-		block := ""
-		if field.Items.Blocks {
-			if block, rest, nested = strings.Cut(rest, "."); !nested {
-				return owner, field, false
-			}
-		}
-		kind, ok := field.Items.Kind(block)
-		if !ok {
-			return owner, field, false
-		}
-		head, rest, nested = strings.Cut(rest, ".")
-		field, found = InputAt(kind.Inputs, head, operation)
-	}
-
-	return owner, field, found
-}
-
 // InputAt returns the field of inputs whose column is column, the one that
 // operation writes when two share it.
 func InputAt(inputs []bind.Input, column string, operation schema.Operation) (bind.Input, bool) {
-	found, ok := bind.Input{}, false
-	for _, input := range inputs {
-		if input.Field.Column != column {
-			continue
-		}
-		if input.Writes(operation) {
-			return input, true
-		}
-		if !ok {
-			found, ok = input, true
-		}
-	}
+	return bind.InputAt(inputs, column, writtenOn(operation))
+}
 
-	return found, ok
+func writtenOn(operation schema.Operation) func(bind.Input) bool {
+	return func(input bind.Input) bool { return input.Writes(operation) }
 }
 
 // TakesUploads reports whether input takes uploads, or a field of its
@@ -161,6 +127,58 @@ func DownloadURLs(ctx context.Context, inputs []bind.Input, attributes schema.Re
 	}
 
 	return urls, nil
+}
+
+// OpensFiles reports whether input is an Openable file field, or a field of
+// its items is.
+func OpensFiles(input bind.Input) bool {
+	if input.Upload != nil && input.Upload.Openable {
+		return true
+	}
+	if input.Items == nil {
+		return false
+	}
+	for _, kind := range input.Items.Kinds {
+		if slices.ContainsFunc(kind.Inputs, OpensFiles) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// FileDetails returns what the browser may open of the files that attributes
+// holds in the file fields of inputs that are Openable, by the field's path
+// and the file's, under the names that StoreFileNamesIn keeps, or nil without
+// such a field. A private file has them only when canView, as in [FileURLs].
+func FileDetails(ctx context.Context, inputs []bind.Input, attributes schema.ResourceRecord, canView bool) (schema.FileDetailsByPath, error) {
+	if !slices.ContainsFunc(inputs, OpensFiles) {
+		return nil, nil
+	}
+	held, err := recordFiles(ctx, inputs, attributes, canView)
+	if err != nil {
+		return nil, err
+	}
+	details := schema.FileDetailsByPath{}
+	for path, field := range held {
+		if !field.upload.Openable {
+			continue
+		}
+		named := make([]files.Named, len(field.paths))
+		for i, stored := range field.paths {
+			named[i] = files.Named{Path: stored, Name: field.names[stored]}
+		}
+		read, err := field.upload.Storage.AllDetails(ctx, named)
+		if err != nil {
+			return nil, err
+		}
+		details[path] = map[string]schema.FileDetails{}
+		for i, stored := range field.paths {
+			details[path][stored] = read[i]
+		}
+	}
+
+	return details, nil
 }
 
 func recordFiles(ctx context.Context, inputs []bind.Input, attributes schema.ResourceRecord, canView bool) (map[string]*heldFiles, error) {
@@ -272,7 +290,9 @@ type File struct {
 type Stored struct {
 	uploads  []File
 	stored   []File
-	replaced []File
+	replaced []RecordFile
+	// Those of the replaced files that no record holds, or nil to take them all.
+	unheld func(context.Context, []RecordFile) ([]RecordFile, error)
 	// A write may have named the copies in the database, in transaction, or outside one when that is nil.
 	held        bool
 	transaction *db.TransactionObserver
@@ -286,6 +306,14 @@ func (s *Stored) Hold(ctx context.Context) {
 	if s != nil {
 		s.held = true
 		s.transaction, _ = db.ObserveTransaction(ctx)
+	}
+}
+
+// KeepHeld keeps the replaced files that unheld leaves out, which another
+// record holds, once the write commits.
+func (s *Stored) KeepHeld(unheld func(context.Context, []RecordFile) ([]RecordFile, error)) {
+	if s != nil {
+		s.unheld = unheld
 	}
 }
 
@@ -317,20 +345,53 @@ func (s *Stored) Settle(ctx context.Context, err error) {
 func (s *Stored) end(ctx context.Context, outcome db.TransactionOutcome) {
 	switch outcome {
 	case db.TransactionCommitted:
-		DeleteAll(ctx, slices.Concat(s.uploads, s.replaced))
+		DeleteAll(ctx, s.uploads)
+		s.deleteReplaced(ctx)
 	case db.TransactionRolledBack:
 		DeleteAll(ctx, s.stored)
 	}
 }
 
-// DeleteAll deletes each file, and reports a file that it can't delete, as
-// the save that settles them already happened.
-func DeleteAll(ctx context.Context, all []File) {
-	for _, file := range all {
-		if err := file.Storage.Use(ctx).Delete(ctx, file.Path); err != nil {
+func (s *Stored) deleteReplaced(ctx context.Context) {
+	replaced := s.replaced
+	if s.unheld != nil && len(replaced) > 0 {
+		var err error
+		// Without an answer from the database, another record may hold them.
+		if replaced, err = s.unheld(ctx, replaced); err != nil {
 			laravel.Report(ctx, err)
+			return
 		}
 	}
+	DeleteRecordFiles(ctx, replaced)
+}
+
+// DeleteAll deletes the files, and reports and returns those that it can't
+// delete, as the save that settles them already happened.
+func DeleteAll(ctx context.Context, all []File) (kept []File) {
+	disks := map[files.Storage][]string{}
+	for _, file := range all {
+		disks[file.Storage] = append(disks[file.Storage], file.Path)
+	}
+	for disk, paths := range disks {
+		for _, left := range disk.Delete(ctx, paths) {
+			laravel.Report(ctx, left.Err)
+			kept = append(kept, File{Storage: disk, Path: left.Path})
+		}
+	}
+
+	return kept
+}
+
+// DeleteRecordFiles deletes all as [DeleteAll] does, and returns those that it
+// can't delete.
+func DeleteRecordFiles(ctx context.Context, all []RecordFile) []RecordFile {
+	named := make([]File, len(all))
+	for i, file := range all {
+		named[i] = file.File
+	}
+	kept := DeleteAll(ctx, named)
+
+	return slices.DeleteFunc(slices.Clone(all), func(file RecordFile) bool { return !slices.Contains(kept, file.File) })
 }
 
 // StoreForm stores the uploads that written, the fields that a save or a
@@ -432,7 +493,7 @@ func StoreForm(ctx context.Context, session string, target files.Target, written
 		}
 		field := scratch.Elem().FieldByIndex(input.Field.Index)
 		submitted := reflect.ValueOf(field.Interface())
-		if err := setPlain(field, value); err != nil {
+		if err := SetPlain(field, value); err != nil {
 			DeleteAll(ctx, settled.stored)
 			return nil, written, err
 		}
@@ -442,6 +503,62 @@ func StoreForm(ctx context.Context, session string, target files.Target, written
 	}
 
 	return settled, written, nil
+}
+
+// Detach empties the fields of inputs that take uploads in the struct that
+// record points to, and those of their lists' items: no file, and an editor's
+// content without its attached images.
+func Detach(ctx context.Context, inputs []bind.Input, record reflect.Value) error {
+	for _, input := range inputs {
+		if !TakesUploads(input) {
+			continue
+		}
+		field := record.Elem().FieldByIndex(input.Field.Index)
+		value, err := plain(field.Interface())
+		if err != nil {
+			return err
+		}
+		if value, err = detached(ctx, input, value); err != nil {
+			return err
+		}
+		if err := SetPlain(field, value); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func detached(ctx context.Context, input bind.Input, value any) (any, error) {
+	if input.Upload == nil {
+		for at, entry := range input.Items.In(input.Field.Column, value) {
+			kind, item, _, _, ok := itemOf(input, entry, "", at)
+			if !ok {
+				continue
+			}
+			for _, nested := range kind.Inputs {
+				held, ok := item[nested.Field.Column]
+				if !ok || !TakesUploads(nested) {
+					continue
+				}
+				left, err := detached(ctx, nested, held)
+				if err != nil {
+					return nil, err
+				}
+				item[nested.Field.Column] = left
+			}
+		}
+		return value, nil
+	}
+	if input.Content != nil {
+		base, err := attachmentBase(ctx, input)
+		return richtext.Detach(input.Content.Format, value, base), err
+	}
+	if _, list := value.([]any); list {
+		return []any{}, nil
+	}
+
+	return nil, nil
 }
 
 // A model's JSON leaves out the columns that it hides, such as a password, so only the files come from it.
@@ -476,7 +593,8 @@ func plain(value any) (any, error) {
 	return decoded(encoded), nil
 }
 
-func setPlain(field reflect.Value, value any) error {
+// SetPlain writes value to field through its JSON.
+func SetPlain(field reflect.Value, value any) error {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -497,7 +615,7 @@ type settling struct {
 	now      int64
 	invalid  validation.Errors
 	pending  []pendingCopy
-	replaced []File
+	replaced []RecordFile
 	attached *Attached
 }
 
@@ -658,7 +776,11 @@ func rejected(ctx context.Context, attribute string) string {
 func (s *settling) replace(upload *files.Upload, held []string, kept map[string]bool) {
 	for _, path := range held {
 		if !kept[path] {
-			s.replaced = append(s.replaced, File{Storage: upload.Storage, Path: path})
+			name, ok := upload.StoredName(path)
+			if !ok {
+				name = path
+			}
+			s.replaced = append(s.replaced, RecordFile{File: File{Storage: upload.Storage, Path: path}, Directory: upload.Directory, Name: name})
 		}
 	}
 }

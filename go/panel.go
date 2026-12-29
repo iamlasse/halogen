@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,8 +21,10 @@ import (
 	"go.laravel.com/routing"
 
 	"halogenhq.dev/halogen/accounts"
+	"halogenhq.dev/halogen/databasenotifications"
 	"halogenhq.dev/halogen/internal/accountflows"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/layout"
 	"halogenhq.dev/halogen/internal/names"
 	"halogenhq.dev/halogen/internal/optional"
@@ -45,6 +48,7 @@ func (p *Panel[U]) declared() any { return p.engine }
 
 // The panel as it boots and serves, compiled once: only its setters, on Panel, know the type of its users.
 type panel struct {
+	site           callsite.Site
 	users          users.Users
 	jobs           panelJobs
 	accounts       *accountflows.Accounts
@@ -53,27 +57,32 @@ type panel struct {
 	collaboration  panelCollaboration
 	palette        searchPalette
 	grants         []func(ctx context.Context, user auth.Authenticatable, ability PolicyAbility) (*bool, error)
-	resourcesFuncs []func(resource any, additions *resourceAdditions) *resourceAdditions
+	resourcesFuncs []resourcesFunc
 	additions      map[*resource]*boundAdditions
 	presets        []*Theme
 	id             string
 	path           string
+	sharesPath     bool
+	siblings       *registry.Panels
 	brandName      string
 	loginField     string
 	userName       func(ctx context.Context, user auth.Authenticatable) string
 	access         *users.Named
 	decided        func(ctx context.Context, user string) (struct{}, error)
+	// createForms are the related resources that create a select's records through its CreateOptionFormWith, by that form.
+	createForms map[*bind.Form]*resource
 	// A panel without UI serves its MCP server, its API and its probe alone.
 	withoutUI             bool
 	renderer              Renderer
 	rendererBundle        RendererBundle
+	screenDocuments       screenDocuments
 	resources             []*resource
 	declared              []any
 	tenancy               members
 	tenantOptions         tenantOptions
 	encryptHistory        bool
 	readiness             bool
-	ssr                   bool
+	ssr                   []byte
 	databaseTransactions  bool
 	createPageRedirect    RedirectPage
 	editPageRedirect      RedirectPage
@@ -96,8 +105,11 @@ type panel struct {
 	broadcasting          panelBroadcasting
 	ai                    panelAI
 	savedViews            SavedViewStore
+	dashboardLayouts      DashboardLayoutStore
 	pages                 []*schemaPage
 	profile               *schemaPage
+	withoutDevices        bool
+	accountDeletion       *accountDeletion
 	mfa                   *accounts.MultiFactorAuthentication
 	factors               *accountflows.MultiFactor
 	factorActions         map[string][]*bind.Action
@@ -130,7 +142,7 @@ type panel struct {
 // access denies gets its denial.
 func NewPanel[U auth.Authenticatable, A ~func() auth.Ability[U]](id string, access A) *Panel[U] {
 	model := users.Of[U]()
-	p := &panel{id: id, path: "/" + id, loginField: "email", users: model, jobs: jobsOf[U]{}, access: users.NamedOf(access), encryptHistory: true, accounts: accountflows.New(model)}
+	p := &panel{site: callsite.Here(), id: id, path: "/" + id, loginField: "email", users: model, jobs: jobsOf[U]{}, access: users.NamedOf(access), encryptHistory: true, accounts: accountflows.New(model)}
 	p.shell.clusterTarget, p.shell.panel, p.shell.user = p.clusterTarget, id, model.Type()
 	p.decided = laravel.OnceFor(func(ctx context.Context, _ string) (struct{}, error) {
 		return struct{}{}, p.access.Check(ctx)
@@ -327,6 +339,10 @@ func (p *panel) register(app *laravel.Registrar) error {
 	if err := registry.For(app).Add(p, p.serving.domain, p.path); err != nil {
 		return err
 	}
+	p.claimPasskeyEndpoints(app)
+	p.accounts.ReadSocialClients(app.Env())
+	p.siblings = registry.For(app)
+	p.tellsApart(p.siblings.All())
 	if err := p.registerIconSets(); err != nil {
 		return err
 	}
@@ -342,13 +358,16 @@ func (p *panel) register(app *laravel.Registrar) error {
 	if err := errors.Join(p.filesDiskProblems(app.Config().Filesystems)...); err != nil {
 		return err
 	}
+	if err := p.idleTimeoutProblem(app.Config().Session.Lifetime); err != nil {
+		return err
+	}
 	if p.factors != nil && p.factors.HasPasskeys() {
 		if err := accountflows.CheckPasskeyURL(app.Config().App.URL); err != nil {
 			return fmt.Errorf("halogen: the %s panel's %w", p.id, err)
 		}
 	}
 	if p.discussions.store != nil {
-		p.jobs.registerDiscussionEmail(app)
+		p.jobs.registerDiscussions(app)
 	}
 	if p.withoutUI {
 		return p.registerWithoutUI(app)
@@ -405,10 +424,26 @@ func (p *panel) registerWithoutUI(app *laravel.Registrar) error {
 	return p.bootExtensions(app)
 }
 
+// Halogen's own store is a value that tells its table, and a host's is itself alone.
+func notificationRows(store DatabaseNotificationStore) any {
+	if kept, ok := store.(*databasenotifications.Notifications); ok {
+		return *kept
+	}
+
+	return store
+}
+
 // An application lists its panels alone, so each one adds what it is drawn and kept with.
 func (p *panel) registerPackages(app *laravel.Registrar) error {
 	if p.renderer != nil {
 		app.Packages(p.renderer)
+	}
+	p.notifications.others = nil
+	if store := p.notifications.store; store != nil {
+		if users := registry.For(app).Bell(notificationRows(store), p.users.Type()); users != p.users.Type() {
+			p.notifications.others = users
+			slog.Warn(p.bellFinding().Text)
+		}
 	}
 	for _, store := range []any{p.notifications.store, p.discussions.given} {
 		pkg, ok := store.(laravel.Package)
@@ -434,7 +469,7 @@ func (p *panel) problems() []error {
 	if !names.IsKebab(p.id) {
 		problems = append(problems, fmt.Errorf("halogen: the panel's ID %q isn't in kebab case: use lowercase letters and digits between single dashes, such as admin", p.id))
 	}
-	if p.access == nil {
+	if p.access.Problem("access") != nil {
 		problems = append(problems, fmt.Errorf("halogen: the %s panel has no access ability: pass NewPanel the ability that lets its users in", p.id))
 	}
 	if p.renderer == nil && !p.withoutUI {
@@ -454,25 +489,25 @@ func (p *panel) problems() []error {
 		slug := resource.Labels().Slug
 		owner := p.owner(slug+" resource", p.checks.pluginOf(func(plugin installedPlugin) [2]int { return plugin.resources }, i))
 		if err := resource.boot(); err != nil {
-			problems = append(problems, fmt.Errorf("halogen: %s: %w", owner, err))
+			problems = append(problems, callsite.Within("halogen: "+owner, err))
 			continue
 		}
 		booted[resource] = true
 		slug = resource.Labels().Slug
 		problems = append(problems, p.liveChannelProblems(resource, owner)...)
 		if err := resource.requiredColumnsProblem(); err != nil {
-			problems = append(problems, fmt.Errorf("halogen: %s: %w", owner, err))
+			problems = append(problems, resource.site.At(callsite.Within("halogen: "+owner, err)))
 		}
 		if p.notifications.store == nil {
 			for _, transfer := range resource.notifiedTransfers() {
-				problems = append(problems, fmt.Errorf("halogen: %s: %s: add DatabaseNotifications to the panel", owner, transfer))
+				problems = append(problems, resource.site.At(fmt.Errorf("halogen: %s: %s: add DatabaseNotifications to the panel", owner, transfer)))
 			}
 		}
 		if resource.isNested() {
 			problems = append(problems, p.nestedProblems(resource, owner)...)
 		} else {
 			if slugs[slug] {
-				problems = append(problems, fmt.Errorf("halogen: the %s panel has two resources with the slug %s: give one another with Slug", p.id, slug))
+				problems = append(problems, resource.site.At(fmt.Errorf("halogen: the %s panel has two resources with the slug %s: give one another with Slug", p.id, slug)))
 			}
 			slugs[slug] = true
 			owned = append(owned, [2]string{slug, owner})
@@ -484,12 +519,9 @@ func (p *panel) problems() []error {
 	problems = append(problems, p.bindAdditions(booted)...)
 	for i, page := range p.customPages {
 		owner := p.owner(page.slug+" page", p.checks.pluginOf(func(plugin installedPlugin) [2]int { return plugin.pages }, i))
-		for _, problem := range page.boot() {
-			problems = append(problems, fmt.Errorf("halogen: %s: %w", owner, problem))
-		}
+		problems = append(problems, callsite.Within("halogen: "+owner, page.boot()))
 	}
 	problems = append(problems, p.slugProblems(owned)...)
-	problems = append(problems, p.createFormProblems(booted)...)
 	// The navigation reads the resources once they boot, which gives a cluster's member its path, so that every
 	// message names it alike, and reports where it always has.
 	problems = slices.Insert(problems, navigationAt, p.shell.problems(p.shell.targets("", p.resources, p.inSidebar))...)
@@ -497,7 +529,10 @@ func (p *panel) problems() []error {
 	problems = append(problems, p.discussionProblems(booted)...)
 	problems = append(problems, p.collaborationProblems(booted)...)
 
-	return append(problems, p.managerProblems(booted)...)
+	problems = append(problems, p.managerProblems(booted)...)
+
+	// A manager's selects are known once it boots.
+	return append(problems, p.createFormProblems(booted)...)
 }
 
 func (p *panel) layoutProblems() []error {
@@ -532,19 +567,19 @@ func (p *panel) managerProblems(booted map[*resource]bool) []error {
 			manager := entry.manager
 			related, ok := p.resourceOf(manager.relatedModel())
 			if !ok {
-				problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource's %s relation manager: the panel has no resource of %s, whose policy and scope bound the manager's records: register one", p.id, resource.Labels().Slug, manager.name(), manager.relatedModel().Name()))
+				problems = append(problems, manager.site.At(fmt.Errorf("halogen: the %s panel's %s resource's %s relation manager: the panel has no resource of %s: %s, whose policy and scope bound the manager's records", p.id, resource.Labels().Slug, manager.name(), manager.relatedModel().Name(), p.withResourceOf(manager.relatedModel()))))
 				continue
 			}
 			if !booted[related] {
 				continue
 			}
 			if err := manager.boot(related); err != nil {
-				problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource's %s relation manager: %w", p.id, resource.Labels().Slug, manager.name(), err))
+				problems = append(problems, manager.site.At(callsite.Within(fmt.Sprintf("halogen: the %s panel's %s resource's %s relation manager", p.id, resource.Labels().Slug, manager.name()), err)))
 				continue
 			}
 			if moves := manager.unbound(related); moves != nil && p.notifications.store == nil {
 				for _, transfer := range moves.notifiedTransfers() {
-					problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource's %s relation manager: %s: add DatabaseNotifications to the panel", p.id, resource.Labels().Slug, manager.name(), transfer))
+					problems = append(problems, manager.site.At(fmt.Errorf("halogen: the %s panel's %s resource's %s relation manager: %s: add DatabaseNotifications to the panel", p.id, resource.Labels().Slug, manager.name(), transfer)))
 				}
 			}
 		}
@@ -615,10 +650,10 @@ func (p *Panel[U]) SimplePageMaxContentWidth(width schema.Width) *Panel[U] {
 	return p
 }
 
-// UnsavedChangesAlerts asks the user before they leave a form with changes
-// they haven't saved.
-func (p *Panel[U]) UnsavedChangesAlerts() *Panel[U] {
-	p.engine.shell.brand.UnsavedChangesAlerts = new(true)
+// WithoutUnsavedChangesAlerts lets the user leave a form with changes they
+// haven't saved without asking first.
+func (p *Panel[U]) WithoutUnsavedChangesAlerts() *Panel[U] {
+	p.engine.shell.brand.WithoutUnsavedChangesAlerts = new(true)
 
 	return p
 }
@@ -677,11 +712,13 @@ func (p *Panel[U]) UserMenuPosition(position schema.UserMenuPosition) *Panel[U] 
 // by the host and a plugin, keeps its first place and settings and takes
 // from the second those that the first leaves unset.
 func (p *Panel[U]) NavigationGroups(groups ...*navigation.Group) *Panel[U] {
-	merged := navigation.NewBuilder()
-	for _, group := range append(p.engine.shell.groups, groups...) {
-		merged.Group(group)
+	if p.engine.shell.declaredGroups == nil {
+		p.engine.shell.declaredGroups = navigation.NewBuilder()
 	}
-	p.engine.shell.groups = merged.Groups()
+	for _, group := range groups {
+		p.engine.shell.declaredGroups.Group(group)
+	}
+	p.engine.shell.groups = p.engine.shell.declaredGroups.BindGroups()
 
 	return p
 }
@@ -711,10 +748,16 @@ func (p *Panel[U]) UserMenuItems(items ...*navigation.MenuItem) *Panel[U] {
 
 // An interface that holds a nil pointer, such as an unset *savedviews.Views, isn't nil.
 func storeOrNone[S any](store S) S {
-	if value := reflect.ValueOf(store); value.Kind() == reflect.Pointer && value.IsNil() {
+	if isNil(store) {
 		var none S
 		return none
 	}
 
 	return store
+}
+
+func isNil[T any](value T) bool {
+	v := reflect.ValueOf(value)
+
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }

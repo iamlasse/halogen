@@ -1,10 +1,11 @@
 use laravel::url::RouteParam;
 
+use crate::action::ActionOf;
 use crate::action::trigger::{Trigger, trigger_methods};
 use crate::i18n::Label;
 use crate::resource::key_segment;
 use crate::schema::names;
-use crate::{Action, ModelResource, schema};
+use crate::{ModelResource, schema};
 
 /// An action under a notification's body: a link, such as "View" for the record that the
 /// notification is about, or the run of one of a resource's record actions on a record, such as
@@ -53,13 +54,14 @@ impl std::fmt::Debug for NotificationAction {
 }
 
 impl NotificationAction {
-    /// An action labelled `label`, which `url` points somewhere or `run` runs on the server.
-    pub fn new(label: impl Into<String>) -> Self {
-        let label = label.into();
+    /// An action labelled `label`, which reads in the locale of the notification's
+    /// reader, and which `url` points somewhere or `run` runs on the server.
+    pub fn new(label: impl Into<Label>) -> Self {
+        let label: Label = label.into();
         Self {
-            name: names::kebab(&label),
+            name: names::kebab(&label.english()),
             trigger: Trigger {
-                label: Some(label.into()),
+                label: Some(label),
                 ..Trigger::default()
             },
             url: None,
@@ -91,6 +93,23 @@ impl NotificationAction {
         }
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    // Adds `query` to the address that the action runs.
+    pub(crate) fn run_query(mut self, query: &str) -> Self {
+        if let Some(url) = &mut self.run_url {
+            url.push('?');
+            url.push_str(query);
+        }
+        self
+    }
+
+    pub(crate) fn label_text(&self) -> String {
+        self.trigger.label.as_ref().map(Label::text).unwrap_or_default()
+    }
+
     // An endpoint of the panel's own, which authorizes and throttles what it runs.
     pub(crate) fn run_url(mut self, url: String) -> Self {
         self.run_url = Some(url);
@@ -118,7 +137,7 @@ impl NotificationAction {
     pub fn run<R, A>(mut self, key: &(impl RouteParam + ?Sized)) -> laravel::Result<Self>
     where
         R: ModelResource,
-        A: Action<R, Input = ()>,
+        A: ActionOf<R, Model = R::Model, User = R::User, Input = ()>,
     {
         let index = R::page_url(crate::ResourcePage::Index)?;
         self.run_url = Some(format!(

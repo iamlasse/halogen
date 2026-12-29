@@ -3,8 +3,7 @@
 macro_rules! field {
     ($ty:ident $(<$($v:ident),+>)?, $spec:ident) => {
         impl<M $($(, $v)+)?> $ty<M $($(, $v)+)?> {
-            /// Sets the label, as words or a key of the application's
-            /// [`Catalog`]($crate::i18n::Catalog). It defaults to the column's name, as in "Created at".
+            /// Sets the label. It defaults to the column's name, as in "Created at".
             pub fn label(mut self, label: impl Into<$crate::i18n::Label>) -> Self {
                 self.spec.field.set_label(label.into());
                 self
@@ -23,8 +22,8 @@ macro_rules! field {
                 self
             }
 
-            /// Keeps a value for each of the panel's content locales, which a switcher at the top of
-            /// the form shows one at a time, in a JSON column that maps each locale to its value, such
+            /// Keeps a value for each of the panel's content locales, of which a switcher at the
+            /// top of the form shows one or two, in a JSON column that maps each locale to its value, such
             /// as `{"en": "Hello", "vi": "Xin chào"}`. Each locale is validated on every save, with its
             /// errors under `title.vi`, a blank value removes its locale, and a locale that the panel
             /// doesn't list keeps its value. An expression reads the panel's first locale's value.
@@ -124,7 +123,7 @@ macro_rules! field {
             pub fn same<C: $crate::ModelColumn<M>>(mut self, column: C) -> Self {
                 self.spec.field
                     .rules_mut()
-                    .add($crate::form::RuleKind::Same, ::laravel::validation::Rule::same(column.name()));
+                    .add_compared($crate::form::RuleKind::Same, column.name(), ::laravel::validation::Rule::same);
                 self
             }
 
@@ -208,9 +207,10 @@ macro_rules! field {
 
             /// Requires a value other than `column`'s field's, as in `different(User::email)`.
             pub fn different<C: $crate::ModelColumn<M>>(mut self, column: C) -> Self {
-                self.spec.field.rules_mut().add(
+                self.spec.field.rules_mut().add_compared(
                     $crate::form::RuleKind::Different,
-                    ::laravel::validation::Rule::different(column.name()),
+                    column.name(),
+                    ::laravel::validation::Rule::different,
                 );
                 self
             }
@@ -310,14 +310,14 @@ macro_rules! field {
                 self
             }
 
-            /// Names the field `attribute`, words or a catalog's key, in its validation messages, rather
+            /// Names the field `attribute` in its validation messages, rather
             /// than by its label, as in "The post title field is required."
             pub fn validation_attribute(mut self, attribute: impl Into<$crate::i18n::Label>) -> Self {
                 self.spec.field.rules_mut().set_attribute(attribute.into());
                 self
             }
 
-            /// Replaces the message of the field's rules of the kind `kind`, words or a catalog's key,
+            /// Replaces the message of the field's rules of the kind `kind`,
             /// which may name the field as `:attribute`, as in
             /// `validation_message(RuleKind::Unique, "Another post already has this :attribute.")`.
             pub fn validation_message(
@@ -479,20 +479,20 @@ macro_rules! field {
                 self
             }
 
-            /// Text shown in the empty input, words or a catalog's key.
+            /// Text shown in the empty input.
             pub fn placeholder(mut self, placeholder: impl Into<$crate::i18n::Label>) -> Self {
                 self.spec.field.set_placeholder(placeholder.into());
                 self
             }
 
-            /// Shows a hint below the field: words or a catalog's key, or
+            /// Shows a hint below the field, or
             /// [`Text::markdown`]($crate::form::Text::markdown), which the server renders and sanitizes.
             pub fn helper_text(mut self, text: impl Into<$crate::form::Text>) -> Self {
                 self.spec.field.set_helper_text(text.into());
                 self
             }
 
-            /// Shows a short note beside the label, such as "Optional": words or a catalog's key, or
+            /// Shows a short note beside the label, such as "Optional", or
             /// [`Text::markdown`]($crate::form::Text::markdown).
             pub fn hint(mut self, hint: impl Into<$crate::form::Text>) -> Self {
                 self.spec.field.set_hint(hint.into());
@@ -666,8 +666,10 @@ macro_rules! field {
                     builtin.field.default = ::core::option::Option::Some(default.clone());
                 }
                 let mut component: $crate::schema::Component = builtin.into();
-                access.show_select_modals(self.field.name(), &mut component.props);
+                access.show_select_modals(&self.field, &mut component.props);
                 access.show_disabled_options(self.field.name(), &mut component.props);
+                access.show_new_tags(self.field.name(), &mut component.props);
+                access.show_props(self.field.name(), &mut component.props);
                 if let ::core::option::Option::Some(items) = self.field.items() {
                     items.show_for(self.field.name(), access, &mut component.props);
                 }

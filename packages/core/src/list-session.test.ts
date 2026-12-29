@@ -2,9 +2,16 @@
 import { router, type VisitOptions } from '@inertiajs/core';
 import { announce } from '@ui-sdk/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Records, Resource, Table, TableQuery } from './contract.gen';
+import type { Records, Resource, Table, TableQuery, TableWidgetData } from './contract.gen';
 import type { Translator } from './i18n';
-import { ANNOUNCE_DELAY, createListSession, shownTab, type ListSessionOptions } from './list-session';
+import {
+    ANNOUNCE_DELAY,
+    carriedList,
+    createListSession,
+    shownTab,
+    widgetListUrl,
+    type ListSessionOptions,
+} from './list-session';
 import { rememberedQuery, rememberQuery } from './remembered-query';
 
 vi.mock('@ui-sdk/core', () => ({ announce: vi.fn() }));
@@ -22,7 +29,15 @@ const query: TableQuery = {
 };
 const owner = { auth: { user: { id: 7 } }, panel: {} };
 const records = (total: number) =>
-    ({ data: [{ id: 1 }], total, from: 1, to: 1, current_page: 1, last_page: 1, per_page: 10 }) as unknown as Records;
+    ({
+        data: [{ id: 1 }],
+        total,
+        from: 1,
+        to: 1,
+        current_page: 1,
+        last_page: total,
+        per_page: 10,
+    }) as unknown as Records;
 const tableOf = (table: object) =>
     ({ slug: 'posts', table: { columns: [], filters: [], ...table } }) as unknown as Resource;
 
@@ -94,6 +109,25 @@ describe('createListSession', () => {
         expect(asked()[1]).toEqual({ per_page: 10 });
         session.open('/admin/posts?tab=drafts');
         expect(visit).toHaveBeenCalledWith('/admin/posts?tab=drafts', expect.objectContaining({ replace: true }));
+    });
+
+    it("asks for the board's columns only on its way to the board", () => {
+        const { session, show } = list();
+        session.visit({ search: 'rust' });
+        expect(asked()[2].only).not.toContain('boardColumns');
+        session.showLayout('board');
+        expect(asked()[2].only).toContain('boardColumns');
+
+        show({ query: { ...query, layout: 'board' } });
+        session.visit({ search: 'rust' });
+        expect(asked()[2].only).toContain('boardColumns');
+        session.showLayout(undefined);
+        expect(asked()[2].only).not.toContain('boardColumns');
+
+        session.open('/admin/posts?layout=board&tab=spam');
+        expect(visit.mock.lastCall?.[1]?.only).toContain('boardColumns');
+        session.open('/admin/posts?tab=spam');
+        expect(visit.mock.lastCall?.[1]?.only).not.toContain('boardColumns');
     });
 
     it('tells while a visit loads', () => {
@@ -185,6 +219,25 @@ describe('createListSession', () => {
         expect(get).not.toHaveBeenCalled();
     });
 
+    it('tells the tab and the sort that a visit asks for until it lands', () => {
+        const { session } = list();
+        const run = () => get.mock.lastCall![2] as { onStart: () => void; onFinish: () => void };
+        const pending = () => session.getSnapshot().pending;
+        session.showTab('spam');
+        run().onStart();
+        expect(pending()).toEqual({ tab: 'spam' });
+        run().onFinish();
+        expect(pending()).toEqual({});
+        session.sort('-title');
+        run().onStart();
+        expect(pending()).toEqual({ sort: [{ name: 'title', descending: true }] });
+        run().onFinish();
+        session.visit({ page: 2 });
+        run().onStart();
+        expect(session.getSnapshot()).toMatchObject({ loading: true, pending: {} });
+        run().onFinish();
+    });
+
     it("announces the summary of the last of its visits' records, and of no other's", () => {
         vi.useFakeTimers();
         const { session, show } = list();
@@ -245,5 +298,57 @@ describe('shownTab', () => {
         expect(shownTab({ ...table, defaultTab: 'drafts' }, query)).toBe('drafts');
         expect(shownTab(table, { ...query, tab: 'trash' })).toBe('trash');
         expect(shownTab({ ...table, tabs: [] }, query)).toBeUndefined();
+    });
+});
+
+describe('carriedList', () => {
+    const resource = tableOf({
+        tabs: [{ name: 'all' }, { name: 'pending' }],
+        filters: [{ name: 'status', default: 'ready' }],
+    });
+
+    it('is what the list shows, without its page', () => {
+        const shown = {
+            ...query,
+            tab: 'pending',
+            search: 'rust',
+            sort: [{ name: 'title', descending: true }],
+            page: 3,
+        };
+        expect([
+            ...new URLSearchParams(carriedList(resource, { ...shown, filters: { status: ['draft', 'ready'] } })),
+        ]).toEqual([
+            ['search', 'rust'],
+            ['sort', '-title'],
+            ['tab', 'pending'],
+            ['filter[status][]', 'draft'],
+            ['filter[status][]', 'ready'],
+        ]);
+        expect(carriedList(resource, shown), 'the user cleared the filter').toContain('filter[]=');
+    });
+
+    it('names the lens, and is empty for a list as it opens', () => {
+        expect(carriedList({ ...tableOf({}), lens: 'stale' }, query)).toBe('lens=stale');
+        expect(carriedList(tableOf({}), query)).toBe('');
+    });
+
+    it('is none of a resource whose records lead to no other', () => {
+        expect(carriedList({ ...resource, withoutRecordNavigation: true }, query)).toBeUndefined();
+    });
+});
+
+describe('widgetListUrl', () => {
+    const resource = tableOf({ tabs: [{ name: 'all' }, { name: 'pending' }], filters: [{ name: 'status' }] });
+    const data = (more: Partial<TableWidgetData>) => ({ resource, query, ...more }) as TableWidgetData;
+
+    it('opens the list on what the widget shows, from its first page', () => {
+        const shown = { ...query, tab: 'pending', search: 'rust', filters: { status: 'draft' }, page: 3, perPage: 5 };
+        expect(decodeURIComponent(widgetListUrl(data({ listUrl: '/admin/posts', query: shown }))!)).toBe(
+            '/admin/posts?search=rust&tab=pending&filter[status]=draft',
+        );
+    });
+
+    it('is none for a widget whose list cannot show the same records', () => {
+        expect(widgetListUrl(data({}))).toBeUndefined();
     });
 });

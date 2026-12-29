@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use serde_json::{Number, Value};
 use super::date_filter::{End, Moments};
 use super::select_filter::{decode, option_text};
 use crate::form::{FormValue, relation_name};
-use crate::i18n::{CatalogLabels, Label};
+use crate::i18n::{KeyLabels, Label};
 use crate::model_column::{Boolean, DateTime as DateTimeValue, HasRelation, ModelColumn, Numeric, Searchable, Text};
 use crate::schema::{self, QueryConstraintKind, QueryOperator, SelectOption};
 use crate::table::{Constraint, Filter, FilterSpec, FilterValue, MAX_SEARCH_LENGTH, TableFilter, filter};
@@ -271,7 +272,8 @@ impl<M: 'static> TableFilter<M> for QueryBuilder<M> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a query builder's constraint for `{M}`",
     label = "this constraint isn't bound to a column of `{M}`",
-    note = "a query builder's constraints take its table's model's columns, as in `TextConstraint::new(Post::title)` in a `Table<Post>`"
+    note = "a query builder's constraints take its table's model's columns, as in `TextConstraint::new(Post::title)` \
+            in a `Table<Post>`"
 )]
 pub trait BuilderConstraint<M>: Send + Sync + 'static {
     /// The constraint without its model, as the panel reads it.
@@ -356,8 +358,7 @@ impl Base {
 macro_rules! constraint {
     ($ty:ident, $operator:ty) => {
         impl<M> $ty<M> {
-            /// Sets what the builder calls the constraint, as words or a key of the application's
-            /// [`Catalog`](crate::i18n::Catalog). It defaults to the column's name, as in "Created at".
+            /// Sets what the builder calls the constraint. It defaults to the column's name, as in "Created at".
             pub fn label(mut self, label: impl Into<Label>) -> Self {
                 self.spec.base.label = Some(label.into());
                 self
@@ -384,6 +385,7 @@ macro_rules! operators {
     ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident),* $(,)? }) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
         pub enum $name {
             $($(#[$variant_doc])* $variant,)*
         }
@@ -442,6 +444,8 @@ operators!(
         IsMonth,
         /// The date is in the rule's year, `YYYY`.
         IsYear,
+        /// The date is in the days of the rule's [`DateRange`](crate::table::DateRange), such as `last_7_days`.
+        IsRange,
         /// The column holds a date, on a nullable column.
         IsFilled,
     }
@@ -535,6 +539,8 @@ pub struct NumberConstraint<M> {
 
 struct NumberConstraintSpec {
     base: Base,
+    // The least and the greatest of an integer column, which takes no fraction and nothing beyond them.
+    range: Option<(i128, i128)>,
 }
 
 impl<M> std::fmt::Debug for NumberConstraint<M> {
@@ -554,6 +560,7 @@ impl<M> NumberConstraint<M> {
         Self {
             spec: NumberConstraintSpec {
                 base: Base::new(column.name(), QueryConstraintKind::Number, &[IsMin, IsMax, Equals]),
+                range: integer_range(TypeId::of::<<C::Value as Numeric>::Number>()),
             },
             model: PhantomData,
         }
@@ -582,6 +589,86 @@ fn number(value: Option<&FilterValue>) -> Option<Value> {
     })
 }
 
+fn integer_range(number: TypeId) -> Option<(i128, i128)> {
+    macro_rules! range_of {
+        ($($ty:ty),*) => {
+            $(if number == TypeId::of::<$ty>() {
+                return Some((<$ty>::MIN as i128, <$ty>::MAX as i128));
+            })*
+        };
+    }
+    range_of!(i8, i16, i32, i64, u8, u16, u32, u64, usize);
+    None
+}
+
+// The whole numbers around the one that `text` writes, equal for a whole one, read from its digits: a float would round
+// a large one.
+fn whole_numbers(text: &str) -> Option<(i128, i128)> {
+    let text = text.trim();
+    if text.parse::<f64>().is_err() || !text.bytes().any(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (sign, text) = match text.strip_prefix('-') {
+        Some(text) => (-1, text),
+        None => (1, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exponent = exponent.parse::<i64>().unwrap_or(match exponent.strip_prefix('-') {
+        Some(_) => i64::MIN,
+        None => i64::MAX,
+    });
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: Vec<u8> = integer
+        .bytes()
+        .chain(fraction.bytes())
+        .map(|digit| digit - b'0')
+        .collect();
+    let point = i64::try_from(integer.len()).ok()?.saturating_add(exponent);
+    let is_before_point = |index: usize| i64::try_from(index).is_ok_and(|index| index < point);
+    let (mut whole, mut has_fraction) = (0i128, false);
+    for (index, digit) in digits.iter().enumerate() {
+        if is_before_point(index) {
+            whole = whole.saturating_mul(10).saturating_add(i128::from(*digit));
+        } else {
+            has_fraction |= *digit != 0;
+        }
+    }
+    let zeros = point.saturating_sub(i64::try_from(digits.len()).ok()?);
+    // An i128 holds 39 digits, so that more zeros change nothing.
+    for _ in 0..zeros.min(40) {
+        whole = whole.saturating_mul(10);
+    }
+    let away = whole.saturating_add(i128::from(has_fraction));
+    Some(if sign < 0 { (-away, -whole) } else { (whole, away) })
+}
+
+// A comparison that nothing or everything passes stays one with the column, so that it and its inverse both leave null
+// out.
+fn compare_whole(
+    column: &'static str,
+    operator: QueryOperator,
+    (floor, ceil): (i128, i128),
+    (least, greatest): (i128, i128),
+) -> Option<Constraint> {
+    let value = |number: i128| match i64::try_from(number) {
+        Ok(number) => Some(Value::from(number)),
+        Err(_) => u64::try_from(number).ok().map(Value::from),
+    };
+    let nothing = Constraint::Lt(column, value(least)?);
+    let anything = Constraint::Gte(column, value(least)?);
+    Some(match operator {
+        QueryOperator::IsMin if ceil > greatest => nothing,
+        QueryOperator::IsMin if ceil <= least => anything,
+        QueryOperator::IsMin => Constraint::Gte(column, value(ceil)?),
+        QueryOperator::IsMax if floor < least => nothing,
+        QueryOperator::IsMax if floor >= greatest => anything,
+        QueryOperator::IsMax => Constraint::Lte(column, value(floor)?),
+        QueryOperator::Equals if floor != ceil || floor < least || floor > greatest => nothing,
+        QueryOperator::Equals => Constraint::Equals(column, value(floor)?),
+        _ => return None,
+    })
+}
+
 impl ConstraintSpec for NumberConstraintSpec {
     fn name(&self) -> &'static str {
         self.base.column
@@ -597,6 +684,9 @@ impl ConstraintSpec for NumberConstraintSpec {
 
     fn constraint(&self, operator: QueryOperator, value: Option<&FilterValue>) -> Option<Constraint> {
         let column = self.base.column;
+        if let Some(range) = self.range.filter(|_| operator != QueryOperator::IsFilled) {
+            return compare_whole(column, operator, whole_numbers(value?.as_str()?)?, range);
+        }
         Some(match operator {
             QueryOperator::IsMin => Constraint::Gte(column, number(value)?),
             QueryOperator::IsMax => Constraint::Lte(column, number(value)?),
@@ -614,7 +704,8 @@ impl<M: 'static> BuilderConstraint<M> for NumberConstraint<M> {
 }
 
 /// Date constraints on a timestamp, date, or date and time column, by days: after, before, on a
-/// day, in a month and in a year, and on a nullable column, is filled.
+/// day, in a month, in a year and in a range that moves with today, and on a nullable column, is
+/// filled.
 pub struct DateConstraint<M> {
     spec: DateConstraintSpec,
     model: PhantomData<fn() -> M>,
@@ -638,11 +729,11 @@ impl<M> DateConstraint<M> {
         C: ModelColumn<M>,
         C::Value: DateTimeValue,
     {
-        use QueryOperator::{IsAfter, IsBefore, IsDate, IsMonth, IsYear};
+        use QueryOperator::{IsAfter, IsBefore, IsDate, IsMonth, IsRange, IsYear};
         let mut base = Base::new(
             column.name(),
             QueryConstraintKind::Date,
-            &[IsAfter, IsBefore, IsDate, IsMonth, IsYear],
+            &[IsAfter, IsBefore, IsDate, IsMonth, IsYear, IsRange],
         );
         if <C::Value as DateTimeValue>::NULLABLE {
             base.nullable();
@@ -659,11 +750,8 @@ impl<M> DateConstraint<M> {
 
 impl DateConstraintSpec {
     fn days(&self, from: Date, until: Date) -> Option<Constraint> {
-        Some(Constraint::Between(
-            self.base.column,
-            self.moments.first(End::Day(from))?,
-            self.moments.last(End::Day(until))?,
-        ))
+        self.moments
+            .within(self.base.column, Some(End::Day(from)), Some(End::Day(until)))
     }
 }
 
@@ -704,6 +792,7 @@ impl ConstraintSpec for DateConstraintSpec {
                 let year = value?.as_str()?.trim().parse().ok()?;
                 self.days(Date::new(year, 1, 1).ok()?, Date::new(year, 12, 31).ok()?)
             }
+            QueryOperator::IsRange => self.moments.in_range(column, value?.as_str()?.trim().parse().ok()?),
             QueryOperator::IsFilled => Some(Constraint::IsNotNull(column)),
             _ => None,
         }
@@ -747,8 +836,7 @@ impl<M> BooleanConstraint<M> {
         }
     }
 
-    /// Sets what the builder calls the constraint, as words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog). It defaults to the column's name, as in "Published".
+    /// Sets what the builder calls the constraint. It defaults to the column's name, as in "Published".
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.spec.base.label = Some(label.into());
         self
@@ -791,7 +879,7 @@ struct SelectConstraintSpec {
     base: Base,
     decode: fn(&str) -> Option<Value>,
     options: Vec<SelectOption>,
-    option_labels: CatalogLabels<String>,
+    option_labels: KeyLabels<String>,
 }
 
 impl<M> std::fmt::Debug for SelectConstraint<M> {
@@ -813,14 +901,13 @@ impl<M> SelectConstraint<M> {
                 base: Base::new(column.name(), QueryConstraintKind::Select, &[QueryOperator::Is]),
                 decode: decode::<C::Value>,
                 options: Vec::new(),
-                option_labels: CatalogLabels::default(),
+                option_labels: KeyLabels::default(),
             },
             model: PhantomData,
         }
     }
 
-    /// Sets the choices, as `(value, label)` pairs in the order they are shown, a label words or a
-    /// catalog's key, which reads in the request's locale. Only these values constrain the list.
+    /// Sets the choices, as `(value, label)` pairs in the order they are shown, a label, which reads in the request's locale. Only these values constrain the list.
     ///
     /// # Panics
     ///
@@ -828,7 +915,7 @@ impl<M> SelectConstraint<M> {
     #[track_caller]
     pub fn options<V: Serialize, L: Into<Label>>(mut self, options: impl IntoIterator<Item = (V, L)>) -> Self {
         let column = self.spec.base.column;
-        let mut labels = CatalogLabels::default();
+        let mut labels = KeyLabels::default();
         self.spec.options = options
             .into_iter()
             .map(|(value, label)| {
@@ -844,8 +931,7 @@ impl<M> SelectConstraint<M> {
         self
     }
 
-    /// Sets what the builder calls the constraint, as words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog). It defaults to the column's name, as in "Status".
+    /// Sets what the builder calls the constraint. It defaults to the column's name, as in "Status".
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.spec.base.label = Some(label.into());
         self
@@ -941,8 +1027,7 @@ impl<M> RelationshipConstraint<M> {
         }
     }
 
-    /// Sets what the builder calls the constraint, as words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog). It defaults to the relation's name, as in "Comments".
+    /// Sets what the builder calls the constraint. It defaults to the relation's name, as in "Comments".
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.spec.base.label = Some(label.into());
         self
@@ -979,7 +1064,9 @@ impl<M: 'static> BuilderConstraint<M> for RelationshipConstraint<M> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a list of query builder constraints for this model",
     label = "expected a tuple, array or `Vec` of constraints bound to this table's model",
-    note = "write the constraints as a tuple to mix types: `(TextConstraint::new(Post::title), DateConstraint::new(Post::created_at))`",
+    note = "write the constraints as a tuple to mix types: `(TextConstraint::new(Post::title), \
+            DateConstraint::new(Post::created_at))`",
+    note = "for one constraint, write `[constraint]`",
     note = "a tuple holds up to 16 constraints: call `.constraints(..)` again with the rest"
 )]
 pub trait IntoConstraints<M> {
@@ -1088,7 +1175,15 @@ mod tests {
         assert_eq!(constraints[1]["operators"], json!(["contains", "is_filled"]));
         assert_eq!(
             constraints[3]["operators"],
-            json!(["is_after", "is_before", "is_date", "is_month", "is_year", "is_filled"])
+            json!([
+                "is_after",
+                "is_before",
+                "is_date",
+                "is_month",
+                "is_year",
+                "is_range",
+                "is_filled"
+            ])
         );
         assert_eq!(
             constraints[5]["options"],
@@ -1136,10 +1231,7 @@ mod tests {
             )))
         };
         let only = |constraint: Constraint| Some(Constraint::All(vec![constraint]));
-        assert_eq!(
-            one("views", "equals", "2.5"),
-            only(Constraint::Equals("views", json!(2.5)))
-        );
+        assert_eq!(one("views", "equals", "2"), only(Constraint::Equals("views", json!(2))));
         assert_eq!(one("views", "is_max", "x"), None);
         assert_eq!(
             one("published", "is_true.inverse", ""),
@@ -1162,12 +1254,62 @@ mod tests {
             ))
         );
         assert_eq!(one("expires_on", "is_month", "2026-13"), None);
+        assert_eq!(one("expires_on", "is_range", "soon"), None);
         assert_eq!(
             builder().spec.constraint(&rules(
                 "filter[builder][0][constraint]=id&filter[builder][0][operator]=is&filter[builder][0][value][]=1&filter[builder][0][value][]=2"
             )),
             only(Constraint::In("id", vec![json!(1), json!(2)]))
         );
+    }
+
+    #[test]
+    fn a_bound_of_an_integer_column_is_a_whole_number_within_its_range() {
+        let range = integer_range(TypeId::of::<i32>()).unwrap();
+        let compare =
+            |operator, text| compare_whole("stock", operator, whole_numbers(text).expect(text), range).expect(text);
+        let nothing = Constraint::Lt("stock", json!(i32::MIN));
+        let anything = Constraint::Gte("stock", json!(i32::MIN));
+        for (text, at_least, at_most, equal) in [
+            (
+                "1.5",
+                Constraint::Gte("stock", json!(2)),
+                Constraint::Lte("stock", json!(1)),
+                nothing.clone(),
+            ),
+            (
+                "-1.5",
+                Constraint::Gte("stock", json!(-1)),
+                Constraint::Lte("stock", json!(-2)),
+                nothing.clone(),
+            ),
+            ("3000000000", nothing.clone(), anything.clone(), nothing.clone()),
+            ("-3000000000", anything.clone(), nothing.clone(), nothing.clone()),
+            ("1e400", nothing.clone(), anything.clone(), nothing.clone()),
+        ] {
+            assert_eq!(compare(QueryOperator::IsMin, text), at_least, "at least {text}");
+            assert_eq!(compare(QueryOperator::IsMax, text), at_most, "at most {text}");
+            assert_eq!(compare(QueryOperator::Equals, text), equal, "equals {text}");
+        }
+    }
+
+    #[test]
+    fn a_whole_number_is_read_from_its_digits() {
+        for (text, expected) in [
+            ("9007199254740993", (9_007_199_254_740_993, 9_007_199_254_740_993)),
+            ("9007199254740992.5", (9_007_199_254_740_992, 9_007_199_254_740_993)),
+            ("+1.50e1", (15, 15)),
+            ("125e-1", (12, 13)),
+            ("2.0", (2, 2)),
+            (".5", (0, 1)),
+            ("1e-99999999999999999999", (0, 1)),
+            ("0e99999999999999999999", (0, 0)),
+        ] {
+            assert_eq!(whole_numbers(text), Some(expected), "{text}");
+        }
+        for text in ["", "x", "inf", "nan", "1.2.3", "1e", "0x10"] {
+            assert_eq!(whole_numbers(text), None, "{text}");
+        }
     }
 
     #[test]

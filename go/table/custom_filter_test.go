@@ -12,6 +12,7 @@ import (
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/langtest"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
@@ -22,14 +23,16 @@ type near struct {
 	Km    int   `json:"km"`
 }
 
+var reach = langtest.Words{"Within the venue's reach": "Trong tầm của địa điểm"}
+
 func TestACustomFilterNarrowsTheListByTheInputItsComponentWrites(t *testing.T) {
 	var narrowed []near
 	bound, err := bindTable(t, func(*story) *table.Table {
 		return table.New().Filters(table.NewCustomFilter[near]("near", "VenueRadius").Label("Near a venue").AlwaysVisible().
 			Props(map[string]int{"zoom": 11}).
-			QueryFunc(func(_ context.Context, query *model.Builder[story], _ *staff, input *near) *model.Builder[story] {
+			QueryFunc(func(_ context.Context, query *model.Builder[story], _ *staff, input *near) (*model.Builder[story], error) {
 				narrowed = append(narrowed, *input)
-				return query
+				return query, nil
 			}).
 			IndicatorsFunc(func(_ context.Context, input *near) []*table.Indicator {
 				return []*table.Indicator{table.NewIndicator("Within the venue's reach").Removing(&input.Km)}
@@ -74,6 +77,10 @@ func TestACustomFilterNarrowsTheListByTheInputItsComponentWrites(t *testing.T) {
 	if got := mustJSON(t, chips); !equalJSON(t, got, `[{"label":"Within the venue's reach","removable":true,"field":"km"}]`) {
 		t.Errorf("the chips are %s", got)
 	}
+	chips, err = bound.Filters[0].Indicators(reach.In(t, "vi"), near5)
+	if err != nil || chips[0].Label != "Trong tầm của địa điểm" {
+		t.Errorf("the chips in vi are %+v (%v)", chips, err)
+	}
 
 	if _, err := bindTable(t, func(*story) *table.Table {
 		return table.New().Filters(table.NewCustomFilter[near]("near", "VenueRadius"))
@@ -88,8 +95,8 @@ func TestACustomFilterIgnoresANumberThatJSONCantHold(t *testing.T) {
 	}
 	bound, err := bindTable(t, func(*story) *table.Table {
 		return table.New().Filters(table.NewCustomFilter[within]("near", "VenueRadius").
-			QueryFunc(func(_ context.Context, query *model.Builder[story], _ *staff, _ *within) *model.Builder[story] {
-				return query
+			QueryFunc(func(_ context.Context, query *model.Builder[story], _ *staff, _ *within) (*model.Builder[story], error) {
+				return query, nil
 			}))
 	})
 	if err != nil {
@@ -104,17 +111,15 @@ func TestACustomFilterIgnoresANumberThatJSONCantHold(t *testing.T) {
 }
 
 func TestACustomColumnsAndFiltersPropsReadACatalogsLabelsInEachRequest(t *testing.T) {
-	catalog := i18n.NewCatalog("tags", "heading", "count").
-		Messages("en", []byte(`{"heading": "Tags", "count": ":count tags"}`)).
-		Messages("vi", []byte(`{"heading": "Thẻ", "count": ":count thẻ"}`))
-	props := map[string]any{"heading": catalog.Label("heading"), "count": catalog.Label("count"), "max": 5}
+	catalog := langtest.Words{"Tags": "Thẻ", ":count tags": ":count thẻ"}
+	props := map[string]any{"heading": i18n.LabelOf("Tags"), "count": i18n.LabelOf(":count tags"), "max": 5}
 	bound, err := bindTable(t, func(s *story) *table.Table {
 		return table.New(
 			table.NewCustomColumn(&s.Title, "TagsCell").Props(props),
 			table.NewCustomColumn(&s.Status, "PlainCell").Props(map[string]int{"max": 5}),
 		).Filters(table.NewCustomFilter[near]("near", "TagsFilter").Props(props).
-			QueryFunc(func(_ context.Context, query *model.Builder[story], _ *staff, _ *near) *model.Builder[story] {
-				return query
+			QueryFunc(func(_ context.Context, query *model.Builder[story], _ *staff, _ *near) (*model.Builder[story], error) {
+				return query, nil
 			}))
 	})
 	if err != nil {
@@ -131,7 +136,7 @@ func TestACustomColumnsAndFiltersPropsReadACatalogsLabelsInEachRequest(t *testin
 		"en": {"heading": "Tags", "count": ":count tags", "max": 5.0},
 		"vi": {"heading": "Thẻ", "count": ":count thẻ", "max": 5.0},
 	} {
-		adjusted, err := bind.AdjustTable(i18n.WithLocale(context.Background(), locale), bound.Adjustments, bound.Schema)
+		adjusted, err := bind.AdjustTable(catalog.In(t, locale), bound.Adjustments, bound.Schema)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -30,8 +30,8 @@ func ItemsForProcessing(inputs []bind.Input, values map[string]any) error {
 			continue
 		}
 		list, _ := values[input.Field.Column].([]any)
-		if most := input.Items.MaxItemsForProcessing; most > 0 && len(list) > most {
-			return web.Errorf(http.StatusRequestEntityTooLarge, "The `%s` field processes at most %d items.", input.Field.Column, most)
+		if most := input.Items.MaxItemsForProcessing; most != nil && len(list) > *most {
+			return web.Errorf(http.StatusRequestEntityTooLarge, "The `%s` field processes at most %d items.", input.Field.Column, *most)
 		}
 		for _, value := range input.Items.In(input.Field.Column, values[input.Field.Column]) {
 			item, _ := value.(map[string]any)
@@ -67,7 +67,7 @@ func items(ctx context.Context, inputs []bind.Input, validated []int, wire refle
 		if !ok {
 			return failed
 		}
-		invalid, bag = onFields(inputs, input.Fields), input.Bag
+		invalid, bag = onFields(ctx, inputs, input.Fields), input.Bag
 	}
 	for _, i := range validated {
 		field := inputs[i]
@@ -101,12 +101,20 @@ func items(ctx context.Context, inputs []bind.Input, validated []int, wire refle
 
 // The page shows a field's errors under its path, and a list's items' under
 // theirs, so the failures of a member of a value that isn't a list, such as
-// a point's location.lng, are the field's.
-func onFields(inputs []bind.Input, failed validation.Errors) validation.Errors {
+// a point's location.lng, are the field's. A field whose value fails as one,
+// such as a key-value field's pairs, fails once, as invalid.
+func onFields(ctx context.Context, inputs []bind.Input, failed validation.Errors) validation.Errors {
 	var invalid validation.Errors
 	for _, failure := range failed {
 		column, under, nested := strings.Cut(failure.Field, ".")
 		member, _, _ := strings.Cut(under, ".")
+		whole := slices.IndexFunc(inputs, func(input bind.Input) bool { return input.Field.Column == column && input.Whole })
+		if nested && whole >= 0 {
+			if !slices.ContainsFunc(invalid, func(failure validation.FieldError) bool { return failure.Field == column }) {
+				invalid.Add(column, messages.Attribute(messages.Message(ctx, "validation.invalid"), inputs[whole].AttributeIn(ctx)))
+			}
+			continue
+		}
 		if _, err := strconv.Atoi(member); nested && err != nil && slices.ContainsFunc(inputs, func(input bind.Input) bool {
 			return input.Field.Column == column && input.Items == nil
 		}) {
@@ -213,9 +221,9 @@ func validateList(ctx context.Context, field bind.Input, list []any, operation s
 		list[index] = item
 	}
 	for _, kind := range items.Kinds {
-		if kind.MaxItems > 0 && counts[kind.Block] > kind.MaxItems {
-			message := strings.NewReplacer(":max", strconv.Itoa(kind.MaxItems), ":label", kind.Label.Message(ctx))
-			invalid.Add(column, messages.Attribute(message.Replace(messages.Choice(ctx, "validation.max_blocks", kind.MaxItems)), attribute))
+		if most := kind.MaxItems; most != nil && counts[kind.Block] > *most {
+			message := strings.NewReplacer(":max", strconv.Itoa(*most), ":label", kind.Label.Message(ctx))
+			invalid.Add(column, messages.Attribute(message.Replace(messages.Choice(ctx, "validation.max_blocks", *most)), attribute))
 		}
 	}
 	for _, failure := range distinct(ctx, column, items, list) {
@@ -223,6 +231,27 @@ func validateList(ctx context.Context, field bind.Input, list []any, operation s
 	}
 
 	return invalid, nil
+}
+
+type aroundKey struct{}
+
+// withAround returns ctx, under which an item validates by what it reads of the form around it, as [bind.Around] says.
+func withAround(ctx context.Context, around map[string]any) context.Context {
+	return context.WithValue(ctx, aroundKey{}, around)
+}
+
+// itemStates resolves the conditions of an item over its values and around, which stands for whatever a client sent
+// under its names, and returns what the item's own lists read of it.
+func itemStates(kind *bind.ItemKind, values, around map[string]any, operation schema.Operation, access bind.Access) (bind.States, map[string]any) {
+	read := maps.Clone(values)
+	if read == nil {
+		read = map[string]any{}
+	}
+	maps.DeleteFunc(read, func(name string, _ any) bool { return strings.HasPrefix(name, bind.Outer) })
+	maps.Copy(read, around)
+	states, _, _ := bind.ResolveStates(kind.Inputs, read, operation, access)
+
+	return states, bind.Around(kind.Inputs, read, states)
 }
 
 type itemsPathKey struct{}
@@ -241,19 +270,20 @@ func itemAccess(ctx context.Context, field bind.Input) (bind.Access, error) {
 	switch {
 	case field.Children != nil:
 		return bind.ResolveAccess(ctx, field.Children.Inputs)
-	case field.JoinRow:
+	case field.JoinRow, field.JoinRows != nil:
 		return bind.ResolveAccess(ctx, field.Items.Kinds[0].Inputs)
 	}
 
 	return bind.Access{}, nil
 }
 
-// Laravel for Go gathers nested rules only from a type of its own, so each item validates as a request's body (LG2).
+// Laravel Go gathers nested rules only from a type of its own, so each item validates as a request's body (LG2).
 func validateItem(ctx context.Context, kind *bind.ItemKind, values map[string]any, operation schema.Operation, access bind.Access) (bind.Item, validation.Errors, error) {
 	values = maps.Clone(values)
 	clean(ctx, kind.Inputs, values, operation)
-	states, _, _ := bind.ResolveStates(kind.Inputs, values, operation, access)
-	checked, failed := Form{Inputs: kind.Inputs, Operation: operation}.bound(ctx, values, values, states, nil, Precognition{})
+	around, _ := ctx.Value(aroundKey{}).(map[string]any)
+	states, inner := itemStates(kind, values, around, operation, access)
+	checked, failed := Form{Inputs: kind.Inputs, Operation: operation}.bound(withAround(ctx, inner), values, values, states, nil, Precognition{})
 	item := bind.Item{Kind: kind, Wire: checked.Wire, Written: checked.Written}
 	if failed == nil {
 		return item, nil, nil

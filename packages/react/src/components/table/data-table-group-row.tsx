@@ -1,8 +1,11 @@
+import { CELL } from '@halogenhq/core/table';
 import { ChevronRightIcon } from 'lucide-react';
-import { disclosureToggle } from '@/components/fields/control-state';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
+
+import type { HeadingLevel } from '@/components/table/list-frame';
 import { TableCell, TableRow } from '@/components/ui/table';
 import { cn } from '@/lib/cn';
+import type { ReactNode } from 'react';
 
 type GroupProps = {
     title: string;
@@ -18,14 +21,14 @@ function GroupTitle({ title, collapsible, collapsed, onToggle }: GroupProps) {
             type="button"
             variant="ghost"
             size="sm"
-            className={cn('-ms-2', disclosureToggle)}
+            className="-ms-2.75"
             aria-expanded={!collapsed}
             onClick={onToggle}
         >
             <ChevronRightIcon
                 aria-hidden="true"
                 className={cn(
-                    'transition-transform duration-(--duration-fast) motion-reduce:transition-none',
+                    'transition-transform duration-100 motion-reduce:transition-none',
                     collapsed ? 'rtl:rotate-180' : 'rotate-90',
                 )}
             />
@@ -34,20 +37,44 @@ function GroupTitle({ title, collapsible, collapsed, onToggle }: GroupProps) {
     );
 }
 
-export function DataTableGroupRow({ columns, ...group }: GroupProps & { columns: number }) {
+type HeadingProps = GroupProps & {
+    // At the heading's end, for a group that is collapsed or sums up a single column.
+    summary?: ReactNode;
+};
+
+export function DataTableGroupRow({ columns, summary, ...group }: HeadingProps & { columns: number }) {
     return (
-        <TableRow data-group-row="" className="bg-inset hover:bg-inset">
-            <TableCell colSpan={columns} className="py-1">
-                <GroupTitle {...group} />
+        <TableRow data-group-row="" className="bg-muted hover:bg-muted">
+            <TableCell colSpan={columns} className={cn(CELL, 'py-1')}>
+                {/* As wide as the table's box at most, where a table that scrolls is wider. */}
+                <div className="sticky start-(--select-padding,var(--cell-padding)) flex w-fit max-w-[calc(100cqw-(--spacing(8)))] flex-wrap items-center gap-x-3 gap-y-0.5 whitespace-normal">
+                    <GroupTitle {...group} />
+                    {summary}
+                </div>
             </TableCell>
         </TableRow>
     );
 }
 
-export function DataTableGroupHeading(group: GroupProps) {
+type GroupHeadingProps = HeadingProps & {
+    level: HeadingLevel;
+    // From edge to edge of the list's card, between ruled records.
+    isBand?: boolean;
+};
+
+export function DataTableGroupHeading({ summary, level: Heading, isBand, ...group }: GroupHeadingProps) {
     return (
-        <h3 data-group-row="" className="flex min-h-control items-center rounded-md bg-inset px-3 text-sm">
-            <GroupTitle {...group} />
-        </h3>
+        <div
+            data-group-row=""
+            className={cn(
+                'flex flex-wrap items-center gap-x-3 gap-y-0.5 bg-muted py-1 text-sm',
+                isBand ? 'min-h-10 border-b px-4' : 'min-h-8 rounded-md px-3',
+            )}
+        >
+            <Heading className="min-w-0">
+                <GroupTitle {...group} />
+            </Heading>
+            {summary}
+        </div>
     );
 }

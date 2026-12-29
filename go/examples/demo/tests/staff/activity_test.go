@@ -1,14 +1,20 @@
 package staff
 
 import (
+	"context"
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	laravel "go.laravel.com"
 	"go.laravel.com/cache"
+	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/model"
 	"go.laravel.com/queuetest"
 	"go.laravel.com/webtest"
 
@@ -35,7 +41,7 @@ func TestTheTimelineLoadsOnDemandAndWithholdsTheFee(t *testing.T) {
 		t.Fatalf("wrong actor or tenant: %+v", entry)
 	}
 	view := chief.Get(path).AssertOK().AssertProp("hasActivity", true).AssertPropMissing("activity").
-		AssertProp("activityUrl", "http://example.com/admin/forge/activity?filter[resource][]=posts&search=2")
+		AssertProp("activityUrl", "http://example.com/admin/forge/activity?filter[resource][]=posts&filter[record_key]=2")
 	timeline := view.ReloadOnly("activity").AssertOK()
 	timeline.AssertProp("activity.data.0.label", "Updated").AssertProp("activity.data.0.actor.id", 1)
 	changes := timeline.Prop[[]schema.ActivityChange]("activity.data.0.changes")
@@ -136,14 +142,15 @@ func TestAPruneLeavesTheEntriesToARunThatIsStillGoing(t *testing.T) {
 func TestTheActivityPageReadsPastItsFirstHundredEntries(t *testing.T) {
 	c := tests.New(t)
 	for range 130 {
-		if err := admin.Activity.Record(c.Context(), halogen.Activity{Panel: "/admin", Event: "indexed"}); err != nil {
+		if err := admin.Activity.Record(c.Context(), halogen.Activity{Panel: "/admin", Event: "indexed", Tenant: "1"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	chief := tests.As(t, c, models.RoleAdmin)
 
 	var ids []string
-	for number, size := range map[string]int{"1": 100, "2": 30} {
+	// Below the 130 is the seed's week, 19 entries of it in The Forge.
+	for number, size := range map[string]int{"1": 100, "2": 49} {
 		page := chief.Get("/admin/forge/activity?per_page=100&page=" + number).AssertOK()
 		rows := page.Prop[[]map[string]any]("records.data")
 		if len(rows) != size {
@@ -154,8 +161,163 @@ func TestTheActivityPageReadsPastItsFirstHundredEntries(t *testing.T) {
 		}
 	}
 	slices.Sort(ids)
-	if distinct := len(slices.Compact(ids)); distinct != 130 {
-		t.Errorf("the pages list %d of the 130 entries", distinct)
+	if distinct := len(slices.Compact(ids)); distinct != 149 {
+		t.Errorf("the pages list %d of the 149 entries", distinct)
+	}
+}
+
+func TestATitlesActivityPageReadsItsOwnEntriesOnly(t *testing.T) {
+	var reads atomic.Int32
+	c := tests.New(t, laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+		options.QueryListener = func(_ context.Context, query db.ExecutedQuery) {
+			if strings.Contains(query.SQL, "activity_log") && strings.Contains(query.SQL, "order by") {
+				reads.Add(1)
+			}
+		}
+	}))
+	record := func(tenant, resource string) {
+		if err := admin.Activity.Record(c.Context(), halogen.Activity{Panel: "/admin", Resource: resource, RecordKey: "1", RecordTitle: "Counted", Event: "indexed", Tenant: tenant}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A venue is every title's, and a tag one's.
+	record("1", "venues")
+	for range 250 {
+		record("1", "tags")
+	}
+	chief := tests.As(t, c, models.RoleAdmin)
+
+	page := chief.Get("/admin/anvil/activity?search=counted").AssertOK()
+	if rows := page.Prop[[]map[string]any]("records.data"); len(rows) != 1 || rows[0]["resource"] != "venues" {
+		t.Errorf("The Anvil shows %+v", rows)
+	}
+	if count := reads.Load(); count != 1 {
+		t.Errorf("The Anvil reads the log %d times", count)
+	}
+}
+
+func TestATitlesActivityPageShowsTheLoginsOfItsOwnStaff(t *testing.T) {
+	var asked atomic.Int32
+	c := tests.New(t, laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+		options.QueryListener = func(_ context.Context, query db.ExecutedQuery) {
+			if strings.Contains(query.SQL, "publication_user") {
+				asked.Add(1)
+			}
+		}
+	}))
+	ctx := c.Context()
+	// The editor serves both titles, and the author The Forge alone.
+	editor, author := tests.Staff(t, ctx, models.RoleEditor), tests.Staff(t, ctx, models.RoleAuthor)
+	// The two who serve both titles too, one of whose logins and one of whose logouts the seed holds.
+	linh, chi := tests.Staff(t, ctx, models.RoleAdmin).AuthIdentifier(), tests.Staff(t, ctx, models.RoleModerator).AuthIdentifier()
+	login := func(actor string, times int) {
+		// The entries' IDs hold the time to the millisecond, so a later login has a greater one.
+		time.Sleep(2 * time.Millisecond)
+		for range times {
+			if err := admin.Activity.Record(ctx, halogen.Activity{Actor: actor, Panel: "/admin", Event: "logged_in"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	login(editor.AuthIdentifier(), 26)
+	login(author.AuthIdentifier(), 30)
+	// The entry of an account that is gone.
+	login("", 1)
+	chief := tests.As(t, c, models.RoleAdmin)
+
+	// A page asks for the titles of the people whose logins it reads.
+	for title, want := range map[string]struct {
+		sizes  []int
+		checks []int32
+		actors []string
+	}{
+		"forge": {[]int{25, 25, 8}, []int32{1, 2, 3}, []string{linh, chi, editor.AuthIdentifier(), author.AuthIdentifier()}},
+		"anvil": {[]int{25, 3, 0}, []int32{2, 3, 3}, []string{linh, chi, editor.AuthIdentifier()}},
+	} {
+		slices.Sort(want.actors)
+		var actors []string
+		for i, size := range want.sizes {
+			asked.Store(0)
+			page := chief.Get(fmt.Sprintf("/admin/%s/activity?filter[logins]=1&page=%d", title, i+1)).AssertOK()
+			if count := asked.Load(); count != want.checks[i] {
+				t.Errorf("page %d of %s asks for the titles of %d users, not %d", i+1, title, count, want.checks[i])
+			}
+			rows := page.Prop[[]map[string]any]("records.data")
+			if len(rows) != size {
+				t.Errorf("page %d of %s has %d entries, not %d", i+1, title, len(rows), size)
+			}
+			if next := page.Prop[*string]("records.next_page_url"); (next != nil) != (i+1 < len(want.sizes) && want.sizes[i+1] > 0) {
+				t.Errorf("page %d of %s leads to %v", i+1, title, next)
+			}
+			for _, row := range rows {
+				actors = append(actors, row["user_id"].(string))
+			}
+		}
+		slices.Sort(actors)
+		if actors = slices.Compact(actors); !slices.Equal(actors, want.actors) {
+			t.Errorf("%s shows the logins of %q, not %q", title, actors, want.actors)
+		}
+
+		chosen := slices.DeleteFunc([]string{editor.AuthIdentifier(), author.AuthIdentifier()}, func(actor string) bool { return !slices.Contains(want.actors, actor) })
+		path := "/admin/" + title + "/activity"
+		for query, offers := range map[string][]string{
+			"": want.actors, "search=nobody-has-this-name": nil,
+			"values[]=" + author.AuthIdentifier() + "&values[]=" + editor.AuthIdentifier(): chosen,
+		} {
+			var offered []string
+			for _, option := range chief.GetJSON(path + "/filters/user_id/options?" + query).AssertOK().JSON[[]schema.SelectOption]() {
+				offered = append(offered, option.Value)
+			}
+			if slices.Sort(offered); !slices.Equal(offered, offers) {
+				t.Errorf("%s offers the users %q for %q, not %q", title, offered, query, offers)
+			}
+		}
+		byAuthor := 0
+		if slices.Contains(want.actors, author.AuthIdentifier()) {
+			byAuthor = 25
+		}
+		for query, size := range map[string]int{
+			"filter[user_id][]=" + author.AuthIdentifier():                          byAuthor,
+			"filter[user_id][]=999999":                                              0,
+			"filter[user_id][]=999999&filter[user_id][]=" + editor.AuthIdentifier(): 25,
+		} {
+			if rows := chief.Get(path + "?" + query).AssertOK().Prop[[]map[string]any]("records.data"); len(rows) != size {
+				t.Errorf("%s has %d entries for %q, not %d", title, len(rows), query, size)
+			}
+		}
+	}
+}
+
+// Two hundred checks without anyone to offer don't end the search.
+func TestTheActivityPagesPeopleAreFoundPastThoseOfOtherTitles(t *testing.T) {
+	c := tests.New(t)
+	ctx := c.Context()
+	hire := func(name string) *models.User {
+		user := models.User{Name: name, Email: name + "@forge.example", Password: "unused", Role: models.RoleAuthor, Locale: "en"}
+		if err := model.Create(ctx, &user); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.Activity.Record(ctx, halogen.Activity{Actor: user.AuthIdentifier(), Panel: "/admin", Event: "logged_in"}); err != nil {
+			t.Fatal(err)
+		}
+
+		return &user
+	}
+	for number := range 205 {
+		hire(fmt.Sprintf("reporter-%03d", number))
+	}
+	last := hire("reporter-last")
+	anvil, err := model.Query[models.Publication]().WhereEq("slug", "anvil").First(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Attach(ctx, &anvil, *last); err != nil {
+		t.Fatal(err)
+	}
+
+	offered := tests.As(t, c, models.RoleAdmin).GetJSON("/admin/anvil/activity/filters/user_id/options?search=reporter").AssertOK().JSON[[]schema.SelectOption]()
+	if len(offered) != 1 || offered[0].Value != last.AuthIdentifier() {
+		t.Errorf("the filter offers %+v", offered)
 	}
 }
 
@@ -176,11 +338,11 @@ func TestPublishingRecordsOnlyTheSuccessfulMembersOfTheBatch(t *testing.T) {
 func TestActivityFollowsLiveSharedRecordsAcrossTitles(t *testing.T) {
 	c := tests.New(t)
 	chief := tests.As(t, c, models.RoleAdmin)
-	chief.Get("/admin/forge/activity").AssertOK().AssertProp("records.data", []any{})
+	chief.Get("/admin/forge/activity?filter[resource][]=meetups/agenda-items").AssertOK().AssertProp("records.data", []any{})
 	chief.WithoutRedirects().PatchJSON("/admin/forge/meetups/1/agenda-items/3", map[string]any{
 		"title": "Production observability", "starts_at": "20:30:00", "minutes": 20,
 	}).AssertFound()
-	chief.Get("/admin/anvil/activity?filter[resource][]=agenda-items&search=3").AssertOK().
+	chief.Get("/admin/anvil/activity?filter[resource][]=meetups/agenda-items&search=3").AssertOK().
 		AssertProp("records.data.0.entry.changes.0.new", "Production observability").
 		AssertPropMissing("records.data.0.entry.recordUrl")
 }
@@ -203,7 +365,7 @@ func TestARefusedSaveLeavesNoHistoryOrIndexingJob(t *testing.T) {
 	queue := queuetest.New(c)
 	editor.WithoutRedirects().PostJSON("/admin/forge/posts", map[string]any{"title": "Taken"}).AssertFound()
 	editor.From("/admin/forge/posts/2/edit").PatchJSON("/admin/forge/posts/2", map[string]any{"title": "Taken"}).
-		AssertFlash("toasts.0.title", `Another post already has the address "taken". Choose another title.`)
+		AssertFlash("toasts.0.title", `Một bài khác đã dùng địa chỉ "taken". Chọn tiêu đề khác.`)
 	halogentest.AssertActivityNotLogged(t, ctx, admin.Activity, "/admin", "posts", 2)
 	queue.AssertNotPushed[admin.ReindexPost]()
 }
@@ -221,6 +383,11 @@ func TestADeletedPostLeavesItsHistoryOnlyWithItsOwnTitle(t *testing.T) {
 	const path = "/activity?filter[resource][]=posts&filter[event][]=deleted&search=5"
 	chief.Get("/admin/forge"+path).AssertOK().AssertProp("records.data.0.entry.kind", "deleted").AssertPropMissing("records.data.0.entry.recordUrl")
 	chief.Get("/admin/anvil"+path).AssertOK().AssertProp("records.data", []any{})
+	// The title outlives the record, and the search finds it.
+	title := halogentest.AssertActivityLogged(t, ctx, admin.Activity, "/admin", "posts", 5, func(e halogen.StoredActivity[models.User]) bool { return e.Event == "deleted" }).RecordTitle
+	named := "/activity?search=" + url.QueryEscape(strings.ToUpper(title))
+	chief.Get("/admin/forge"+named).AssertOK().AssertProp("records.data.0.record", title).AssertProp("records.data.0.record_kind", "Post")
+	chief.Get("/admin/anvil"+named).AssertOK().AssertProp("records.data", []any{})
 }
 
 // assertActedThrough checks how the admin reads actor's update of post: from
@@ -290,4 +457,90 @@ func TestAnEditThroughClaudeReadsViaClaude(t *testing.T) {
 	}
 
 	assertActedThrough(t, c, "2", claude, editor.Name+" (Editor) via Claude")
+}
+
+// titlesOf returns the titles that the newest update of the first post shows of the records that field names.
+func titlesOf(t *testing.T, reader *webtest.Client, field string) []string {
+	t.Helper()
+	entries := reader.Get("/admin/forge/posts/1").AssertOK().ReloadOnly("activity").AssertOK().Prop[[]schema.ActivityEntry]("activity.data")
+	at := slices.IndexFunc(entries, func(e schema.ActivityEntry) bool { return e.Event == "updated" })
+	if at < 0 {
+		t.Fatalf("no update shows among %+v", entries)
+	}
+	var titles []string
+	for _, change := range entries[at].Changes {
+		for _, option := range change.OptionLabels[field].Options {
+			titles = append(titles, option.Label)
+		}
+	}
+
+	return titles
+}
+
+func TestADeletedTagIsNamedInTheHistoryOfItsOwnTitleAlone(t *testing.T) {
+	c := tests.New(t)
+	ctx := c.Context()
+	chief := tests.As(t, c, models.RoleAdmin)
+	record := func(tenant string) {
+		t.Helper()
+		if err := admin.Activity.Record(ctx, halogen.Activity{
+			Actor: "1", Panel: "/admin", Resource: "posts", RecordKey: "1", Event: "updated", Tenant: tenant,
+			Changes: []halogen.FieldChange{{
+				Field: "tags", Old: []byte(`["1"]`), New: []byte(`["1","987654"]`),
+				Labels: map[string][]schema.SelectOption{"tags": {{Value: "987654", Label: "Gone"}}},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("1")
+	if titles := titlesOf(t, chief, "tags"); !slices.Equal(titles, []string{"Gone"}) {
+		t.Errorf("the title's own history names the tag %q", titles)
+	}
+	record("2")
+	if titles := titlesOf(t, chief, "tags"); len(titles) > 0 {
+		t.Errorf("the history of another title names the tag %q", titles)
+	}
+}
+
+func TestADeletedColleagueIsNamedToNobodySinceTheStaffListKeepsThemFromSome(t *testing.T) {
+	c := tests.New(t)
+	ctx := c.Context()
+	chief := tests.As(t, c, models.RoleAdmin)
+	reviewer := tests.Hire(t, ctx, models.RoleEditor, "grace@example.com")
+	chief.WithoutRedirects().PatchJSON("/admin/forge/posts/1", map[string]any{
+		"title": "Rust 1.92 in practice", "excerpt": "What changes when Rust 1.92 meets a real codebase.", "cover_licensed": true, "reviewer_id": reviewer.ID,
+	}).AssertFound()
+	named := func() bool {
+		return slices.ContainsFunc(titlesOf(t, chief, "reviewer_id"), func(title string) bool { return strings.HasPrefix(title, reviewer.Name) })
+	}
+	if !named() {
+		t.Error("the history doesn't name the reviewer")
+	}
+	if err := model.Delete(ctx, reviewer); err != nil {
+		t.Fatal(err)
+	}
+	if named() {
+		t.Error("the history names a colleague who is gone")
+	}
+}
+
+func TestAnEntryOfAFieldThatHeldTextStillReads(t *testing.T) {
+	c := tests.New(t)
+	chief := tests.As(t, c, models.RoleAdmin)
+	if err := admin.Activity.Record(c.Context(), halogen.Activity{
+		Actor: "1", Panel: "/admin", Resource: "posts", RecordKey: "1", Event: "updated", Tenant: "1",
+		Changes: []halogen.FieldChange{
+			{Field: "reviewer_id", Old: []byte(`"draft"`), New: []byte(`"published"`)},
+			{Field: "tags", Old: []byte(`["rust","1"]`), New: []byte(`["2.5"]`)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if titles := titlesOf(t, chief, "reviewer_id"); len(titles) > 0 {
+		t.Errorf("the entry names %q", titles)
+	}
+	if titles := titlesOf(t, chief, "tags"); !slices.Equal(titles, []string{"Rust"}) {
+		t.Errorf("the entry names the tags %q", titles)
+	}
 }

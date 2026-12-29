@@ -4,7 +4,7 @@
 
 use crate::{Built, support};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use halogen::action::{
@@ -13,47 +13,56 @@ use halogen::action::{
     RestoreBulkAction, SaveSectionAction, UrlAction, ViewAction,
 };
 use halogen::entries::{
-    CodeEntry, ColorEntry, EntryRelation, IconEntry, ImageEntry, Infolist, InfolistActions, KeyValueEntry,
-    RepeatableEntry, TableColumn, TextEntry,
+    CodeEntry, ColorEntry, EntryRelation, FileEntry, IconEntry, ImageEntry, Infolist, InfolistActions, KeyValueEntry,
+    ProgressEntry, RepeatableEntry, SparklineEntry, TableColumn, TextEntry,
 };
 use halogen::form::FormState;
 use halogen::form::{
     AiAccess, Builder, Callout, Checkbox, CheckboxList, CodeEditor, ColorPicker, DatePicker, DateRangePicker,
-    DateTimePicker, Derive, EmptyState, FileUpload, Flex, Form, FusedGroup, Grid, Group, Hidden, KeyValue, Language,
-    MarkdownEditor, MarkdownEditorTool, MorphToSelect, MorphToSelectType, OneTimeCodeInput, Operation, Radio, Repeater,
-    RichEditor, RichEditorNode, RichEditorTool, Section, Select, Slider, Slot, Step, Tab, Tabs, TagsInput, Text,
-    TextInput, Textarea, TimePicker, Toggle, ToggleButtons, ToolbarButtonGroup, ToolbarItem, Wizard, field, prime,
+    DateTimePicker, Derive, EmptyState, FileUpload, Flex, Form, FusedGroup, Grid, Group, Hidden, IconPicker, KeyValue,
+    Language, MarkdownEditor, MarkdownEditorTool, MorphToSelect, MorphToSelectType, OneTimeCodeInput, Operation,
+    PhoneInput, Radio, Repeater, RichEditor, RichEditorNode, RichEditorTool, SaveButton, Section, Select, Slider, Slot,
+    Step, Tab, Tabs, TagsInput, Text, TextInput, Textarea, TimePicker, Toggle, ToggleButtons, ToolbarButtonGroup,
+    ToolbarItem, Wizard, field, prime,
 };
 use halogen::form::{
-    AspectRatio, Autocapitalize, ColorFormat, GridDirection, ImageDimensions, Money, PanelLayout, Pattern, SplitKey,
+    AspectRatio, Autocapitalize, Autocomplete, Change, ColorFormat, GridDirection, ImageDimensions, Money, PanelLayout,
+    Pattern, PhoneFormat, Read, RelatedValue, Save, SplitKey,
 };
+use halogen::i18n::Label;
 use halogen::import::{ImportAction, ImportColumn};
 use halogen::macro_support::{ActionsSpec, BulkActionsSpec, FormSpec, InfolistSpec, Labels};
 use halogen::relation_manager::{AssociateAction, AttachAction, CreateAction, HeaderActions};
 use halogen::rich_content::{CustomBlock, Mentions};
+use halogen::schema::props::NamedImage;
 use halogen::schema::{
     self, ActionSize, Alignment, ContainerSize, DropdownPlacement, FiltersLayout, IconPosition, Responsive,
     SelectPosition,
 };
 use halogen::table::{
-    Average, CheckboxColumn, CollapsiblePanel, ColorColumn, ColumnGroup, ColumnManagerLayout, DateFilter, DateStyle,
-    FiltersGrid, FiltersSection, FontFamily, FontWeight, IconColumn, IconSize, ImageColumn, QueryBuilder, QueryFilter,
-    Range, RecordActionsPosition, RecordClick, RelationKey, RelationValue, SelectColumn, SelectConstraint,
-    SelectFilter, Split, Stack, Sum, Table, TableDensity, TernaryFilter, TextColumn, TextConstraint, TextInputColumn,
-    TextSize, ToggleColumn, TrashedFilter,
+    Average, Board, Calendar, CalendarView, CheckboxColumn, CollapsiblePanel, ColorColumn, ColumnGroup, Count,
+    CustomSummary, DateConstraint, DateFilter, DateRange, DateStyle, FiltersGrid, FiltersSection, FontFamily,
+    FontWeight, IconColumn, IconSize, ImageColumn, ProgressColumn, QueryBuilder, QueryFilter, Range,
+    RecordActionsPosition, RecordClick, RelationKey, RelationValue, SelectColumn, SelectConstraint, SelectFilter,
+    SparklineColumn, Split, Stack, Sum, Table, TableDensity, TernaryFilter, TextColumn, TextConstraint,
+    TextInputColumn, TextSize, ToggleColumn, TrashedFilter,
 };
 use halogen::testing::dashboard_schema;
 use halogen::widgets::{
     ChartWidget, Curve, Dataset, EmptyState as WidgetEmptyState, Formatted, Interval, Stat, TrendValue, Widgets,
 };
 use halogen::{
-    ActionDefinition, ActionResult, Badge, BulkAction, Color, Dashboard, ErasedRecord, HasLabel, HasOptions,
-    HasRelation, Icon, ModelResource, PanelPage, RecordAbility, ResourcePage, RowPatch, SoftDeletes, Status, Width,
+    ActionDefinition, ActionResult, Badge, BulkAction, Color, Dashboard, ErasedRecord, HasColor, HasIcon, HasLabel,
+    HasOptions, HasRelation, Icon, ModelResource, PanelPage, RecordAbility, ResourcePage, RowPatch, SoftDeletes,
+    Status, Width,
 };
 use laravel::auth::{Access, Authenticatable};
-use laravel::db::Json;
+use laravel::db::{self, Json};
 use laravel::hash::PasswordHash;
+use laravel::model::model;
+use laravel::time::tz::TimeZone;
 use laravel::time::{Timestamp, Weekday, civil};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -89,6 +98,27 @@ pub enum ContentBlock {
     Figure(Figure),
 }
 
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    halogen::HasLabel,
+    halogen::HasColor,
+    halogen::HasIcon,
+    halogen::HasOptions,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    #[color(Gray)]
+    #[icon(PencilLine)]
+    Draft,
+    #[color(Success)]
+    #[icon(CircleCheck)]
+    Ready,
+}
+
 support::model!(Post {
     id: i64,
     title: String,
@@ -96,6 +126,7 @@ support::model!(Post {
     excerpt: Option<String>,
     content: Option<String>,
     status: String,
+    stage: Stage,
     published: bool,
     featured: bool,
     published_at: Option<Timestamp>,
@@ -106,12 +137,15 @@ support::model!(Post {
     position: i32,
     fee: Option<f64>,
     accent_color: Option<String>,
+    icon: Option<String>,
     tags: Json<Vec<String>>,
     keywords: Option<String>,
     sources: Json<BTreeMap<String, String>>,
+    links: Json<Vec<(String, String)>>,
     cover: Option<String>,
     gallery: Json<Vec<String>>,
     author_id: i64,
+    parent_id: Option<i64>,
     category: Option<String>,
     channels: Json<Vec<String>>,
     credits: Json<Vec<Credit>>,
@@ -131,6 +165,7 @@ support::model!(Staff {
     website: Option<String>,
     password: PasswordHash,
     avatar: Option<String>,
+    created_at: Timestamp,
 });
 
 support::model!(Comment { id: i64, body: String });
@@ -143,7 +178,10 @@ pub struct MeetupCard {
 
 impl CustomBlock for MeetupCard {
     const ID: &'static str = "meetup-card";
-    const LABEL: &'static str = "Meetup card";
+
+    fn label() -> Label {
+        "Meetup card".into()
+    }
 
     fn icon() -> Option<Icon> {
         Some(Icon::CalendarDays)
@@ -193,6 +231,19 @@ impl Serialize for Talk {
     }
 }
 
+// A bar reads its maximum from the record's attributes.
+impl Clone for Post {
+    fn clone(&self) -> Self {
+        Self
+    }
+}
+
+impl Serialize for Post {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
 /// The panel's user, whom the built-in actions check.
 #[derive(Clone, Serialize)]
 struct Editor;
@@ -215,6 +266,16 @@ impl Authenticatable for Editor {
 
 fn author(_: &Post) {}
 
+/// What a post's sparkline draws, which the corpus never reads.
+#[model]
+struct Remark {
+    id: i64,
+}
+
+fn comments(_: &Post) -> db::Builder<Remark> {
+    Remark::query()
+}
+
 fn agenda(_: &Meetup) {}
 
 fn talk(_: &Meetup) {}
@@ -226,6 +287,29 @@ fn no_author(_: &Post) -> Value {
 
 fn no_talks(_: &Meetup) -> &[Talk] {
     &[]
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct Photo(String);
+
+impl From<Photo> for NamedImage {
+    fn from(Photo(name): Photo) -> Self {
+        Self { name, url: None }
+    }
+}
+
+struct Photos;
+
+impl RelatedValue<Post> for Photos {
+    type Value = Vec<Photo>;
+
+    async fn load(&self, records: &[&Post], _read: &Read) -> laravel::Result<Vec<Vec<Photo>>> {
+        Ok(records.iter().map(|_| Vec::new()).collect())
+    }
+
+    async fn save(&self, _record: &Post, _value: Vec<Photo>, _save: &Save<'_>) -> laravel::Result<Option<Change>> {
+        Ok(None)
+    }
 }
 
 /// The posts' resource, which the actions are typed by.
@@ -246,7 +330,7 @@ impl ModelResource for Posts {
     fn page_url(page: ResourcePage<'_, Post>) -> laravel::Result<String> {
         Ok(match page {
             ResourcePage::Index | ResourcePage::Create => "/admin/posts".into(),
-            ResourcePage::Edit(_) | ResourcePage::View(_) => "/admin/posts/1".into(),
+            _ => "/admin/posts/1".into(),
         })
     }
 
@@ -275,7 +359,7 @@ impl ModelResource for TrashedPosts {
     fn page_url(page: ResourcePage<'_, Post>) -> laravel::Result<String> {
         Ok(match page {
             ResourcePage::Index | ResourcePage::Create => "/admin/posts".into(),
-            ResourcePage::Edit(_) | ResourcePage::View(_) => "/admin/posts/1".into(),
+            _ => "/admin/posts/1".into(),
         })
     }
 
@@ -309,7 +393,9 @@ macro_rules! action {
         #[derive(halogen::Action)]
         struct $name;
 
-        impl halogen::Action<Posts> for $name {
+        impl halogen::Action for $name {
+            type Model = Post;
+            type User = Editor;
             type Input = $input;
 
             fn definition($definition: ActionDefinition<Post, $input>) -> ActionDefinition<Post, $input> {
@@ -332,7 +418,9 @@ macro_rules! bulk_action {
         #[derive(halogen::Action)]
         struct $name;
 
-        impl BulkAction<Posts> for $name {
+        impl BulkAction for $name {
+            type Model = Post;
+            type User = Editor;
             type Input = ();
 
             fn definition($definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
@@ -656,6 +744,28 @@ fn live_fields() -> Vec<Built> {
     )]
 }
 
+fn save_buttons() -> Vec<Built> {
+    vec![Built::form(
+        Form::<Post>::new()
+            .components((
+                Select::new(Post::status).options([("draft", "Draft"), ("published", "Published")]),
+                TextInput::new(Post::keywords),
+            ))
+            .save_buttons([
+                SaveButton::new("send-to-press")
+                    .set(Post::status, "published")
+                    .visible_when(field(Post::status).eq("draft")),
+                SaveButton::new("retire")
+                    .label("Retire the article")
+                    .set(Post::status, "draft")
+                    .set(Post::keywords, None::<String>)
+                    .hidden_on(Operation::Create)
+                    .hidden_when(field(Post::status).eq("draft")),
+            ])
+            .to_schema(),
+    )]
+}
+
 fn conditions() -> Vec<Built> {
     vec![Built::form(
         Form::<Post>::new()
@@ -736,6 +846,15 @@ fn checkbox_list() -> Vec<Built> {
                 ])
                 .disabled_options_with(|value, offer| value == "print" && offer.user::<Editor>().is_some()),)),
         ),
+        Built::form(
+            Form::<Post>::new()
+                .components((CheckboxList::new(Post::channels)
+                    .options([("web", "Website"), ("newsletter", "Newsletter")])
+                    .descriptions([("newsletter", "Every Friday.")])
+                    .cards()
+                    .icons([("newsletter", Icon::Mail)]),))
+                .to_schema(),
+        ),
     ]
 }
 
@@ -748,17 +867,27 @@ fn seen_form(form: Form<Post>) -> Built {
 }
 
 fn radio() -> Vec<Built> {
-    vec![Built::form(
-        Form::<Post>::new()
-            .components((
-                Radio::new(Post::status)
-                    .options([("draft", "Draft"), ("published", "Published")])
-                    .descriptions([("draft", "Only staff see it."), ("published", "Everyone sees it.")])
-                    .default("draft"),
-                Radio::new(Post::sponsored).boolean().inline(),
-            ))
-            .to_schema(),
-    )]
+    let status = || {
+        Radio::new(Post::status)
+            .options([("draft", "Draft"), ("published", "Published")])
+            .descriptions([("draft", "Only staff see it."), ("published", "Everyone sees it.")])
+            .default("draft")
+    };
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((status(), Radio::new(Post::sponsored).boolean().inline()))
+                .to_schema(),
+        ),
+        Built::form(
+            Form::<Post>::new()
+                .components((status()
+                    .cards()
+                    .icons([("draft", Icon::Pencil), ("published", Icon::Globe)])
+                    .columns(2),))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn hidden() -> Vec<Built> {
@@ -795,26 +924,109 @@ fn toggle_buttons() -> Vec<Built> {
 }
 
 fn tags_input() -> Vec<Built> {
-    vec![Built::form(
-        Form::<Post>::new()
-            .components((
-                TagsInput::new(Post::tags).suggestions(["rust", "ops", "web"]),
-                TagsInput::separated(Post::keywords, ","),
-            ))
-            .to_schema(),
-    )]
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((
+                    TagsInput::new(Post::tags).suggestions(["rust", "ops", "web"]),
+                    TagsInput::separated(Post::keywords, ","),
+                ))
+                .to_schema(),
+        ),
+        Built::form(
+            Form::<Post>::new()
+                .components((TagsInput::new(Post::tags)
+                    .suggestions(["rust", "ops", "web"])
+                    .without_new_tags()
+                    .empty_message("No topic matches."),))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn key_value() -> Vec<Built> {
-    vec![Built::form(
-        Form::<Post>::new()
-            .components((KeyValue::new(Post::sources)
-                .key_label("Outlet")
-                .value_label("Link")
-                .key_placeholder("The Forge")
-                .value_placeholder("https://"),))
-            .to_schema(),
-    )]
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((KeyValue::new(Post::sources)
+                    .key_label("Outlet")
+                    .value_label("Link")
+                    .key_placeholder("The Forge")
+                    .value_placeholder("https://"),))
+                .to_schema(),
+        ),
+        Built::form(
+            Form::<Post>::new()
+                .components((KeyValue::new(Post::links).key_label("Outlet").value_label("Link"),))
+                .to_schema(),
+        ),
+    ]
+}
+
+fn icon_picker() -> Vec<Built> {
+    let picker = || {
+        Built::form(
+            Form::<Post>::new()
+                .components((IconPicker::new(Post::icon),))
+                .to_schema(),
+        )
+    };
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((IconPicker::new(Post::icon).default(Icon::Newspaper),))
+                .to_schema(),
+        ),
+        picker(),
+        picker(),
+    ]
+}
+
+fn phone_input() -> Vec<Built> {
+    let phone = || PhoneInput::new(Post::keywords).label("Phone").default_country("VN");
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((
+                    phone().only(["VN", "SG", "TH"]).helper_text("The box office."),
+                    PhoneInput::new(Post::slug)
+                        .label("Desk")
+                        .required()
+                        .format(PhoneFormat::National)
+                        .autocomplete(Autocomplete::Off)
+                        .default("+842438260199"),
+                ))
+                .to_schema(),
+        ),
+        Built::form(
+            Form::<Post>::new()
+                .components((phone().format(PhoneFormat::National),))
+                .to_schema(),
+        ),
+        Built::form(Form::<Post>::new().components((phone(),)).to_schema()),
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    TextColumn::new(Post::category)
+                        .label("Phone")
+                        .phone(PhoneFormat::International),
+                    TextColumn::new(Post::slug).label("Desk").phone(PhoneFormat::National),
+                ))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .columns(2)
+                .components((
+                    TextEntry::new(Post::keywords)
+                        .label("Phone")
+                        .phone(PhoneFormat::International),
+                    TextEntry::new(Post::slug).label("Desk").phone(PhoneFormat::National),
+                ))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn color_picker() -> Vec<Built> {
@@ -864,11 +1076,18 @@ fn text_details() -> Vec<Built> {
 }
 
 fn money_input() -> Vec<Built> {
-    vec![Built::form(
-        Form::<Post>::new()
-            .components((TextInput::new(Post::fee).money("USD"),))
-            .to_schema(),
-    )]
+    let deposit = TextInput::new(Post::reading_time)
+        .label("Deposit")
+        .money("KWD")
+        .minor_units();
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((TextInput::new(Post::fee).money("USD"),))
+                .to_schema(),
+        ),
+        Built::form(Form::<Post>::new().components((deposit,)).to_schema()),
+    ]
 }
 
 fn choice_details() -> Vec<Built> {
@@ -937,9 +1156,7 @@ fn date_time_picker_calendar() -> Vec<Built> {
                         .prefix_icon(Icon::Calendar),
                     DatePicker::new(Post::embargo_on)
                         .first_day_of_week(Weekday::Monday)
-                        .disabled_dates([civil::date(2026, 12, 25)])
-                        .default_focused_date(civil::date(2026, 12, 1))
-                        .without_closing_on_date_selection(),
+                        .disabled_dates([civil::date(2026, 12, 25)]),
                     DateTimePicker::new(Post::created_at).native().disabled(),
                 ))
                 .to_schema(),
@@ -964,15 +1181,26 @@ fn time_picker_steps() -> Vec<Built> {
 }
 
 fn date_range_picker() -> Vec<Built> {
-    vec![Built::form(
-        Form::<Meetup>::new()
-            .components((DateRangePicker::new(Meetup::starts_at, Meetup::ends_at)
-                .label("When")
-                .helper_text("Venues book their rooms by the quarter hour.")
-                .timezone("Asia/Ho_Chi_Minh")
-                .minutes_step(15),))
-            .to_schema(),
-    )]
+    vec![
+        Built::form(
+            Form::<Meetup>::new()
+                .components((DateRangePicker::new(Meetup::starts_at, Meetup::ends_at)
+                    .label("When")
+                    .helper_text("Venues book their rooms by the quarter hour.")
+                    .timezone("Asia/Ho_Chi_Minh")
+                    .minutes_step(15),))
+                .to_schema(),
+        ),
+        Built::form(
+            Form::<Meetup>::new()
+                .components((DateRangePicker::new(Meetup::starts_at, Meetup::ends_at)
+                    .label("When")
+                    .hidden_label()
+                    .timezone("Asia/Ho_Chi_Minh")
+                    .minutes_step(15),))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn slider() -> Vec<Built> {
@@ -1212,11 +1440,8 @@ fn list_items() -> Vec<Built> {
                     .block(ContentBlock::figure.icon(Icon::Image).group("Media"), |block| {
                         block.components((TextInput::new(Figure::caption),))
                     })
-                    .block_picker_columns(2)
-                    .block_picker_width(Width::Large)
                     .searchable()
                     .block_icons()
-                    .without_block_numbers()
                     .add_action_label("Add a block"),))
                 .to_schema(),
         ),
@@ -1273,11 +1498,8 @@ fn list_modes() -> Vec<Built> {
                     .grid(2)
                     .item_label(Credit::name)
                     .item_numbers()
-                    .without_item_label_truncation()
-                    .reorderable_with_buttons()
                     .requires_delete_confirmation()
-                    .extra_item_actions([ClientAction::copy("Copy name", Credit::name)])
-                    .add_action_alignment(Alignment::End),))
+                    .extra_item_actions([ClientAction::copy("Copy name", Credit::name)]),))
                 .to_schema(),
         ),
         Built::form(
@@ -1303,17 +1525,34 @@ fn list_modes() -> Vec<Built> {
                         block.components((TextInput::new(Quote::text),))
                     })
                     .add_between()
-                    .add_action_alignment(Alignment::Center)
-                    .reorderable_with_buttons()
-                    .requires_delete_confirmation()
-                    .without_block_label_truncation(),))
+                    .requires_delete_confirmation(),))
                 .to_schema(),
         ),
         Built::form(
             Form::<Post>::new()
                 .components((
-                    FileUpload::new(Post::gallery).reorderable_with_buttons(),
-                    TagsInput::new(Post::tags).reorderable_with_buttons(),
+                    FileUpload::new(Post::gallery).reorderable(),
+                    TagsInput::new(Post::tags).reorderable(),
+                ))
+                .to_schema(),
+        ),
+        Built::form(
+            Form::<Post>::new()
+                .components((
+                    Repeater::new(Post::credits)
+                        .schema(|item: Form<Credit>| item.components((TextInput::new(Credit::name),)))
+                        .item_label(Credit::name)
+                        .without_reordering_buttons(),
+                    Builder::new(Post::blocks)
+                        .block(ContentBlock::quote, |block| {
+                            block.components((TextInput::new(Quote::text),))
+                        })
+                        .without_reordering_buttons(),
+                    KeyValue::new(Post::links).without_reordering_buttons(),
+                    FileUpload::new(Post::gallery)
+                        .reorderable()
+                        .without_reordering_buttons(),
+                    TagsInput::new(Post::tags).reorderable().without_reordering_buttons(),
                 ))
                 .to_schema(),
         ),
@@ -1718,6 +1957,7 @@ fn text_entry() -> Vec<Built> {
                             ("draft".to_owned(), Color::Gray),
                             ("published".to_owned(), Color::Success),
                         ])
+                        .icons([("published".to_owned(), Icon::Check)])
                         .labels([("published".to_owned(), "Live")]),
                     TextEntry::new(Post::excerpt)
                         .line_clamp(2)
@@ -1760,7 +2000,7 @@ fn text_entry() -> Vec<Built> {
         Built::infolist(
             Infolist::with_relations([EntryRelation::column(author, Staff::name, "author__name", no_author)])
                 .components((
-                    TextEntry::relationship(author, Staff::name).label("Author"),
+                    TextEntry::relationship(author, Staff::name).label("Author").avatar(),
                     TextEntry::computed("words", |_: &Post| 1200).label("Words").numeric(0),
                 ))
                 .to_schema(),
@@ -1789,29 +2029,120 @@ fn icon_entry() -> Vec<Built> {
     )]
 }
 
-fn image_entry() -> Vec<Built> {
+fn progress_entry() -> Vec<Built> {
     vec![Built::infolist(
         Infolist::<Post>::new()
             .components((
-                ImageEntry::new(Post::cover).alt("The post's cover").size(160),
-                ImageEntry::new(Post::gallery)
-                    .decorative()
-                    .circular()
-                    .stacked()
-                    .limit(2),
+                ProgressEntry::new(Post::position)
+                    .label("Checklist")
+                    .max(Post::reading_time),
+                ProgressEntry::new(Post::reading_time)
+                    .max_value(20)
+                    .color(Color::Info)
+                    .thresholds([(100, Color::Gray)]),
+                ProgressEntry::new(Post::fee).max_with(|_: &Post| 2000),
             ))
             .to_schema(),
     )]
 }
 
-fn key_value_entry() -> Vec<Built> {
+fn sparkline_entry() -> Vec<Built> {
+    let trend = RelationValue::Trend("created_at");
     vec![Built::infolist(
-        Infolist::<Post>::new()
-            .components((KeyValueEntry::new(Post::sources)
-                .key_label("Outlet")
-                .value_label("Link"),))
+        Infolist::with_relations([EntryRelation::aggregate(comments, trend, "comments_trend_created_at")])
+            .components((
+                SparklineEntry::trend(comments, Staff::created_at)
+                    .per(Interval::Week)
+                    .last(4)
+                    .label("Comments per week"),
+                SparklineEntry::loaded("views", |_: &Post| 0_i64, daily_views)
+                    .color(Color::Info)
+                    .placeholder("Not measured"),
+            ))
             .to_schema(),
     )]
+}
+
+async fn daily_views(_: Vec<i64>) -> laravel::Result<HashMap<i64, Vec<f64>>> {
+    Ok(HashMap::new())
+}
+
+fn image_entry() -> Vec<Built> {
+    vec![
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((
+                    ImageEntry::new(Post::cover).alt("The post's cover").size(160),
+                    ImageEntry::new(Post::gallery)
+                        .decorative()
+                        .circular()
+                        .stacked()
+                        .limit(2),
+                ))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components([ImageEntry::related::<Photos>("photos").size(40).square().wrap()])
+                .to_schema(),
+        ),
+    ]
+}
+
+fn file_entry() -> Vec<Built> {
+    vec![Built::infolist(
+        Infolist::<Post>::new()
+            .components((
+                FileEntry::new(Post::gallery).disk("local").label("Slides"),
+                FileEntry::new(Post::cover)
+                    .disk("local")
+                    .label("Poster")
+                    .placeholder("No poster"),
+            ))
+            .to_schema(),
+    )]
+}
+
+fn openable_images() -> Vec<Built> {
+    vec![
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((ImageEntry::new(Post::gallery)
+                    .disk("local")
+                    .alt("The meetup")
+                    .openable()
+                    .label("Photos"),))
+                .to_schema(),
+        ),
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    ImageColumn::new(Post::cover)
+                        .disk("local")
+                        .alt("The post's cover")
+                        .openable(),
+                ))
+                .to_schema(),
+        ),
+    ]
+}
+
+fn key_value_entry() -> Vec<Built> {
+    vec![
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((KeyValueEntry::new(Post::sources)
+                    .key_label("Outlet")
+                    .value_label("Link"),))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((KeyValueEntry::new(Post::links),))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn repeatable_entry() -> Vec<Built> {
@@ -1930,22 +2261,40 @@ fn infolist_section_actions() -> Vec<Built> {
 }
 
 fn infolist_layouts() -> Vec<Built> {
-    vec![Built::infolist(
-        Infolist::<Post>::new()
-            .components((
-                Section::new("Details").schema((TextEntry::new(Post::title),)),
-                Section::new("Activity")
-                    .lazy()
-                    .schema((TextEntry::computed("comments", |_: &Post| 3).label("Comments"),)),
-                halogen::form::Fieldset::new("Money").schema((TextEntry::new(Post::fee).money("USD"),)),
-                Grid::new()
-                    .columns(2)
-                    .schema((TextEntry::new(Post::slug), TextEntry::new(Post::status))),
-                Group::new().schema((TextEntry::new(Post::keywords),)),
-                Tabs::new().tab(Tab::new("Search").schema((TextEntry::new(Post::excerpt),))),
-            ))
-            .to_schema(),
-    )]
+    vec![
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((
+                    Section::new("Details").schema((TextEntry::new(Post::title),)),
+                    Section::new("Activity")
+                        .lazy()
+                        .schema((TextEntry::computed("comments", |_: &Post| 3).label("Comments"),)),
+                    halogen::form::Fieldset::new("Money").schema((TextEntry::new(Post::fee).money("USD"),)),
+                    Grid::new()
+                        .columns(2)
+                        .schema((TextEntry::new(Post::slug), TextEntry::new(Post::status))),
+                    Group::new().schema((TextEntry::new(Post::keywords),)),
+                    Tabs::new().tab(Tab::new("Search").schema((TextEntry::new(Post::excerpt),))),
+                ))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((
+                    Section::new("Publishing").columns(3).schema((
+                        TextEntry::new(Post::slug),
+                        TextEntry::new(Post::status),
+                        TextEntry::new(Post::keywords),
+                    )),
+                    Tabs::new().tab(
+                        Tab::new("Search")
+                            .columns(2)
+                            .schema((TextEntry::new(Post::title), TextEntry::new(Post::excerpt))),
+                    ),
+                ))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn text_column() -> Vec<Built> {
@@ -1999,14 +2348,19 @@ fn text_column() -> Vec<Built> {
                 RelationKey::new(author, RelationValue::Column("name"), "author__name"),
                 RelationKey::new(author, RelationValue::Count, "author_count"),
                 RelationKey::new(author, RelationValue::Sum("id"), "author_sum_id"),
+                RelationKey::new(comments, RelationValue::Max("created_at"), "comments_max_created_at"),
             ])
             .columns((
                 TextColumn::relationship(author, Staff::name)
                     .label("Author")
+                    .avatar()
                     .sortable()
                     .searchable(),
                 TextColumn::count(author).label("Authors"),
                 TextColumn::sum(author, Staff::id).label("Author ids"),
+                TextColumn::max(comments, Staff::created_at)
+                    .label("Last comment")
+                    .date(),
             ))
             .to_schema(),
         ),
@@ -2039,6 +2393,130 @@ fn icon_column() -> Vec<Built> {
                         ("published".to_owned(), Icon::Check),
                     ])
                     .colors([("published".to_owned(), Color::Success)]),
+            ))
+            .to_schema(),
+    )]
+}
+
+fn progress_column() -> Vec<Built> {
+    vec![Built::table(
+        Table::<Post>::new()
+            .columns((
+                TextColumn::new(Post::title),
+                ProgressColumn::new(Post::position)
+                    .label("Checklist")
+                    .max(Post::reading_time)
+                    .sortable(),
+                ProgressColumn::new(Post::reading_time)
+                    .max_value(20)
+                    .color(Color::Info)
+                    .placeholder("Not measured"),
+                ProgressColumn::new(Post::fee).max_value(2000.0).lower_is_better(),
+            ))
+            .to_schema(),
+    )]
+}
+
+fn record_currency() -> Vec<Built> {
+    vec![
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    TextColumn::new(Post::fee).money_with(|_: &Post| "JPY".to_owned()),
+                    TextColumn::new(Post::reading_time)
+                        .label("Deposit")
+                        .money("EUR")
+                        .money_with(|_: &Post| None::<String>),
+                ))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((
+                    TextEntry::new(Post::fee).money_with(|_: &Post| "JPY".to_owned()),
+                    TextEntry::new(Post::reading_time)
+                        .label("Deposit")
+                        .money("EUR")
+                        .money_with(|_: &Post| None::<String>),
+                ))
+                .to_schema(),
+        ),
+    ]
+}
+
+fn minor_units() -> Vec<Built> {
+    vec![
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    TextColumn::new(Post::fee)
+                        .money_with(|_: &Post| "JPY".to_owned())
+                        .minor_units(),
+                    TextColumn::new(Post::reading_time)
+                        .label("Deposit")
+                        .money("EUR")
+                        .minor_units(),
+                ))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .components((
+                    TextEntry::new(Post::fee)
+                        .money_with(|_: &Post| "JPY".to_owned())
+                        .minor_units(),
+                    TextEntry::new(Post::reading_time)
+                        .label("Deposit")
+                        .money("EUR")
+                        .minor_units(),
+                ))
+                .to_schema(),
+        ),
+    ]
+}
+
+fn sparkline_column() -> Vec<Built> {
+    let trend = RelationValue::Trend("created_at");
+    vec![Built::table(
+        Table::<Post>::with_relation_keys([RelationKey::new(comments, trend, "comments_trend_created_at")])
+            .columns((
+                TextColumn::new(Post::title),
+                SparklineColumn::trend(comments, Staff::created_at)
+                    .per(Interval::Week)
+                    .last(4)
+                    .label("Comments per week")
+                    .color(Color::Info)
+                    .placeholder("No comments"),
+                SparklineColumn::loaded("views", |_: &Post| 0_i64, daily_views),
+            ))
+            .to_schema(),
+    )]
+}
+
+fn text_column_icons() -> Vec<Built> {
+    vec![Built::table(
+        Table::<Post>::new()
+            .columns((
+                TextColumn::new(Post::title),
+                TextColumn::new(Post::status)
+                    .badge()
+                    .labels([("draft".to_owned(), "Draft"), ("published".to_owned(), "Published")])
+                    .colors([
+                        ("draft".to_owned(), Color::Gray),
+                        ("published".to_owned(), Color::Success),
+                    ])
+                    .icons([
+                        ("draft".to_owned(), Icon::Pencil),
+                        ("published".to_owned(), Icon::Check),
+                    ]),
+                TextColumn::new(Post::tags)
+                    .badge()
+                    .icons([("rust".to_owned(), Icon::Code)]),
+                TextColumn::new(Post::reading_time)
+                    .icon(Icon::Clock)
+                    .icons([(7, Icon::Zap)]),
             ))
             .to_schema(),
     )]
@@ -2088,15 +2566,25 @@ fn column_details() -> Vec<Built> {
 }
 
 fn image_column() -> Vec<Built> {
-    vec![Built::table(
-        Table::<Post>::new()
-            .columns((
-                TextColumn::new(Post::title),
-                ImageColumn::new(Post::cover).alt("Cover").circular().image_height(40),
-                ImageColumn::new(Post::gallery).decorative().stacked().limit(2),
-            ))
-            .to_schema(),
-    )]
+    vec![
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    ImageColumn::new(Post::cover).alt("Cover").circular().image_height(40),
+                    ImageColumn::new(Post::gallery).decorative().stacked().limit(2),
+                ))
+                .to_schema(),
+        ),
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    ImageColumn::related("photos", Photos).square().limit(2),
+                ))
+                .to_schema(),
+        ),
+    ]
 }
 
 fn column_presentation() -> Vec<Built> {
@@ -2242,6 +2730,21 @@ fn filter_layouts() -> Vec<Built> {
     ]
 }
 
+fn date_ranges() -> Vec<Built> {
+    vec![Built::table(
+        Table::<Post>::new()
+            .columns((TextColumn::new(Post::title),))
+            .filters((
+                DateFilter::new(Post::published_at).default(DateRange::Last7Days),
+                QueryBuilder::new()
+                    .label("Segment")
+                    .constraints((DateConstraint::new(Post::published_at),)),
+            ))
+            .filters_layout(FiltersLayout::AboveContent)
+            .to_schema(),
+    )]
+}
+
 fn filter_forms() -> Vec<Built> {
     let status = || {
         SelectFilter::new(Post::status)
@@ -2289,7 +2792,7 @@ fn filter_forms() -> Vec<Built> {
         Built::table(
             Table::<Post>::new()
                 .columns((TextColumn::new(Post::title),))
-                .filters((status(), TernaryFilter::new(Post::featured)))
+                .filters((status(), TernaryFilter::new(Post::featured).promoted()))
                 .filters_layout(FiltersLayout::Modal)
                 .filters_form_width(Width::ExtraLarge)
                 .filters_form_max_height("24rem")
@@ -2412,7 +2915,6 @@ fn action_presentation() -> Vec<Built> {
                     .add::<Duplicate>()
                     .group(ActionGroup::new().label("Danger zone").add::<Unpublish>())
                     .dropdown_placement(DropdownPlacement::TopStart)
-                    .dropdown_width(Width::Small)
                     .max_height(240),
             ),
         )),
@@ -2459,12 +2961,7 @@ fn table_layout() -> Vec<Built> {
                 .without_query_persistence()
                 .to_schema(),
         ),
-        Built::table(
-            table()
-                .column_manager_layout(ColumnManagerLayout::Modal)
-                .column_manager_columns(2)
-                .to_schema(),
-        ),
+        Built::table(table().to_schema()),
         Built::table(
             Table::<Post>::new()
                 .columns((TextColumn::new(Post::title),))
@@ -2510,12 +3007,69 @@ fn reordering() -> Vec<Built> {
     let table = || {
         Table::<Post>::new()
             .columns((TextColumn::new(Post::title),))
-            .without_pagination()
-            .default_sort(Post::position, halogen::table::SortDirection::Asc)
             .reorderable(Post::position)
             .to_schema()
     };
     vec![Built::table(table()), Built::table(table())]
+}
+
+fn tree() -> Vec<Built> {
+    let table = || {
+        Table::<Post>::new()
+            .columns((TextColumn::new(Post::title),))
+            .default_sort(Post::position, halogen::table::SortDirection::Asc)
+            .tree(Post::parent_id)
+    };
+    vec![
+        Built::table(table().to_schema()),
+        Built::table(table().to_schema()),
+        Built::table(table().reorderable(Post::position).max_depth(2).to_schema()),
+    ]
+}
+
+fn board() -> Vec<Built> {
+    let table = || Table::<Post>::new().columns((TextColumn::new(Post::title),));
+    vec![
+        Built::table(
+            table()
+                .board(Board::new(Post::stage).colors(Stage::colors()).icons(Stage::icons()))
+                .to_schema(),
+        ),
+        Built::table(
+            table()
+                .board(Board::relationship(Post::author_id, Staff::name))
+                .to_schema(),
+        ),
+    ]
+}
+
+fn calendar() -> Vec<Built> {
+    let table = || Table::<Post>::new().columns((TextColumn::new(Post::title),));
+    vec![
+        Built::table(
+            table()
+                .calendar(Calendar::new(Post::published_at).title(Post::title))
+                .to_schema(),
+        ),
+        Built::table(
+            table()
+                .calendar(
+                    Calendar::new(Post::embargo_on)
+                        .default_view(CalendarView::Agenda)
+                        .without_moves(),
+                )
+                .to_schema(),
+        ),
+        Built::table(
+            table()
+                .calendar(
+                    Calendar::new(Post::published_at)
+                        .title(Post::title)
+                        .color(Color::Success),
+                )
+                .to_schema(),
+        ),
+    ]
 }
 
 fn custom_colors() -> Vec<Built> {
@@ -2582,7 +3136,9 @@ fn select_column_relationship() -> Vec<Built> {
             TextColumn::new(Post::title),
             SelectColumn::relationship(Post::author_id, Staff::name)
                 .label("Author")
-                .searchable_options(),
+                .searchable_options()
+                // The list runs the closure on the server; the first row below carries its color.
+                .color_with(|_: &Post| None),
         ))
         .to_schema();
     vec![Built::table(table)]
@@ -2599,6 +3155,22 @@ fn cell_links() -> Vec<Built> {
         ))
         .to_schema();
     vec![Built::table(table)]
+}
+
+fn record_peek() -> Vec<Built> {
+    let table =
+        Table::<Post>::with_relation_keys([RelationKey::new(author, RelationValue::Column("name"), "author__name")])
+            .columns((
+                TextColumn::new(Post::title),
+                TextColumn::relationship(author, Staff::name).label("Author").peek(),
+            ))
+            .to_schema();
+    let infolist = Infolist::with_relations([EntryRelation::column(author, Staff::name, "author__name", no_author)])
+        .components((TextEntry::relationship(author, Staff::name)
+            .label("Author")
+            .peek_with(|peek| peek.entry(Staff::name)),))
+        .to_schema();
+    vec![Built::table(table), Built::infolist(infolist)]
 }
 
 fn saved_views() -> Vec<Built> {
@@ -2655,20 +3227,60 @@ fn summaries() -> Vec<Built> {
         ))
         .groups([halogen::table::Group::new(Post::status).label("Status")])
         .to_schema();
+    let custom = Table::<Post>::new()
+        .columns((
+            TextColumn::new(Post::title).summarize(
+                CustomSummary::<String>::new("first_title", laravel::db::col("posts.title").min()).label("First title"),
+            ),
+            TextColumn::new(Post::fee)
+                .money("USD")
+                .summarize(CustomSummary::<f64>::new("unpaid", laravel::db::col("posts.fee").sum()).label("Unpaid")),
+        ))
+        .to_schema();
+    vec![Built::table(footer), Built::table(grouped), Built::table(custom)]
+}
+
+fn icon_counts() -> Vec<Built> {
+    let footer = Table::<Post>::new()
+        .columns((
+            TextColumn::new(Post::title),
+            IconColumn::new(Post::published)
+                .boolean()
+                .labels([(true, "Live"), (false, "Not live")])
+                .summarize(Count::new().icons()),
+        ))
+        .to_schema();
+    let grouped = Table::<Post>::new()
+        .columns((
+            TextColumn::new(Post::title),
+            IconColumn::new(Post::status)
+                .icons([
+                    ("draft".to_owned(), Icon::Pencil),
+                    ("published".to_owned(), Icon::Check),
+                ])
+                .labels([("draft".to_owned(), "Draft"), ("published".to_owned(), "Published")])
+                .icon_only()
+                .summarize(Count::new().icons().label("Posts")),
+        ))
+        .groups([halogen::table::Group::new(Post::status).label("Status")])
+        .to_schema();
     vec![Built::table(footer), Built::table(grouped)]
 }
 
 fn table_query() -> Vec<Built> {
-    let grouped = Table::<Post>::new()
-        .columns((
-            TextColumn::new(Post::title).sortable(),
-            TextColumn::new(Post::status).sortable(),
-        ))
-        .groups([halogen::table::Group::new(Post::status).label("Status").collapsible()])
-        .to_schema();
+    let grouped = |by: fn(halogen::table::Group<Post, String>) -> halogen::table::Group<Post, String>| {
+        Table::<Post>::new()
+            .columns((
+                TextColumn::new(Post::title).sortable(),
+                TextColumn::new(Post::status).sortable(),
+            ))
+            .groups([by(halogen::table::Group::new(Post::status).label("Status"))])
+            .to_schema()
+    };
     vec![
-        Built::table(grouped.clone()),
-        Built::table(grouped),
+        Built::table(grouped(halogen::table::Group::collapsible)),
+        Built::table(grouped(halogen::table::Group::collapsible)),
+        Built::table(grouped(halogen::table::Group::collapsed)),
         Built::table(
             Table::<Post>::new()
                 .columns((TextColumn::new(Post::title),))
@@ -2802,10 +3414,8 @@ fn select_choices() -> Vec<Built> {
                     .descriptions([("draft", "Only the staff can read it.")])
                     .icons([("published", Icon::Globe)])
                     .searchable()
-                    .search_prompt("Type a status")
-                    .no_search_results_message("No such status.")
+                    .empty_message("No such status.")
                     .position(SelectPosition::Top)
-                    .without_option_label_wrapping()
                     .prefix("Now")
                     .suffix_icon(Icon::Info),))
                 .to_schema(),
@@ -2831,6 +3441,58 @@ fn select_choices() -> Vec<Built> {
     ]
 }
 
+fn choice_defaults() -> Vec<Built> {
+    vec![Built::form(
+        Form::<Post>::new()
+            .components((
+                Select::new(Post::author_id)
+                    .label("Author")
+                    .options([(1, "Ada"), (2, "Grace")])
+                    .default(2),
+                Radio::new(Post::reading_time)
+                    .options([(5, "Five minutes"), (10, "Ten minutes")])
+                    .default(5),
+            ))
+            .to_schema(),
+    )]
+}
+
+fn zero_limits() -> Vec<Built> {
+    vec![Built::form(
+        Form::<Post>::new()
+            .components((
+                TagsInput::new(Post::tags).max_items(0),
+                Repeater::new(Post::credits)
+                    .max_items(0)
+                    .schema(|item: Form<Credit>| item.components((TextInput::new(Credit::name).required(),))),
+            ))
+            .to_schema(),
+    )]
+}
+
+fn repeated_setters() -> Vec<Built> {
+    vec![Built::form(
+        Form::<Post>::new()
+            .components((
+                TextInput::new(Post::category)
+                    .max_length(40)
+                    .max_length(20)
+                    .datalist(["Rust"])
+                    .datalist(["Laravel"]),
+                DatePicker::new(Post::embargo_on)
+                    .min_date(civil::date(2026, 1, 1))
+                    .min_date(civil::date(2025, 1, 1))
+                    .max_date(civil::date(2026, 12, 31))
+                    .max_date(civil::date(2027, 6, 30)),
+                TagsInput::new(Post::tags)
+                    .suggestions(["rust"])
+                    .suggestions(["ops"])
+                    .default(["rust"]),
+            ))
+            .to_schema(),
+    )]
+}
+
 fn select_search_results() -> Vec<Built> {
     vec![Built::form(
         Form::<Post>::new()
@@ -2839,6 +3501,51 @@ fn select_search_results() -> Vec<Built> {
                 .option_label_with(|category: String| async move { Ok(Some(category)) }),))
             .to_schema(),
     )]
+}
+
+fn codes() -> Vec<Built> {
+    vec![
+        Built::form(
+            Form::<Post>::new()
+                .components((
+                    Select::country(Post::category)
+                        .label("Country")
+                        .only(["SG", "TH", "VN"])
+                        .preferred(["VN"]),
+                    Select::time_zone(Post::slug)
+                        .label("Time zone")
+                        .only(["Asia/Ho_Chi_Minh", "UTC"]),
+                    Select::currency(Post::status).label("Currency").only(["VND", "USD"]),
+                    Select::language(Post::tags)
+                        .label("Languages")
+                        .multiple()
+                        .only(["en", "vi"]),
+                ))
+                .to_schema(),
+        ),
+        Built::table(
+            Table::<Post>::new()
+                .columns((
+                    TextColumn::new(Post::title),
+                    TextColumn::new(Post::category).label("Country").country_name(),
+                    TextColumn::new(Post::slug).label("Time zone").time_zone_name(),
+                    TextColumn::new(Post::status).label("Currency").currency_name(),
+                    TextColumn::new(Post::tags).label("Languages").language_name(),
+                ))
+                .to_schema(),
+        ),
+        Built::infolist(
+            Infolist::<Post>::new()
+                .columns(2)
+                .components((
+                    TextEntry::new(Post::keywords).label("Country").country_name(),
+                    TextEntry::new(Post::slug).label("Time zone").time_zone_name(),
+                    TextEntry::new(Post::status).label("Currency").currency_name(),
+                    TextEntry::new(Post::tags).label("Languages").language_name(),
+                ))
+                .to_schema(),
+        ),
+    ]
 }
 
 mod morphs {
@@ -2947,12 +3654,12 @@ impl HasOptions for Window {
 
 /// The week of a trend that starts on Monday `day` of November 2026.
 fn week(day: i8, aggregate: f64, partial: bool) -> TrendValue {
-    TrendValue {
-        start: civil::date(2026, 11, day).at(0, 0, 0, 0),
-        interval: Interval::Week,
-        aggregate,
-        partial,
-    }
+    let start = civil::date(2026, 11, day)
+        .to_zoned_datetime(TimeZone::UTC)
+        .expect("a day in UTC");
+    let mut value = TrendValue::new(start, Interval::Week, aggregate);
+    value.partial = partial;
+    value
 }
 
 fn chart_widgets() -> Vec<Built> {
@@ -3045,6 +3752,22 @@ fn stat_values() -> Vec<Built> {
     )])]
 }
 
+fn stat_progress() -> Vec<Built> {
+    vec![Built::data([(
+        "audience-overview",
+        json!({
+            "stats": [
+                Stat::new("Seats reserved", 52).color(Color::Info).target(80),
+                Stat::new("Costs", "1800.50")
+                    .money("eur")
+                    .target("2000")
+                    .lower_is_better(),
+                Stat::new("Delivered", 0).target(0),
+            ],
+        }),
+    )])]
+}
+
 /// What a dashboard's widgets read: the section whose posts they count, every section unless set.
 #[derive(halogen::Input, Serialize, Deserialize)]
 pub struct NewsroomFilters {
@@ -3131,9 +3854,9 @@ support::model!(HttpLogEntry { id: i64, path: String });
 /// A resource whose model's name has several words and an acronym, which Rust spells as one word (`HttpLogEntry`, the
 /// API Guidelines' C-CASE) and Go in one case (`HTTPLogEntry`): its slug and labels derive from the name as
 /// `#[halogen::resource]` derives them, which the contract's naming rule makes the same in every language.
-fn resource_names() -> Vec<Built> {
+fn http_log_entries() -> schema::Resource {
     let labels = Labels::new("HttpLogEntry");
-    vec![Built::resource(schema::Resource {
+    schema::Resource {
         slug: labels.slug,
         model_label: labels.model_label.text(),
         plural_model_label: labels.plural_model_label.text(),
@@ -3143,6 +3866,24 @@ fn resource_names() -> Vec<Built> {
             .columns((TextColumn::new(HttpLogEntry::path),))
             .to_schema(),
         ..schema::Resource::default()
+    }
+}
+
+fn resource_names() -> Vec<Built> {
+    vec![Built::resource(http_log_entries())]
+}
+
+fn record_navigation() -> Vec<Built> {
+    vec![Built::resource(schema::Resource {
+        without_record_navigation: true,
+        ..http_log_entries()
+    })]
+}
+
+fn open_to_ai() -> Vec<Built> {
+    vec![Built::resource(schema::Resource {
+        open_to_ai: true,
+        ..http_log_entries()
     })]
 }
 
@@ -3161,6 +3902,7 @@ pub fn declarations() -> Vec<Declaration> {
         ("date-time-picker-wall-time", wall_time_picker),
         ("checkbox", checkbox),
         ("live-fields", live_fields),
+        ("save-buttons", save_buttons),
         ("conditions", conditions),
         ("select-parents", select_parents),
         ("checkbox-list", checkbox_list),
@@ -3170,6 +3912,8 @@ pub fn declarations() -> Vec<Declaration> {
         ("tags-input", tags_input),
         ("key-value", key_value),
         ("color-picker", color_picker),
+        ("icon-picker", icon_picker),
+        ("phone-input", phone_input),
         ("text-details", text_details),
         ("money-input", money_input),
         ("choice-details", choice_details),
@@ -3202,20 +3946,30 @@ pub fn declarations() -> Vec<Declaration> {
         ("text-entry", text_entry),
         ("icon-entry", icon_entry),
         ("image-entry", image_entry),
+        ("file-entry", file_entry),
+        ("openable-images", openable_images),
+        ("progress-entry", progress_entry),
+        ("sparkline-entry", sparkline_entry),
         ("key-value-entry", key_value_entry),
         ("repeatable-entry", repeatable_entry),
         ("infolist-layouts", infolist_layouts),
         ("infolist-section-actions", infolist_section_actions),
         ("entry-presentation", entry_presentation),
         ("text-column", text_column),
+        ("text-column-icons", text_column_icons),
         ("icon-column", icon_column),
         ("icon-column-labels", icon_column_labels),
+        ("progress-column", progress_column),
+        ("record-currency", record_currency),
+        ("minor-units", minor_units),
+        ("sparkline-column", sparkline_column),
         ("column-details", column_details),
         ("image-column", image_column),
         ("column-presentation", column_presentation),
         ("filters", filters),
         ("filter-layouts", filter_layouts),
         ("filter-forms", filter_forms),
+        ("date-ranges", date_ranges),
         ("tables", tables),
         ("record-actions", record_actions),
         ("action-presentation", action_presentation),
@@ -3228,25 +3982,37 @@ pub fn declarations() -> Vec<Declaration> {
         ("table-cards", table_cards),
         ("table-query", table_query),
         ("summaries", summaries),
+        ("icon-counts", icon_counts),
         ("lazy-column-state", lazy_column_state),
         ("table-options", table_options),
         ("relation-manager-actions", relation_manager_actions),
         ("select-choices", select_choices),
+        ("choice-defaults", choice_defaults),
+        ("zero-limits", zero_limits),
+        ("repeated-setters", repeated_setters),
         ("select-search-results", select_search_results),
+        ("codes", codes),
         ("morph-to-select", morph_to_select),
         ("tree-select", tree_select),
         ("chart-widgets", chart_widgets),
         ("stat-values", stat_values),
+        ("stat-progress", stat_progress),
         ("dashboards", dashboards),
         ("table-counts", table_counts),
         ("editable-columns", editable_columns),
         ("one-time-code-input", one_time_code_input),
         ("soft-deletes", soft_deletes),
         ("resource-names", resource_names),
+        ("record-navigation", record_navigation),
+        ("open-to-ai", open_to_ai),
         ("optimistic-actions", optimistic_actions),
         ("reordering", reordering),
+        ("tree", tree),
+        ("board", board),
+        ("calendar", calendar),
         ("custom-colors", custom_colors),
         ("select-column-relationship", select_column_relationship),
         ("cell-links", cell_links),
+        ("record-peek", record_peek),
     ]
 }

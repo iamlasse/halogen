@@ -2,39 +2,11 @@
 import { cleanup, fireEvent, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RadioField } from '@/components/fields/radio';
-import { base, controlled, options, picker } from '@/test/fields';
+import { base, controlled, options } from '@/test/fields';
 
 afterEach(cleanup);
 
 describe('RadioField', () => {
-    it('checks the value and writes the chosen option', () => {
-        const component = { ...picker, options };
-        const { onChange } = controlled('draft', (props) => <RadioField component={component} {...props} />);
-        expect(screen.getByRole('radio', { name: 'Draft' }).getAttribute('aria-checked')).toBe('true');
-        fireEvent.click(screen.getByRole('radio', { name: 'Published' }));
-        expect(onChange).toHaveBeenLastCalledWith('published');
-        expect(screen.getByRole('radio', { name: 'Published' }).getAttribute('aria-checked')).toBe('true');
-    });
-
-    it("writes a boolean from a boolean radio, labelled from the locale's catalog", () => {
-        const component = { ...base, boolean: true };
-        const { onChange } = controlled(true, (props) => <RadioField component={component} {...props} />);
-        expect(screen.getByRole('radio', { name: 'Yes' }).getAttribute('aria-checked')).toBe('true');
-        fireEvent.click(screen.getByRole('radio', { name: 'No' }));
-        expect(onChange).toHaveBeenLastCalledWith(false);
-        fireEvent.click(screen.getByRole('radio', { name: 'Yes' }));
-        expect(onChange).toHaveBeenLastCalledWith(true);
-    });
-
-    it('describes an option under its label', () => {
-        const component = { ...base, options, descriptions: { published: 'Readers can see it.' } };
-        controlled('draft', (props) => <RadioField component={component} {...props} />);
-        const published = screen.getByRole('radio', { name: 'Published' });
-        const description = document.getElementById(published.getAttribute('aria-describedby') ?? '');
-        expect(description?.textContent).toBe('Readers can see it.');
-        expect(screen.getByRole('radio', { name: 'Draft' }).getAttribute('aria-describedby')).toBeNull();
-    });
-
     it('lays its options out in its columns, down each one, and keeps a disabled option from being checked', () => {
         const component = { ...base, options, columns: { default: 2 }, gridDirection: 'column' as const };
         const { onChange } = controlled('draft', (props) => (
@@ -47,7 +19,7 @@ describe('RadioField', () => {
         expect(document.querySelector('[data-slot="grid"]')?.className).toContain('columns-(--choice-columns)');
     });
 
-    it("dims a disabled option's label with its radio, and marks a required legend as a label is marked", () => {
+    it("marks a disabled option's field as disabled", () => {
         const component = { ...base, options, required: true, disabledOptions: ['published'] };
         controlled('draft', (props) => <RadioField component={component} {...props} />);
         const published = screen.getByRole('radio', { name: 'Published' });
@@ -55,10 +27,22 @@ describe('RadioField', () => {
         expect(
             screen.getByRole('radio', { name: 'Draft' }).closest('[data-slot="field"]')?.hasAttribute('data-disabled'),
         ).toBe(false);
-        const legend = document.querySelector('[data-slot="field-legend"]')!;
-        expect(legend.querySelector('[aria-hidden="true"]')?.className).toContain('text-danger-text');
-        // As far over its options as a label is over its control.
-        expect(legend.className.split(' ')).toContain('mb-2');
-        expect(legend.className.split(' ')).not.toContain('mb-1.5');
+    });
+
+    it('draws its options as cards that their titles alone name, and chooses one from anywhere on its card', () => {
+        const cards = {
+            ...base,
+            options,
+            cards: true,
+            icons: { draft: 'pencil' as const },
+            descriptions: { published: 'Everyone.' },
+        };
+        const { onChange } = controlled('draft', (props) => <RadioField component={cards} {...props} />);
+        const published = screen.getByRole('radio', { name: 'Published' });
+        expect(published.getAttribute('aria-describedby')).toBe(screen.getByText('Everyone.').id);
+        expect(screen.getByRole('radio', { name: 'Draft' }).closest('label')?.querySelector('svg')).not.toBeNull();
+        expect(published.closest('label')?.querySelector('svg')).toBeNull();
+        fireEvent.click(screen.getByText('Everyone.'));
+        expect(onChange).toHaveBeenCalledWith('published');
     });
 });

@@ -12,18 +12,20 @@ import (
 	"strings"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/lang"
 	"go.laravel.com/queue"
 	"go.laravel.com/web"
 	"go.laravel.com/workflow"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/localize"
-	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/names"
 )
 
 // A run's jobs, callbacks and workflow steps write their messages in the locale of the request that started it.
+// Laravel's queue carries that locale too, but its fake runs a job without its payload, in APP_LOCALE.
 type origin struct {
 	Panel            string `json:"panel"`
 	Tenant           string `json:"tenant,omitzero"`
@@ -38,16 +40,16 @@ type origin struct {
 	FormattingLocale string `json:"formattingLocale,omitzero"`
 }
 
-func originOf(req *web.Request, p *panel, slug string) origin {
+func originOf(ctx context.Context, p *panel, slug string) origin {
 	at := origin{
 		Panel:            p.id,
 		Resource:         slug,
-		Owner:            auth.ID(req),
-		Locale:           i18n.Locale(req),
-		Timezone:         i18n.Timezone(req).String(),
-		FormattingLocale: i18n.FormattingLocale(req),
+		Owner:            auth.ID(ctx),
+		Locale:           i18n.Locale(ctx),
+		Timezone:         i18n.Timezone(ctx).String(),
+		FormattingLocale: i18n.FormattingLocale(ctx),
 	}
-	if tenant, ok := tenantOf(req); ok {
+	if tenant, ok := tenantOf(ctx); ok {
 		at.Tenant, at.TenantKey = tenant.Segment, fmt.Sprint(tenant.Key)
 	}
 
@@ -94,7 +96,7 @@ func (o origin) path() string {
 	return path
 }
 
-// The list's path under the panel's and its tenant's, by the rule that the Rust edition's follows too.
+// The list's path under the panel's and its tenant's, by the rule that the Rust implementation's follows too.
 func (o origin) list() string {
 	list := o.Resource
 	if o.Parent != "" {
@@ -161,12 +163,12 @@ func (o origin) routeParams(params ...any) []any {
 }
 
 func (o origin) enter(ctx context.Context) context.Context {
-	ctx = i18n.WithLocale(ctx, o.Locale)
+	ctx = lang.WithLocale(ctx, o.Locale)
 	if zone, err := i18n.LoadZone(o.Timezone); err == nil {
-		ctx = i18n.WithTimezone(ctx, zone)
+		ctx = localize.WithTimezone(ctx, zone)
 	}
 	if o.FormattingLocale != "" {
-		ctx = i18n.WithFormattingLocale(ctx, o.FormattingLocale)
+		ctx = localize.WithFormattingLocale(ctx, o.FormattingLocale)
 	}
 
 	return ctx
@@ -196,7 +198,7 @@ func restoreRequest(ctx context.Context, at origin, user auth.Authenticatable) (
 		}
 	}
 
-	resolved = messages.With(localize.WithTranslations(resolved, p.languages.translated), p.languages.translator)
+	resolved = p.languages.carry(resolved)
 
 	// As the panel's middleware does, whose content locales name an export's and an import's columns of a translatable
 	// field.
@@ -236,7 +238,7 @@ func restore(ctx context.Context, at origin, user auth.Authenticatable) (*panel,
 }
 
 // The panel must admit the user still, and they may have lost the tenant since.
-func resume(ctx context.Context, at origin, user auth.Authenticatable) (*panel, *resource, context.Context, error) {
+func resume(ctx context.Context, at origin, user auth.Authenticatable, transfer bind.Builtin) (*panel, *resource, context.Context, error) {
 	p, resource, req, err := restore(ctx, at, user)
 	if err != nil {
 		return nil, nil, nil, err
@@ -246,7 +248,7 @@ func resume(ctx context.Context, at origin, user auth.Authenticatable) (*panel, 
 	}
 	if at.Parent != "" || at.Relation != "" {
 		pages := &resourcePages{panel: p, resource: p.transferResource(at)}
-		if resource, err = pages.resolveTransfer(req.WithContext(ctx), at.Relation); err != nil {
+		if resource, err = pages.resolveTransfer(req.WithContext(ctx), at.Relation, transfer); err != nil {
 			return nil, nil, nil, err
 		}
 	}

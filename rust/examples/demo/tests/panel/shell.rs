@@ -17,6 +17,7 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use serde_json::Value;
 
+use crate::dev_mcp::in_production;
 use crate::support::{draft, forge, script_nonce, staff};
 
 /// The `class` of the page's `<html>` element.
@@ -127,7 +128,7 @@ async fn a_policys_refusal_is_no_expired_page(app: Application) -> laravel::Resu
         .with_cookies_from(&denied)
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "The editors keep the sections.");
+        .assert_notified(Status::Danger, "The editors keep the sections");
     let kept = Category::first_where(Category::slug.eq("kept")).await?.expect("kept");
     assert_eq!(kept.name, "Kept");
     Ok(())
@@ -145,7 +146,6 @@ async fn the_user_menu_shows_the_items_the_member_may_see(app: Application) -> l
         .await
         .assert_halogen()
         .equals("panel.userMenu.groups", json!([[profile]]))
-        .equals("panel.unsavedChangesAlerts", true)
         .equals("auth.user.name", "Linh Tran (Admin)")
         .equals("auth.user.avatarUrl", "/storage/avatars/linh-tran.png");
 
@@ -316,7 +316,7 @@ async fn the_panel_words_the_toast_of_a_body_too_large(app: Application) -> lara
             "panel.errorNotifications.413",
             json!({
                 "title": "Too large to save",
-                "body": "Images must be under 16 MB: export a smaller one and try again.",
+                "body": "Images must be under 16 MB: export a smaller one and try again",
             }),
         )
         .missing("panel.withoutErrorNotifications")
@@ -347,7 +347,7 @@ async fn a_writer_clears_their_drafts_from_the_user_menu(app: Application) -> la
         .with_cookies_from(&cleared)
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Deleted 2 drafts.");
+        .assert_notified(Status::Success, "Deleted 2 drafts");
     for draft in &mine {
         app.assert_database_missing("posts", json!({ "id": draft.id })).await;
     }
@@ -473,23 +473,12 @@ async fn the_system_theme_follows_the_scheme_the_bundle_found_without_a_hint(app
 }
 
 #[laravel::test]
-async fn the_widest_pages_take_the_whole_width_and_the_others_keep_the_panels(app: Application) -> laravel::Result<()> {
+async fn every_page_keeps_the_panels_width(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
 
     for (url, width) in [
         ("/admin/forge/posts", "resource.maxContentWidth"),
         ("/admin/forge/meetups/create", "resource.maxContentWidth"),
-        ("/admin/forge/calendar", "maxContentWidth"),
-    ] {
-        let page = app
-            .get(url)
-            .acting_as_past_challenge(&editor)
-            .await
-            .assert_ok()
-            .assert_halogen();
-        page.equals(width, "full").missing("panel.maxContentWidth");
-    }
-    for (url, width) in [
         ("/admin/forge/categories", "resource.maxContentWidth"),
         ("/admin/forge/profile", "page.maxContentWidth"),
     ] {
@@ -552,4 +541,12 @@ async fn the_dashboards_navigation_item_shows_the_forges_anvil(app: Application)
         .assert_halogen()
         .equals("panel.icons", json!({ "dashboardNavigationItem": "anvil" }));
     Ok(())
+}
+
+#[laravel::test(app = in_production)]
+async fn the_public_deployment_wears_no_environment_badge(app: Application) {
+    app.get("/admin/login")
+        .await
+        .assert_halogen()
+        .missing("panel.environment");
 }

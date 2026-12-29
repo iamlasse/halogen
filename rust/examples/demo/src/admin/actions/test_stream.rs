@@ -3,6 +3,7 @@ use halogen::form::FormState;
 use halogen::{Action, ActionDefinition, ActionResult, Notification, Status};
 use laravel::auth::Access;
 use laravel::http::client;
+use laravel::lang;
 use laravel::rate_limit::Limit;
 use laravel::time::ToSpan;
 
@@ -33,7 +34,10 @@ impl FormAction<Meetup> for TestStream {
             .flatten()
             .filter(|url| url.starts_with("https://"))
         else {
-            return Err(laravel::abort_with(422, "Enter the stream's https:// address first."));
+            return Err(laravel::abort_with(
+                422,
+                lang::get!("Enter the stream's https:// address first"),
+            ));
         };
         let answers = client::head(url)
             .timeout(5.seconds())
@@ -41,10 +45,12 @@ impl FormAction<Meetup> for TestStream {
             .await
             .is_ok_and(|response| response.successful());
         let notification = if answers {
-            Notification::new("The stream answers.").status(Status::Success)
+            Notification::new(lang::get!("The stream answers")).status(Status::Success)
         } else {
-            Notification::new("The stream doesn't answer. Check its address, or start the broadcast.")
-                .status(Status::Warning)
+            Notification::new(lang::get!(
+                "The stream doesn't answer. Check its address, or start the broadcast."
+            ))
+            .status(Status::Warning)
         };
         Ok(ActionResult::notify(notification))
     }

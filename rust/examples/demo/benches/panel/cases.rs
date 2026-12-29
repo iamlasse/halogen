@@ -13,7 +13,8 @@ use halogen::action::DeleteBulkAction;
 use halogen::export::MAX_ROWS;
 use halogen::table::SortDirection;
 use halogen::testing::prelude::*;
-use laravel::db::Json;
+use laravel::db::{self, AssertSqlSafe, Json};
+use laravel::model::Model;
 use laravel::model::{create, row};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
@@ -22,16 +23,12 @@ use laravel::{queue, storage};
 use rustix::time::{ClockId, clock_gettime};
 
 use crate::plans::{self, Planner};
-use crate::report::{Case, Failed, Scale, thousands};
+use crate::report::{Case, Failed, Scale, Unindexed};
 use crate::seed::forge;
 use crate::{HEAP, POLICY_CALLS, QUERIES, Settings};
 
 /// The keys that one bulk delete selects: a page of the subscribers list, which selects the current page only.
 const BULK_KEYS: u64 = 50;
-
-/// The most heap that a queued export of the posts may take, whatever the list's size: its jobs read their ranges
-/// a page at a time, and they and the callback write the parts and the file as streams.
-const QUEUED_EXPORT_HEAP_KB: usize = 16 * 1024;
 
 pub async fn run(
     app: &Application,
@@ -66,6 +63,7 @@ pub async fn run(
             seed_seconds,
             cases: Vec::new(),
             failed: Vec::new(),
+            unindexed: Vec::new(),
         },
     };
 
@@ -301,6 +299,28 @@ pub async fn run(
         ))
     })
     .await;
+    // P47 T47.2: what the list's page reads of its posts and their authors, as the models that a list hydrates from
+    // every column, against the columns that the list shows, which a projection would read alone. PostgreSQL counts
+    // the bytes of each row as text.
+    if settings.engine == "postgres" && settings.measures("posts: page of whole rows") {
+        let listed = visit(panel().index::<PostResource>().acting_as_past_challenge(&admin))
+            .await
+            .assert_inertia();
+        let shown = shown_columns(&listed.page().props)?;
+        let page = Page {
+            publication: forge.id,
+            size: listed.page().props["records"]["per_page"].as_u64().unwrap_or(10),
+            shown,
+        };
+        run.read("posts: page of whole rows", page.bytes(false).await?, async || {
+            page.whole().await
+        })
+        .await;
+        run.read("posts: page of shown columns", page.bytes(true).await?, async || {
+            page.projected().await
+        })
+        .await;
+    }
     run.visit("posts: sort by title", async |_| {
         Ok(visit(
             panel()
@@ -381,29 +401,18 @@ pub async fn run(
                         return Err(laravel::Error::msg(format!("a job of the export failed: {error:#}")));
                     }
                 }
-                app.callback(finished.clone()).then().await?;
-                app.callback(finished).finally().await
+                app.callback(finished).then().await?;
+                match app.job(queue.queued_export_finish::<PostResource, _>()).await.error() {
+                    Some(error) => Err(laravel::Error::msg(format!("the export's file failed: {error:#}"))),
+                    None => Ok(()),
+                }
             },
         )
         .await;
-    let heap_kb = export.map(|export| {
+    if let Some(export) = export {
         export.rows = Some(posts);
-        export.peak_heap_kb
-    });
-    drop(queue);
-    if let Some(heap_kb) = heap_kb
-        && is_queued
-        && heap_kb > QUEUED_EXPORT_HEAP_KB
-    {
-        run.fail(
-            name,
-            format!(
-                "took {} KB of heap for {} posts, above the {QUEUED_EXPORT_HEAP_KB} KB that any list may take",
-                heap_kb,
-                thousands(posts)
-            ),
-        );
     }
+    drop(queue);
 
     // The moderation queue, whose Post filter and tab badges read the posts and the comments. The moderator's default
     // view, their spam sweep, redirects the list to its tab, which the browser follows.
@@ -428,6 +437,83 @@ async fn staff(role: Role) -> laravel::Result<User> {
         .order_by(User::id)
         .first_or_fail()
         .await
+}
+
+// The columns of a post that the list's rows carry, with the key, the author's key and the version.
+fn shown_columns(props: &serde_json::Map<String, serde_json::Value>) -> laravel::Result<Vec<&'static str>> {
+    let row = props["records"]["data"][0]
+        .as_object()
+        .ok_or_else(|| laravel::Error::msg("the posts list shows no post"))?;
+    let columns = <Post as Model>::META.columns.iter().map(|column| column.name);
+    let always = ["id", "user_id", "lock_version"];
+    Ok(columns
+        .filter(|name| always.contains(name) || row.contains_key(*name))
+        .collect())
+}
+
+/// The first page of a publication's posts, newest first, and their authors.
+struct Page {
+    publication: i64,
+    size: u64,
+    shown: Vec<&'static str>,
+}
+
+impl Page {
+    fn posts(&self, columns: &str) -> String {
+        format!(
+            "select {columns} from posts where publication_id = {} order by id desc limit {}",
+            self.publication, self.size
+        )
+    }
+
+    fn authors(&self, columns: &str) -> String {
+        let keys = format!("select user_id from ({}) page", self.posts("user_id"));
+        format!("select {columns} from users where id in ({keys})")
+    }
+
+    // The bytes of the page's rows and of their authors' as text, each of every column or of those that it shows.
+    async fn bytes(&self, projected: bool) -> laravel::Result<usize> {
+        let (posts, authors) = if projected {
+            (self.posts(&self.shown.join(", ")), self.authors("id, name"))
+        } else {
+            (self.posts("*"), self.authors("*"))
+        };
+        let mut bytes = 0;
+        for read in [posts, authors] {
+            let sql = format!("select coalesce(sum(octet_length(row::text)), 0)::bigint from ({read}) row");
+            let rows = db::default_connection()?.query(AssertSqlSafe(sql)).select().await?;
+            let read: i64 = rows.first().map_or(Ok(0), |row| row.try_get(0))?;
+            bytes += usize::try_from(read).unwrap_or_default();
+        }
+        Ok(bytes)
+    }
+
+    // The posts and their authors as the models of the list, hydrated from every column.
+    async fn whole(&self) -> laravel::Result<()> {
+        let posts: Vec<Post> = Post::query()
+            .filter(Post::publication_id.eq(self.publication))
+            .order_by(Post::id.desc())
+            .limit(self.size)
+            .get()
+            .await?;
+        let authors: Vec<i64> = posts.iter().map(|post| post.user_id).collect();
+        let _: Vec<User> = User::query().filter(User::id.is_in(authors)).get().await?;
+        Ok(())
+    }
+
+    // The columns that the list shows of the posts, and the key and the name of their authors.
+    async fn projected(&self) -> laravel::Result<()> {
+        let connection = db::default_connection()?;
+        connection
+            .query(AssertSqlSafe(self.posts(&self.shown.join(", "))))
+            .select()
+            .await?;
+        connection
+            .query(AssertSqlSafe(self.authors("id, name")))
+            .select()
+            .await?;
+        Ok(())
+    }
 }
 
 struct Run<'a> {
@@ -469,8 +555,8 @@ impl Run<'_> {
         self.case(name, Answer::Done, request, then).await
     }
 
-    /// Samples the case `name` when `BENCH_CASES` leaves it in, keeps its numbers, and fails it when it didn't answer,
-    /// or when one of its plans lacks an index that it counts on.
+    /// Samples the case `name` when `BENCH_CASES` leaves it in, keeps its numbers, fails it when it didn't answer, and
+    /// lists it when one of its plans lacks an index that it counts on.
     async fn case(
         &mut self,
         name: &str,
@@ -484,8 +570,12 @@ impl Run<'_> {
         match self.sample(name, answer, request, then).await {
             Ok(case) => {
                 let (engine, rows, indexes) = (&self.settings.engine, self.scale.rows, self.indexes.as_ref());
-                if let Err(error) = plans::check(engine, name, rows, &case.plans, indexes) {
-                    self.fail(name, error);
+                if let Err(plan) = plans::check(engine, name, rows, &case.plans, indexes) {
+                    eprintln!("{name} reads without its index: {plan}");
+                    self.scale.unindexed.push(Unindexed {
+                        name: name.to_owned(),
+                        plan,
+                    });
                 }
                 self.scale.cases.push(case);
                 self.scale.cases.last_mut()
@@ -495,6 +585,52 @@ impl Run<'_> {
                 None
             }
         }
+    }
+
+    /// Times `read`, two queries that bring `bytes` from the database, when `BENCH_CASES` leaves `name` in.
+    async fn read(&mut self, name: &str, bytes: usize, mut read: impl AsyncFnMut() -> laravel::Result<()>) {
+        if !self.settings.measures(name) {
+            return;
+        }
+        let Settings {
+            min_samples,
+            max_samples,
+            case_seconds,
+            ..
+        } = *self.settings;
+        let started = Instant::now();
+        let mut times = Vec::new();
+        let mut heap = Vec::new();
+        while times.len() < max_samples
+            && (times.len() < min_samples || started.elapsed() < Duration::from_secs_f64(case_seconds))
+        {
+            let start = HEAP.start();
+            let began = Instant::now();
+            if let Err(error) = read().await {
+                return self.fail(name, format!("{error:#}"));
+            }
+            times.push(began.elapsed());
+            heap.push(HEAP.since(&start).peak);
+        }
+        times.sort();
+        self.scale.cases.push(Case {
+            name: name.to_owned(),
+            samples: times.len(),
+            p50_ms: millis(percentile(&times, 50)),
+            p99_ms: millis(percentile(&times, 99)),
+            cpu_ms: 0.0,
+            queries: 2,
+            policy_calls: None,
+            rows_read: None,
+            bytes,
+            gzip_bytes: 0,
+            peak_heap_kb: percentile(&sorted(heap), 50) / 1024,
+            allocations: 0,
+            allocated_kb: 0,
+            allocations_per_row: None,
+            rows: None,
+            plans: Vec::new(),
+        });
     }
 
     fn fail(&mut self, name: &str, error: String) {

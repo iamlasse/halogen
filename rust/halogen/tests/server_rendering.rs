@@ -214,7 +214,7 @@ async fn the_command_writes_the_server_that_the_gateway_looks_for() {
         base.read("app.js"),
         "import { serve } from './halogen.js';\n\nawait serve();\n"
     );
-    let bundle: &[u8] = Fixture::ASSETS.get("ssr.js").unwrap();
+    let bundle: &[u8] = Fixture::SSR.unwrap();
     assert_eq!(base.read("halogen.js").as_bytes(), bundle);
     let written: Value = serde_json::from_str(&base.read("halogen.json")).unwrap();
     let doctor = app.command("halogen:doctor").await;
@@ -255,7 +255,6 @@ async fn the_command_serves_every_panel_with_ssr() {
         .id::<WritePanel>()
         .path("/write")
         .renderer::<Fixture>()
-        .translations("vi", r#"{ "layout.direction": "ltr" }"#)
         .ssr();
     base.app(panel().ssr())
         .with_providers(|providers| {
@@ -273,7 +272,15 @@ async fn the_command_serves_every_panel_with_ssr() {
         .keys()
         .map(|url| url.split_once('?').unwrap().0)
         .collect();
-    assert_eq!(urls, ["/admin/lang/en.js", "/write/lang/en.js", "/write/lang/vi.js"]);
+    assert_eq!(
+        urls,
+        [
+            "/admin/lang/en.js",
+            "/admin/lang/vi.js",
+            "/write/lang/en.js",
+            "/write/lang/vi.js"
+        ]
+    );
 }
 
 #[laravel::test]
@@ -307,7 +314,7 @@ impl Renderer for BrowserOnly {
 #[test]
 fn a_renderer_without_a_server_module_fails_the_boot() {
     let panel = Panel::new(any_user::<User>).renderer::<BrowserOnly>();
-    let problem = "the renderer `browser-only` (BrowserOnly)'s bundle has no `ssr.js`";
+    let problem = "the renderer `browser-only` (BrowserOnly) has no module to render the pages on the server with";
     assert!(!boot_report(&panel).contains(problem));
     let report = boot_report(&panel.ssr());
     assert!(report.contains(problem), "{report}");

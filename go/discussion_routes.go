@@ -46,6 +46,8 @@ type messageInput struct {
 	Body     string `json:"body"`
 	ParentID string `json:"parentId"`
 	Mentions []any  `json:"mentions"`
+	// Whether the assistant answers it. An edit asks nothing.
+	AsksAssistant bool `json:"asksAssistant"`
 }
 
 // childRoutes registers the post and the mention picker, which share the shape of a record's other routes.
@@ -62,6 +64,7 @@ func (p *panel) discussionRoutes(route *routing.Router, pages *resourcePages) {
 	route.Get("/{record}/"+discussionSegment, in(p.thread)).Name("discussion.index")
 	route.Patch("/{record}/"+discussionSegment+"/{message}", in(p.editMessage)).Name("discussion.update")
 	route.Delete("/{record}/"+discussionSegment+"/{message}", in(p.deleteMessage)).Name("discussion.destroy")
+	route.Post("/{record}/"+discussionSegment+"/{message}/answer", in(p.askAgain)).Name("discussion.answer")
 }
 
 // A record's discussion shares its post and its mention picker with the routes of the nested resources' pages, and
@@ -124,7 +127,7 @@ func (p *panel) thread(r *web.Request, resolve func() (*discussionContext, error
 	if err != nil {
 		return web.Fail(err)
 	}
-	store, ref := p.discussions.store, discussed.ref(p.path)
+	store, ref := p.discussions.store, discussed.ref(p.rowsPath())
 	page, err := store.page(r, ref, query.Before, discussionPage+1)
 	if err != nil {
 		return web.Fail(err)
@@ -140,6 +143,9 @@ func (p *panel) thread(r *web.Request, resolve func() (*discussionContext, error
 	}
 	reader := user.AuthIdentifier()
 	for _, stored := range slices.Backward(page) {
+		if !stored.isSeenBy(reader) {
+			continue
+		}
 		message, err := p.message(r, reader, discussed, stored)
 		if err != nil {
 			return web.Fail(err)
@@ -148,6 +154,16 @@ func (p *panel) thread(r *web.Request, resolve func() (*discussionContext, error
 	}
 	if discussed.canPost {
 		thread.CanPost = new(true)
+	}
+	if p.mayAsk(r, discussed) {
+		thread.Assistant = &schema.DiscussionAssistant{Reads: discussed.reads(r, p)}
+		answering, err := store.IsAnswering(r, ref)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if answering {
+			thread.Assistant.IsAnswering = new(true)
+		}
 	}
 
 	return noStore(web.JSON(thread))
@@ -166,14 +182,21 @@ func (p *panel) postMessage(r *web.Request, resolve func() (*discussionContext, 
 	if err != nil {
 		return web.Fail(err)
 	}
-	if !discussed.canPost {
+	if !discussed.canPost || input.AsksAssistant && !p.mayAsk(r, discussed) {
 		return web.Fail(web.Errorf(http.StatusForbidden, "Forbidden"))
 	}
 	user := p.users.Current(r)
 	if err := p.throttleDiscussion(r, user, discussed); err != nil {
 		return web.Fail(err)
 	}
-	store, ref := p.discussions.store, discussed.ref(p.path)
+	if input.AsksAssistant {
+		if refused, err := p.admitQuestion(r, discussed); err != nil {
+			return web.Fail(err)
+		} else if refused != nil {
+			return refused
+		}
+	}
+	store, ref := p.discussions.store, discussed.ref(p.rowsPath())
 	parent := ""
 	if input.ParentID != "" {
 		replied, err := store.find(r, ref, input.ParentID)
@@ -194,7 +217,13 @@ func (p *panel) postMessage(r *web.Request, resolve func() (*discussionContext, 
 	if err != nil {
 		return web.Fail(err)
 	}
-	id, err := store.Post(r, discussions.Message{Author: author, Context: ref, Parent: parent, Body: input.Body, Mentions: notified})
+	message := discussions.Message{Author: author, Context: ref, Parent: parent, Body: input.Body, Mentions: notified}
+	id, answer := "", ""
+	if input.AsksAssistant {
+		id, answer, err = p.postQuestion(r, discussed, message)
+	} else {
+		id, err = store.Post(r, message)
+	}
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -211,6 +240,11 @@ func (p *panel) postMessage(r *web.Request, resolve func() (*discussionContext, 
 		}
 	}
 	p.announceMessage(r, discussed, id)
+	if answer != "" {
+		if err := p.dispatchAnswer(r, discussed, answer); err != nil {
+			return web.Fail(err)
+		}
+	}
 	posted, err := p.posted(r, discussed, id, author, mentions, notified)
 	if err != nil {
 		return web.Fail(err)
@@ -220,7 +254,7 @@ func (p *panel) postMessage(r *web.Request, resolve func() (*discussionContext, 
 }
 
 func (p *panel) repliedParticipants(ctx context.Context, discussed *discussionContext, thread, author string, notified []jsontext.Value) ([]auth.Authenticatable, error) {
-	participants, err := p.discussions.store.participants(ctx, discussed.ref(p.path), thread)
+	participants, err := p.discussions.store.participants(ctx, discussed.ref(p.rowsPath()), thread)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +293,9 @@ func (p *panel) editMessage(r *web.Request, resolve func() (*discussionContext, 
 	if err != nil {
 		return web.Fail(err)
 	}
+	if stored.answer != nil {
+		return web.Fail(web.Errorf(http.StatusForbidden, "Forbidden"))
+	}
 	if err := p.throttleDiscussion(r, user, discussed); err != nil {
 		return web.Fail(err)
 	}
@@ -294,10 +331,16 @@ func (p *panel) deleteMessage(r *web.Request, resolve func() (*discussionContext
 		return web.Fail(err)
 	}
 	id := r.PathValue("message")
-	if _, err := p.writableMessage(r, discussed, id, auth.ID(r)); err != nil {
+	stored, err := p.writableMessage(r, discussed, id, auth.ID(r))
+	if err != nil {
 		return web.Fail(err)
 	}
-	if err := p.discussions.store.Delete(r, id); err != nil {
+	// An answer that never came leaves nothing.
+	remove := p.discussions.store.Delete
+	if stored.isUnfinished() {
+		remove = p.discussions.store.ForgetMessage
+	}
+	if err := remove(r, id); err != nil {
 		return web.Fail(err)
 	}
 	p.announceMessage(r, discussed, id)
@@ -381,11 +424,11 @@ func (p *panel) readers(ctx context.Context, author auth.Authenticatable, discus
 }
 
 func (p *panel) writableMessage(ctx context.Context, discussed *discussionContext, id, author string) (*storedMessage, error) {
-	stored, err := p.discussions.store.find(ctx, discussed.ref(p.path), id)
+	stored, err := p.discussions.store.find(ctx, discussed.ref(p.rowsPath()), id)
 	if err != nil {
 		return nil, err
 	}
-	if stored == nil || stored.deletedAt != nil {
+	if stored == nil || stored.deletedAt != nil || !stored.isSeenBy(author) {
 		return nil, web.Errorf(http.StatusNotFound, "Not Found")
 	}
 	if !isAuthor(stored, author) && !discussed.canModerate {
@@ -396,7 +439,7 @@ func (p *panel) writableMessage(ctx context.Context, discussed *discussionContex
 }
 
 func (p *panel) posted(ctx context.Context, discussed *discussionContext, id, author string, mentioned, notified []jsontext.Value) (schema.DiscussionPosted, error) {
-	stored, err := p.discussions.store.find(ctx, discussed.ref(p.path), id)
+	stored, err := p.discussions.store.find(ctx, discussed.ref(p.rowsPath()), id)
 	if err != nil {
 		return schema.DiscussionPosted{}, err
 	}
@@ -418,7 +461,7 @@ func (p *panel) posted(ctx context.Context, discussed *discussionContext, id, au
 func (p *panel) message(ctx context.Context, reader string, discussed *discussionContext, stored storedMessage) (schema.DiscussionMessage, error) {
 	isOwn := isAuthor(&stored, reader)
 	deleted := stored.deletedAt != nil
-	canEdit := !deleted && (isOwn || discussed.canModerate)
+	canWrite := !deleted && (isOwn || discussed.canModerate)
 	message := schema.DiscussionMessage{ID: stored.id, CreatedAt: discussion.Timestamp(stored.createdAt)}
 	if stored.parent != "" {
 		message.ParentID = &stored.parent
@@ -433,12 +476,22 @@ func (p *panel) message(ctx context.Context, reader string, discussed *discussio
 	if isOwn {
 		message.IsOwn = new(true)
 	}
-	if !deleted {
-		message.BodyHTML = markdown.Message(stored.body)
+	if canWrite {
+		message.CanDelete = new(true)
 	}
-	if canEdit {
-		message.Body = &stored.body
-		message.CanEdit, message.CanDelete = new(true), new(true)
+	if stored.answer != nil {
+		message.Answer = &schema.DiscussionAnswer{Status: stored.answer.status, Read: stored.answer.read}
+		// The browser draws the assistant's Markdown, without its images and its links out of the panel.
+		if !deleted && !stored.isUnfinished() {
+			message.Body = &stored.body
+		}
+	} else {
+		if !deleted {
+			message.BodyHTML = markdown.Message(stored.body)
+		}
+		if canWrite {
+			message.Body, message.CanEdit = &stored.body, new(true)
+		}
 	}
 	if stored.editedAt != nil {
 		message.EditedAt = new(discussion.Timestamp(*stored.editedAt))
@@ -457,25 +510,25 @@ func (p *panel) discussionUser(ctx context.Context, user auth.Authenticatable) (
 	return schema.DiscussionUser{ID: shown.ID, Name: shown.Name, AvatarURL: shown.AvatarURL}, err
 }
 
-func (p *panel) notifyDiscussion(r *web.Request, author auth.Authenticatable, discussed *discussionContext, users []auth.Authenticatable, reason DiscussionReason, body string) error {
+func (p *panel) notifyDiscussion(ctx context.Context, author auth.Authenticatable, discussed *discussionContext, users []auth.Authenticatable, reason DiscussionReason, body string) error {
 	if len(users) == 0 {
 		return nil
 	}
-	shown, err := p.panelUser(r, author)
+	shown, err := p.panelUser(ctx, author)
 	if err != nil {
 		return err
 	}
-	key := "discussions.notifications.mentioned"
-	if reason == DiscussionReasonReply {
-		key = "discussions.notifications.replied"
-	}
-	title := p.trans(r, key, map[string]string{"name": shown.Name, "title": discussed.title})
-	toast := NewNotification(title).
+
+	return p.queueDiscussionNotice(ctx, shown.Name, discussed, users, reason, body)
+}
+
+func (p *panel) queueDiscussionNotice(ctx context.Context, author string, discussed *discussionContext, users []auth.Authenticatable, reason DiscussionReason, body string) error {
+	toast := NewNotification(p.discussionTitle(ctx, reason, author, discussed.title)).
 		Body(discussion.Excerpt(body)).
 		Icon(schema.IconMessageCircle).
-		Actions(NewNotificationAction(p.trans(r, "discussions.notifications.open", nil)).URL(discussed.link)).
-		Toast()
-	delivery := discussion.Delivery{Panel: p.id, ContextType: discussed.contextType, ContextKey: discussed.key, Reason: string(reason), Notification: toast}
+		Actions(NewNotificationAction(p.trans(ctx, "discussions.notifications.open", nil)).URL(discussed.link)).
+		Toast(ctx)
+	delivery := discussion.Delivery{Panel: p.id, ContextType: discussed.contextType, ContextKey: discussed.key, Reason: string(reason), Author: author, Notification: toast}
 	if discussed.tenant != "" {
 		delivery.Tenant = &discussed.tenant
 	}
@@ -484,7 +537,16 @@ func (p *panel) notifyDiscussion(r *web.Request, author auth.Authenticatable, di
 		notifiables[i] = p.users.Value(users[i])
 	}
 
-	return notification.Queue[any](r, discussion.Notification{Delivery: delivery}, notifiables...)
+	return notification.Queue[any](ctx, discussion.Notification{Delivery: delivery}, notifiables...)
+}
+
+func (p *panel) discussionTitle(ctx context.Context, reason DiscussionReason, author, title string) string {
+	key := "discussions.notifications.mentioned"
+	if reason == DiscussionReasonReply {
+		key = "discussions.notifications.replied"
+	}
+
+	return p.trans(ctx, key, map[string]string{"name": author, "title": title})
 }
 
 func (p *panel) throttleDiscussion(r *web.Request, user auth.Authenticatable, discussed *discussionContext) error {

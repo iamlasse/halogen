@@ -4,8 +4,26 @@
 // form.NewTextInput(&p.Name), which the panel resolves to the column when it
 // registers.
 //
-// A name that starts with Bind is how Halogen's own packages read a builder.
-// It takes or returns types that no application can name.
+// The fields and layouts, by what they are for:
+//
+//   - Text: [NewTextInput], [NewTextarea], [NewPhoneInput], [NewOneTimeCodeInput], [NewRichEditor],
+//     [NewMarkdownEditor], [NewCodeEditor] and [NewSecret].
+//   - Choices: [NewSelect], [NewRadio], [NewToggleButtons], [NewCheckboxList], [NewTagsInput], [NewTreeSelect],
+//     [NewCountrySelect], [NewCurrencySelect], [NewLanguageSelect] and [NewTimeZoneSelect].
+//   - On or off: [NewToggle] and [NewCheckbox].
+//   - Dates and times: [NewDatePicker], [NewDateTimePicker], [NewTimePicker] and [NewDateRangePicker].
+//   - Files: [NewFileUpload].
+//   - Relations: [Select.Relationship], [NewBelongsToManySelect], [NewBelongsToManyCheckboxList],
+//     [NewMorphToSelect], [NewHasManyRepeater] and [NewBelongsToManyRepeater].
+//   - Lists and objects: [NewRepeater], [NewBuilder] and [NewKeyValue].
+//   - Numbers, colors and icons: [NewTextInput] over a number column, [NewSlider], [NewColorPicker] and
+//     [NewIconPicker].
+//   - Layout: [NewSection], [NewGrid], [NewFlex], [NewGroup], [NewFieldset], [NewFusedGroup], [NewTabs] and
+//     [NewWizard].
+//   - Content: [NewText], [NewCallout], [NewImage], [NewIcon] and [NewEmptyState].
+//   - Of the application's own: [NewCustomField] and [NewCustomLayout].
+//
+// A value that the user doesn't see is a [NewHidden].
 package form
 
 import (
@@ -16,6 +34,7 @@ import (
 	"strings"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/schema"
@@ -25,11 +44,15 @@ var saves = []schema.Operation{schema.OperationCreate, schema.OperationEdit}
 
 // Form is a resource's form: its components, laid out in a grid of columns.
 type Form struct {
+	formBinding
+	infolistLayout
+
 	components      []Component
 	columns         *schema.Responsive[int]
 	maxWidth        schema.Width
 	tableOfContents bool
 	disabledWhen    *Expression
+	saveButtons     []*SaveButton
 }
 
 // Component is a part of a form: a field, such as a [TextInput], a layout
@@ -38,13 +61,23 @@ type Form struct {
 type Component interface {
 	// outer is the visibility of the layouts around the component.
 	bindWithin(probe *bind.Probe, outer visibility) (schema.Component, []bind.Input, error)
+	declaredAt() callsite.Site
 }
 
 // New returns a form of components, which lays them out in as many of two
 // columns as its container fits.
 func New(components ...Component) *Form {
-	return &Form{components: components}
+	f := &Form{components: components}
+	f.formBinding, f.infolistLayout = bind.Placed(f.bindForm), f.bindInfolist
+
+	return f
 }
+
+// Their own names keep the bindings' types out of the documentation.
+type (
+	formBinding    = bind.FormBinding
+	infolistLayout = bind.InfolistLayoutBinding
+)
 
 // Columns lays the form out in as many of columns as its container fits,
 // each at least 14rem wide, one on a narrow screen.
@@ -72,7 +105,7 @@ func (f *Form) MaxWidth(width schema.Width) *Form {
 	return f
 }
 
-// TableOfContents lists the headings of the form's sections beside it, as
+// TableOfContents lists the headings of the form's sections above them, as
 // links that jump to each one.
 func (f *Form) TableOfContents() *Form {
 	f.tableOfContents = true
@@ -92,14 +125,11 @@ func (f *Form) DisabledWhen(expression *Expression) *Form {
 	return f
 }
 
-// BindForm resolves the form's fields over probe, the value that the
-// resource's form function received. The panel calls it when it registers,
-// and fails with every field that isn't a column. Two fields may share a
-// column when no page writes it through both, such as a post's author that
-// a hidden field fills on create and a read-only select shows on edit.
-func (f *Form) BindForm(probe *bind.Probe) (bind.Form, error) {
+// Two fields may share a column when no page writes it through both, such as a post's author that a hidden field fills
+// on create and a read-only select shows on edit.
+func (f *Form) bindForm(probe *bind.Probe) (bind.Form, error) {
 	adjusting := &adjusting{}
-	components, inputs, err := bindChildren(probe, visibility{adjusting: adjusting}, "the form", f.components)
+	components, inputs, err := bindChildren(probe, visibility{adjusting: adjusting}, f.components)
 	adjustments, components, placeErr := adjusting.placed(components)
 	bound := bind.Form{
 		Schema: schema.Form{
@@ -115,7 +145,10 @@ func (f *Form) BindForm(probe *bind.Probe) (bind.Form, error) {
 		Entries:     probe.TakeEntries(),
 		StepHooks:   probe.TakeStepHooks(),
 	}
-	problems := []error{err, placeErr}
+	problems := []error{err, placeErr, probe.UnreadableByItems(inputs)}
+	if bound.SaveButtons, err = f.bindSaveButtons(probe, inputs); err != nil {
+		problems = append(problems, err)
+	}
 	if f.disabledWhen != nil {
 		expr, err := f.disabledWhen.resolve(probe)
 		if err != nil {
@@ -134,7 +167,7 @@ func (f *Form) BindForm(probe *bind.Probe) (bind.Form, error) {
 			if other.Field.Column == input.Field.Column && slices.ContainsFunc(saves, func(operation schema.Operation) bool {
 				return input.Writes(operation) && other.Writes(operation)
 			}) {
-				problems = append(problems, fmt.Errorf("the form has two fields that write %s's %s column on one page: keep one, or hide one there", probe.Model(), input.Field.Column))
+				problems = append(problems, input.Site.At(fmt.Errorf("the form has two fields that write %s's %s column on one page: keep one, or hide one there", probe.Model(), input.Field.Column)))
 				break
 			}
 		}
@@ -153,7 +186,7 @@ func expressionCycle(inputs []bind.Input) []string {
 			fields = append(fields, column)
 		}
 		for _, expr := range []*schema.Expr{input.Conditions.VisibleWhen, input.Conditions.HiddenWhen, input.Conditions.DisabledWhen} {
-			reads[column] = append(reads[column], fieldsRead(expr)...)
+			reads[column] = append(reads[column], bind.FieldsRead(expr)...)
 		}
 	}
 	done := map[string]bool{}
@@ -186,22 +219,4 @@ func expressionCycle(inputs []bind.Input) []string {
 	}
 
 	return nil
-}
-
-func fieldsRead(expr *schema.Expr) []string {
-	if expr == nil {
-		return nil
-	}
-	var names []string
-	if expr.Field != nil {
-		names = append(names, *expr.Field)
-	}
-	if expr.Than != nil && expr.Than.Field != nil {
-		names = append(names, *expr.Than.Field)
-	}
-	for i := range expr.Exprs {
-		names = append(names, fieldsRead(&expr.Exprs[i])...)
-	}
-
-	return append(names, fieldsRead(expr.Expr)...)
 }

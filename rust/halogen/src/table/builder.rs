@@ -1,11 +1,14 @@
+use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 use laravel::broadcast::Broadcast;
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::ExactDuration;
 use serde_json::{Map, Value};
 
 use super::callback::{Argument, QueryClosure};
 use super::filter::IntoFiltersFormParts;
+use super::filters::custom::FilterInput;
 use super::group::{Group, IntoGroups};
 use super::layout::{ColumnGroup, IntoLayoutComponents, part_specs};
 use super::sort::{Sort, SortDirection};
@@ -20,10 +23,7 @@ use crate::i18n::Label;
 use crate::model_column::RelationKey;
 use crate::render_hook::HookComponent;
 use crate::resource::{BoxAbility, ErasedRecord, RecordFn};
-use crate::schema::{
-    Color, ColumnManagerLayout, EntryStates, FiltersLayout, Icon, RecordActionsPosition, RecordClick, TableDensity,
-    Width,
-};
+use crate::schema::{Color, EntryStates, FiltersLayout, Icon, RecordActionsPosition, RecordClick, TableDensity, Width};
 use crate::url::is_safe_url;
 
 impl<M: 'static> Table<M> {
@@ -61,7 +61,7 @@ impl<M: 'static> Table<M> {
     ///         Stack::new((TextColumn::new(Venue::name).weight(FontWeight::SemiBold), TextColumn::new(Venue::city))),
     ///     ))
     ///     .from(ContainerSize::Md),
-    ///     CollapsiblePanel::new((TextColumn::new(Venue::capacity).numeric(0),)).collapsible(),
+    ///     CollapsiblePanel::new([TextColumn::new(Venue::capacity).numeric(0)]).collapsible(),
     /// ))
     /// ```
     ///
@@ -104,7 +104,7 @@ impl<M: 'static> Table<M> {
             .into_iter()
             .filter_map(|column| self.spec.add_column(column))
             .collect();
-        self.spec.column_groups.push(group.to_schema(names));
+        self.spec.column_groups.push(group.into_spec(names));
         self
     }
 
@@ -190,12 +190,6 @@ impl<M: 'static> Table<M> {
     /// A row whose click does anything but open its URL isn't a link.
     pub fn record_click(mut self, click: RecordClick) -> Self {
         self.spec.record_click = Some(click);
-        self
-    }
-
-    /// Opens each row's URL in a new tab, for a table whose rows lead outside the panel.
-    pub fn open_record_url_in_new_tab(mut self) -> Self {
-        self.spec.open_record_url_in_new_tab = true;
         self
     }
 
@@ -378,13 +372,13 @@ impl<M: 'static> Table<M> {
     ///
     /// # Panics
     ///
-    /// When `interval` is shorter than a millisecond.
+    /// When `interval` is shorter than a second.
     #[track_caller]
-    pub fn poll(mut self, interval: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let interval = crate::time::exact(interval);
+    pub fn poll(mut self, interval: impl Into<ExactDuration>) -> Self {
+        let interval = *interval.into();
         assert!(
-            interval.as_millis() > 0,
-            "a table can't poll more often than every millisecond"
+            interval >= Duration::from_secs(1),
+            "a table can't poll more often than once a second"
         );
         self.spec.poll = Some(interval);
         self
@@ -392,7 +386,7 @@ impl<M: 'static> Table<M> {
 
     /// Lets each viewer pause the [polling](Self::poll) and resume it, from a switch above the
     /// list, which the browser keeps per user (D22): a moderator who reads a long comment stops the
-    /// queue from moving under them. The panel refuses to boot when the table doesn't poll.
+    /// queue from moving under them. A table that doesn't poll shows no switch.
     pub fn polling_toggle(mut self) -> Self {
         self.spec.poll_toggle = true;
         self
@@ -464,8 +458,8 @@ impl<M: 'static> Table<M> {
 
     /// How long the search input waits after the last keystroke before it searches: 500 ms by
     /// default.
-    pub fn search_debounce(mut self, debounce: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let debounce = crate::time::exact(debounce);
+    pub fn search_debounce(mut self, debounce: impl Into<ExactDuration>) -> Self {
+        let debounce = *debounce.into();
         self.spec.search_debounce = Some(debounce);
         self
     }
@@ -514,38 +508,18 @@ impl<M: 'static> Table<M> {
     /// Loads the list's records after its page, which paints at once with the table's frame and
     /// placeholders of its rows: for a list whose query is slow, such as one over a large table. The
     /// records, and what goes with them, arrive as deferred props in one request. A table widget of
-    /// the resource loads its records with the widget's own data either way. The boot refuses it on
-    /// a list that scrolls infinitely and on a relation manager's table.
+    /// the resource loads its records with the widget's own data either way. A list
+    /// that scrolls infinitely loads its first records with the page. The boot refuses it on a
+    /// relation manager's table.
     pub fn lazy_loaded(mut self) -> Self {
         self.spec.lazy_loaded = true;
         self
     }
 
-    /// How dense the rows are until the viewer chooses in the column manager: compact by default,
+    /// How dense the rows are until the viewer chooses: compact by default,
     /// or comfortable for a list read row by row on touch screens.
     pub fn density(mut self, density: TableDensity) -> Self {
         self.spec.density = Some(density);
-        self
-    }
-
-    /// Opens the column manager in a modal rather than a dropdown, for a table with many columns.
-    /// The manager shows once a column is [`toggleable`](crate::table::TextColumn::toggleable).
-    pub fn column_manager_layout(mut self, layout: ColumnManagerLayout) -> Self {
-        self.spec.column_manager_layout = Some(layout);
-        self
-    }
-
-    /// Lists the table's columns in the column manager in `columns` columns, from 1 to 4.
-    ///
-    /// # Panics
-    ///
-    /// When `columns` is 0 or more than 4.
-    pub fn column_manager_columns(mut self, columns: u8) -> Self {
-        assert!(
-            (1..=4).contains(&columns),
-            "a column manager lists its columns in 1 to 4 columns"
-        );
-        self.spec.column_manager_columns = Some(columns);
         self
     }
 
@@ -558,7 +532,7 @@ impl<M: 'static> Table<M> {
         self
     }
 
-    /// Leaves "Create & create another" off the create page.
+    /// Leaves "Create and add another" off the create page.
     pub fn without_create_another(mut self) -> Self {
         self.spec.create_another = false;
         self
@@ -641,11 +615,22 @@ impl TableSpec {
     ///
     /// As [`for_user`](Self::for_user).
     pub async fn access<U: Send + Sync + 'static>(&self, user: Option<&U>) -> laravel::Result<TableAccess> {
-        let mut hidden = Vec::new();
+        let (mut hidden, mut filters) = (Vec::new(), Vec::new());
         if !self.visibility_checked {
             for (position, column) in self.columns.iter().chain(&self.unshown).enumerate() {
                 if !column.column().is_visible_for(user).await? {
                     hidden.push(position);
+                }
+            }
+            for (position, filter) in self.filters.iter().enumerate() {
+                let Some(form) = filter.input().and_then(FilterInput::form) else {
+                    continue;
+                };
+                let access = form
+                    .access_of(user.map(|user| user as &(dyn Any + Send + Sync)))
+                    .await?;
+                if access.is_restricted() {
+                    filters.push((position, access));
                 }
             }
         }
@@ -670,6 +655,7 @@ impl TableSpec {
         };
         Ok(TableAccess {
             hidden,
+            filters,
             read_only,
             expansion,
         })
@@ -694,9 +680,14 @@ impl TableSpec {
         table.filters = self
             .filters
             .iter()
-            .map(|filter| {
-                filter
-                    .without_columns(&|name| table.is_withheld(name) || table.is_relation_withheld(name))
+            .enumerate()
+            .map(|(position, filter)| {
+                let fields = access.filters.iter().find(|(filter, _)| *filter == position);
+                fields
+                    .and_then(|(_, fields)| filter.for_fields(fields))
+                    .or_else(|| {
+                        filter.without_columns(&|name| table.is_withheld(name) || table.is_relation_withheld(name))
+                    })
                     .unwrap_or_else(|| Arc::clone(filter))
             })
             .collect();
@@ -767,9 +758,6 @@ impl TableSpec {
 
     /// Where the row of `record` leads.
     pub fn record_url_of(&self, record: &ErasedRecord<'_>) -> RecordUrl {
-        if self.record_click.is_some_and(|click| click != RecordClick::Page) {
-            return RecordUrl::Disabled;
-        }
         match &self.record_url {
             RowLink::Page => RecordUrl::Page,
             RowLink::Custom(url) => match url.call(record) {

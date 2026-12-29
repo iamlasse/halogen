@@ -28,7 +28,7 @@ const props = (simple: boolean) =>
             modelLabel: 'post',
             navigationLabel: 'Posts',
             breadcrumbs: [],
-            table: { importer: null, exporter: null },
+            table: { filters: [], importer: null, exporter: null },
         },
         canCreate: true,
         headerActions: [],
@@ -37,25 +37,19 @@ const props = (simple: boolean) =>
     }) as unknown as LayoutArgs & SharedProps;
 
 describe('Index', () => {
-    // P72 audits 3 and 14: the New button is as high as the header's other controls, and its label needs no icon.
-    it.each([false, true])(
-        'ends the header with a New button one control high, without an icon (simple: %s)',
-        (simple) => {
-            const [, layout] = Index.layout(props(simple));
-            render(<>{layout.actions}</>);
-            const create = screen.getByRole('link', { name: 'New post' });
-            expect(create.className.split(' ')).toContain('h-control');
-            expect(create.querySelector('svg')).toBeNull();
-        },
-    );
+    it.each([false, true])('ends the header with a New button and its icon (simple: %s)', (simple) => {
+        const [, layout] = Index.layout(props(simple));
+        render(<>{layout.actions}</>);
+        const create = screen.getByRole('link', { name: 'New post' });
+        expect(create.querySelector('svg')).not.toBeNull();
+    });
 
-    it("titles a lens's page by the lens, under the resource's list", () => {
-        const { resource, ...page } = props(false);
-        const heading = { title: 'Top posts', breadcrumb: 'Top posts' };
-        const breadcrumbs = [{ title: 'Posts', url: '/admin/posts' }];
-        const lens = { ...resource, lens: 'top-posts', breadcrumbs };
-        const [, layout] = Index.layout({ ...page, resource: lens, heading });
-        expect(layout.title).toBe('Top posts');
-        expect(layout.breadcrumbs).toEqual([{ title: 'Posts', href: '/admin/posts' }, { title: 'Top posts' }]);
+    it('leaves the New button to the empty state of a resource with no record yet', () => {
+        const none = { data: [], current_page: 1 };
+        const query = { search: null, searchColumns: {}, filters: {} };
+        const [, layout] = Index.layout({ ...props(false), records: none, query } as unknown as LayoutArgs &
+            SharedProps);
+        render(<>{layout.actions}</>);
+        expect(screen.queryByRole('link', { name: 'New post' })).toBeNull();
     });
 });

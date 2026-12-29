@@ -1,6 +1,4 @@
-// Package admin holds the helper that clears a member's second factors, of
-// the Go edition's page "Configure multi-factor authentication"
-// (docs/go/users-and-access/mfa.md).
+// Package admin holds the samples for docs/users/multi-factor-authentication.md.
 package admin
 
 //#region users-and-access/mfa/5

@@ -3,21 +3,25 @@ use std::collections::BTreeSet;
 use schemars::Schema;
 use serde_json::Value;
 
-use super::shape::{KeptOut, shows_relation, with_every_column};
+use super::shape::with_every_column;
 use crate::Resource;
 use crate::action::{ActionsSpec, BulkActionsSpec};
 use crate::form::{FieldAccess, FormSpec, Operation, json_schema};
+use crate::resource::unseen::{Unseen, shows_relation};
 use crate::resource::{Exposure, UserTable, index_attributes, view_attributes};
 use crate::schema::TableGroup;
-use crate::table::PaginationMode;
+use crate::table::{Column, PaginationMode};
 
 /// What [`UserRecords`](super::UserRecords) takes and offers for one user, from the resource's typed
 /// form, table and actions. Every JSON Schema is 2020-12, inline.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ExposedSchema {
     /// The form's fields that the user may see. The HTTP API and the tools for AI leave out those that
     /// the resource keeps from them.
     pub fields: Vec<ExposedField>,
+    /// The columns that the list shows the user.
+    pub columns: Vec<&'static str>,
     /// The JSON Schema of the list's filters, by name.
     pub filters: Value,
     /// What the list may be sorted by.
@@ -50,6 +54,7 @@ pub struct ExposedSchema {
 
 /// A field of an [`ExposedSchema`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ExposedField {
     /// The field's name, its column's.
     pub name: &'static str,
@@ -61,6 +66,7 @@ pub struct ExposedField {
 
 /// An action of an [`ExposedSchema`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ExposedAction {
     /// The action's wire name.
     pub name: String,
@@ -153,6 +159,7 @@ fn modal_fields(component: &crate::schema::Component, fields: &mut Vec<crate::sc
 
 /// What an [`ExposedAction`] runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionTarget {
     /// One record.
     Record,
@@ -212,20 +219,30 @@ pub async fn exposed_schema<U: Clone + Send + Sync + 'static>(
         })
         .collect();
     let mut create_requires = form.required_uploads(Operation::Create, access);
-    let create = write_schema(
-        form.json_schema(Operation::Create, access).to_value(),
-        excluded,
-        &mut create_requires,
-    );
-    let update = write_schema(
-        form.json_schema(Operation::Edit, access).to_value(),
-        excluded,
-        &mut Vec::new(),
-    );
-    let update = without_required(update);
+    // An input of the interface's own, or of a resource without pages, is the whole of what a write takes.
+    let (create, update) = match exposure.input_schema() {
+        Some(input) => {
+            let input = input.to_value();
+            (input.clone(), input)
+        }
+        None => {
+            let create = write_schema(
+                form.json_schema(Operation::Create, access).to_value(),
+                excluded,
+                &mut create_requires,
+            );
+            let update = write_schema(
+                form.json_schema(Operation::Edit, access).to_value(),
+                excluded,
+                &mut Vec::new(),
+            );
+            (create, without_required(update))
+        }
+    };
     let search_columns = table.searchable_columns();
     Ok(ExposedSchema {
         fields,
+        columns: table.iter_columns().map(Column::name).collect(),
         filters: table.filters_json_schema().to_value(),
         sorts: table.sort_names(),
         groups: table.groups_schema(),
@@ -317,12 +334,15 @@ async fn exposed_actions<U: Clone + Send + Sync + 'static>(
             .or_else(|| actions.toolbar.find_record_less(name).ok());
         if let Some(action) = record_less {
             let input = action.input_json_schema(user).await?.map(schemars::Schema::to_value);
-            exposed.push(ExposedAction::of(
-                action.schema_for(user).await?,
-                ActionTarget::Resource,
-                action.is_destructive(),
-                input,
-            ));
+            exposed.push(ExposedAction {
+                is_download: action.is_download(),
+                ..ExposedAction::of(
+                    action.schema_for(user).await?,
+                    ActionTarget::Resource,
+                    action.is_destructive(),
+                    input,
+                )
+            });
         }
     }
     for name in opened_bulk {
@@ -330,6 +350,7 @@ async fn exposed_actions<U: Clone + Send + Sync + 'static>(
             let input = Some(action.input_json_schema(user).await?.to_value());
             exposed.push(ExposedAction {
                 is_undoable: action.is_undoable(),
+                is_download: action.is_download(),
                 ..ExposedAction::of(
                     action.schema_for(user).await?,
                     ActionTarget::Records,
@@ -352,7 +373,7 @@ pub(crate) struct DescribedRecords {
 impl DescribedRecords {
     pub(crate) fn of<U>(resource: &dyn Resource<U>, exposure: &Exposure) -> Self {
         let declared = with_every_column(resource);
-        let kept_out = KeptOut::of(resource, exposure.excluded_fields());
+        let kept_out = Unseen::excluding(resource, exposure.excluded_fields());
         let relations = resource.schema().entry_relations();
         let is_related = |name: &str| relations.iter().any(|(relation, _)| shows_relation(name, relation));
         // A client kept from a field reads the record's own value, which no hook of the form's made.

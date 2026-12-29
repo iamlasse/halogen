@@ -23,6 +23,8 @@ func (operator) AuthIdentifier() string    { return "" }
 func (operator) AuthPassword() string      { return "" }
 func (operator) AuthRememberToken() string { return "" }
 
+const blogPost = "package models\n\ntype BlogPost struct {\n\tID int64\n\tTitle string\n\tSummary *string\n}\n"
+
 func application(t *testing.T) (*laraveltest.Client, string) {
 	t.Helper()
 	panel := halogen.NewPanel[operator]("admin", func() auth.Ability[operator] { return func(context.Context, *operator) error { return nil } }).Renderer(halogentest.NewFixtureRenderer())
@@ -32,11 +34,17 @@ func application(t *testing.T) (*laraveltest.Client, string) {
 
 func applicationOf(t *testing.T, packages ...laravel.Package) (*laraveltest.Client, string) {
 	t.Helper()
+
+	return applicationAt(t, "http://localhost", packages...)
+}
+
+func applicationAt(t *testing.T, address string, packages ...laravel.Package) (*laraveltest.Client, string) {
+	t.Helper()
 	base := t.TempDir()
 	if err := os.WriteFile(filepath.Join(base, "go.mod"), []byte("module app\n\ngo 1.27\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	client := laraveltest.New(t, laravel.Options{Packages: packages}, laraveltest.Env(map[string]string{"APP_BASE_PATH": base}))
+	client := laraveltest.New(t, laravel.Options{Packages: packages}, laraveltest.Env(map[string]string{"APP_BASE_PATH": base, "APP_URL": address}))
 
 	return client, base
 }
@@ -60,12 +68,20 @@ func assertHolds(t *testing.T, source string, wants ...string) {
 	}
 }
 
+func TestInstallPrintsTheAddressBelowTheApplicationsPath(t *testing.T) {
+	client, _ := applicationAt(t, "https://ann:secret@example.com/shop?theme=dark", New[operator]())
+
+	client.Command("halogen:install --renderer example.com/renderer").AssertSuccessful().
+		AssertErrorOutputContains("Then open https://example.com/shop/admin\n")
+}
+
 func TestInstallWritesTheTestThatThePanelBootsOnce(t *testing.T) {
 	client, base := application(t)
 
 	client.Command("halogen:install --renderer example.com/renderer").AssertSuccessful().
-		AssertErrorOutputContains("Created `admin/panel_test.go`, whose TestThePanelBoots fails on what would stop the panel from booting.").
-		AssertErrorOutputContains("run `go mod tidy`")
+		AssertErrorOutputContains("Test created at `admin/panel_test.go`.").
+		AssertErrorOutputContains("Your panel is ready. Next:\n\n  1. go mod tidy\n  2. laravel migrate\n  3. laravel make:halogen-user\n  4. laravel dev\n\n" +
+			"Then open http://localhost/admin\nDocs: https://halogenhq.dev/go/docs/0.x/getting-started/quickstart\n")
 	assertHolds(t, read(t, base, "admin/panel_test.go"),
 		"package admin_test",
 		`"app/admin"`,
@@ -81,6 +97,20 @@ func TestInstallWritesTheTestThatThePanelBootsOnce(t *testing.T) {
 	if test := read(t, base, "admin/panel_test.go"); test != "package admin_test\n" {
 		t.Errorf("the panel's test was written again:\n%s", test)
 	}
+}
+
+func TestInstallAsksForTheRendererByItsName(t *testing.T) {
+	for id, name := range map[string]string{"react": "React", "vue": "Vue", "svelte": "Svelte"} {
+		client, base := application(t)
+		client.Command("halogen:install", laraveltest.Answer("Which renderer draws the panel?", name)).AssertSuccessful()
+		client.Command("halogen:install --dir desk --renderer " + id).AssertSuccessful()
+		for _, panel := range []string{"admin/panel.go", "desk/panel.go"} {
+			assertHolds(t, read(t, base, panel), `"halogenhq.dev/halogen/`+id+`"`, "Renderer("+id+".New())")
+		}
+	}
+
+	client, _ := application(t)
+	client.Command("halogen:install --renderer not-a-package").AssertFailed().AssertErrorOutputContains("pass react, vue or svelte, or the import path")
 }
 
 func TestStubsCopiesTheTemplatesThatTheGeneratorsPrefer(t *testing.T) {
@@ -163,7 +193,7 @@ func TestInstallKeepsTheUsersNotificationsWithNotifications(t *testing.T) {
 
 	client.Command("halogen:install --renderer example.com/renderer --notifications").AssertSuccessful().
 		AssertErrorOutputContains("Created `admin/database_notifications.go`.").
-		AssertErrorOutputContains("to `All` in `database/migrations/migrations.go`, then run `migrate`.").
+		AssertErrorOutputContains("Run: createNotificationsTable}` to `All` in `database/migrations/migrations.go`.").
 		AssertErrorOutputContains("List it with `admin.Panel()` in Packages in `bootstrap/app.go`")
 	assertHolds(t, read(t, base, "admin/panel.go"), "DatabaseNotifications(Notifications)")
 	assertHolds(t, read(t, base, "admin/database_notifications.go"), `var Notifications = databasenotifications.New("notifications")`)
@@ -175,7 +205,7 @@ func TestInstallKeepsTheUsersNotificationsWithNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHolds(t, string(migration), "func createNotificationsTable(ctx context.Context) error", `table.ForeignID("user_id").Constrained().CascadeOnDelete()`)
+	assertHolds(t, string(migration), "func createNotificationsTable(ctx context.Context) error", `table.ForeignID("user_id").References("operators").CascadeOnDelete()`)
 
 	client.Command("halogen:install --renderer example.com/renderer --notifications").AssertSuccessful().
 		AssertErrorOutputContains("Give the panel its store with `.DatabaseNotifications(Notifications)` in `admin/panel.go`.").
@@ -187,7 +217,7 @@ func TestInstallAddsToAPanelThatExistsWithoutItsRenderer(t *testing.T) {
 	client, base := application(t)
 
 	client.Command("halogen:install --imports").AssertFailed().
-		AssertErrorOutputContains("--renderer names the import path of the renderer's package, whose New the panel draws with: there's no `admin/panel.go` yet")
+		AssertErrorOutputContains("name the renderer that draws the panel with --renderer: react, vue or svelte")
 
 	client.Command("halogen:install --renderer example.com/renderer").AssertSuccessful()
 	panel := read(t, base, "admin/panel.go")
@@ -210,7 +240,7 @@ func TestInstallWritesTheAgentSkillOnceAndKeepsAnEditedOne(t *testing.T) {
 		AssertErrorOutputContains("Created `.agents/skills/halogen/SKILL.md`").
 		AssertErrorOutputContains(register)
 	written := read(t, base, skillFile)
-	assertHolds(t, written, "name: halogen\n", register, "https://halogenhq.dev/llms.mdx/go/docs/main/llms.txt")
+	assertHolds(t, written, "name: halogen\n", register, "https://halogenhq.dev/llms.mdx/go/docs/0.x/llms.txt")
 
 	client.Command("halogen:install --renderer example.com/renderer --agents").AssertSuccessful().
 		AssertErrorOutputMissing("SKILL.md").
@@ -227,6 +257,20 @@ func TestInstallWritesTheAgentSkillOnceAndKeepsAnEditedOne(t *testing.T) {
 	}
 }
 
+func TestInstallNamesTheAgentSkillWhereTheApplicationKeepsSkills(t *testing.T) {
+	client, base := application(t)
+	const offered = "For your coding agent: laravel halogen:install --agents"
+
+	client.Command("halogen:install --renderer example.com/renderer").AssertSuccessful().AssertErrorOutputMissing(offered)
+	if err := os.MkdirAll(filepath.Join(base, ".agents", "skills", "validation-and-input"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client.Command("halogen:install --renderer example.com/renderer --dir office").AssertSuccessful().
+		AssertErrorOutputContains(offered + " --dir office\n")
+	client.Command("halogen:install --renderer example.com/renderer --dir desk --agents").AssertSuccessful().
+		AssertErrorOutputMissing(offered)
+}
+
 func TestInstallWritesEachStoreWithItsMigration(t *testing.T) {
 	client, base := application(t)
 	if err := os.MkdirAll(filepath.Join(base, "models"), 0o755); err != nil {
@@ -236,9 +280,10 @@ func TestInstallWritesEachStoreWithItsMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client.Command("halogen:install --renderer example.com/renderer --saved-views --activity-log --discussions --collaboration --imports").AssertSuccessful().
+	client.Command("halogen:install --renderer example.com/renderer --saved-views --dashboard-layouts --activity-log --discussions --collaboration --imports").AssertSuccessful().
 		AssertErrorOutputContains("Created `admin/saved_views.go`.").
 		AssertErrorOutputContains("Run: createSavedViewsTable}").
+		AssertErrorOutputContains("Run: createDashboardLayoutsTable}").
 		AssertErrorOutputContains("Run: createActivityLogTable}").
 		AssertErrorOutputContains("Run: createDiscussionMessagesTable}").
 		AssertErrorOutputContains("Run: createCollaborationDraftsTable}").
@@ -246,9 +291,10 @@ func TestInstallWritesEachStoreWithItsMigration(t *testing.T) {
 		AssertErrorOutputContains("_create_workflow_tables\", Run: workflow.CreateTables}` to `All`").
 		AssertErrorOutputContains("List it with `admin.Panel()` in Packages in `bootstrap/app.go`")
 	assertHolds(t, read(t, base, "admin/panel.go"),
-		"Renderer(renderer.New()).\n\t\tSavedViews(SavedViews).\n\t\tActivityLog(ActivityLog).\n\t\tDiscussions(Discussions).\n\t\tCollaborationDrafts(CollaborationDrafts)\n}",
+		"Renderer(renderer.New()).\n\t\tSavedViews(SavedViews).\n\t\tDashboardLayouts(DashboardLayouts).\n\t\tActivityLog(ActivityLog).\n\t\tDiscussions(Discussions).\n\t\tCollaborationDrafts(CollaborationDrafts)\n}",
 	)
 	assertHolds(t, read(t, base, "admin/saved_views.go"), `var SavedViews = savedviews.New("saved_views")`)
+	assertHolds(t, read(t, base, "admin/dashboard_layouts.go"), `var DashboardLayouts = dashboardlayouts.New("dashboard_layouts")`)
 	assertHolds(t, read(t, base, "admin/activity_log.go"), `"app/models"`, `var ActivityLog = activitylog.New[models.User]("activity_log")`)
 	assertHolds(t, read(t, base, "admin/discussions.go"), `var Discussions = discussions.New[models.User]("halogen_discussion_messages")`)
 	assertHolds(t, read(t, base, "admin/collaboration_drafts.go"), `var CollaborationDrafts = collaboration.New("halogen_collaboration_drafts")`)
@@ -263,10 +309,14 @@ func TestInstallWritesEachStoreWithItsMigration(t *testing.T) {
 		}
 		return string(source)
 	}
-	assertHolds(t, migration("saved_views"), `table.String("user_id").Constrained().CascadeOnDelete()`)
-	assertHolds(t, migration("activity_log"), `table.String("user_id").Nullable().Constrained().NullOnDelete()`)
+	assertHolds(t, migration("saved_views"), `table.String("user_id").References("operators").CascadeOnDelete()`)
+	assertHolds(t, migration("dashboard_layouts"), `table.String("user_id").References("operators").CascadeOnDelete()`, `table.Unique("user_id", "panel", "dashboard")`)
+	assertHolds(t, migration("activity_log"), `table.String("user_id").Nullable().References("operators").NullOnDelete()`)
+	assertHolds(t, migration("activity_log"), `table.Text("record_title").Nullable()`)
 	assertHolds(t, migration("activity_log"), `table.JSON("origin").Nullable()`)
+	assertHolds(t, migration("activity_log"), `table.ULID("restored_from").Nullable()`)
 	assertHolds(t, migration("halogen_discussion_messages"), `Name("halogen_discussion_messages_context_index")`)
+	assertHolds(t, migration("halogen_discussion_messages"), `table.JSON("answer_read").Nullable()`)
 	assertHolds(t, migration("halogen_collaboration_drafts"), `db.Exec(ctx, "ALTER TABLE halogen_collaboration_drafts MODIFY state longblob NOT NULL")`)
 	assertHolds(t, migration("imported_rows"), `table.Primary("import_id", "line")`)
 
@@ -274,7 +324,7 @@ func TestInstallWritesEachStoreWithItsMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.Command("halogen:install --renderer example.com/renderer --imports").AssertSuccessful().
-		AssertErrorOutputContains("The workflow tables have their migration in `database/migrations/migrations.go` already.").
+		AssertErrorOutputMissing("workflow.CreateTables").
 		AssertErrorOutputContains("The imported_rows table has its migration at `database/migrations/")
 }
 
@@ -299,7 +349,7 @@ func TestInstallOpensThePanelToAIClientsWithAI(t *testing.T) {
 	assertHolds(t, read(t, base, "admin/access_tokens.go"), `var AccessTokens = ai.NewAccessTokens("halogen_access_tokens")`)
 	assertHolds(t, read(t, base, "admin/oauth.go"), `var OAuth = ai.NewOAuthServer("halogen_oauth")`)
 	for pattern, want := range map[string][]string{
-		"*_create_halogen_access_tokens_table.go": {"func createAccessTokensTable(ctx context.Context) error", `table.ForeignID("user_id").Constrained().CascadeOnDelete()`},
+		"*_create_halogen_access_tokens_table.go": {"func createAccessTokensTable(ctx context.Context) error", `table.ForeignID("user_id").References("operators").CascadeOnDelete()`},
 		"*_create_halogen_oauth_tables.go":        {"func createOAuthTables(ctx context.Context) error", `table.String("resource")`, `table.Unique("user_id", "oauth_client_id", "resource")`},
 	} {
 		found, err := filepath.Glob(filepath.Join(base, "database/migrations", pattern))
@@ -347,7 +397,7 @@ func TestInstallTurnsTheAssistantOnWithAssistant(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertHolds(t, string(table), "func createScreensTable(ctx context.Context) error",
-		`table.ForeignID("user_id").Constrained().CascadeOnDelete()`, `table.Index("panel", "shared")`)
+		`table.ForeignID("user_id").References("operators").CascadeOnDelete()`, `table.Index("panel", "shared")`)
 	found, err := filepath.Glob(filepath.Join(base, "database/migrations", "*_create_halogen_conversations_tables.go"))
 	if err != nil || len(found) != 1 {
 		t.Fatalf("the conversations' migrations are %v", found)
@@ -357,14 +407,14 @@ func TestInstallTurnsTheAssistantOnWithAssistant(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertHolds(t, string(source), "func createConversationsTables(ctx context.Context) error",
-		`table.ForeignID("user_id").Constrained().CascadeOnDelete()`, `table.Unique("conversation_id", "position")`,
+		`table.ForeignID("user_id").References("operators").CascadeOnDelete()`, `table.Unique("conversation_id", "position")`,
 		`schema.Create(ctx, "halogen_conversation_tokens"`, `table.Index("user_id", "created_at")`)
 
 	client.Command("halogen:install --renderer example.com/renderer --assistant").AssertSuccessful().
 		AssertErrorOutputContains("The halogen_conversations tables have their migration at `database/migrations/")
 }
 
-func TestMakeResourceWritesItsSmokeAndSnapshotTests(t *testing.T) {
+func TestMakeResourceWritesItsSmokeTest(t *testing.T) {
 	client, base := application(t)
 	if err := os.MkdirAll(filepath.Join(base, "database/factories"), 0o755); err != nil {
 		t.Fatal(err)
@@ -373,8 +423,10 @@ func TestMakeResourceWritesItsSmokeAndSnapshotTests(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client.Command("make:halogen-resource BlogPost").AssertSuccessful().
-		AssertErrorOutputContains("Created `admin/blog_posts_test.go`, whose first run writes the schema's snapshot for you to review and commit.").
+	put(t, base, "models/blog_post.go", blogPost)
+	client.Command("make:halogen-resource BlogPost", laraveltest.Answer("Who may view, create, update and delete blog posts?", "Everyone who may open the panel")).AssertSuccessful().
+		AssertErrorOutputContains("`ViewAnyBlogPost`, `CreateBlogPost`, `UpdateBlogPost`, `DeleteBlogPost` let every panel user in: narrow them to the application's rules before you deploy.").
+		AssertErrorOutputContains("Created `admin/blog_posts_test.go`.").
 		AssertErrorOutputContains("`admin/blog_posts_test.go` creates its BlogPost records with `factories.BlogPost`: give BlogPost a factory before you run it.").
 		AssertErrorOutputMissing("its User records")
 	assertHolds(t, read(t, base, "admin/blog_posts_test.go"),
@@ -383,9 +435,52 @@ func TestMakeResourceWritesItsSmokeAndSnapshotTests(t *testing.T) {
 		"func TestBlogPostsPassTheSmokeTest(t *testing.T) {",
 		`halogentest.AssertResourceSmoke(t, client, "admin", admin.BlogPosts(), &user, func(ctx context.Context) (*models.BlogPost, error) {`,
 		"record, err := factories.BlogPost.Create(ctx)",
-		"// TestBlogPostsKeepTheirSchema keeps what a user sees of the blog posts'\n// form and table in testdata/snapshots/blog-posts.user.json.",
-		`halogentest.AssertSchemaSnapshot(t, client, "admin", admin.BlogPosts(), &user, "user")`,
 	)
+	if tests := read(t, base, "admin/blog_posts_test.go"); strings.Contains(tests, "t.Skip") {
+		t.Errorf("a test of an open policy is skipped:\n%s", tests)
+	}
+}
+
+func TestMakeResourceWritesAPolicyThatRefusesEveryoneWithoutAnAnswer(t *testing.T) {
+	client, base := application(t)
+	put(t, base, "models/blog_post.go", blogPost)
+	client.Command("make:halogen-resource BlogPost --view").AssertSuccessful().
+		AssertErrorOutputContains("The fields of BlogPost go without the lengths, the unique checks and the long text that its table would give").
+		AssertErrorOutputContains("Nobody passes `ViewAnyBlogPost`, `CreateBlogPost`, `UpdateBlogPost`, `DeleteBlogPost`, `ViewBlogPost` until you write the rules.").
+		AssertErrorOutputContains("It is skipped while the policy refuses everyone: write the policy, then remove `t.Skip`.")
+	assertHolds(t, read(t, base, "admin/blog_posts.go"), "form.NewTextInput(&p.Title).Required(),\n\t\tform.NewTextInput(&p.Summary),\n", "table.NewTextColumn(&p.Title).Searchable().Sortable(),")
+	policy := read(t, base, "policies/blog_post.go")
+	assertHolds(t, policy, `return auth.Deny("Nobody may list blog posts yet.")`)
+	if strings.Contains(policy, "return nil") || strings.Count(policy, "auth.Deny(") != 5 {
+		t.Errorf("the policy lets someone in:\n%s", policy)
+	}
+	if tests := read(t, base, "admin/blog_posts_test.go"); !strings.Contains(tests, "\tt.Skip(") {
+		t.Errorf("a test of a policy that refuses everyone isn't skipped:\n%s", tests)
+	}
+}
+
+func TestMakeResourceSearchesTheTitleInThePalette(t *testing.T) {
+	client, base := application(t)
+	if err := os.MkdirAll(filepath.Join(base, "models"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source := "package models\n\ntype Tag struct {\n\tID    int64  `json:\"id\"`\n\tName  string `json:\"name\"`\n\tRank  int    `json:\"rank\"`\n\tToken string `json:\"-\"`\n}\n"
+	if err := os.WriteFile(filepath.Join(base, "models/tag.go"), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client.Command("make:halogen-resource Tag").AssertSuccessful()
+	assertHolds(t, read(t, base, "admin/tags.go"),
+		"RecordTitleAttribute(func(p *models.Tag) *string { return &p.Name }).\n\t\tGloballySearchableAttributes(func(p *models.Tag) []any { return []any{&p.Name} }).\n",
+	)
+
+	for _, column := range []string{"rank", "token"} {
+		dir := "by" + column
+		client.Command("make:halogen-resource Tag --dir " + dir + " --record-title-attribute " + column).AssertSuccessful()
+		if written := read(t, base, dir+"/tags.go"); !strings.Contains(written, "RecordTitleAttribute(") || strings.Contains(written, "GloballySearchableAttributes") {
+			t.Errorf("the resource that the %s names is\n%s", column, written)
+		}
+	}
 }
 
 func TestMakeClusterWritesOneSharedClusterInThePanelPackage(t *testing.T) {
@@ -395,6 +490,82 @@ func TestMakeClusterWritesOneSharedClusterInThePanelPackage(t *testing.T) {
 	client.Command("make:halogen-cluster SiteSettings --dir staff").AssertFailed().AssertErrorOutputContains("is there already")
 	client.Command("make:halogen-cluster SiteSettings --dir staff --force").AssertSuccessful()
 	client.Command("make:halogen-cluster Website --dir ../admin").AssertFailed()
+}
+
+func TestMakeDashboardListsItOnThePanel(t *testing.T) {
+	client, base := application(t)
+	client.Command("halogen:install --renderer react").AssertSuccessful()
+
+	client.Command("make:halogen-dashboard SalesReport").AssertSuccessful().
+		AssertErrorOutputContains("Dashboard created at `admin/sales_report_dashboard.go`.").
+		AssertErrorOutputContains("Listed it in the panel's Dashboards in `admin/panel.go`.").
+		AssertErrorOutputMissing("Widget created")
+	assertHolds(t, read(t, base, "admin/sales_report_dashboard.go"),
+		"func SalesReportDashboard() *halogen.Dashboard[models.User, struct{}] {",
+		"return panels.NewDashboard[struct{}](\"sales-report\").\n\t\tTitle(\"Sales Report\")\n}",
+	)
+	assertHolds(t, read(t, base, "admin/panel.go"), "Dashboards(SalesReportDashboard())\n}")
+	client.Command("make:halogen-dashboard SalesReportDashboard").AssertFailed().AssertErrorOutputContains("is there already")
+	client.Command("make:halogen-dashboard SalesReport --force").AssertSuccessful()
+	client.Command("make:halogen-dashboard Dashboard").AssertFailed().AssertErrorOutputContains("isn't an exported Go name")
+}
+
+func TestTheHomeOpensOnTheFiguresOfThePanelsRecords(t *testing.T) {
+	client, base := application(t)
+	client.Command("halogen:install --renderer react").AssertSuccessful()
+	for _, model := range []string{"Order", "Customer"} {
+		put(t, base, "models/"+strings.ToLower(model)+".go", "package models\n\ntype "+model+" struct {\n\tID int64\n}\n")
+		client.Command("make:halogen-resource " + model).AssertSuccessful()
+	}
+
+	client.Command("make:halogen-dashboard Home --home").AssertSuccessful().
+		AssertErrorOutputContains("Widget created at `admin/widgets/home_stats.go`.")
+	assertHolds(t, read(t, base, "admin/home_dashboard.go"),
+		"HomeDashboard is the panel's home.",
+		"panels.NewDashboard[struct{}](\"\").\n\t\tWidgets(halogenwidgets.New(widgets.HomeStats{}))\n}",
+	)
+	assertHolds(t, read(t, base, "admin/widgets/home_stats.go"),
+		"// HomeStats counts the customers and orders that the user may list.",
+		"if auth.Authorize(ctx, policies.ViewAnyCustomer()) == nil {",
+		"if auth.Authorize(ctx, policies.ViewAnyOrder()) == nil {",
+	)
+	client.Command("make:halogen-dashboard Home --home --force").AssertSuccessful().AssertErrorOutputMissing("Widget created")
+}
+
+func TestAPanelHasOneHome(t *testing.T) {
+	client, base := application(t)
+	client.Command("halogen:install --renderer react").AssertSuccessful()
+	put(t, base, "admin/home_dashboard.go", "package admin\n\nvar notes = 1\n")
+	client.Command("make:halogen-dashboard Home --home --force").AssertFailed().
+		AssertErrorOutputContains("`admin/home_dashboard.go` holds something other than HomeDashboard. Move it first")
+	put(t, base, "admin/home_dashboard.go", "package admin\n\nfunc HomeDashboard() *halogen.Dashboard[models.User, struct{}] {\n\treturn panels.NewDashboard[struct{}](\"\")\n}\n")
+
+	client.Command("make:halogen-dashboard Home --home --force").AssertSuccessful()
+	assertHolds(t, read(t, base, "admin/widgets/home_stats.go"), "return widgets.NewStatsOverview(userCount), nil")
+	panel := read(t, base, "admin/panel.go")
+	for _, command := range []string{"make:halogen-dashboard Start --home", "make:halogen-dashboard Start --home --force"} {
+		client.Command(command).AssertFailed().
+			AssertErrorOutputContains("the panel has a home, HomeDashboard in `admin/home_dashboard.go`, and a panel has one")
+	}
+	for _, file := range []string{"admin/start_dashboard.go", "admin/widgets/start_stats.go"} {
+		if _, err := os.Stat(filepath.Join(base, file)); err == nil {
+			t.Errorf("the refused home writes %s", file)
+		}
+	}
+	if read(t, base, "admin/panel.go") != panel {
+		t.Error("the refused home changes the panel")
+	}
+}
+
+func TestAHomeThatCannotBeWrittenLeavesNoFile(t *testing.T) {
+	client, base := application(t)
+	client.Command("halogen:install --renderer react").AssertSuccessful()
+	put(t, base, "admin/widgets", "")
+
+	client.Command("make:halogen-dashboard Home --home").AssertFailed()
+	if _, err := os.Stat(filepath.Join(base, "admin/home_dashboard.go")); err == nil {
+		t.Error("the dashboard is written without its widget")
+	}
 }
 
 func TestMakePanelWritesAnotherPanelAndTheTestThatItBoots(t *testing.T) {
@@ -418,5 +589,28 @@ func TestMakePanelWritesAnotherPanelAndTheTestThatItBoots(t *testing.T) {
 	client.Command("make:halogen-panel ContributorPortal --renderer example.com/renderer --force").AssertSuccessful()
 	client.Command("make:halogen-panel Admin --renderer example.com/renderer").AssertFailed().
 		AssertErrorOutputContains("halogen:install writes the admin panel")
-	client.Command("make:halogen-panel Write").AssertFailed().AssertErrorOutputContains("--renderer names the import path")
+	client.Command("make:halogen-panel Write").AssertFailed().AssertErrorOutputContains("with --renderer: react, vue or svelte")
+	client.Command("make:halogen-panel Write --renderer svelte").AssertSuccessful()
+	assertHolds(t, read(t, base, "write/panel.go"), `"halogenhq.dev/halogen/svelte"`, "Renderer(svelte.New())")
+}
+
+func TestLangAddsHalogensMessagesAndKeepsTheTranslations(t *testing.T) {
+	client, base := application(t)
+
+	client.Command("halogen:lang vi").AssertSuccessful().AssertErrorOutputContains("Halogen has its own messages for `vi`.")
+	client.Command("halogen:lang ru").AssertSuccessful().
+		AssertErrorOutputContains("messages added to `lang/ru.json`.").
+		AssertErrorOutputContains("Register your translations with `Translations: lang.Files`")
+	assertHolds(t, read(t, base, "lang/lang.go"), "//go:embed *.json")
+	written := read(t, base, "lang/ru.json")
+	assertHolds(t, written, `"Save": ""`, "\"one\": \"\",\n        \"few\": \"\",\n        \"many\": \"\",\n        \"other\": \"\"")
+
+	translated := strings.Replace(written, `"Save": ""`, `"Save": "Сохранить"`, 1)
+	if err := os.WriteFile(filepath.Join(base, "lang/ru.json"), []byte(translated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	client.Command("halogen:lang ru").AssertSuccessful().AssertErrorOutputContains("No messages to add to `lang/ru.json`.")
+	if got := read(t, base, "lang/ru.json"); got != translated {
+		t.Errorf("the file was rewritten:\n%s", got)
+	}
 }

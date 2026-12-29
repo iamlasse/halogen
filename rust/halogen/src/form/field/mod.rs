@@ -1,6 +1,7 @@
 mod macros;
 
 use std::any::{Any, TypeId, type_name};
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use super::fields::select::{OptionsFrom, SearchOptions};
 use super::input::FormValue;
 use super::json_schema::{any, nullable};
 use super::layouts::hide_within;
+use super::passwords::is_write_only_within;
 use super::related::Offer;
 use super::rules::{FieldRules, SchemaError};
 use super::state::StateHook;
@@ -29,6 +31,7 @@ use crate::action::form_action::FormActionEntry;
 use crate::dev_mcp::Decides;
 use crate::i18n::Label;
 use crate::model_column::{HasUniqueInRule, ModelColumn};
+use crate::model_type::ModelType;
 use crate::resource::engine::related_values::RelatedValue;
 use crate::resource::{BoxFuture, RecordOptions};
 use crate::schema::{Color, ColumnSpan, Derive, DeriveFrom, Expr, FieldBase, Icon, LiveField, Responsive, Visibility};
@@ -42,6 +45,20 @@ struct Related(Arc<dyn RelatedValue>);
 impl fmt::Debug for Related {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("Related").field(&self.0.name()).finish()
+    }
+}
+
+/// The values that a belongs-to-many select writes into the join row of each record that it links, a relation's
+/// `JoinValues`, which the relation's sync downcasts.
+#[derive(Clone)]
+pub(crate) struct PivotData {
+    pub(crate) row: &'static str,
+    pub(crate) values: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl fmt::Debug for PivotData {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("PivotData").field(&self.row).finish()
     }
 }
 
@@ -61,6 +78,8 @@ pub struct Field {
     hint_color: Option<Color>,
     hint_icon: Option<Icon>,
     hint_icon_tooltip: Option<Label>,
+    // Whether no page shows it, as a `Hidden`.
+    unseen: bool,
     hidden_label: bool,
     inline_label: bool,
     without_required_mark: bool,
@@ -72,11 +91,13 @@ pub struct Field {
     column_order: Responsive<i16>,
     nullable: bool,
     needs_value: bool,
+    needs_choice: bool,
     default: Option<Value>,
     default_with: Option<UserDefault>,
-    fill_on_create: Option<UserDefault>,
+    fill_on_create: Option<UserFill>,
     rules: FieldRules,
     password: bool,
+    holds_secret: bool,
     current_password: bool,
     format: Vec<StateFn>,
     dehydrate: Vec<StateFn>,
@@ -85,6 +106,7 @@ pub struct Field {
     trims: bool,
     trim: Option<bool>,
     strip_characters: Vec<String>,
+    normalize: Option<TextFn>,
     dehydrated_when_hidden: bool,
     visible_when: Option<Expr>,
     hidden_when: Option<Expr>,
@@ -95,6 +117,7 @@ pub struct Field {
     editable_for: Option<FieldAbility>,
     options_from: Option<OptionsFrom>,
     search_options: Option<SearchOptions>,
+    icons: Option<Vec<Icon>>,
     relationship: Option<RecordOptions>,
     morph: Option<MorphOptions>,
     upload: Option<Upload>,
@@ -102,8 +125,10 @@ pub struct Field {
     max_items_for_processing: Option<usize>,
     extra_input: bool,
     join_row: bool,
+    pivot_data: Option<PivotData>,
     value_type: Option<&'static str>,
     value_json_schema: Option<fn() -> Schema>,
+    value_description: Option<&'static str>,
     related: Option<Related>,
     related_uploads: Option<FileRules>,
     unique_where: Option<UniqueWhere>,
@@ -117,6 +142,8 @@ pub struct Field {
     required_locales: Vec<String>,
     option_problem: Option<SchemaError>,
     disabled_options: Option<DisabledOptions>,
+    props_with: Option<PropsWith>,
+    tags: Option<SuggestedTags>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +175,7 @@ impl Field {
             hint_color: None,
             hint_icon: None,
             hint_icon_tooltip: None,
+            unseen: false,
             hidden_label: false,
             inline_label: false,
             without_required_mark: false,
@@ -159,11 +187,13 @@ impl Field {
             column_order: Responsive::default(),
             nullable,
             needs_value: false,
+            needs_choice: false,
             default: None,
             default_with: None,
             fill_on_create: None,
             rules: FieldRules::default(),
             password: false,
+            holds_secret: false,
             current_password: false,
             format: Vec::new(),
             dehydrate: Vec::new(),
@@ -172,6 +202,7 @@ impl Field {
             trims: false,
             trim: None,
             strip_characters: Vec::new(),
+            normalize: None,
             dehydrated_when_hidden: false,
             visible_when: None,
             hidden_when: None,
@@ -182,6 +213,7 @@ impl Field {
             editable_for: None,
             options_from: None,
             search_options: None,
+            icons: None,
             relationship: None,
             morph: None,
             upload: None,
@@ -189,8 +221,10 @@ impl Field {
             max_items_for_processing: None,
             extra_input: false,
             join_row: false,
+            pivot_data: None,
             value_type: None,
             value_json_schema: None,
+            value_description: None,
             related: None,
             related_uploads: None,
             unique_where: None,
@@ -204,6 +238,8 @@ impl Field {
             required_locales: Vec::new(),
             option_problem: None,
             disabled_options: None,
+            props_with: None,
+            tags: None,
         }
     }
 
@@ -238,9 +274,21 @@ impl Field {
 
     /// Whether `operation`'s page requires a value: the field says so, or its column takes no empty
     /// value, as a number that isn't an `Option`, and the page writes it without a `default`.
-    pub fn is_required_on(&self, operation: Operation) -> bool {
+    pub(crate) fn is_required_on(&self, operation: Operation) -> bool {
         self.rules.is_required_on(operation)
             || (self.needs_value && self.is_writable_on(operation) && !self.has_default())
+    }
+
+    // Marked, too, is a choice that the page can't save empty, such as a select's of a column that isn't an `Option`. A
+    // create that leaves it out keeps the model's default, so only an empty one fails.
+    fn is_marked_required_on(&self, operation: Operation) -> bool {
+        let needs_choice = self.needs_choice && !self.rules.offers_empty_text();
+        self.is_required_on(operation) || (needs_choice && self.is_writable_on(operation) && !self.has_default())
+    }
+
+    /// Whether `value` is the empty value that the column doesn't take.
+    pub(crate) fn lacks(&self, value: Option<&Value>) -> bool {
+        (self.needs_value || self.needs_choice) && value.is_some_and(Value::is_null)
     }
 
     /// Whether the column takes `null`: it is an `Option`.
@@ -255,7 +303,7 @@ impl Field {
 
     /// Whether no two items of the repeater or builder that holds the field may have the same value
     /// in it.
-    pub fn is_distinct(&self) -> bool {
+    pub(crate) fn is_distinct(&self) -> bool {
         self.rules.is_distinct()
     }
 
@@ -272,7 +320,7 @@ impl Field {
     /// The `unique` rule of the column that the field's `unique_in` names, as its `unique_in_where`
     /// changes it, which ignores `record`, the record that the form edits, when it is a record of the
     /// column's model. None for a field without `unique_in`.
-    pub fn unique_in_rule(&self, record: Option<&(dyn Any + Send + Sync)>) -> Option<Rule> {
+    pub(crate) fn unique_in_rule(&self, record: Option<&(dyn Any + Send + Sync)>) -> Option<Rule> {
         self.unique_in.as_ref().map(|rule| (rule.0)(record))
     }
 
@@ -290,6 +338,15 @@ impl Field {
 
     pub(crate) fn mark_join_row(&mut self) {
         self.join_row = true;
+    }
+
+    /// What a belongs-to-many select writes into the join rows that it links.
+    pub(crate) fn pivot_data(&self) -> Option<&PivotData> {
+        self.pivot_data.as_ref()
+    }
+
+    pub(crate) fn set_pivot_data(&mut self, values: PivotData) {
+        self.pivot_data = Some(values);
     }
 
     /// Whether the field keeps a value for each of the panel's content locales, in a JSON column
@@ -333,7 +390,7 @@ impl Field {
 
     /// The column's `unique` rule as the field's `unique_where` changes it, or else `rule` as it is.
     /// `U` is laravel-rust's `Unique` builder, which `#[halogen::resource]` builds for the column.
-    pub fn modify_unique<U: 'static>(&self, rule: U) -> U {
+    pub(crate) fn modify_unique<U: 'static>(&self, rule: U) -> U {
         match self
             .unique_where
             .as_ref()
@@ -345,12 +402,39 @@ impl Field {
     }
 
     /// Whether `operation`'s page leaves the field out, through `hidden_on` or `visible_on`.
-    pub fn is_hidden_on(&self, operation: Operation) -> bool {
+    pub(crate) fn is_hidden_on(&self, operation: Operation) -> bool {
         self.hidden_on.contains(&operation) || (!self.visible_on.is_empty() && !self.visible_on.contains(&operation))
     }
 
+    pub(crate) fn set_unseen(&mut self) {
+        self.unseen = true;
+    }
+
+    /// Whether `operation`'s page shows the field, to those that no rule hides it from.
+    pub(crate) fn is_shown_on(&self, operation: Operation) -> bool {
+        !self.unseen && !self.is_hidden_on(operation)
+    }
+
+    /// Whether a rule hides the field from some users, or by the form's values.
+    pub(crate) fn is_conditional(&self) -> bool {
+        self.visible_for.is_some() || self.visible_when.is_some() || self.hidden_when.is_some()
+    }
+
+    /// Whether its value is a value of the column itself that a page shows as words: no file, password, secret,
+    /// list of items or related record.
+    pub(crate) fn is_text(&self) -> bool {
+        let is_file = self.upload.as_ref().is_some_and(|upload| upload.content().is_none());
+        let is_related = self.relationship.is_some() || self.morph.is_some() || self.related.is_some();
+        !is_file
+            && !is_related
+            && self.items.is_none()
+            && !self.password
+            && !self.current_password
+            && !self.holds_secret
+    }
+
     /// Whether `operation`'s page shows the field disabled, through `disabled` or `disabled_on`.
-    pub fn is_disabled_on(&self, operation: Operation) -> bool {
+    pub(crate) fn is_disabled_on(&self, operation: Operation) -> bool {
         self.disabled_on.contains(&operation)
     }
 
@@ -362,7 +446,7 @@ impl Field {
     /// Whether `operation` may write the field: its page shows it, and neither disabled nor
     /// read-only. A field that the user may not change, or that an expression hides or disables, is
     /// still left out on the request (see [`FieldAccess`](super::FieldAccess)).
-    pub fn is_writable_on(&self, operation: Operation) -> bool {
+    pub(crate) fn is_writable_on(&self, operation: Operation) -> bool {
         !self.is_hidden_on(operation) && !self.is_disabled_on(operation) && !self.read_only
     }
 
@@ -385,10 +469,6 @@ impl Field {
         self.default.is_some() || self.default_with.is_some() || self.fill_on_create.is_some()
     }
 
-    pub(crate) fn default_with(&self, user: &(dyn Any + Send + Sync)) -> laravel::Result<Option<Value>> {
-        self.default_with.as_ref().map(|default| (default.0)(user)).transpose()
-    }
-
     pub(crate) fn is_filled_on_create(&self) -> bool {
         self.fill_on_create.is_some()
     }
@@ -399,7 +479,7 @@ impl Field {
 
     /// Whether the field writes `value`. A password is only written when filled, so it keeps the
     /// record's value when its input is blank.
-    pub fn is_dehydrated(&self, value: &Value) -> bool {
+    pub(crate) fn is_dehydrated(&self, value: &Value) -> bool {
         // A layout whose related record is `null`, as in the edit page's record without one, writes none.
         let names_no_record = self.edits_related_record() && value.is_null();
         (!self.password || !is_blank(value)) && !names_no_record
@@ -426,10 +506,17 @@ impl Field {
             value = nullable(value);
         }
         value.insert("title".into(), self.label().into());
+        if self.password {
+            value.insert("writeOnly".into(), true.into());
+        }
         let description = self.helper_text.as_ref().and_then(Text::plain_text);
         let attaches = self.upload.as_ref().and_then(Upload::content).is_some();
         let attachments = attaches.then_some("Images can't be attached here: attach them in the panel.");
-        let description = [description.as_deref(), attachments]
+        let value_description = self
+            .rules
+            .value_description()
+            .or(self.value_description.map(Cow::Borrowed));
+        let description = [description.as_deref(), value_description.as_deref(), attachments]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
@@ -464,7 +551,7 @@ impl Field {
 
     /// Whether the field uploads files, which a client that writes without the panel's pages can't
     /// send: a [`FileUpload`](crate::form::FileUpload), but not an editor, whose content it can.
-    pub fn is_file_upload(&self) -> bool {
+    pub(crate) fn is_file_upload(&self) -> bool {
         self.upload.as_ref().is_some_and(|upload| upload.content().is_none())
     }
 
@@ -489,19 +576,26 @@ impl Field {
     pub(crate) fn set_json_schema(&mut self, json_schema: fn() -> Schema) {
         self.value_json_schema = Some(json_schema);
         // A value that no read returns, as a `Secret`'s, is a password whichever field holds it.
-        if json_schema().get("writeOnly") == Some(&Value::Bool(true)) {
+        let schema = json_schema();
+        if schema.get("writeOnly") == Some(&Value::Bool(true)) {
             self.password = true;
         }
+        self.holds_secret = schema.as_object().is_some_and(is_write_only_within);
+    }
+
+    /// Whether the value is or holds a [`Secret`](super::Secret), with a field of its own or without one.
+    pub(crate) fn holds_secret(&self) -> bool {
+        self.holds_secret
     }
 
     /// Whether the field is a password, whose value no page receives.
-    pub fn is_password(&self) -> bool {
+    pub(crate) fn is_password(&self) -> bool {
         self.password
     }
 
     /// Whether the field takes the acting user's current password, which the form checks against
     /// their hash.
-    pub fn is_current_password(&self) -> bool {
+    pub(crate) fn is_current_password(&self) -> bool {
         self.current_password
     }
 
@@ -544,16 +638,33 @@ impl Field {
 
     /// Whether the field trims its text: a text field does unless its `without_trim`, or the panel's
     /// [`FormDefaults`](super::FormDefaults), says otherwise, and a password never does.
-    pub fn is_trimmed(&self) -> bool {
+    pub(crate) fn is_trimmed(&self) -> bool {
         self.trims && !self.password && self.trim.unwrap_or_else(|| FormDefaults::current().is_trimmed())
     }
 
+    // An empty text chooses nothing, unless an option has it for its value. Only a nullable column holds the `null` that
+    // it reads as.
+    fn is_empty_choice(&self, value: &Value) -> bool {
+        value.as_str() == Some("")
+            && (self.rules.offers_no_empty_text()
+                || self.relationship().is_some()
+                || self.options_from().is_some()
+                || self.search_options().is_some()
+                || self.icons.is_some())
+    }
+
     fn clean(&self, value: Value) -> Value {
+        if self.is_empty_choice(&value) {
+            return Value::Null;
+        }
         let trim = self.is_trimmed();
-        if !trim && self.strip_characters.is_empty() {
+        if !trim && self.strip_characters.is_empty() && self.normalize.is_none() {
             return value;
         }
         let clean = |text: String| {
+            if let Some(normalize) = &self.normalize {
+                return (normalize.0)(&text);
+            }
             let text = self
                 .strip_characters
                 .iter()
@@ -580,7 +691,7 @@ impl Field {
 
     /// The value the edit and View pages show for the record's `value`, after its `format_state`
     /// hooks.
-    pub fn format_state(&self, value: Value) -> Value {
+    pub(crate) fn format_state(&self, value: Value) -> Value {
         if self.translatable {
             return self.each_locale(value, |value| {
                 self.format.iter().fold(value, |value, hook| (hook.0)(value))
@@ -599,14 +710,14 @@ impl Field {
     /// # Errors
     ///
     /// A `500` when a hook can't read the value as its column's.
-    pub fn hydrate_state(&self, value: Value) -> laravel::Result<Value> {
+    pub(crate) fn hydrate_state(&self, value: Value) -> laravel::Result<Value> {
         let value = self.hydrated.iter().try_fold(value, |value, hook| (hook.0)(value))?;
         Ok(self.format_state(value))
     }
 
-    pub(crate) fn hydrated_default(&self, user: &(dyn Any + Send + Sync)) -> laravel::Result<Option<Value>> {
-        let default = match self.default_with(user)? {
-            Some(default) => default,
+    pub(crate) async fn hydrated_default(&self, user: &(dyn Any + Send + Sync)) -> laravel::Result<Option<Value>> {
+        let default = match &self.default_with {
+            Some(default) => (default.0)(user).await?,
             None if self.hydrated.is_empty() => return Ok(None),
             None => match &self.default {
                 Some(default) => default.clone(),
@@ -625,7 +736,7 @@ impl Field {
     /// # Errors
     ///
     /// A `500` when a hook can't read the value as its column's.
-    pub fn mutate_dehydrated_state(&self, value: Value) -> laravel::Result<Value> {
+    pub(crate) fn mutate_dehydrated_state(&self, value: Value) -> laravel::Result<Value> {
         self.mutate_dehydrated
             .iter()
             .try_fold(value, |value, hook| (hook.0)(value))
@@ -633,15 +744,15 @@ impl Field {
 
     /// Whether an expression that hides the field keeps its value: the form submits it, and the
     /// server validates and writes it.
-    pub fn is_dehydrated_when_hidden(&self) -> bool {
+    pub(crate) fn is_dehydrated_when_hidden(&self) -> bool {
         self.dehydrated_when_hidden
     }
 
-    pub(crate) async fn is_visible_for(&self, user: &(dyn Any + Send + Sync)) -> laravel::Result<bool> {
+    pub(crate) async fn is_visible_for(&self, user: Option<&(dyn Any + Send + Sync)>) -> laravel::Result<bool> {
         allows(self.visible_for.as_ref(), user).await
     }
 
-    pub(crate) async fn is_editable_by(&self, user: &(dyn Any + Send + Sync)) -> laravel::Result<bool> {
+    pub(crate) async fn is_editable_by(&self, user: Option<&(dyn Any + Send + Sync)>) -> laravel::Result<bool> {
         allows(self.editable_for.as_ref(), user).await
     }
 
@@ -649,16 +760,13 @@ impl Field {
     /// it, then the ones its modifiers and `rule` added, in order. `unique` is left to the resource,
     /// which builds it for the model's table.
     pub fn rules(&self) -> Vec<Rule> {
-        self.rules.rules(self.is_required(), None)
-    }
-
-    /// The rules that validate the field's input on `operation`'s page, as [`rules`](Self::rules).
-    pub fn rules_on(&self, operation: Operation) -> Vec<Rule> {
-        self.rules.rules(self.is_required_on(operation), None)
+        self.rules.rules(self.is_required(), None, None)
     }
 
     pub(crate) fn base(&self) -> FieldBase {
-        let required = self.is_required();
+        let required = [Operation::Create, Operation::Edit]
+            .into_iter()
+            .all(|operation| self.is_marked_required_on(operation));
         let disabled = OPERATIONS.iter().all(|operation| self.is_disabled_on(*operation));
         FieldBase {
             name: self.name.into(),
@@ -673,7 +781,7 @@ impl Field {
             } else {
                 OPERATIONS
                     .into_iter()
-                    .filter(|operation| self.is_required_on(*operation))
+                    .filter(|operation| self.is_marked_required_on(*operation))
                     .collect()
             },
             hidden_on: OPERATIONS
@@ -724,6 +832,16 @@ impl Field {
             || self.hidden_when.is_some()
             || self.disabled_when.is_some()
             || self.required_when.is_some()
+    }
+
+    /// The names that the field reads in its conditions and its options.
+    pub(crate) fn names_read(&self) -> Vec<&str> {
+        let mut names = self.excluded_by();
+        if let Some(expr) = &self.required_when {
+            fields_read(expr, &mut names);
+        }
+        names.extend(self.options_from().into_iter().flat_map(OptionsFrom::parents));
+        names
     }
 
     pub(crate) fn excluded_by(&self) -> Vec<&str> {
@@ -836,7 +954,7 @@ impl Field {
     /// Whether the server validates the field as the user leaves it: as its `live_validation` or
     /// `without_live_validation` says, or else as the panel's
     /// [`FormDefaults`](super::FormDefaults) do.
-    pub fn has_live_validation(&self) -> bool {
+    pub(crate) fn has_live_validation(&self) -> bool {
         self.live_validation
             .unwrap_or_else(|| FormDefaults::current().has_live_validation())
     }
@@ -863,18 +981,22 @@ impl Field {
 
     pub(crate) fn set_default_with<U: Send + Sync + 'static, O>(
         &mut self,
-        default: impl Fn(&U) -> O + Send + Sync + 'static,
-        value: impl Fn(O) -> Option<Value> + Send + Sync + 'static,
+        default: impl for<'a> DefaultWith<'a, U, Value = O> + Send + Sync + 'static,
+        value: impl Fn(O) -> Option<Value> + Copy + Send + Sync + 'static,
     ) {
         self.default_with = Some(UserDefault::new(self.name, default, value));
     }
 
-    pub(crate) fn set_fill_on_create(&mut self, fill: UserDefault) {
+    pub(crate) fn set_fill_on_create(&mut self, fill: UserFill) {
         self.fill_on_create = Some(fill);
     }
 
     pub(crate) fn set_needs_value(&mut self) {
         self.needs_value = true;
+    }
+
+    pub(crate) fn set_needs_choice(&mut self) {
+        self.needs_choice = true;
     }
 
     pub(crate) fn set_password(&mut self) {
@@ -904,6 +1026,18 @@ impl Field {
     pub(crate) fn add_strip_characters(&mut self, characters: impl IntoIterator<Item = String>) {
         self.strip_characters
             .extend(characters.into_iter().filter(|characters| !characters.is_empty()));
+    }
+
+    /// Writes a text as `normalize` gives it, before the field's rules and hooks read it.
+    #[cfg(feature = "phone")]
+    pub(crate) fn set_normalize(&mut self, normalize: impl Fn(&str) -> String + Send + Sync + 'static) {
+        self.normalize = Some(TextFn(Arc::new(normalize)));
+    }
+
+    /// Says what the value is, for a program that fills in the field.
+    #[cfg(feature = "phone")]
+    pub(crate) fn set_value_description(&mut self, description: &'static str) {
+        self.value_description = Some(description);
     }
 
     pub(crate) fn set_dehydrated_when_hidden(&mut self) {
@@ -1055,7 +1189,35 @@ impl Field {
     }
 
     pub(crate) fn own_abilities(&self) -> impl Iterator<Item = &FieldAbility> {
-        self.visible_for.iter().chain(&self.editable_for)
+        self.visible_for
+            .iter()
+            .chain(&self.editable_for)
+            .chain(self.new_tags_ability())
+    }
+
+    // The tags that a tags input suggests, which no other field has.
+    pub(crate) fn suggested_tags(&self) -> Option<&SuggestedTags> {
+        self.tags.as_ref()
+    }
+
+    pub(crate) fn suggested_tags_mut(&mut self) -> &mut SuggestedTags {
+        self.tags.get_or_insert_default()
+    }
+
+    fn new_tags_ability(&self) -> Option<&FieldAbility> {
+        match &self.tags.as_ref()?.new_tags {
+            NewTags::AddedBy(ability) => Some(ability),
+            NewTags::Added | NewTags::Refused => None,
+        }
+    }
+
+    /// Whether `user` may add a tag that the field doesn't suggest.
+    pub(crate) async fn takes_new_tags_of(&self, user: Option<&(dyn Any + Send + Sync)>) -> laravel::Result<bool> {
+        match self.tags.as_ref().map(|tags| &tags.new_tags) {
+            None | Some(NewTags::Added) => Ok(true),
+            Some(NewTags::Refused) => Ok(false),
+            Some(NewTags::AddedBy(ability)) => ability.allows(user).await,
+        }
     }
 
     #[cfg(feature = "dev-mcp")]
@@ -1112,6 +1274,18 @@ impl Field {
         )
     }
 
+    // A custom component's props for the request, as `props_with` gives them.
+    pub(crate) fn set_props_with(&mut self, props: Arc<PropsFn>) {
+        self.props_with = Some(PropsWith(props));
+    }
+
+    pub(crate) async fn request_props(&self) -> laravel::Result<Option<Value>> {
+        match &self.props_with {
+            Some(PropsWith(props)) => props().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn search_options(&self) -> Option<&SearchOptions> {
         self.search_options.as_ref()
     }
@@ -1138,12 +1312,21 @@ impl Field {
         self.morph.as_ref()
     }
 
+    /// The records that the field offers: its relationship's, or those of each of a polymorphic relation's types.
+    pub(crate) fn record_options(&self) -> impl Iterator<Item = &RecordOptions> {
+        let types = self
+            .morph
+            .iter()
+            .flat_map(|morph| morph.types.iter().map(|(_, options)| options));
+        self.relationship.iter().chain(types)
+    }
+
     pub(crate) fn set_morph(&mut self, options: MorphOptions) {
         self.morph = Some(options);
     }
 
     // The field's name with the model of its relationship, or with each of a polymorphic relation's.
-    pub(crate) fn related_models(&self) -> impl Iterator<Item = (&'static str, TypeId)> {
+    pub(crate) fn related_models(&self) -> impl Iterator<Item = (&'static str, ModelType)> {
         let morph = self.morph.iter().flat_map(|morph| &morph.types);
         self.relationship
             .iter()
@@ -1173,6 +1356,31 @@ impl Field {
             || self.morph.is_some()
             || self.options_from.is_some()
             || self.search_options.is_some()
+            || self.icons.is_some()
+    }
+
+    // Whether what the field holds has labels, or an icon's drawing, that its page preloads.
+    pub(crate) fn has_option_labels(&self) -> bool {
+        self.related_models().next().is_some() || self.search_options.is_some() || self.icons.is_some()
+    }
+
+    /// The icons that an icon picker offers, empty for all of the panel's.
+    pub(crate) fn icons(&self) -> Option<&[Icon]> {
+        self.icons.as_deref()
+    }
+
+    /// What `value`, a default, chooses that isn't among the options or the icons that the field offers.
+    pub(crate) fn unoffered(&self, value: &Value) -> Option<String> {
+        let Some(icons) = self.icons().filter(|icons| !icons.is_empty()) else {
+            return self.rules.unoffered(value);
+        };
+        let name = value.as_str()?;
+        let is_offered = |icon: &Icon| serde_json::to_value(icon).is_ok_and(|icon| icon == name);
+        (!icons.iter().any(is_offered)).then(|| name.to_owned())
+    }
+
+    pub(crate) fn set_icons(&mut self, icons: Vec<Icon>) {
+        self.icons = Some(icons);
     }
 
     pub(crate) fn upload(&self) -> Option<&Upload> {
@@ -1208,8 +1416,8 @@ impl Field {
         self.max_items_for_processing
     }
 
-    pub(crate) fn set_max_items_for_processing(&mut self, items: Option<usize>) {
-        self.max_items_for_processing = items;
+    pub(crate) fn set_max_items_for_processing(&mut self, items: usize) {
+        self.max_items_for_processing = Some(items);
     }
 
     pub(crate) fn state_hook(&self) -> Option<&StateHook> {
@@ -1238,7 +1446,7 @@ impl Field {
     }
 
     pub(crate) fn has_policy(&self) -> bool {
-        self.visible_for.is_some() || self.editable_for.is_some()
+        self.own_abilities().next().is_some()
     }
 }
 
@@ -1270,6 +1478,17 @@ impl fmt::Debug for DisabledOptions {
         f.debug_struct("DisabledOptions")
             .field("values", &self.values)
             .finish_non_exhaustive()
+    }
+}
+
+pub(crate) type PropsFn = dyn Fn() -> BoxFuture<'static, Value> + Send + Sync;
+
+#[derive(Clone)]
+struct PropsWith(Arc<PropsFn>);
+
+impl fmt::Debug for PropsWith {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PropsWith")
     }
 }
 
@@ -1311,6 +1530,15 @@ impl fmt::Debug for StateFn {
 }
 
 #[derive(Clone)]
+struct TextFn(Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl fmt::Debug for TextFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TextFn")
+    }
+}
+
+#[derive(Clone)]
 struct TypedStateFn(Arc<dyn Fn(Value) -> laravel::Result<Value> + Send + Sync>);
 
 impl fmt::Debug for TypedStateFn {
@@ -1319,30 +1547,43 @@ impl fmt::Debug for TypedStateFn {
     }
 }
 
-type DefaultFn = dyn Fn(&(dyn Any + Send + Sync)) -> laravel::Result<Value> + Send + Sync;
+/// A callback that gives what the create page starts a field with for its user: an `async fn` or an async closure
+/// that takes the user, as a field's `default_with` does.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a callback that gives a `{U}` a default",
+    label = "expected an async closure or function that takes `&{U}`",
+    note = "write it as `async |user: &{U}| Ok(user.name.clone())`; its future must be `Send`"
+)]
+pub trait DefaultWith<'a, U: 'a>: Fn(&'a U) -> Self::Future {
+    /// What the field starts with.
+    type Value;
+    /// The callback's future.
+    type Future: Future<Output = laravel::Result<Self::Value>> + Send + 'a;
+}
+
+impl<'a, U: 'a, F, Fut, O> DefaultWith<'a, U> for F
+where
+    F: Fn(&'a U) -> Fut,
+    Fut: Future<Output = laravel::Result<O>> + Send + 'a,
+{
+    type Value = O;
+    type Future = Fut;
+}
+
+type DefaultFn = dyn for<'a> Fn(&'a (dyn Any + Send + Sync)) -> BoxFuture<'a, Value> + Send + Sync;
 
 #[derive(Clone)]
-pub(crate) struct UserDefault(Arc<DefaultFn>);
+struct UserDefault(Arc<DefaultFn>);
 
 impl UserDefault {
-    pub(crate) fn new<U: Send + Sync + 'static, O>(
+    fn new<U: Send + Sync + 'static, O>(
         name: &'static str,
-        default: impl Fn(&U) -> O + Send + Sync + 'static,
-        value: impl Fn(O) -> Option<Value> + Send + Sync + 'static,
+        default: impl for<'a> DefaultWith<'a, U, Value = O> + Send + Sync + 'static,
+        value: impl Fn(O) -> Option<Value> + Copy + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(move |user| {
-            let user = user.downcast_ref::<U>().ok_or_else(|| {
-                laravel::abort_with(
-                    500,
-                    format!(
-                        "the `{name}` field's default takes a `{}`, not the panel's user",
-                        type_name::<U>()
-                    ),
-                )
-            })?;
-            value(default(user)).ok_or_else(|| {
-                laravel::abort_with(500, format!("the `{name}` field's default isn't a value of its column"))
-            })
+            let given = panel_user(name, user).map(&default);
+            Box::pin(async move { value(given?.await?).ok_or_else(|| another_value(name)) })
         }))
     }
 }
@@ -1353,7 +1594,63 @@ impl fmt::Debug for UserDefault {
     }
 }
 
+type FillFn = dyn Fn(&(dyn Any + Send + Sync)) -> laravel::Result<Value> + Send + Sync;
+
+// What a create sets a column to for its user, whatever the input holds.
+#[derive(Clone)]
+pub(crate) struct UserFill(Arc<FillFn>);
+
+impl UserFill {
+    pub(crate) fn new<U: Send + Sync + 'static, O>(
+        name: &'static str,
+        fill: impl Fn(&U) -> O + Send + Sync + 'static,
+        value: impl Fn(O) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(move |user| {
+            value(fill(panel_user(name, user)?)).ok_or_else(|| another_value(name))
+        }))
+    }
+}
+
+impl fmt::Debug for UserFill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserFill")
+    }
+}
+
+fn panel_user<'a, U: 'static>(name: &str, user: &'a (dyn Any + Send + Sync)) -> laravel::Result<&'a U> {
+    user.downcast_ref::<U>().ok_or_else(|| {
+        laravel::abort_with(
+            500,
+            format!(
+                "the `{name}` field's default takes a `{}`, not the panel's user",
+                type_name::<U>()
+            ),
+        )
+    })
+}
+
+fn another_value(name: &str) -> laravel::Error {
+    laravel::abort_with(500, format!("the `{name}` field's default isn't a value of its column"))
+}
+
 type CheckFn = dyn for<'a> Fn(Option<&'a (dyn Any + Send + Sync)>) -> BoxFuture<'a, Access> + Send + Sync;
+
+/// What a tags input suggests, and who adds other tags.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SuggestedTags {
+    pub(crate) tags: Vec<String>,
+    pub(crate) new_tags: NewTags,
+}
+
+/// Who adds a tag that a tags input doesn't suggest.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum NewTags {
+    #[default]
+    Added,
+    Refused,
+    AddedBy(FieldAbility),
+}
 
 // A form doesn't name the panel's user type, so the method is boxed over any user: another type than the one it checks
 // is a server error. A named method runs after the panel's hooks.
@@ -1422,9 +1719,9 @@ impl fmt::Debug for FieldAbility {
     }
 }
 
-async fn allows(ability: Option<&FieldAbility>, user: &(dyn Any + Send + Sync)) -> laravel::Result<bool> {
+async fn allows(ability: Option<&FieldAbility>, user: Option<&(dyn Any + Send + Sync)>) -> laravel::Result<bool> {
     match ability {
-        Some(ability) => ability.allows(Some(user)).await,
+        Some(ability) => ability.allows(user).await,
         None => Ok(true),
     }
 }

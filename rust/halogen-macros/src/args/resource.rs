@@ -4,7 +4,7 @@ use darling::util::{Flag, PreservedStrExpr};
 use proc_macro2::Span;
 use syn::{Expr, Ident, LitInt, LitStr, Path, Type};
 
-use super::{Labels, Navigation, Tenancy, check_labels, expr, navigation_structure, read};
+use super::{Labels, Navigation, Tenancy, expr, navigation_structure, read};
 use crate::columns::RelatedColumn;
 
 pub(crate) struct Args {
@@ -27,15 +27,22 @@ pub(crate) struct Args {
     pub version: Option<Path>,
     pub without_version_check: bool,
     pub without_activity_log: bool,
+    pub restorable: bool,
     pub discussions: bool,
     pub max_content_width: Option<Expr>,
     pub without_sticky_form_actions: bool,
+    pub without_record_navigation: bool,
     pub autosave: Option<Expr>,
     pub input: Option<Path>,
+    // The type that the records of a resource without pages read as.
+    pub representation: Option<Path>,
     pub parent: Option<Type>,
     pub parent_relationship: Option<Ident>,
     pub soft_deletes: Option<Ident>,
     pub simple: bool,
+    pub without_create_page: bool,
+    pub without_edit_page: bool,
+    pub without_view_page: bool,
     pub cluster: Option<Path>,
     pub configuration: Option<Path>,
     pub global_search: Option<GlobalSearchArgs>,
@@ -55,6 +62,7 @@ pub(crate) struct GlobalSearchArgs {
     pub results_limit: Option<LitInt>,
     pub sort: Option<LitInt>,
     pub split_terms: Option<bool>,
+    pub is_ranked: bool,
 }
 
 pub(crate) enum GlobalColumn {
@@ -71,6 +79,7 @@ struct ResourceArgs {
     record_title_attribute: Option<PreservedStrExpr>,
     version: Option<Path>,
     input: Option<Path>,
+    representation: Option<Path>,
     #[darling(map = Some)]
     parent: Option<Type>,
     parent_relationship: Option<PreservedStrExpr>,
@@ -84,12 +93,18 @@ struct ResourceArgs {
     global_search_results_limit: Option<LitInt>,
     global_search_sort: Option<LitInt>,
     split_global_search_terms: Option<bool>,
+    rank_global_search_results: Flag,
     without_projection: Flag,
     without_version_check: Flag,
     without_activity_log: Flag,
+    restorable: Flag,
     without_sticky_form_actions: Flag,
+    without_record_navigation: Flag,
     discussions: Flag,
     simple: Flag,
+    without_create_page: Flag,
+    without_edit_page: Flag,
+    without_view_page: Flag,
     #[darling(flatten)]
     labels: Labels<Navigation<Tenancy>>,
 }
@@ -109,6 +124,7 @@ impl Args {
             record_title_attribute,
             version,
             input,
+            representation,
             parent,
             parent_relationship,
             cluster,
@@ -121,12 +137,18 @@ impl Args {
             global_search_results_limit,
             global_search_sort,
             split_global_search_terms,
+            rank_global_search_results,
             without_projection,
             without_version_check,
             without_activity_log,
+            restorable,
             without_sticky_form_actions,
+            without_record_navigation,
             discussions,
             simple,
+            without_create_page,
+            without_edit_page,
+            without_view_page,
             labels,
         } = read(items)?;
         let Labels {
@@ -143,9 +165,15 @@ impl Args {
                  remove one of them",
             ));
         }
+        if restorable.is_present() && without_activity_log.is_present() {
+            return Err(syn::Error::new(
+                restorable.span(),
+                "`restorable` puts back values that the activity log kept, which `without_activity_log` leaves out: \
+                 remove one of them",
+            ));
+        }
         let (model_label, plural_model_label, navigation_label) =
             (expr(model_label), expr(plural_model_label), expr(navigation_label));
-        check_labels(&model_label, &plural_model_label, Some(&navigation_label))?;
         let record_title_attribute = expr(record_title_attribute)
             .map(|column| title_column(column, &model))
             .transpose()?;
@@ -179,11 +207,6 @@ impl Args {
              sidebar has no item for it: remove `navigation = true`",
         ))?;
         nested(
-            soft_deletes
-                .as_ref()
-                .map(|_| "a nested resource deletes its records for good: remove `soft_deletes`"),
-        )?;
-        nested(
             cluster
                 .as_ref()
                 .map(|_| "a nested resource lives under its parent record and joins no cluster: remove `cluster`"),
@@ -203,7 +226,7 @@ impl Args {
             &model,
             expr(globally_searchable_attributes),
             (global_search_results_limit, global_search_sort),
-            split_global_search_terms,
+            (split_global_search_terms, rank_global_search_results),
         )?;
         let Tenancy {
             tenant,
@@ -246,15 +269,21 @@ impl Args {
             version,
             without_version_check: without_version_check.is_present(),
             without_activity_log: without_activity_log.is_present(),
+            restorable: restorable.is_present(),
             discussions: discussions.is_present(),
             max_content_width: expr(max_content_width),
             without_sticky_form_actions: without_sticky_form_actions.is_present(),
+            without_record_navigation: without_record_navigation.is_present(),
             autosave: expr(autosave),
             input,
+            representation,
             parent,
             parent_relationship,
             soft_deletes,
             simple: simple.is_present(),
+            without_create_page: without_create_page.is_present(),
+            without_edit_page: without_edit_page.is_present(),
+            without_view_page: without_view_page.is_present(),
             cluster,
             configuration,
             global_search,
@@ -322,7 +351,7 @@ fn global_search(
     model: &Path,
     columns: Option<Expr>,
     (results_limit, sort): (Option<LitInt>, Option<LitInt>),
-    split_terms: Option<bool>,
+    (split_terms, rank_results): (Option<bool>, Flag),
 ) -> syn::Result<Option<GlobalSearchArgs>> {
     let model_name = &model.segments.last().expect("a path has a segment").ident;
     let example = format!("`globally_searchable_attributes = [{model_name}::title, ({model_name}::user, User::name)]`");
@@ -333,6 +362,9 @@ fn global_search(
                 .map(|limit| (limit.span(), "global_search_results_limit")),
             sort.as_ref().map(|sort| (sort.span(), "global_search_sort")),
             split_terms.map(|_| (Span::call_site(), "split_global_search_terms")),
+            rank_results
+                .is_present()
+                .then(|| (rank_results.span(), "rank_global_search_results")),
         ];
         return match tuning.into_iter().flatten().next() {
             Some((span, name)) => Err(syn::Error::new(
@@ -406,6 +438,7 @@ fn global_search(
         results_limit,
         sort,
         split_terms,
+        is_ranked: rank_results.is_present(),
     }))
 }
 
@@ -606,6 +639,22 @@ mod tests {
     }
 
     #[test]
+    fn a_restorable_resource_keeps_its_activity_log() {
+        assert!(
+            parse(quote!(model = Post, policy = PostPolicy, restorable))
+                .unwrap()
+                .restorable
+        );
+        let error = refused(quote!(
+            model = Post,
+            policy = PostPolicy,
+            restorable,
+            without_activity_log
+        ));
+        assert!(error.contains("`without_activity_log` leaves out"), "{error}");
+    }
+
+    #[test]
     fn a_missing_policy_is_named() {
         let error = refused(quote!(model = Post));
         assert_eq!(error, "Missing field `policy`");
@@ -618,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_keeps_its_string_and_a_catalog_key_needs_its_plural() {
+    fn a_label_keeps_its_string() {
         let args = parse(quote!(model = Post, policy = PostPolicy, model_label = "Article")).unwrap();
         assert!(matches!(
             args.model_label,
@@ -627,8 +676,6 @@ mod tests {
                 ..
             }))
         ));
-        let error = refused(quote!(model = Post, policy = PostPolicy, model_label = Forge::Article));
-        assert!(error.contains("derives no plural"), "{error}");
     }
 
     #[test]

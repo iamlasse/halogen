@@ -14,7 +14,7 @@ pub(super) fn sanitize(format: ContentFormat, rules: &Rules, nullable: bool, val
     match (format, value) {
         (_, Value::Null) => Value::Null,
         (ContentFormat::Html, Value::String(html)) => {
-            let html = settle_nodes(&html_builder(rules).clean(&html).to_string(), rules);
+            let html = sanitize_html_with(&html, rules);
             if !is_blank_html(&html) {
                 Value::String(html)
             } else if nullable {
@@ -117,6 +117,34 @@ pub(super) fn attach(
     }
 }
 
+pub(super) fn detach(format: ContentFormat, rules: &Rules, value: &mut Value) {
+    match (format, value) {
+        (ContentFormat::Html, Value::String(html)) => {
+            let clean = html_builder(rules).clean(html).to_string();
+            *html = pieces(&clean)
+                .filter_map(|piece| match piece {
+                    Piece::Tag(tag) if is_tag(tag, "img") && tag.contains(" data-id=\"") => None,
+                    Piece::Tag(text) | Piece::Text(text) => Some(text),
+                })
+                .collect();
+        }
+        (ContentFormat::Html | ContentFormat::Markdown, _) => {}
+        (ContentFormat::Json, value) => detach_nodes(value, 0),
+    }
+}
+
+fn detach_nodes(node: &mut Value, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if let Some(Value::Array(content)) = node.get_mut("content") {
+        content.retain(|child| child["type"] != "image" || !child["attrs"]["id"].is_string());
+        for child in content {
+            detach_nodes(child, depth + 1);
+        }
+    }
+}
+
 pub(super) static DEFAULT_RULES: LazyLock<Rules> = LazyLock::new(Rules::default);
 static HTML: LazyLock<Builder<'static>> = LazyLock::new(|| html_builder(&DEFAULT_RULES));
 
@@ -124,7 +152,47 @@ pub(crate) fn sanitize_html(html: &str) -> String {
     settle_nodes(&HTML.clean(html).to_string(), &DEFAULT_RULES)
 }
 
-pub(crate) fn html_builder(rules: &Rules) -> Builder<'_> {
+pub(crate) fn sanitize_html_with(html: &str, rules: &Rules) -> String {
+    settle_nodes(&html_builder(rules).clean(html).to_string(), rules)
+}
+
+/// The words of `html` as a page shows it, with a line for each block and without the addresses of its links and
+/// images.
+pub(crate) fn text_of(html: &str) -> String {
+    const BLOCKS: [&str; 13] = [
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "li",
+        "tr",
+        "blockquote",
+        "pre",
+        "summary",
+        "div",
+    ];
+    let mut text = String::new();
+    for piece in pieces(&sanitize_html(html)) {
+        match piece {
+            Piece::Text(words) => text.push_str(&unescape(words)),
+            Piece::Tag(tag) => {
+                let closed = tag.strip_prefix("</").and_then(|name| name.strip_suffix('>'));
+                if closed.is_some_and(|name| BLOCKS.contains(&name)) || is_tag(tag, "br") {
+                    text.push('\n');
+                }
+            }
+        }
+    }
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    text.trim().to_owned()
+}
+
+fn html_builder(rules: &Rules) -> Builder<'_> {
     static GRID_COLUMNS: LazyLock<Vec<String>> =
         LazyLock::new(|| (1..=MAX_GRID_COLUMNS).map(|columns| columns.to_string()).collect());
     let styled = || HashSet::from(["style"]);
@@ -280,7 +348,7 @@ pub(crate) fn node_type(tag: &str) -> Option<&str> {
 
 // A block whose type isn't declared, or whose config doesn't decode into it, is dropped with whatever it holds. A
 // `<div>` with a config but no type is one whose type ammonia didn't keep.
-pub(crate) fn settle_nodes(html: &str, rules: &Rules) -> String {
+fn settle_nodes(html: &str, rules: &Rules) -> String {
     let mut settled = String::with_capacity(html.len());
     // How deep the reader is in a dropped block.
     let mut dropped = 0_usize;
@@ -377,7 +445,7 @@ pub(crate) fn tag_attributes(tag: &str) -> Option<(&str, Vec<(String, String)>)>
     rest.is_empty().then_some((name, attributes))
 }
 
-fn unescape(value: &str) -> String {
+pub(crate) fn unescape(value: &str) -> String {
     value
         .replace("&quot;", "\"")
         .replace("&lt;", "<")

@@ -12,24 +12,30 @@ import (
 )
 
 // KeyValue is a field that edits pairs of text, one row per key, in a
-// column of a map of strings.
+// column of a map of strings, or of a list of pairs that keeps the order that
+// the user gives them, whose rows move by their handles. WithoutAdding,
+// WithoutDeleting, WithoutEditingKeys and WithoutEditingValues shape the form
+// alone: a save takes the pairs that the request sends.
 type KeyValue struct {
 	field[*KeyValue]
 	textKeys
 
-	keyLabel             string
-	valueLabel           string
-	keyPlaceholder       string
-	valuePlaceholder     string
-	withoutAdding        bool
-	withoutDeleting      bool
-	withoutEditingKeys   bool
-	withoutEditingValues bool
+	keyLabel                 string
+	valueLabel               string
+	keyPlaceholder           string
+	valuePlaceholder         string
+	withoutAdding            bool
+	withoutDeleting          bool
+	withoutEditingKeys       bool
+	withoutEditingValues     bool
+	withoutReorderingButtons bool
 }
 
 // NewKeyValue returns an editor of the pairs that the column of field
 // holds, a pointer to a field of the probe that the resource's form function
-// receives, such as a db.JSON[map[string]string]:
+// receives: a db.JSON[map[string]string], or a db.JSON[[][2]string] that keeps
+// the pairs in the order of their rows, which the user drags by their handles,
+// moves from the keyboard or moves with buttons:
 //
 //	form.NewKeyValue(&p.Sources).KeyLabel("Outlet").ValueLabel("Link")
 func NewKeyValue[V any](field *V) *KeyValue {
@@ -105,20 +111,33 @@ func (k *KeyValue) WithoutEditingValues() *KeyValue {
 	return k
 }
 
+// WithoutReorderingButtons leaves out the buttons that move each row of a
+// list of pairs up and down, so that its handle
+// alone moves it.
+func (k *KeyValue) WithoutReorderingButtons() *KeyValue {
+	k.withoutReorderingButtons = true
+
+	return k
+}
+
 func (k *KeyValue) bind(probe *bind.Probe) (schema.Component, []bind.Input, error) {
 	column, err := probe.Resolve(k.ptr)
 	if err != nil {
 		return schema.Component{}, nil, err
 	}
 	var problems []error
-	pairs := valueType(column.Type)
-	if inner, ok := bind.JSONValue(pairs); ok {
-		pairs = inner
-	}
-	if pairs != reflect.TypeFor[map[string]string]() {
-		problems = append(problems, fmt.Errorf("the %s field edits pairs of text, which its column, of type %s, can't hold: use a db.JSON[map[string]string]", column.Column, column.Type))
-	} else {
+	pairs := bind.ValueType(column.Type)
+	ordered := pairs == reflect.TypeFor[[][2]string]()
+	switch {
+	case ordered:
+		k.defaultUnlessSet([][2]string{})
+	case pairs == reflect.TypeFor[map[string]string]():
 		k.defaultUnlessSet(map[string]string{})
+		if k.withoutReorderingButtons {
+			problems = append(problems, fmt.Errorf("the %s field leaves out the buttons that move its rows, which has no effect on its column, a map, whose pairs keep no order: use a db.JSON[[][2]string]", column.Column))
+		}
+	default:
+		problems = append(problems, fmt.Errorf("the %s field edits pairs of text, which its column, of type %s, can't hold: use a db.JSON[map[string]string], or a db.JSON[[][2]string] that keeps their order", column.Column, column.Type))
 	}
 	resolved, err := k.resolve(probe)
 	if err != nil {
@@ -139,9 +158,11 @@ func (k *KeyValue) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 	setFlags(map[**bool]bool{
 		&editor.WithoutAdding: k.withoutAdding, &editor.WithoutDeleting: k.withoutDeleting,
 		&editor.WithoutEditingKeys: k.withoutEditingKeys, &editor.WithoutEditingValues: k.withoutEditingValues,
+		&editor.Reorderable: ordered, &editor.WithoutReorderingButtons: k.withoutReorderingButtons,
 	})
 	input := resolved.input
 	input.Wire, input.Dehydrate = unwrapped(column.Type)
+	input.Whole = true
 	component, err := schema.ComponentOf(schema.BuiltinComponent{KeyValue: editor})
 
 	return component, []bind.Input{input}, err

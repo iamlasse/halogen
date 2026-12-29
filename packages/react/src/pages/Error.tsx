@@ -1,33 +1,19 @@
-import {
-    colorClass,
-    describeError,
-    errorDescription,
-    isMember,
-    matches,
-    navigationItems,
-    translator,
-    type ErrorProps,
-    type SharedProps,
-} from '@halogenhq/core';
+import { isMember, translator, type ErrorProps, type SharedProps } from '@halogenhq/core';
+import { errorParts, errorTitle, parentItem, waysOn, type FailedPage, type WayOn } from '@halogenhq/core/error-page';
 import { Head, usePage } from '@inertiajs/react';
-import { controlSurface } from '@/components/fields/control-state';
+import { Brand } from '@/components/brand-logo';
+import { ErrorText } from '@/components/error-text';
 import { PanelLink } from '@/components/panel-link';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
+import { Card, CardContent } from '@/components/ui/card';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import { PanelProvider } from '@/lib/panel-context';
 import type { LayoutProps } from '@/types';
 
-type Props = Omit<ErrorProps, keyof SharedProps> & {
-    // What the page says in place of its status's message, as for a host's page that doesn't render.
-    description?: string;
-    // A page whose code failed to load says so in place of its status, and offers to load it again.
-    loadFailed?: boolean;
-};
+type Props = Omit<ErrorProps, keyof SharedProps> & FailedPage;
 
 // A member sees the page inside the panel's layout, whose header says the message; anyone else on a page of its own.
-// A page opened in a new tab has no way back, so a logged-in user also has a link to the panel's home, and a guest the
-// login.
 export default function Error(props: Props) {
     return (
         <PanelProvider>
@@ -36,46 +22,23 @@ export default function Error(props: Props) {
     );
 }
 
-function ErrorContent({ error, description, loadFailed }: Props) {
+function ErrorContent(failed: Props) {
     const props = usePage().props;
     const t = useTranslator();
-    const title = loadFailed ? t('errors.load_failed') : describeError(t, error.status).title;
+    const title = errorTitle(t, failed);
     const member = isMember(props);
     const actions = (
         <div className={cn('flex flex-wrap gap-2', !member && 'justify-center')}>
-            {window.history.length > 1 && (
+            {waysOn(props, t, failed).map((way, index) => (
                 <Button
-                    variant="outline"
-                    className={cn('h-control', controlSurface)}
-                    onClick={() => window.history.back()}
+                    key={way.to}
+                    variant={index === 0 ? 'default' : 'outline'}
+                    className="max-w-full"
+                    {...leads(way)}
                 >
-                    {t('errors.actions.back')}
+                    <span className="truncate">{way.label}</span>
                 </Button>
-            )}
-            {loadFailed ? (
-                <Button
-                    className={cn('h-control', colorClass('primary', 'solid'))}
-                    onClick={() => window.location.reload()}
-                >
-                    {t('errors.actions.reload')}
-                </Button>
-            ) : props.auth?.user ? (
-                <Button
-                    className={cn('h-control', colorClass('primary', 'solid'))}
-                    render={<PanelLink href={props.panel.homeUrl ?? props.panel.path} />}
-                >
-                    {t('errors.actions.go_to', { label: homeLabel(props, t) })}
-                </Button>
-            ) : (
-                props.panel?.loginUrl && (
-                    <Button
-                        className={cn('h-control', colorClass('primary', 'solid'))}
-                        render={<a href={props.panel.loginUrl} />}
-                    >
-                        {t('errors.actions.login')}
-                    </Button>
-                )
-            )}
+            ))}
         </div>
     );
 
@@ -84,40 +47,47 @@ function ErrorContent({ error, description, loadFailed }: Props) {
     return (
         <main
             data-halogen-density={props.panel?.density}
-            className="flex min-h-svh flex-col items-center justify-center gap-region bg-background p-page text-center"
+            data-halogen-auth-page=""
+            className="flex min-h-svh flex-col items-center justify-center gap-6 bg-background p-5 text-center sm:bg-sidebar sm:p-6"
         >
-            <Head title={title} />
-            <div className="flex max-w-md flex-col items-center gap-1">
-                {!loadFailed && <p className="text-label text-muted-foreground">{error.status}</p>}
-                <h1 className="page-title">{title}</h1>
-                <p className="mt-1 text-sm text-pretty text-muted-foreground">
-                    {description ?? errorDescription(t, error)}
-                </p>
-            </div>
-            {actions}
+            <Head title={props.panel ? `${title} · ${props.panel.brandName}` : title} />
+            {props.panel && <Brand panel={props.panel} />}
+            <Card
+                data-halogen-card=""
+                data-halogen-auth-card=""
+                className="w-full max-w-md [--card-spacing:0px] max-sm:rounded-none max-sm:bg-transparent max-sm:ring-0 sm:[--card-spacing:--spacing(6)]"
+            >
+                <CardContent className="flex flex-col items-center gap-5">
+                    <div className="flex flex-col items-center gap-1">
+                        {!failed.loadFailed && (
+                            <p className="text-sm font-medium text-muted-foreground">{failed.error.status}</p>
+                        )}
+                        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+                        <p className="mt-1 text-sm text-pretty text-muted-foreground">
+                            <ErrorText parts={errorParts(t, failed)} />
+                        </p>
+                    </div>
+                    {actions}
+                </CardContent>
+            </Card>
         </main>
     );
 }
 
-// The navigation's item that the panel's home leads to, such as a portal's drafts, the dashboard when the home is the
-// panel's own, or else the panel.
-function homeLabel({ panel }: SharedProps, t: ReturnType<typeof useTranslator>) {
-    if (panel.homeUrl === undefined) return t('pages.dashboard.title');
-    const item = navigationItems(panel.navigation ?? []).find((candidate) => candidate.url === panel.homeUrl);
-    return item?.label ?? panel.brandName;
+function leads(way: WayOn) {
+    if (way.to === 'panel') return { render: <PanelLink href={way.url} /> };
+    if (way.to === 'login') return { render: <a href={way.url} /> };
+    return { onClick: () => (way.to === 'back' ? window.history.back() : window.location.reload()) };
 }
 
-// A member's error page sits under the sidebar's item of the URL, such as Posts.
 Error.layout = (props: Props & SharedProps): LayoutProps => {
     const t = translator(props);
-    const title = props.loadFailed ? t('errors.load_failed') : describeError(t, props.error.status).title;
-    const url = window.location.pathname + window.location.search;
-    const item = navigationItems(props.panel?.navigation ?? []).find(
-        (candidate) => candidate.url !== url && matches(candidate.activePattern, url),
-    );
+    const title = errorTitle(t, props);
+    const item = parentItem(props);
+    const parts = errorParts(t, props);
     return {
         title,
-        description: props.description ?? errorDescription(t, props.error),
+        description: parts.length === 1 ? parts[0].text : <ErrorText parts={parts} />,
         breadcrumbs: item ? [{ title: item.label, href: item.url }, { title }] : [{ title }],
     };
 };

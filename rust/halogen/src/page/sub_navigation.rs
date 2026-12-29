@@ -72,7 +72,7 @@ pub(crate) enum SubPage<U> {
     Edit,
     Page(Arc<dyn AnyRecordPage<U>>),
     Relation(RelationManager<U>),
-    Nested { model: TypeId },
+    Nested { model: TypeId, relation: &'static str },
 }
 
 impl<R: ModelResource> SubNavigation<R>
@@ -105,7 +105,8 @@ where
     /// The relation manager `M` as a page of its own, at its relation's name under the record, as
     /// `posts/12/comments`: its table alone, whose rows' and header's actions run as they do in a
     /// manager's tab. The page's writes need the owner's `view` alone, and the related resource's
-    /// policy authorizes each of them.
+    /// policy authorizes each of them. An owner that the manager's `is_visible` hides it for has no
+    /// such page.
     pub fn relation<M>(self) -> Self
     where
         M: ManagesRelation<R::User> + OwnedBy<R::Model> + Default,
@@ -121,6 +122,7 @@ where
     {
         self.push(SubPage::Nested {
             model: TypeId::of::<N::Model>(),
+            relation: N::relation(),
         })
     }
 
@@ -164,6 +166,16 @@ impl<U> SubNavigationPage<U> {
         }
     }
 
+    /// Whether it is the record's View page.
+    pub fn is_view(&self) -> bool {
+        matches!(self.kind, SubPage::View)
+    }
+
+    /// Whether it is the record's edit page.
+    pub fn is_edit(&self) -> bool {
+        matches!(self.kind, SubPage::Edit)
+    }
+
     /// The relation manager of a relation page, which joins the resource's managers.
     pub fn relation_manager(&self) -> Option<&RelationManager<U>> {
         match &self.kind {
@@ -175,7 +187,7 @@ impl<U> SubNavigationPage<U> {
 
 impl<U: PanelUser> SubNavigationPage<U> {
     /// What keeps the pages `pages` of the resource `owner` from booting: a page listed twice, a
-    /// record page's own problems, and a relation page whose manager shows for some owners only.
+    /// record page's own problems, and a relation page at one of the record's own routes.
     pub fn problems(pages: &[Self], owner: &str) -> Vec<String> {
         let mut problems = Vec::new();
         let mut seen: Vec<String> = Vec::new();
@@ -188,17 +200,16 @@ impl<U: PanelUser> SubNavigationPage<U> {
                     page.slug().to_owned()
                 }
                 SubPage::Relation(manager) => {
-                    let manager = manager.manager();
-                    if manager.has_visibility() {
+                    let slug = relation_slug(manager.manager().relationship());
+                    if is_record_segment(&slug) {
                         problems.push(format!(
-                            "{owner}'s relation page `{}` has `is_visible`, which a page of the record's \
-                             sub-navigation can't follow: show it as a tab of `relation_managers` instead",
-                            manager.relationship(),
+                            "{owner}'s relation page `{slug}` takes one of the record's own routes: show it as a tab \
+                             of `relation_managers` instead"
                         ));
                     }
-                    relation_slug(manager.relationship())
+                    slug
                 }
-                SubPage::Nested { model } => format!("{model:?}"),
+                SubPage::Nested { relation, .. } => relation_slug(relation),
             };
             if seen.contains(&key) {
                 problems.push(format!("{owner}'s sub-navigation lists `{key}` twice"));
@@ -221,6 +232,18 @@ impl<U: PanelUser> SubNavigationPage<U> {
 pub trait NestedResource: ModelResource {
     /// The resource of the records that the resource's records belong to.
     type Parent: ModelResource;
+
+    /// The name of the relation manager over the resource's records
+    /// ([`RelationManagers::resource`](crate::relation_manager::RelationManagers::resource)): its slug in snake
+    /// case, as `agenda_items`.
+    fn relation() -> &'static str;
+
+    /// The text of that manager's tab: the resource's navigation label, which its item in the parent record's
+    /// sub-navigation shows.
+    fn tab_label() -> crate::i18n::Label;
+
+    /// The icon of that manager's tab: the resource's navigation icon.
+    fn tab_icon() -> Option<crate::schema::Icon>;
 }
 
 /// What keeps the nested resource `resource` at `slug` from booting: a slug that one of its parent
@@ -258,38 +281,43 @@ pub(crate) async fn sub_navigation<U: PanelUser>(
         .access(user, record, RecordAbility::View)
         .await?
         .allowed();
+    let opens_under = can_view && !resource.authorization().is_in_trash(record)?;
     for page in resource.navigation().sub_navigation() {
         let (label, icon, url, allowed, is_active) = match &page.kind {
             SubPage::View => (
                 panel.trans("resources.pages.view.breadcrumb", &[]),
                 Some(Icon::Eye),
                 base.clone(),
-                can_view,
+                can_view && resource.authorization().has_view_page(),
                 active == ActivePage::View,
             ),
             SubPage::Edit => (
                 panel.trans("resources.pages.edit.breadcrumb", &[]),
                 Some(Icon::Pencil),
                 format!("{base}/edit"),
-                resource
-                    .authorization()
-                    .access(user, record, RecordAbility::Update)
-                    .await?
-                    .allowed(),
+                resource.authorization().has_edit_page()
+                    && resource
+                        .authorization()
+                        .access(user, record, RecordAbility::Update)
+                        .await?
+                        .allowed(),
                 active == ActivePage::Edit,
             ),
             SubPage::Page(page) => (
                 page.label(),
                 page.icon(),
                 format!("{base}/{}", page.slug()),
-                can_view && page.allows(user, record).await?,
+                opens_under && page.allows(user, record).await?,
                 active == ActivePage::Slug(page.slug()),
             ),
             SubPage::Relation(manager) => {
                 let manager = manager.manager();
                 let allowed = can_view
-                    && match panel.resource_of(manager.related_model()) {
-                        Some(related) => related.authorization().can_view_any(Some(user)).await?,
+                    && match panel.managed_resource_of(manager.related_model()) {
+                        Some(related) => {
+                            (!manager.has_visibility() || manager.bind(record, related)?.is_visible())
+                                && related.resource.authorization().can_view_any(Some(user)).await?
+                        }
                         None => false,
                     };
                 (
@@ -300,7 +328,7 @@ pub(crate) async fn sub_navigation<U: PanelUser>(
                     active == ActivePage::Slug(&relation_slug(manager.relationship())),
                 )
             }
-            SubPage::Nested { model } => {
+            SubPage::Nested { model, .. } => {
                 let Some(nested) = panel.nested_resource_of(resource, *model) else {
                     continue;
                 };
@@ -308,7 +336,7 @@ pub(crate) async fn sub_navigation<U: PanelUser>(
                     nested.navigation().navigation_label(),
                     nested.navigation().navigation_icon(),
                     format!("{base}/{}", nested.identity().slug()),
-                    can_view && nested.authorization().can_view_any(Some(user)).await?,
+                    opens_under && nested.authorization().can_view_any(Some(user)).await?,
                     active == ActivePage::Slug(nested.identity().slug()),
                 )
             }
@@ -338,12 +366,16 @@ pub(crate) async fn sub_navigation_badges<U: PanelUser>(
         .sub_navigation()
         .iter()
         .filter_map(|page| match page.kind {
-            SubPage::Nested { model } => panel.nested_resource_of(&**resource, model),
+            SubPage::Nested { model, .. } => panel.nested_resource_of(&**resource, model),
             _ => None,
         })
         .filter(|nested| nested.navigation().navigation_badge(user).is_some())
         .collect();
     if nested.is_empty() {
+        return Ok(None);
+    }
+    let authorization = resource.authorization();
+    if authorization.is_in_trash(&authorization.record(user, key).await?)? {
         return Ok(None);
     }
     let mut listeners = Vec::new();
@@ -378,8 +410,8 @@ pub(crate) async fn sub_navigation_badges<U: PanelUser>(
             let Some(badge) = bound.navigation().navigation_badge(&user) else {
                 continue;
             };
-            if let Some(badge) = badge.await? {
-                badges.insert(panel.link(&format!("/{path}")), badge.into_schema());
+            if let Some(badge) = crate::navigation::shown_badge(badge).await {
+                badges.insert(panel.link(&format!("/{path}")), badge);
             }
         }
         Ok::<_, laravel::Error>(badges)

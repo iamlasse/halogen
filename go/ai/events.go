@@ -1,6 +1,10 @@
 package ai
 
-import "time"
+import (
+	"context"
+	"log/slog"
+	"time"
+)
 
 // AccessTokenCreated is a personal access token that a user created. It never
 // holds the token's plain text.
@@ -17,10 +21,16 @@ type AccessTokenCreated struct {
 	Grant Grant
 	// ExpiresAt is when the token stops working.
 	ExpiresAt time.Time
+	// IP is the client's IP address, and empty outside a request.
+	IP string
+}
+
+func (e AccessTokenCreated) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel access token created", "panel", e.Panel, "actor", e.Actor, "token", e.Token, "grant", e.Grant.String(), "expires_at", e.ExpiresAt, "ip", e.IP)
 }
 
 // AccessTokenRevoked is a personal access token that its user, or an
-// administrator, revoked.
+// administrator, revoked, or that a reset of the user's password ended.
 type AccessTokenRevoked struct {
 	Panel string
 	// Actor is the ID of the user who revoked the token.
@@ -28,6 +38,14 @@ type AccessTokenRevoked struct {
 	// User is the ID of the user whose token it was.
 	User  string
 	Token string
+	// Name is the token's name, such as Claude Code.
+	Name string
+	// IP is the client's IP address, and empty outside a request.
+	IP string
+}
+
+func (e AccessTokenRevoked) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel access token revoked", "panel", e.Panel, "actor", e.Actor, "user", e.User, "token", e.Token, "ip", e.IP)
 }
 
 // ClientAuthorized is an AI client that gained access to a user's account: the
@@ -44,10 +62,14 @@ type ClientAuthorized struct {
 	// Issuer is the identity provider that granted the access, and empty for
 	// the user's own consent.
 	Issuer string
+	// Name is the name that the client gives itself, such as Claude.
+	Name string
+	IP   string
 }
 
 // ClientRevoked is an AI client whose access to a user's account the user, or
-// an administrator, revoked, and the client's tokens with it.
+// an administrator, revoked, or a reset of the user's password ended, and the
+// client's tokens with it.
 type ClientRevoked struct {
 	Panel string
 	// Actor is the ID of the user who revoked the access.
@@ -55,6 +77,9 @@ type ClientRevoked struct {
 	// User is the ID of the user whom the client acted as.
 	User   string
 	Client string
+	// Name is the name that the client gives itself, such as Claude.
+	Name string
+	IP   string
 }
 
 // ScopeElevated is an AI client that a user granted scopes which their earlier
@@ -65,6 +90,9 @@ type ScopeElevated struct {
 	Client string
 	// Added is the scopes that the client gained.
 	Added Grant
+	// Name is the name that the client gives itself, such as Claude.
+	Name string
+	IP   string
 }
 
 // GrantRefused is an identity provider's assertion that the panel refused, for

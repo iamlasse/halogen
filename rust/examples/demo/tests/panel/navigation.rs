@@ -1,17 +1,21 @@
 //! The sidebar: the magazine's four desks with their sorted items, the panel's own items, the Activity
 //! page's item under Administration (T53.5), Categories under Posts (T50.7), the archive of posts
 //! beside them (T50.6), the Website cluster's one item (T50.3), the resources left out of it, the
-//! items each role may see (T23.1), the Calendar's badge and the sidebar's collapsed state (T23.6);
+//! items each role may see (T23.1), the meetups' badge and the sidebar's collapsed state (T23.6);
 //! beside it the resources that the command palette offers Create for on every page (T42.10); the saved
 //! screens, in the assistant's group after the desks for every member whom it admits (T56.8); and the Website
 //! cluster's sub-navigation and path, which lead each role to the members it may open: the
 //! publication's settings, and the Redirects plugin's resource and Check a link page, which the panel
 //! files there with the plugin's configuration (T65.25).
 
+use std::io;
+
 use app::admin::pages::SettingsPage;
 use app::models::{Role, User};
 use halogen::testing::AssertableHalogenPage;
 use halogen::testing::prelude::*;
+use halogen::{Badge, NavigationItem};
+use laravel::foundation::Providers;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 
@@ -60,7 +64,7 @@ async fn resources_appear_in_their_desks_by_sort(app: Application) -> laravel::R
                     "Media"
                 ]
             ],
-            ["Events", ["Meetups", "Venues", "Calendar", "Topics", "Photos"]],
+            ["Events", ["Meetups", "Venues", "Topics", "Photos"]],
             ["Audience", ["Overview", "Subscribers", "Issues"]],
             [
                 "Administration",
@@ -108,6 +112,7 @@ async fn resources_appear_in_their_desks_by_sort(app: Application) -> laravel::R
             "panel.navigation.0.items.2.url",
             "http://localhost/admin/forge/posts/create",
         )
+        .equals("panel.navigation.0.items.2.activePattern", "/admin/forge/posts/create")
         .missing("panel.navigation.0.items.2.openUrlInNewTab")
         .equals("panel.navigation.3.items.1.url", "/admin/forge/backups")
         .equals("panel.navigation.3.items.2.url", "/admin/forge/website")
@@ -134,7 +139,7 @@ async fn each_role_sees_the_items_it_may_open(app: Application) -> laravel::Resu
                     "Newsroom",
                     [["Posts", ["Categories"]], "Archived posts", "New post", "Comments"]
                 ],
-                ["Events", ["Meetups", "Venues", "Calendar"]],
+                ["Events", ["Meetups", "Venues"]],
                 ["Audience", ["Issues"]],
                 ["Administration", ["Staff", "Website"]],
                 ["Assistant", ["Screens"]],
@@ -144,7 +149,7 @@ async fn each_role_sees_the_items_it_may_open(app: Application) -> laravel::Resu
             Role::Contributor,
             json!([
                 ["Newsroom", ["Posts", "Archived posts", "New post", "Comments"]],
-                ["Events", ["Meetups", "Venues", "Calendar"]],
+                ["Events", ["Meetups", "Venues"]],
                 ["Audience", ["Issues"]],
                 ["Administration", ["Staff"]],
                 ["Assistant", ["Screens"]],
@@ -154,7 +159,7 @@ async fn each_role_sees_the_items_it_may_open(app: Application) -> laravel::Resu
             Role::Moderator,
             json!([
                 ["Newsroom", [["Posts", ["Categories"]], "Archived posts", "Comments"]],
-                ["Events", ["Meetups", "Venues", "Calendar", "Photos"]],
+                ["Events", ["Meetups", "Venues", "Photos"]],
                 ["Audience", ["Overview", "Subscribers", "Issues"]],
                 ["Assistant", ["Screens"]],
             ]),
@@ -205,7 +210,7 @@ async fn a_members_sidebar_follows_their_role_and_not_their_other_attributes(app
         sidebar(&demoted),
         json!([
             ["Newsroom", ["Posts", "Archived posts", "New post", "Comments"]],
-            ["Events", ["Meetups", "Venues", "Calendar"]],
+            ["Events", ["Meetups", "Venues"]],
             ["Audience", ["Issues"]],
             ["Administration", ["Staff"]],
             ["Assistant", ["Screens"]],
@@ -249,6 +254,19 @@ async fn the_first_paint_draws_the_posts_icon_and_shows_categories_under_them(ap
     // Lucide's newspaper ends with its picture.
     let newspaper = r#"<rect height="4" rx="1" width="8" x="10" y="6"/></svg>Posts</div>"#;
     assert!(html.contains(&format!(r#"{newspaper}<div class="item child">Categories</div>"#)));
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_first_paint_titles_the_posts_list(app: Application) -> laravel::Result<()> {
+    let masthead = Masthead::hire().await?;
+    let html = app
+        .get("/admin/forge/posts")
+        .acting_as_past_challenge(&masthead.editor)
+        .await
+        .assert_ok()
+        .text();
+    assert!(html.contains(r#"<div class="title"><bdi>Posts</bdi></div>"#), "{html}");
     Ok(())
 }
 
@@ -346,5 +364,46 @@ async fn the_clusters_path_leads_to_the_first_member_the_user_may_open(app: Appl
         .acting_as_past_challenge(&masthead.moderator)
         .await
         .assert_status(403);
+    Ok(())
+}
+
+fn with_a_count_that_is_down() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            *providers = Providers::default();
+            providers.add(
+                app::admin::panel()
+                    .navigation_item(
+                        NavigationItem::new("Tips")
+                            .url("/tips")
+                            .badge_with(|_: User| async { Err(io::Error::other("the tips are down").into()) }),
+                    )
+                    .navigation_item(
+                        NavigationItem::new("Letters")
+                            .url("/letters")
+                            .badge_with(|_: User| async { Ok(Some(Badge::new(3))) }),
+                    ),
+            );
+            providers.add(app::write::panel());
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_count_that_is_down)]
+async fn a_badge_that_fails_is_reported_and_the_others_show(app: Application) -> laravel::Result<()> {
+    let masthead = Masthead::hire().await?;
+    let dashboard = app.get("/admin/forge").acting_as_past_challenge(&masthead.admin).await;
+    let badges = app
+        .get("/admin/forge")
+        .header("X-Inertia", "true")
+        .header("X-Inertia-Version", &dashboard.assert_halogen().page().version)
+        .header("X-Inertia-Partial-Component", "Halogen/Dashboard")
+        .header("X-Inertia-Partial-Data", "navigationBadges")
+        .acting_as_past_challenge(&masthead.admin)
+        .await;
+    badges.assert_ok().assert_reported::<io::Error>();
+    badges
+        .assert_halogen_partial_reload()
+        .equals("navigationBadges", json!({ "/letters": { "label": "3" } }));
     Ok(())
 }

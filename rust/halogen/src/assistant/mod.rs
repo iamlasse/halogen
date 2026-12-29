@@ -4,24 +4,29 @@
 
 mod calls;
 pub(crate) mod conversation;
-mod provider;
+pub(crate) mod provider;
 mod providers;
+pub(crate) mod question;
 mod run;
 mod settings;
 mod steps;
 mod store;
 mod stream;
 pub(crate) mod transcript;
+pub(crate) mod undone;
 
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use laravel::ai::IntoProvider;
 use laravel::rate_limit::Limit;
 use laravel::time::{ToSpan, ZonedDateTimeArithmetic};
 
-pub(crate) use self::providers::Provider;
+pub use self::provider::{
+    BoxTextProvider, ContentPart, FinishReason, Message, ReplayBlock, Role, StepEvent, StepRequest, StepResponse,
+    StepStream, TextProvider, ToolCall, ToolDefinition, ToolResult, Usage,
+};
+pub use self::providers::{Anthropic, OpenAi, OpenAiCompatible, is_failoverable};
 pub use self::settings::Settings;
 pub use self::store::{
     ConversationCursor, ConversationRow, ConversationStore, MessageRow, NewConversation, NewMessage,
@@ -29,11 +34,11 @@ pub use self::store::{
 pub(crate) use self::store::{Conversations, of};
 use crate::PanelUser;
 use crate::action::ActionName;
-use crate::i18n::Label;
+use crate::i18n::{self, Label};
 use crate::panel::AbilityList;
 use crate::resource::{BoxAbility, BoxFuture};
 use crate::schema::{AssistantPanel, Key, KeyBinding};
-use crate::widgets::{LoneWidget, Widget, WidgetOptions, lone};
+use crate::widgets::{LoneWidget, Widget, WidgetOptions, hidden_by_default_problem, lone};
 
 /// The panel's assistant: who may open it, and what an empty conversation offers.
 ///
@@ -62,10 +67,10 @@ pub struct Assistant<U> {
     pub(crate) max_steps: u32,
 }
 
-type BoxProviderWith<U> = Arc<dyn for<'a> Fn(&'a U) -> BoxFuture<'a, Provider> + Send + Sync>;
+type BoxProviderWith<U> = Arc<dyn for<'a> Fn(&'a U) -> BoxFuture<'a, BoxTextProvider> + Send + Sync>;
 
 enum Source<U> {
-    Fixed(Provider),
+    Fixed(BoxTextProvider),
     PerUser(BoxProviderWith<U>),
 }
 
@@ -104,7 +109,7 @@ impl<U> Clone for Source<U> {
 }
 
 /// A callback that gives a user's provider: an `async fn` or an async closure that takes the user and
-/// returns what `laravel::ai`'s `provider` takes, such as `Anthropic::with_api_key(..)` or a `ProviderTarget`.
+/// returns a [`TextProvider`].
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a callback that gives a `{U}`'s provider",
     label = "expected an async closure or function that takes `&{U}`",
@@ -112,7 +117,7 @@ impl<U> Clone for Source<U> {
 )]
 pub trait ProviderWith<'a, U: 'a>: Fn(&'a U) -> Self::Future {
     /// The provider that it gives.
-    type Provider: IntoProvider + 'static;
+    type Provider: TextProvider;
     /// The callback's future.
     type Future: Future<Output = laravel::Result<Self::Provider>> + Send + 'a;
 }
@@ -121,7 +126,7 @@ impl<'a, U: 'a, F, Fut, P> ProviderWith<'a, U> for F
 where
     F: Fn(&'a U) -> Fut,
     Fut: Future<Output = laravel::Result<P>> + Send + 'a,
-    P: IntoProvider + 'static,
+    P: TextProvider,
 {
     type Provider = P;
     type Future = Fut;
@@ -130,7 +135,7 @@ where
 /// The start of the current day of the panel's time zone `zone`, and of the next, which a daily
 /// budget counts between.
 pub(crate) fn budget_day(zone: &str) -> laravel::Result<(laravel::time::Timestamp, laravel::time::Timestamp)> {
-    let zone = laravel::time::tz::TimeZone::get(zone).unwrap_or(laravel::time::tz::TimeZone::UTC);
+    let zone = i18n::time_zone(zone).unwrap_or(laravel::time::tz::TimeZone::UTC);
     let failed = |error: laravel::time::Error| laravel::Error::msg(error.to_string());
     let today = laravel::now().with_time_zone(zone).start_of_day().map_err(failed)?;
     let tomorrow = today.tomorrow().map_err(failed)?.start_of_day().map_err(failed)?;
@@ -139,10 +144,10 @@ pub(crate) fn budget_day(zone: &str) -> laravel::Result<(laravel::time::Timestam
 
 /// The provider that answers in every panel's place, which the test kit's fake sets with `app.swap`.
 #[derive(Clone, Default)]
-pub(crate) struct Answering(pub(crate) Option<Provider>);
+pub(crate) struct Answering(pub(crate) Option<BoxTextProvider>);
 
 impl Answering {
-    async fn provider() -> Option<Provider> {
+    async fn provider() -> Option<BoxTextProvider> {
         laravel::resolve::<Self>()
             .await
             .ok()
@@ -216,7 +221,7 @@ impl<U: Send + Sync + 'static> Assistant<U> {
         self
     }
 
-    /// The questions that an empty conversation offers to start with, four at most.
+    /// The questions that an empty conversation offers to start with. The first four show.
     #[must_use]
     pub fn suggestions<I>(mut self, suggestions: I) -> Self
     where
@@ -310,19 +315,20 @@ impl<U: Send + Sync + 'static> Assistant<U> {
         self
     }
 
-    /// Answers with `provider`, anything that `laravel::ai`'s `provider` takes, in place of the one
-    /// that the environment names, such as an endpoint that `AI_PROVIDER` doesn't list:
+    /// Answers with `provider` in place of the one that the environment names, such as an endpoint
+    /// that `AI_PROVIDER` doesn't list:
     ///
     /// ```ignore
     /// assistant.provider(OpenAiCompatible::new("https://api.groq.com/openai/v1").api_key(key).default_model("openai/gpt-oss-120b"))
     /// ```
     #[must_use]
-    pub fn provider(mut self, provider: impl IntoProvider + 'static) -> Self {
-        self.provider = Some(Source::Fixed(Provider::new(provider)));
+    pub fn provider(mut self, provider: impl TextProvider) -> Self {
+        self.provider = Some(Source::Fixed(BoxTextProvider::new(provider)));
         self
     }
 
-    /// Answers each user with the provider that `provider` gives, such as their tenant's own key.
+    /// Answers each user with the provider that `provider` gives, such as their tenant's own key. A
+    /// callback whose users differ in the wire returns a [`BoxTextProvider`].
     ///
     /// ```ignore
     /// assistant.provider_with(async |_: &User| Ok(Anthropic::with_api_key(publication().await?.ai_key)))
@@ -334,14 +340,14 @@ impl<U: Send + Sync + 'static> Assistant<U> {
     {
         self.provider = Some(Source::PerUser(Arc::new(move |user| {
             let provider = provider(user);
-            Box::pin(async move { Ok(Provider::new(provider.await?)) })
+            Box::pin(async move { Ok(BoxTextProvider::new(provider.await?)) })
         })));
         self
     }
 
     /// The provider that answers `user`: [`provider_with`](Self::provider_with)'s, the one that
     /// [`provider`](Self::provider) sets, or the environment's, which may be none.
-    pub(crate) async fn provider_for(&self, user: &U) -> laravel::Result<Option<Provider>> {
+    pub(crate) async fn provider_for(&self, user: &U) -> laravel::Result<Option<BoxTextProvider>> {
         if let Some(provider) = Answering::provider().await {
             return Ok(Some(provider));
         }
@@ -351,22 +357,12 @@ impl<U: Send + Sync + 'static> Assistant<U> {
             None => Ok(laravel::config()
                 .section::<Settings>()
                 .provider()
-                .map_err(laravel::Error::msg)?
-                .map(Provider::new)),
+                .map_err(laravel::Error::msg)?),
         }
     }
 
     pub(crate) fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        if let Suggestions::Fixed(suggestions) = &self.suggestions
-            && suggestions.len() > MAX_SUGGESTIONS
-        {
-            problems.push(format!(
-                "its assistant offers {} suggestions, and an empty conversation shows {MAX_SUGGESTIONS} at most: keep \
-                 the questions that matter most",
-                suggestions.len()
-            ));
-        }
         if !(1..=MOST_STEPS).contains(&self.max_steps) {
             problems.push(format!(
                 "its assistant takes {} steps at most, and a run takes from 1 to {MOST_STEPS}",
@@ -375,6 +371,9 @@ impl<U: Send + Sync + 'static> Assistant<U> {
         }
         if self.daily_token_budget == Some(0) {
             problems.push("its assistant's daily token budget is 0, which no message fits: raise it".to_owned());
+        }
+        for widget in self.widgets.iter().filter(|widget| widget.is_hidden_by_default()) {
+            problems.push(hidden_by_default_problem("its assistant", widget.name(), "a dashboard"));
         }
         problems
     }
@@ -412,7 +411,7 @@ impl<U: Send + Sync + 'static> Assistant<U> {
             screens_url: has_screens.then(|| format!("{path}/screens")),
             description: self.description.as_ref().map(Label::text),
             suggestions: match &self.suggestions {
-                Suggestions::Fixed(suggestions) => suggestions.iter().map(Label::text).collect(),
+                Suggestions::Fixed(suggestions) => suggestions.iter().take(MAX_SUGGESTIONS).map(Label::text).collect(),
                 Suggestions::PerUser(suggestions) => suggestions(user)
                     .iter()
                     .take(MAX_SUGGESTIONS)
@@ -461,6 +460,11 @@ impl<U: PanelUser> Assistant<U> {
         );
         self.widgets.push(widget);
         self
+    }
+
+    // The names of the widgets that it offers.
+    pub(crate) fn widget_names(&self) -> Vec<&str> {
+        self.widgets.iter().map(|widget| widget.name()).collect()
     }
 
     // The widget that the assistant offers under `name`.

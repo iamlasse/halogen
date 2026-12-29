@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"maps"
+	"slices"
 	"strings"
 
 	"halogenhq.dev/halogen/schema"
@@ -20,11 +21,56 @@ type Access struct {
 	readOnly map[string]bool
 	// A JSON list is written whole, so one with an item's field that the user may not see or change is read-only.
 	items map[string]Access
+	// confirmed are the columns hidden because they ask for a password that the panel doesn't take of the user.
+	confirmed map[string]bool
+}
+
+type confirmationKey struct{}
+
+// WithoutPassword returns ctx for a user whose password the panel doesn't
+// take: a form leaves out the field that asks for it, and confirm refuses
+// the save that required it until the user confirms that it's them. Without
+// a confirm, the panel takes the password.
+func WithoutPassword(ctx context.Context, confirm func(context.Context) error) context.Context {
+	return context.WithValue(ctx, confirmationKey{}, confirm)
+}
+
+// Confirm is the confirm of [WithoutPassword].
+func Confirm(ctx context.Context) error {
+	if confirm := confirmOf(ctx); confirm != nil {
+		return confirm(ctx)
+	}
+
+	return nil
+}
+
+func confirmOf(ctx context.Context) func(context.Context) error {
+	confirm, _ := ctx.Value(confirmationKey{}).(func(context.Context) error)
+
+	return confirm
 }
 
 // ResolveAccess asks the abilities of inputs, and of their lists' items'
-// fields, about the user on ctx.
+// fields, about the user on ctx, and leaves out the fields that ask for a
+// password that they don't have.
 func ResolveAccess(ctx context.Context, inputs []Input) (Access, error) {
+	access, err := fieldAccess(ctx, inputs)
+	if err != nil || confirmOf(ctx) == nil {
+		return access, err
+	}
+	for _, input := range inputs {
+		if column := input.Field.Column; input.CurrentPassword && !access.hidden[column] {
+			if access.confirmed == nil {
+				access.confirmed = map[string]bool{}
+			}
+			access.hidden[column], access.confirmed[column] = true, true
+		}
+	}
+
+	return access, nil
+}
+
+func fieldAccess(ctx context.Context, inputs []Input) (Access, error) {
 	access := Access{hidden: map[string]bool{}, readOnly: map[string]bool{}}
 	for _, input := range inputs {
 		column := input.Field.Column
@@ -51,7 +97,7 @@ func ResolveAccess(ctx context.Context, inputs []Input) (Access, error) {
 			continue
 		}
 		for _, kind := range input.Items.Kinds {
-			items, err := ResolveAccess(ctx, kind.Inputs)
+			items, err := fieldAccess(ctx, kind.Inputs)
 			if err != nil {
 				return Access{}, err
 			}
@@ -163,6 +209,18 @@ func itemsKey(column, block string) string {
 	return column + "." + block
 }
 
+// Items is the access to the fields of the items of the list column, or of
+// its blocks of the type block.
+func (a Access) Items(column, block string) Access {
+	return a.items[itemsKey(column, block)]
+}
+
+// HidesAny reports whether the access hides a field, of the items of a list
+// too.
+func (a Access) HidesAny() bool {
+	return len(a.hidden) > 0 || slices.ContainsFunc(slices.Collect(maps.Values(a.items)), Access.HidesAny)
+}
+
 func (a Access) isRestricted() bool {
 	return len(a.hidden) > 0 || len(a.readOnly) > 0 || len(a.items) > 0
 }
@@ -172,10 +230,44 @@ func (a Access) IsHidden(column string) bool {
 	return a.hidden[column]
 }
 
+// Confirmed returns the access that shows the fields that a confirmation
+// stands for, and their columns, without those that the user may not write.
+func (a Access) Confirmed() (Access, []string) {
+	columns := slices.DeleteFunc(slices.Collect(maps.Keys(a.confirmed)), func(column string) bool { return a.readOnly[column] })
+	shown := maps.Clone(a.hidden)
+	for _, column := range columns {
+		delete(shown, column)
+	}
+	a.hidden = shown
+
+	return a, columns
+}
+
 // IsLocked reports whether the user may not write the field of column: it
 // is hidden from them, or read-only.
 func (a Access) IsLocked(column string) bool {
 	return a.hidden[column] || a.readOnly[column]
+}
+
+// At is what the user may do with the field at path, such as cover, a
+// repeater item's speakers.headshot or a builder block's
+// sections.sponsor.logo: hidden when it or a list around it is hidden from
+// them, and locked when they may not write one of those.
+func (a Access) At(path string) (hidden, locked bool) {
+	column, rest, nested := strings.Cut(path, ".")
+	hidden, locked = a.IsHidden(column), a.IsLocked(column)
+	if !nested {
+		return hidden, locked
+	}
+	items, ok := a.items[column]
+	if !ok {
+		var block string
+		block, rest, _ = strings.Cut(rest, ".")
+		items = a.items[itemsKey(column, block)]
+	}
+	itemHidden, itemLocked := items.At(rest)
+
+	return hidden || itemHidden, locked || itemLocked
 }
 
 // Without returns the access with the field of column hidden too, such as a
@@ -199,6 +291,15 @@ func (a Access) Hide(record schema.ResourceRecord) {
 		delete(record, column)
 	}
 	a.HideItems(record)
+}
+
+// HideEntries removes from states, what a form's entries show of its record,
+// the values and the URLs of the names that the access hides.
+func (a Access) HideEntries(states schema.EntryStates) {
+	a.Hide(states.Values)
+	for column := range a.hidden {
+		delete(states.URLs, column)
+	}
 }
 
 // HideItems removes the values of the hidden fields of each list's items
@@ -252,14 +353,51 @@ func (a Access) Form(form schema.Form) schema.Form {
 		if a.hidden[column] {
 			return false
 		}
-		if a.readOnly[column] && !EditsRelated(*component) {
-			setProp(component, "readOnly", jsontext.Value("true"))
+		if a.readOnly[column] {
+			dropModals(component)
+			if !EditsRelated(*component) {
+				setProp(component, "readOnly", jsontext.Value("true"))
+			}
 		}
 		a.itemsForm(column, component)
 		return true
 	})
 
 	return form
+}
+
+// dropModals removes from component, a read-only field, the modals of its select and of those of its items.
+func dropModals(component *schema.Component) {
+	component.Props = maps.Clone(component.Props)
+	for _, name := range []string{"createOptionForm", "editOptionForm", "tableSelect", "typeModals"} {
+		delete(component.Props, name)
+	}
+	dropped := func(encoded jsontext.Value) (jsontext.Value, bool) {
+		var children []schema.Component
+		if json.Unmarshal(encoded, &children) != nil {
+			return nil, false
+		}
+		for i := range children {
+			dropModals(&children[i])
+		}
+		kept, err := json.Marshal(children)
+		return kept, err == nil
+	}
+	if kept, ok := dropped(component.Props["children"]); ok {
+		component.Props["children"] = kept
+	}
+	var blocks []map[string]jsontext.Value
+	if json.Unmarshal(component.Props["blocks"], &blocks) != nil {
+		return
+	}
+	for _, block := range blocks {
+		if kept, ok := dropped(block["children"]); ok {
+			block["children"] = kept
+		}
+	}
+	if encoded, err := json.Marshal(blocks, json.Deterministic(true)); err == nil {
+		component.Props["blocks"] = encoded
+	}
 }
 
 func (a Access) itemsForm(column string, component *schema.Component) {
@@ -297,24 +435,42 @@ func (a Access) itemsForm(column string, component *schema.Component) {
 	}
 }
 
-// GrantSelectModals returns form with the modals that grants give the
-// relationship selects, by column, marked on their props.
-func GrantSelectModals(form schema.Form, grants map[string]SelectModals) schema.Form {
-	form.Components = eachField(form.Components, func(column string, component *schema.Component) bool {
-		grant := grants[column]
+func modalProps(grants map[string]SelectModals) map[string]any {
+	props := map[string]any{}
+	typed := map[string]schema.OptionModals{}
+	for kind, grant := range grants {
+		if kind != "" {
+			typed[kind] = schema.OptionModals{
+				CreateOptionForm: shown(grant.CreateOptionForm),
+				EditOptionForm:   shown(grant.EditOptionForm),
+				TableSelect:      shown(grant.TableSelect),
+			}
+			continue
+		}
 		for name, granted := range map[string]bool{
 			"createOptionForm": grant.CreateOptionForm,
 			"editOptionForm":   grant.EditOptionForm,
 			"tableSelect":      grant.TableSelect,
 		} {
 			if granted {
-				setProp(component, name, jsontext.Value("true"))
+				props[name] = true
 			}
 		}
-		return true
-	})
+	}
+	if len(typed) > 0 {
+		props["typeModals"] = typed
+	}
 
-	return form
+	return props
+}
+
+// shown is a flag of the wire that is true or absent.
+func shown(on bool) *bool {
+	if !on {
+		return nil
+	}
+
+	return new(true)
 }
 
 // ResolveDefaults returns the defaults, by column, of the inputs that
@@ -329,6 +485,11 @@ func ResolveDefaults(ctx context.Context, inputs []Input) (map[string]jsontext.V
 		if err != nil {
 			return nil, err
 		}
+		if input.Choice {
+			if value, err = OptionValue(value); err != nil {
+				return nil, err
+			}
+		}
 		if defaults == nil {
 			defaults = map[string]jsontext.Value{}
 		}
@@ -336,6 +497,30 @@ func ResolveDefaults(ctx context.Context, inputs []Input) (map[string]jsontext.V
 	}
 
 	return defaults, nil
+}
+
+// OptionValue returns start, a choice's default, as its options hold it: a
+// number, and each number of a list, becomes text.
+func OptionValue(start jsontext.Value) (jsontext.Value, error) {
+	switch start.Kind() {
+	case '0':
+		return jsontext.AppendQuote(nil, start)
+	case '[':
+		var items []jsontext.Value
+		if err := json.Unmarshal(start, &items); err != nil {
+			return nil, err
+		}
+		for i, item := range items {
+			value, err := OptionValue(item)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = value
+		}
+		return json.Marshal(items)
+	}
+
+	return start, nil
 }
 
 // Fill returns form with values, by column, as the defaults of its fields,

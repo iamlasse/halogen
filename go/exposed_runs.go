@@ -24,13 +24,6 @@ import (
 	"halogenhq.dev/halogen/schema"
 )
 
-func invalidAt(field, message string) error {
-	var invalid validation.Errors
-	invalid.Add(field, message)
-
-	return &web.InputError{Fields: invalid}
-}
-
 // under moves the fields of an invalid input under member, as a program's body nests them.
 func under(member string, err error) error {
 	invalid, ok := errors.AsType[*web.InputError](err)
@@ -84,7 +77,8 @@ type programSelection struct {
 	keys, except []string
 	all          bool
 	filters      map[string]jsontext.Value
-	search, read *string
+	tab, lens    *string
+	search       *string
 }
 
 func selectionOf(value jsontext.Value) (programSelection, error) {
@@ -94,7 +88,7 @@ func selectionOf(value jsontext.Value) (programSelection, error) {
 	}
 	var members map[string]jsontext.Value
 	if value.Kind() != '{' || json.Unmarshal(value, &members) != nil {
-		return selected, invalidAt("selection", "The selection must be an object.")
+		return selected, refusedInput("selection", "The selection must be an object.")
 	}
 	var invalid validation.Errors
 	for _, name := range slices.Sorted(maps.Keys(members)) {
@@ -114,13 +108,16 @@ func selectionOf(value jsontext.Value) (programSelection, error) {
 			wrongType = json.Unmarshal(value, &selected.all) != nil
 		case "filters":
 			wrongType = value.Kind() != '{' || json.Unmarshal(value, &selected.filters) != nil
-		case "search", "read":
+		case "search", "tab", "lens":
 			var text string
 			wrongType = value.Kind() != '"' || json.Unmarshal(value, &text) != nil
-			if name == "search" {
+			switch name {
+			case "search":
 				selected.search = &text
-			} else {
-				selected.read = &text
+			case "tab":
+				selected.tab = &text
+			case "lens":
+				selected.lens = &text
 			}
 		default:
 			invalid.Add(at, fmt.Sprintf("`%s` isn't part of a selection.", name))
@@ -165,14 +162,14 @@ type programRun struct {
 
 func runOn(bulk bool, selected programSelection) (programRun, error) {
 	if bulk {
-		narrows := selected.read != nil || selected.search != nil || len(selected.filters) > 0 || len(selected.except) > 0
+		narrows := selected.tab != nil || selected.lens != nil || selected.search != nil || len(selected.filters) > 0 || len(selected.except) > 0
 		if selected.all && len(selected.keys) == 0 || !selected.all && !narrows {
 			return programRun{target: runsOnRecords, selection: selected}, nil
 		}
-		return programRun{}, invalidAt("selection", "A selection is `keys`, or `all` with an optional `read`, `search`, `filters` and `except`.")
+		return programRun{}, refusedInput("selection", "A selection is `keys`, or `all` with an optional `tab` or `lens`, `search`, `filters` and `except`.")
 	}
 	if selected.all || len(selected.keys) > 1 {
-		return programRun{}, invalidAt("selection.keys", "This action runs on one record: name its key alone.")
+		return programRun{}, refusedInput("selection.keys", "This action runs on one record: name its key alone.")
 	}
 	if len(selected.keys) == 1 {
 		return programRun{target: runsOnRecord, key: selected.keys[0]}, nil
@@ -224,12 +221,14 @@ type readyRun struct {
 // it on so many records, under its label.
 type ranAction struct {
 	outcomes []schema.RecordOutcome
-	data     jsontext.Value
-	batch    string
-	label    string
-	records  int
+	// routeKeys find the records of outcomes that name another key, nil when they name the route's.
+	routeKeys []string
+	data      jsontext.Value
+	batch     string
+	label     string
+	records   int
 	// toast is what the panel's own run would have told, with its Undo, for a caller that offers it.
-	toast *schema.Notification
+	toast *offeredToast
 }
 
 // The run's data is null without any.
@@ -320,6 +319,16 @@ func (e exposed) requiresVersions(action *bind.Action) bool {
 	return requiresVersion(action) && !e.resource.withoutVersionCheck
 }
 
+// takesVersions reports whether the run goes by its records' versions: where the action requires them, or wherever the
+// application's own code sends one.
+func (e exposed) takesVersions(action *bind.Action, sent sentVersions) bool {
+	if e.at == bind.InterfaceProgram {
+		return sent.sent && !e.resource.withoutVersionCheck
+	}
+
+	return e.requiresVersions(action)
+}
+
 // A program sends the version that a read gave, and the run takes the record's own, which it compares again on the
 // record that it locks.
 func (e exposed) ownVersion(r *web.Request, record any, key, sent string) (string, error) {
@@ -340,7 +349,7 @@ func (e exposed) ownVersion(r *web.Request, record any, key, sent string) (strin
 func (e exposed) staleRecords(r *web.Request, keys []string, records []any) error {
 	var named []string
 	for _, record := range records[:min(len(records), namedRecords)] {
-		title, err := e.title(r, record)
+		title, err := e.viewedTitle(r, record)
 		if err != nil {
 			return err
 		}
@@ -365,7 +374,7 @@ func (e exposed) readyOnRecord(r *web.Request, pg *resourcePages, action *bind.A
 		return readyRun{}, err
 	}
 	var version string
-	if e.requiresVersions(action) {
+	if e.takesVersions(action, run.versions) {
 		if !run.versions.sent {
 			return readyRun{}, &missingVersions{[]string{key}}
 		}
@@ -409,7 +418,9 @@ func (e exposed) readyOnRecord(r *web.Request, pg *resourcePages, action *bind.A
 		var result *bind.Result
 		var err error
 		if action.Builtin == bind.BuiltinNone {
-			result, err = pg.runAction(running, asked, key, record)
+			var ran runAnswer
+			ran, err = pg.run(running, asked.onRecord(key, record))
+			result = ran.result
 		} else {
 			err = db.Transaction(running, func(ctx context.Context) error {
 				current, err := e.resource.lockRecord(ctx, record)
@@ -419,7 +430,7 @@ func (e exposed) readyOnRecord(r *web.Request, pg *resourcePages, action *bind.A
 				return pg.runRecovery(ctx, action, current, "")
 			})
 		}
-		if web.StatusOf(err) == http.StatusConflict && version != "" {
+		if _, changed := errors.AsType[*changedVersion](err); changed {
 			return ranAction{}, e.staleRecords(r, []string{key}, []any{record})
 		}
 		if err != nil {
@@ -470,11 +481,11 @@ func (pg *resourcePages) readyAlone(r *web.Request, run actionRun, place runPlac
 			label, batch, err := pg.enqueue(r, run, place.queued, nil, place.page)
 			return ranAction{batch: batch, label: label}, err
 		}
-		result, err := pg.runAlone(r, run, place)
+		ran, err := pg.run(r, run.at(place))
 		if err != nil {
 			return ranAction{}, under("input", err)
 		}
-		return ranWith(nil, result)
+		return ranWith(nil, ran.result)
 	}}
 }
 
@@ -489,7 +500,7 @@ func (e exposed) readyOnRecords(r *web.Request, pg *resourcePages, action *bind.
 		return readyRun{}, err
 	}
 	var versions map[string]any
-	if e.requiresVersions(action) && !run.versions.any {
+	if e.takesVersions(action, run.versions) && !run.versions.any {
 		if versions, err = e.ownVersions(r, keys, run.versions); err != nil {
 			return readyRun{}, err
 		}
@@ -503,7 +514,8 @@ func (e exposed) readyOnRecords(r *web.Request, pg *resourcePages, action *bind.
 	if err != nil {
 		return readyRun{}, err
 	}
-	asked.versions, asked.batch = versions, str.ULID()
+	asked.versions, asked.batch, asked.withoutTitles = versions, str.ULID(), !e.reads()
+	pg.namesViewed = true
 
 	return readyRun{keys: keys, run: func() (ranAction, error) {
 		if isQueued(action) {
@@ -516,17 +528,18 @@ func (e exposed) readyOnRecords(r *web.Request, pg *resourcePages, action *bind.
 		if run.offersUndo {
 			running = pg.collectUndo(running, action)
 		}
-		outcomes, result, err := pg.runOnKeys(running, asked, keys)
+		answer, err := pg.run(running, asked.onKeys(keys))
+		outcomes, result := answer.outcomes, answer.result
 		if err != nil {
 			return ranAction{}, under("input", err)
 		}
-		var toast *schema.Notification
+		var toast *offeredToast
 		if run.offersUndo {
 			if toast, err = keptToast(running, func(r *web.Request) error { return pg.bulkToast(r, action, outcomes) }); err != nil {
 				return ranAction{}, err
 			}
 		}
-		if e.exposure().KeptOut != nil {
+		if e.exposure().KeptOut != nil || !e.reads() {
 			untitle(outcomes)
 		}
 		ran, err := ranWith(outcomes, result)
@@ -536,14 +549,15 @@ func (e exposed) readyOnRecords(r *web.Request, pg *resourcePages, action *bind.
 	}}, nil
 }
 
-// A record that is gone has no version to compare, and its run rejects it.
+// A record that is gone has no version to compare, and its run rejects it. The application's own code may send the versions
+// of some records alone.
 func (e exposed) ownVersions(r *web.Request, keys []string, sent sentVersions) (map[string]any, error) {
 	missing := &missingVersions{}
 	asked := map[string]string{}
 	for _, key := range keys {
 		if version, ok := sent.of(key); ok {
 			asked[key] = version
-		} else {
+		} else if e.at != bind.InterfaceProgram {
 			missing.keys = append(missing.keys, key)
 		}
 	}
@@ -555,6 +569,9 @@ func (e exposed) ownVersions(r *web.Request, keys []string, sent sentVersions) (
 	var staleKeys []string
 	var stale []any
 	for _, key := range keys {
+		if _, ok := asked[key]; !ok {
+			continue
+		}
 		record, err := e.resource.find(r, key)
 		if web.StatusOf(err) == http.StatusNotFound {
 			continue
@@ -594,20 +611,22 @@ func untitle(outcomes []schema.RecordOutcome) {
 // selectedKeys resolves a selection to its records' keys, up to the most that a run takes.
 func (e exposed) selectedKeys(r *web.Request, action *bind.Action, selected programSelection) ([]string, error) {
 	asked := url.Values{}
-	if selected.read != nil {
-		asked.Set("read", *selected.read)
+	for name, text := range map[string]*string{"tab": selected.tab, "lens": selected.lens} {
+		if text != nil {
+			asked.Set(name, *text)
+		}
 	}
 	list, asked := e.listFor(asked)
 	most := int(list.resource.declaration().schema.Table.MaxSelectableRecords)
 	if isQueued(action) {
 		most = maxQueuedRecords
 	}
-	tooMany := invalidAt("selection", fmt.Sprintf("The selection holds more than %d records.", most))
+	tooMany := refusedInput("selection", fmt.Sprintf("The selection holds more than %d records.", most))
 	if !selected.all {
-		keys := []string{}
+		keys, seen := []string{}, map[string]bool{}
 		for _, key := range selected.keys {
-			if !slices.Contains(keys, key) {
-				keys = append(keys, key)
+			if !seen[key] {
+				seen[key], keys = true, append(keys, key)
 			}
 		}
 		if len(keys) > most {
@@ -616,7 +635,7 @@ func (e exposed) selectedKeys(r *web.Request, action *bind.Action, selected prog
 		return keys, nil
 	}
 	if e.requiresVersions(action) {
-		return nil, invalidAt("selection", "This action runs on the records whose versions it sends: select them by their keys.")
+		return nil, refusedInput("selection", "This action runs on the records whose versions it sends: select them by their keys.")
 	}
 	// A store's records are selected one at a time, never by a query.
 	if e.resource.isStored() {
@@ -625,14 +644,22 @@ func (e exposed) selectedKeys(r *web.Request, action *bind.Action, selected prog
 	if selected.search != nil {
 		asked.Set("search", *selected.search)
 	}
+	var invalid validation.Errors
 	for name, value := range selected.filters {
+		if !holdsFilter(value) {
+			invalid.Add("filters."+name, "The list can't read this, and the selection would hold more records without it.")
+			continue
+		}
 		filterParams(asked, "filter["+name+"]", value)
+	}
+	if len(invalid) > 0 {
+		return nil, under("selection", &web.InputError{Fields: invalid})
 	}
 	seen, err := list.resource.tableFor(r)
 	if err != nil {
 		return nil, err
 	}
-	query, _, err := list.clientQuery(seen.list, asked)
+	query, _, err := list.clientQuery(r, seen.list, asked)
 	if err != nil {
 		return nil, under("selection", err)
 	}
@@ -645,6 +672,35 @@ func (e exposed) selectedKeys(r *web.Request, action *bind.Action, selected prog
 	}
 
 	return keys, nil
+}
+
+// A query string holds neither a blank value nor an empty list or object, which would leave the filter out.
+func holdsFilter(value jsontext.Value) bool {
+	switch value.Kind() {
+	case '"':
+		return !isBlankText(value)
+	case '[':
+		var items []jsontext.Value
+		return json.Unmarshal(value, &items) == nil && len(items) > 0 && !slices.ContainsFunc(items, func(item jsontext.Value) bool {
+			return !slices.Contains([]jsontext.Kind{'"', '0', 't', 'f'}, item.Kind()) || !holdsFilter(item)
+		})
+	case '{':
+		var fields map[string]jsontext.Value
+		if json.Unmarshal(value, &fields) != nil {
+			return false
+		}
+		// A blank field sets nothing.
+		maps.DeleteFunc(fields, func(_ string, field jsontext.Value) bool { return field.Kind() == 'n' || isBlankText(field) })
+		return len(fields) > 0 && !slices.ContainsFunc(slices.Collect(maps.Values(fields)), func(field jsontext.Value) bool { return !holdsFilter(field) })
+	}
+
+	return true
+}
+
+func isBlankText(value jsontext.Value) bool {
+	var text string
+
+	return value.Kind() == '"' && json.Unmarshal(value, &text) == nil && strings.TrimSpace(text) == ""
 }
 
 // A filter's JSON is its query string's: a list as key[], and an object as key[field].
@@ -695,8 +751,30 @@ func (p *panel) panelRun(name string) (panelRun, bool) {
 	return panelRun{}, false
 }
 
+// needsSubscription reports whether the action's page, or else the panel, needs the tenant's subscription.
+func (o panelRun) needsSubscription() bool {
+	var own *bool
+	if o.page != nil {
+		own = subscriptionOf(o.page)
+	}
+
+	return o.panel.requiresSubscription(own)
+}
+
+// subscribed refuses the action that needs a subscription which the tenant lacks.
+func (o panelRun) subscribed(ctx context.Context) error {
+	if !o.needsSubscription() {
+		return nil
+	}
+
+	return o.panel.unsubscribed(ctx)
+}
+
 // shows asks whether the user may run the action, whatever password it asks for.
 func (o panelRun) shows(r *web.Request) error {
+	if err := o.subscribed(r); err != nil {
+		return err
+	}
 	if o.page != nil {
 		if err := o.page.allows(r); err != nil {
 			return err

@@ -21,6 +21,7 @@ import (
 	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/oauth"
+	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/internal/tenant"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
@@ -33,14 +34,21 @@ const (
 	newTokenQuery = "new_token=1"
 )
 
-// The MCP server that a token connects to: none in a panel that serves its HTTP API alone.
-func (p *panel) tokenMCPURL(ctx context.Context) *string {
+// The MCP server that a token connects to: the current tenant's in a panel with tenants, where a call runs under one,
+// and none in a panel that serves its HTTP API alone.
+func (p *panel) tokenMCPURL(ctx context.Context) (*string, error) {
 	if p.ai.mcp == nil {
-		return nil
+		return nil, nil
 	}
 	url := p.mcpURL(ctx)
+	if current, ok := tenantOf(ctx); ok && p.tenancy != nil {
+		var err error
+		if url, err = p.tenantServerURL(ctx, tokenServerMCP, current.Segment); err != nil {
+			return nil, err
+		}
+	}
 
-	return &url
+	return &url, nil
 }
 
 func (p *panel) keepsAIAccess() bool {
@@ -83,68 +91,78 @@ type tokenOffer struct {
 	lifetimes []int
 }
 
-func (p *panel) tokenOffer(ctx context.Context, tenants []tenant.Current) (tokenOffer, error) {
-	offer, err := p.aiOffer(ctx, tenants, true, true)
+func (p *panel) tokenOffer(r *web.Request, tenants []tenant.Current) (tokenOffer, error) {
+	offer, err := p.aiOffer(r, tenants, true, true)
 	if err != nil {
 		return tokenOffer{}, err
 	}
-	offer.lifetimes = tokenLifetimes(p.ai.tokens.LongestLifetime())
+	offer.lifetimes = tokenLifetimes(p.ai.tokens.BindAccessTokens().MaxLifetime)
 
 	return offer, nil
 }
 
 // A client's token is for one server alone (RFC 8707), so its consent offers what that server opens.
-func (p *panel) clientOffer(ctx context.Context, server tokenServer) (tokenOffer, error) {
-	tenants, err := p.tenantsOf(ctx, p.users.Current(ctx))
+func (p *panel) clientOffer(r *web.Request, server tokenServer) (tokenOffer, error) {
+	tenants, err := p.tenantsOf(r, p.users.Current(r))
 	if err != nil {
 		return tokenOffer{}, err
 	}
 
-	return p.aiOffer(ctx, tenants, server == tokenServerMCP, server == tokenServerAPI)
+	return p.aiOffer(r, tenants, server == tokenServerMCP, server == tokenServerAPI)
 }
 
 // withMCP and withAPI say whether the offer reaches what the MCP server opens and what the API opens.
-func (p *panel) aiOffer(ctx context.Context, tenants []tenant.Current, withMCP, withAPI bool) (tokenOffer, error) {
+func (p *panel) aiOffer(r *web.Request, tenants []tenant.Current, withMCP, withAPI bool) (tokenOffer, error) {
 	offer := tokenOffer{resources: []schema.AIResourceOption{}, tenants: tenants}
 	offered := map[ai.Scope]bool{}
+	var undecided []undecidedScopes
 	for _, resource := range p.resources {
 		exposures := p.openExposures(resource, withMCP, withAPI)
 		if resource.isNested() || len(exposures) == 0 {
 			continue
 		}
-		lists, err := isAllowed(resource.authorizeViewAny(ctx))
+		lists, err := isAllowed(resource.authorizeViewAny(r))
 		if err != nil {
 			return tokenOffer{}, err
 		}
 		if !lists {
 			continue
 		}
-		offer.resources = append(offer.resources, schema.AIResourceOption{Value: resource.labels.Slug, Label: resource.labels.In(ctx).NavigationLabel})
-		var opened []ai.Scope
+		offer.resources = append(offer.resources, schema.AIResourceOption{Value: resource.labels.Slug, Label: resource.labels.In(r).NavigationLabel})
+		opensCreate := false
+		var onRecords []ai.Scope
 		for _, exposure := range exposures {
 			offered[ai.ScopeRead] = offered[ai.ScopeRead] || exposure.Reads
-			if exposure.Creates || exposure.Updates || len(exposure.RelationManagers) > 0 {
-				opened = append(opened, ai.ScopeWrite)
+			opensCreate = opensCreate || exposure.Creates
+			if exposure.Updates || len(exposure.RelationManagers) > 0 {
+				onRecords = append(onRecords, ai.ScopeWrite)
 			}
 			if exposure.Deletes {
-				opened = append(opened, ai.ScopeDelete)
+				onRecords = append(onRecords, ai.ScopeDelete)
 			}
 			if exposure.HasActions() {
-				opened = append(opened, ai.ScopeActions)
+				onRecords = append(onRecords, ai.ScopeActions)
 			}
 		}
-		if len(opened) == 0 {
+		if !opensCreate && len(onRecords) == 0 {
 			continue
 		}
-		creates, err := isAllowed(resource.authorizeCreate(ctx))
+		creates, err := isAllowed(resource.authorizeCreate(r))
 		if err != nil {
 			return tokenOffer{}, err
 		}
-		if creates {
-			for _, scope := range opened {
-				offered[scope] = true
-			}
+		if !creates {
+			undecided = append(undecided, undecidedScopes{resource, exposures, onRecords})
+			continue
 		}
+		// The records that they have yet to create are theirs to work on.
+		for _, scope := range onRecords {
+			offered[scope] = true
+		}
+		offered[ai.ScopeWrite] = offered[ai.ScopeWrite] || opensCreate
+	}
+	if err := p.offerByRecords(r, tenants, undecided, offered); err != nil {
+		return tokenOffer{}, err
 	}
 	for _, scope := range ai.Scopes() {
 		if offered[scope] {
@@ -206,10 +224,10 @@ func (o tokenOffer) selectedTenants(consent ai.Grant) []string {
 // What the resource opens to the MCP server with withMCP, and to the HTTP API with withAPI, that the panel serves.
 func (p *panel) openExposures(resource *resource, withMCP, withAPI bool) []bind.Exposure {
 	var open []bind.Exposure
-	if exposure := resource.exposures[bind.InterfaceAI]; withMCP && p.ai.mcp != nil && exposure.IsOpen() {
+	if exposure := resource.exposure(p, bind.InterfaceAI); withMCP && p.ai.mcp != nil && exposure.IsOpen() {
 		open = append(open, exposure)
 	}
-	if exposure := resource.exposures[bind.InterfaceAPI]; withAPI && p.ai.api != nil && exposure.IsOpen() {
+	if exposure := resource.resolved.exposures[bind.InterfaceAPI]; withAPI && p.ai.api != nil && exposure.IsOpen() {
 		open = append(open, exposure)
 	}
 
@@ -292,43 +310,47 @@ func scopeNames(scopes []ai.Scope) []string {
 
 // The tokens and the clients of user. record is the path of their View page, which an admin reads, and empty on the
 // user's own page.
-func (p *panel) aiAccess(ctx context.Context, user auth.Authenticatable, record string) (*schema.AIAccessState, error) {
-	tenants, err := p.tenantsOf(ctx, user)
+func (p *panel) aiAccess(r *web.Request, user auth.Authenticatable, record string) (*schema.AIAccessState, error) {
+	tenants, err := p.tenantsOf(r, user)
 	if err != nil {
 		return nil, err
 	}
 	id := user.AuthIdentifier()
+	mcpURL, err := p.tokenMCPURL(r)
+	if err != nil {
+		return nil, err
+	}
 	state := &schema.AIAccessState{
-		IsOwn: record == "", MCPURL: p.tokenMCPURL(ctx), Clients: []schema.AIClientItem{}, Tokens: []schema.AccessTokenItem{},
+		IsOwn: record == "", MCPURL: mcpURL, Clients: []schema.AIClientItem{}, Tokens: []schema.AccessTokenItem{},
 	}
 	if p.ai.tokens != nil {
-		tokens, err := p.ai.tokens.List(ctx, id)
+		tokens, err := p.ai.tokens.List(r, p.channelPath(), id)
 		if err != nil {
 			return nil, err
 		}
 		for _, token := range tokens {
-			state.Tokens = append(state.Tokens, p.accessTokenItem(ctx, token, tenants))
+			state.Tokens = append(state.Tokens, p.accessTokenItem(r, token, tenants))
 		}
-		location, err := p.urlHere(ctx, record+accessTokensPath)
+		location, err := p.urlHere(r, record+accessTokensPath)
 		if err != nil {
 			return nil, err
 		}
 		state.TokensURL = &location
 		if state.IsOwn {
-			offer, err := p.tokenOffer(ctx, tenants)
+			offer, err := p.tokenOffer(r, tenants)
 			if err != nil {
 				return nil, err
 			}
-			state.NewToken = offer.options(p.rootURL(ctx) + "/confirm-password")
+			state.NewToken = offer.options(p.rootURL(r) + "/confirm-password")
 		}
 	}
 	if p.ai.oauth != nil {
-		connections, err := p.ai.oauth.Connections(ctx, id)
+		connections, err := p.ai.oauth.Connections(r, id)
 		if err != nil {
 			return nil, err
 		}
-		state.Clients = p.aiClientItems(ctx, connections, tenants)
-		location, err := p.urlHere(ctx, record+aiClientsPath)
+		state.Clients = p.aiClientItems(r, connections, tenants)
+		location, err := p.urlHere(r, record+aiClientsPath)
 		if err != nil {
 			return nil, err
 		}
@@ -530,16 +552,19 @@ func (p *panel) storeAccessToken(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	user := auth.ID(r)
-	created, err := p.ai.tokens.Create(r, user, ai.TokenOptions{
+	created, err := p.ai.tokens.Create(r, p.channelPath(), user, ai.TokenOptions{
 		Name: strings.TrimSpace(asked.Name), Grant: grant, ExpiresIn: time.Duration(asked.ExpiresInDays) * day,
 	})
 	if err != nil {
 		return web.Fail(err)
 	}
-	p.dispatchAI(r, ai.AccessTokenCreated{Actor: user, Token: created.ID, Name: created.Name, Grant: created.Grant, ExpiresAt: created.ExpiresAt})
+	mcpURL, err := p.tokenMCPURL(r)
+	if err != nil {
+		return web.Fail(err)
+	}
 
 	return web.JSON(schema.CreatedAccessToken{
-		PlainText: created.PlainText(), Token: p.accessTokenItem(r, created.AccessToken, tenants), MCPURL: p.tokenMCPURL(r),
+		PlainText: created.PlainText(), Token: p.accessTokenItem(r, created.AccessToken, tenants), MCPURL: mcpURL,
 	}).WithHeader("Cache-Control", "no-store")
 }
 
@@ -585,14 +610,13 @@ func (pg *resourcePages) member(r *web.Request) (string, error) {
 // A token that isn't user's is a 404.
 func (p *panel) revokeToken(r *web.Request, user string) *web.Response {
 	id := r.PathValue("token")
-	revoked, err := p.ai.tokens.Revoke(r, user, id)
+	revoked, err := p.ai.tokens.Revoke(r, p.channelPath(), auth.ID(r), user, id)
 	if err != nil {
 		return web.Fail(err)
 	}
 	if !revoked {
 		return web.Abort(http.StatusNotFound)
 	}
-	p.dispatchAI(r, ai.AccessTokenRevoked{Actor: auth.ID(r), User: user, Token: id})
 	NewNotification(p.trans(r, "ai.tokens.revoked", nil)).Status(schema.StatusSuccess).send(r)
 
 	return web.Back()
@@ -607,8 +631,62 @@ func (p *panel) disconnect(r *web.Request, user string) *web.Response {
 	if connection == nil {
 		return web.Abort(http.StatusNotFound)
 	}
-	p.dispatchAI(r, ai.ClientRevoked{Actor: auth.ID(r), User: user, Client: connection.ClientID})
+	p.dispatchAI(r, ai.ClientRevoked{Actor: auth.ID(r), User: user, Client: connection.ClientID, Name: connection.Name})
 	NewNotification(p.trans(r, "ai.clients.revoked", nil)).Status(schema.StatusSuccess).send(r)
 
 	return web.Back()
+}
+
+// Those of panels that keep access tokens or connected clients of p's users.
+func (p *panel) accessKeepers(panels *registry.Panels) []*panel {
+	var keepers []*panel
+	for _, registered := range panels.All() {
+		if keeper, ok := registered.(*panel); ok && keeper.users.Type() == p.users.Type() && keeper.keepsAIAccess() {
+			keepers = append(keepers, keeper)
+		}
+	}
+
+	return keepers
+}
+
+// endAccessOf ends the user's access tokens and connected clients in p, and reports whether they had any.
+func (p *panel) endAccessOf(r *web.Request, user string) (bool, error) {
+	// For p's activity log, whichever panel serves the request.
+	r = r.WithContext(context.WithValue(r.Context(), panelKey{}, p))
+	ended := false
+	if p.ai.tokens != nil {
+		tokens, err := p.ai.tokens.List(r, p.channelPath(), user)
+		if err != nil {
+			return false, err
+		}
+		for _, token := range tokens {
+			if !token.ExpiresAt.After(date.Now(r)) {
+				continue
+			}
+			revoked, err := p.ai.tokens.Revoke(r, p.channelPath(), user, user, token.ID)
+			if err != nil {
+				return false, err
+			}
+			ended = ended || revoked
+		}
+	}
+	if p.ai.oauth != nil {
+		connections, err := p.ai.oauth.Connections(r, user)
+		if err != nil {
+			return false, err
+		}
+		for _, connection := range connections {
+			// A client connected to both servers is listed twice, and gone at its second.
+			disconnected, err := p.ai.oauth.Disconnect(r, user, connection.ID)
+			if err != nil {
+				return false, err
+			}
+			if disconnected != nil {
+				p.dispatchAI(r, ai.ClientRevoked{Actor: user, User: user, Client: disconnected.ClientID, Name: disconnected.Name})
+				ended = true
+			}
+		}
+	}
+
+	return ended, nil
 }

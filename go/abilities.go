@@ -10,6 +10,7 @@ import (
 
 	"halogenhq.dev/halogen/ability"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/users"
 )
 
@@ -214,6 +215,9 @@ func (l *abilityList) inputs(inputs []bind.Input) {
 	for _, input := range inputs {
 		l.ability(input.VisibleFor)
 		l.ability(input.EditableFor)
+		if input.Tags != nil {
+			l.ability(input.Tags.NewFor)
+		}
 		if input.Items != nil {
 			for _, kind := range input.Items.Kinds {
 				l.inputs(kind.Inputs)
@@ -281,6 +285,10 @@ func (l *abilityList) table(table bind.Table) {
 	for _, column := range slices.Sorted(maps.Keys(table.VisibleFor)) {
 		l.ability(table.VisibleFor[column])
 	}
+	for _, adjustment := range table.Adjustments {
+		l.inputs(adjustment.Fields)
+		l.adjustments(adjustment.Form)
+	}
 }
 
 func (p *panel) abilityChecks() []abilityCheck {
@@ -291,7 +299,7 @@ func (p *panel) abilityProblems() []error {
 	list := p.listAbilities()
 	problems := append(list.problems, list.policyProblems()...)
 	for i, problem := range problems {
-		problems[i] = fmt.Errorf("halogen: the %s panel: %w", p.id, problem)
+		problems[i] = callsite.Within("halogen: the "+p.id+" panel", problem)
 	}
 
 	return problems
@@ -303,6 +311,9 @@ func (p *panel) listAbilities() *abilityList {
 		declared: map[string]*ability.Declaration{}, reported: map[*ability.Declaration]bool{}, resourceOf: p.resourceOf,
 	}
 	list.add(p.access, p.activity.page)
+	if p.accountDeletion != nil {
+		list.add(p.accountDeletion.ability)
+	}
 	if p.factors != nil {
 		for _, provider := range p.factors.Providers() {
 			for _, action := range p.factorActions[provider.ID()] {
@@ -374,8 +385,12 @@ func (r *resource) listAbilities(list *abilityList) {
 	}
 }
 
-// A manager's export and import ask the policy of the panel's resource of its records, by that policy's names.
+// A manager's export and import ask the policy of the panel's resource of its records, by that policy's names. A
+// manager over a nested resource checks what that resource does, which lists its own.
 func (l *abilityList) relationManager(m *relationManager) {
+	if m.nested != nil {
+		return
+	}
 	l.actions(m.headerSet)
 	for _, related := range slices.SortedFunc(maps.Keys(m.bound), func(a, b *resource) int { return strings.Compare(a.labels.Slug, b.labels.Slug) }) {
 		m.bound[related].listComponents(l)
@@ -388,27 +403,30 @@ func (l *abilityList) relationManager(m *relationManager) {
 	if inner == nil {
 		return
 	}
-	if inner.export != nil {
+	if inner.resolved.export != nil {
 		l.add(users.NamedCheck(inner.abilityName("export"), inner.authorizeExport))
 	}
-	if inner.imports != nil {
+	if inner.resolved.imports != nil {
 		l.add(users.NamedCheck(inner.abilityName("import"), inner.authorizeImport))
 	}
 }
 
 func (r *resource) listComponents(list *abilityList) {
-	for _, items := range r.actions.bound {
+	for _, items := range r.resolved.actions.bound {
 		list.actions(items)
 	}
-	list.formActions(r.actions.form)
-	list.inputs(r.inputs)
-	list.adjustments(r.adjustments)
-	list.entries(r.entries.form)
-	if infolist := r.entries.infolist; infolist != nil {
+	list.formActions(r.resolved.actions.form)
+	list.inputs(r.resolved.inputs)
+	list.adjustments(r.resolved.adjustments)
+	for _, button := range r.resolved.saveButtons {
+		list.ability(button.VisibleFor)
+	}
+	list.entries(r.resolved.entries.form)
+	if infolist := r.resolved.entries.infolist; infolist != nil {
 		list.entries(infolist.Entries)
 		list.adjustments(infolist.Adjustments)
 	}
-	list.table(r.list)
+	list.table(r.resolved.list)
 	list.widgets(r.widgets.boundHeader)
 	list.widgets(r.widgets.boundFooter)
 }

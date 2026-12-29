@@ -11,12 +11,15 @@ use serde_json::{Map, Value};
 use super::badges::ReadBadge;
 use super::builtin::assert_not_builtin;
 use super::definition::{self, ActionSpec, Authorization, Denied, UserBadgeFn, Words};
+use super::result::is_downloading;
 use super::run::{
-    ModalAccess, check_modal, input_json_schema, modal_access, modal_with, throttle, validated, validated_with_files,
+    ModalAccess, RunInput, blank_passwords, check_modal, input_json_schema, modal_access, modal_with, throttle,
+    validated, validated_with_files,
 };
 use super::url::{ResourceUrlAction, UserUrlFn};
 use super::{ActionDefinition, ActionName, ActionResult, ActionState, Input, PendingQueue, RateLimit};
 use crate::form::{FormSpec, UploadTarget};
+use crate::http::precognition::Precognition;
 use crate::macro_support::hooked;
 use crate::panel::{AbilityList, Decider};
 use crate::resource::{BoxAbility, BoxFuture, ErasedRecord, ModelResource, RecordFn};
@@ -38,7 +41,7 @@ use crate::{PanelUser, PolicyAbility};
 ///     fn definition(
 ///         definition: ActionDefinition<(), SyncPartnerFeedInput>,
 ///     ) -> ActionDefinition<(), SyncPartnerFeedInput> {
-///         definition.icon(Icon::RefreshCw).schema((Select::new(SyncPartnerFeedInput::partner).enum_options().required(),))
+///         definition.icon(Icon::RefreshCw).schema([Select::new(SyncPartnerFeedInput::partner).enum_options().required()])
 ///     }
 ///
 ///     async fn authorize(user: &User) -> laravel::Result<Access> {
@@ -94,6 +97,7 @@ pub struct RecordLessAction<U> {
     ability: Option<BoxAbility<U>>,
     destructive: bool,
     without_database_transactions: bool,
+    downloads: bool,
     run: super::queued::RunOptions,
 }
 
@@ -131,7 +135,16 @@ impl<U: Send + Sync + 'static> RecordLessAction<U> {
     }
 
     pub(super) fn builtin(name: BuiltinActionName) -> Self {
-        let mut action = Self::defined(name.as_str(), name.as_str(), ActionSpec::default());
+        Self::builtin_with(name, |definition| definition)
+    }
+
+    pub(super) fn builtin_with(
+        name: BuiltinActionName,
+        configure: impl FnOnce(ActionDefinition<()>) -> ActionDefinition<()>,
+    ) -> Self {
+        let definition = configure(ActionDefinition::new());
+        definition.spec.assert_words_alone(name.as_str());
+        let mut action = Self::defined(name.as_str(), name.as_str(), definition.spec);
         action.schema.resource_action = true;
         action
     }
@@ -165,6 +178,7 @@ impl<U: Send + Sync + 'static> RecordLessAction<U> {
             ability: parts.ability,
             destructive: false,
             without_database_transactions: false,
+            downloads: false,
             run: super::queued::RunOptions::default(),
         }
     }
@@ -206,12 +220,17 @@ impl<U: Send + Sync + 'static> RecordLessAction<U> {
             ability: None,
             destructive: definition.destructive,
             without_database_transactions: definition.without_database_transactions,
+            downloads: definition.downloads,
             run: definition.run,
         }
     }
 
     pub(crate) fn leaves_transactions(&self) -> bool {
         self.without_database_transactions
+    }
+
+    pub(crate) fn is_download(&self) -> bool {
+        self.downloads
     }
 
     pub(super) fn with_runner(mut self, runner: Box<dyn Runner<U>>) -> Self {
@@ -232,7 +251,7 @@ impl<U: Send + Sync + 'static> RecordLessAction<U> {
     }
 
     /// Whether the action destroys or unlinks what it runs on (see [`ActionDefinition::destructive`]).
-    pub fn is_destructive(&self) -> bool {
+    pub(crate) fn is_destructive(&self) -> bool {
         self.destructive
     }
 
@@ -368,6 +387,14 @@ impl<U: Send + Sync + 'static> RecordLessAction<U> {
         runner.authorize(user).await?.authorize()
     }
 
+    // What `authorize` answers alone, whether or not the page shows the action.
+    pub(crate) async fn is_authorized(&self, user: &U) -> laravel::Result<bool> {
+        match &self.runner {
+            Some(runner) => Ok(runner.authorize(user).await?.allowed()),
+            None => Ok(false),
+        }
+    }
+
     /// The form of the action's modal, once it checks that the action is offered to `user`, as
     /// [`authorize`](Self::authorize) does. An action without one is a `404`.
     pub(crate) async fn form_for(&self, user: &U) -> laravel::Result<&FormSpec> {
@@ -378,21 +405,29 @@ impl<U: Send + Sync + 'static> RecordLessAction<U> {
     /// Validates `input` against the action's modal, whose files were uploaded for `uploads`, decodes
     /// it into the action's input and runs the action. Call [`authorize`](Self::authorize) first. A
     /// queued action's run outside its job stops once the input is valid, with the
-    /// [pending run](ActionResult::is_pending_queue) that the job runs with.
+    /// [pending run](ActionResult::is_pending_queue) that the job runs with, and a download's outside
+    /// its link with the [pending download](ActionResult::is_pending_download).
     pub(crate) async fn run(
         &self,
         user: &U,
-        input: Map<String, Value>,
+        input: RunInput,
         uploads: Option<&UploadTarget>,
     ) -> laravel::Result<ActionResult> {
         let runner = self.runner.as_ref().ok_or_else(|| laravel::abort(404))?;
         if self.schema.queued && !super::queued::is_running() {
             validated(self.form.as_ref(), user, input.clone()).await?;
             return Ok(ActionResult::pending_queue(PendingQueue {
-                input,
+                input: blank_passwords(self.form.as_ref(), input.values),
                 label: self.label_text(),
                 options: self.run.clone(),
             }));
+        }
+        if self.downloads && !is_downloading() {
+            validated(self.form.as_ref(), user, input.clone()).await?;
+            return Ok(ActionResult::pending_download(blank_passwords(
+                self.form.as_ref(),
+                input.values,
+            )));
         }
         let (values, files) = validated_with_files(self.form.as_ref(), user, input, uploads).await?;
         let run = match runner.run(user, values) {
@@ -441,13 +476,23 @@ impl<U: PanelUser> RecordLessAction<U> {
     /// under `owner`, the resource's slug or the page's. A run over it is a `429`, and one that
     /// [requires a password confirmation](ActionDefinition::requires_password_confirmation) the user
     /// hasn't given recently a `423`.
-    pub async fn throttle(&self, user: &U, owner: &str) -> laravel::Result<()> {
+    pub(crate) async fn throttle(&self, user: &U, owner: &str, check: Option<&Precognition>) -> laravel::Result<()> {
         // The request that queued the run counted it and asked for the password.
         if self.schema.queued && super::queued::is_running() {
             return Ok(());
         }
-        crate::auth::confirmation::require::<U>(&self.schema, None).await?;
-        throttle(self.rate_limit.as_ref(), user, &format!("{owner}|{}", self.name())).await
+        crate::accounts::confirmation::require::<U>(&self.schema, None, check).await?;
+        // The run of a download's link counts, which makes the file.
+        if self.downloads && !is_downloading() {
+            return Ok(());
+        }
+        throttle(
+            self.rate_limit.as_ref(),
+            user,
+            &format!("{owner}|{}", self.name()),
+            check,
+        )
+        .await
     }
 }
 

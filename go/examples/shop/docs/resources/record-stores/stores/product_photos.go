@@ -1,5 +1,5 @@
-// Package stores holds the record store of the Go edition's page "Build a
-// resource over other data" (docs/go/resources/record-stores.md).
+// Package stores holds the record store of the page "Custom Data Sources"
+// (docs/resources/custom-data-sources.md).
 package stores
 
 //#region resources/record-stores/1

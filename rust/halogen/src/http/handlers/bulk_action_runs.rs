@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use laravel::prelude::*;
@@ -7,17 +7,16 @@ use laravel::validation::{ValidRequest, Validate};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::action::{
-    BulkOutcome, BulkReason, MAX_QUEUED_RECORDS, Outcome, QueuedRun, RecordOutcome, Selection, undo, version_text,
-};
+use super::action_runs::{DOWNLOAD_LIFETIME_MINUTES, PendingDownload};
+use crate::action::run::RunInput;
+use crate::action::{BulkOutcome, MAX_QUEUED_RECORDS, QueuedRun, Selection, undo, version_text};
 use crate::broadcast::gathered;
 use crate::http::precognition::{self, Precognition};
-use crate::i18n::Label;
 use crate::macro_support::boxed;
 use crate::panel::AnyPanel;
-use crate::resource::pages::refuse_read_only;
-use crate::resource::{RunsOn, TableQuery};
-use crate::schema::{ActionItem, BuiltinActionName, Status};
+use crate::resource::pages::{refuse_read_only, table_schema};
+use crate::resource::{RunsOn, TableQuery, UnreadQuery};
+use crate::schema::{ActionItem, Status};
 use crate::tenancy::Segments;
 use crate::{ActionResult, Notification, NotificationAction, Panel, Resource};
 use crate::{PanelId, PanelUser};
@@ -57,6 +56,8 @@ impl BulkActionRun {
     }
 }
 
+// None for a run that a toast on the page refuses: of too many records, or of every one that a query matches which the
+// list doesn't read whole, since the part left out would widen it to records that the user didn't select.
 pub(super) async fn selected_up_to<U: PanelUser>(
     panel: &AnyPanel<U>,
     user: &U,
@@ -64,11 +65,27 @@ pub(super) async fn selected_up_to<U: PanelUser>(
     (selection, max): (&Selection, u64),
     query: &str,
 ) -> laravel::Result<Option<Vec<String>>> {
-    let keys = selection.resolve(resource, user, TableQuery::parse(query), max).await?;
+    let refuse = |message: String| Notification::new(message).status(Status::Danger).send();
+    let query = match selection {
+        Selection::Keys(_) => TableQuery::default(),
+        Selection::All { .. } => {
+            let Some(mut asked) = TableQuery::parse_whole(query) else {
+                refuse(panel.trans("bulk_actions.stale_list", &[]))?;
+                return Ok(None);
+            };
+            asked.apply_filter_defaults(&table_schema(resource, Some(user)).await?, query);
+            asked
+        }
+    };
+    let keys = match selection.resolve(resource, user, query, max).await {
+        Err(error) if error.downcast_ref::<UnreadQuery>().is_some() => {
+            refuse(panel.trans("bulk_actions.stale_list", &[]))?;
+            return Ok(None);
+        }
+        keys => keys?,
+    };
     if keys.is_none() {
-        Notification::new(panel.trans("bulk_actions.too_many", &[("max", &max)]))
-            .status(Status::Danger)
-            .send()?;
+        refuse(panel.trans("bulk_actions.too_many", &[("max", &max)]))?;
     }
     Ok(keys)
 }
@@ -82,23 +99,29 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
     input: ValidRequest<BulkActionRun>,
 ) -> laravel::Result<Response> {
     let resource = &panel.list_at(&user, &slug).await?;
-    boxed(|| run(&panel, &user, resource, &action, input)).await
+    boxed(|| run(&panel, &user, (&slug, resource), &action, input)).await
 }
 
-async fn run<U: PanelUser>(
-    panel: &AnyPanel<U>,
+async fn run<U: PanelUser, I: PanelId>(
+    panel: &Panel<U, I>,
     user: &U,
-    resource: &Arc<dyn Resource<U>>,
+    (path, resource): (&str, &Arc<dyn Resource<U>>),
     action: &str,
     input: ValidRequest<BulkActionRun>,
 ) -> laravel::Result<Response> {
     refuse_read_only(&**resource, user, action, RunsOn::Selection).await?;
     let table = resource.schema().declared().table;
     let (run, request) = input.into_parts();
-    if Precognition::current().is_some() {
+    if let Some(check) = Precognition::current() {
         let validated = resource
             .actions()
-            .run_bulk_action(user, action, &[], BTreeMap::new(), run.input)
+            .run_bulk_action(
+                user,
+                action,
+                &[],
+                BTreeMap::new(),
+                RunInput::sent(run.input, Some(check)),
+            )
             .await;
         return precognition::respond(validated);
     }
@@ -130,16 +153,40 @@ async fn run<U: PanelUser>(
         // queue's jobs then run it on the selected records, which the selection freezes.
         resource
             .actions()
-            .run_bulk_action(user, action, &[], BTreeMap::new(), run.input.clone())
+            .run_bulk_action(user, action, &[], BTreeMap::new(), RunInput::new(run.input.clone()))
             .await?;
         let slug = resource.identity().slug();
         let queued = QueuedRun::bulk(user, (slug, action, &definition.label), keys, versions, run.input);
         let queued = resource.actions().queue_run(user, queued).await;
-        return queued_response(panel, &definition.label, request.header("referer"), queued);
+        return queued_response(panel, request.header("referer"), queued);
     }
     let actions = resource.actions();
-    let outcome = gathered(actions.run_bulk_action(user, action, &keys, versions, run.input)).await?;
-    let undo = bulk_undo(panel, user, &**resource, action, &succeeded(&outcome)).await?;
+    let sent = versions.clone();
+    let mut outcome =
+        gathered(actions.run_bulk_action(user, action, &keys, versions, RunInput::new(run.input))).await?;
+    if let Some(input) = outcome.result.as_mut().and_then(ActionResult::take_pending_download) {
+        let keys = outcome.succeeded_keys();
+        if keys.is_empty() || outcome.unprocessed() > 0 {
+            outcome.summary(panel, action, &definition.label).send()?;
+        }
+        if keys.is_empty() {
+            return Ok(Redirect::back().into_response());
+        }
+        let pending = PendingDownload {
+            path: format!("{path}/bulk-actions"),
+            action: action.to_owned(),
+            input,
+            keys,
+            versions: sent,
+            ..PendingDownload::default()
+        };
+        let token = pending.keep(user).await?;
+        let lifetime = DOWNLOAD_LIFETIME_MINUTES.minutes();
+        let params = crate::tenancy::with_tenant([("resource", path.to_owned()), ("token", token)]);
+        let link = laravel::url::temporary_signed_route(downloads::show::<U, I>, lifetime, params)?;
+        return Ok(laravel::inertia::location(link)?.into_response());
+    }
+    let undo = undo::offer_bulk(panel, user, &**resource, action, &outcome.succeeded_keys()).await?;
     bulk_response(
         panel,
         action,
@@ -150,60 +197,57 @@ async fn run<U: PanelUser>(
     )
 }
 
-pub(crate) fn succeeded(outcome: &BulkOutcome) -> Vec<String> {
-    outcome
-        .records()
-        .iter()
-        .filter(|record| record.outcome == RecordOutcome::Succeeded)
-        .map(|record| record.key.clone())
-        .collect()
-}
+pub(crate) mod downloads {
+    use super::*;
+    use crate::action::start_download;
+    use crate::http::handlers::page_action_runs::respond_file;
 
-pub(crate) async fn bulk_undo<U: PanelUser>(
-    panel: &AnyPanel<U>,
-    user: &U,
-    resource: &dyn Resource<U>,
-    action: &str,
-    ran: &[String],
-) -> laravel::Result<Option<(NotificationAction, bool)>> {
-    let slug = resource.identity().slug();
-    Ok(if action == BuiltinActionName::Delete.as_str() {
-        undo::offer_restore(panel, user, resource, slug, ran)
-            .await?
-            .map(|action| (action, true))
-    } else {
-        let ran: BTreeSet<&str> = ran.iter().map(String::as_str).collect();
-        undo::offer(panel, user, resource, slug, |key| ran.contains(key))
-            .await?
-            .map(|action| (action, false))
-    })
+    // Each record is asked again, and one that the action doesn't take keeps the others from the file.
+    pub(crate) async fn show<U: PanelUser, I: PanelId>(
+        panel: Inject<Panel<U, I>>,
+        Authenticated(user): Authenticated<U>,
+        Params(Segments((slug, token))): Params<Segments<(String, String)>>,
+    ) -> laravel::Result<Response> {
+        let pending = PendingDownload::claim(&user, &format!("{slug}/bulk-actions"), &token).await?;
+        let resource = &panel.list_at(&user, &slug).await?;
+        let (actions, input) = (resource.actions(), RunInput::new(pending.input));
+        start_download();
+        let run = actions.run_bulk_action(&user, &pending.action, &pending.keys, pending.versions, input);
+        let outcome = gathered(run).await?;
+        if outcome.unprocessed() > 0 {
+            let table = resource.schema().declared().table;
+            let label = table
+                .toolbar_actions
+                .iter()
+                .flat_map(ActionItem::actions)
+                .find(|action| action.name == pending.action)
+                .map(|action| action.label.clone())
+                .unwrap_or_default();
+            outcome.summary(&panel, &pending.action, &label).send()?;
+            return Ok(Redirect::back().into_response());
+        }
+        respond_file(&*panel, Ok(outcome.result.unwrap_or_else(ActionResult::none)))
+    }
 }
 
 pub(super) fn queued_response<U: PanelUser>(
     panel: &AnyPanel<U>,
-    label: &str,
     referer: Option<&str>,
     queued: laravel::Result<BatchId>,
 ) -> laravel::Result<Response> {
-    queued_result(panel, label, queued)?.respond(panel, referer)
+    queued_result(queued)?.respond(panel, referer)
 }
 
-// A run that another run of its action holds back is refused in a toast, on the page that asked for it.
-pub(super) fn queued_result<U: PanelUser>(
-    panel: &AnyPanel<U>,
-    label: &str,
-    queued: laravel::Result<BatchId>,
-) -> laravel::Result<ActionResult> {
-    let toast = match queued {
-        Ok(_) => Notification::new(panel.trans("actions.queued.started", &[("label", &label)]))
-            .body(panel.trans("actions.queued.started_body", &[]))
-            .status(Status::Info),
+// The page that follows has the run. One that another run of its action holds back is refused in a toast.
+pub(super) fn queued_result(queued: laravel::Result<BatchId>) -> laravel::Result<ActionResult> {
+    match queued {
+        Ok(_) => Ok(ActionResult::none()),
         Err(error) if error.status() == StatusCode::CONFLICT => {
-            Notification::new(laravel::errors::public_message(&error)).status(Status::Warning)
+            let refused = Notification::new(laravel::errors::public_message(&error)).status(Status::Warning);
+            Ok(ActionResult::notify(refused))
         }
-        Err(error) => return Err(error),
-    };
-    Ok(ActionResult::notify(toast))
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn refuses_all<U: PanelUser>(
@@ -232,88 +276,13 @@ pub(super) fn bulk_response<U: PanelUser>(
         .result
         .take()
         .unwrap_or_else(ActionResult::none)
-        .or_notify(|| summary(panel, action, label, &outcome));
+        .or_notify(|| outcome.summary(panel, action, label));
     match undo {
         Some((undo, true)) => result.with_undo_action(undo, panel),
         Some((undo, false)) => result.with_toast_action(undo, panel),
         None => result,
     }
     .respond(panel, referer)
-}
-
-const NAMED_RECORDS: usize = 3;
-
-pub(crate) fn summary<U: PanelUser>(
-    panel: &AnyPanel<U>,
-    action: &str,
-    label: &str,
-    outcome: &BulkOutcome,
-) -> Notification {
-    let (succeeded, unprocessed) = (outcome.succeeded(), outcome.unprocessed());
-    let title = match unprocessed {
-        0 => outcome.titles.success.as_ref(),
-        _ => outcome.titles.failure.as_ref(),
-    };
-    let message = match (action == BuiltinActionName::Delete.as_str(), unprocessed) {
-        _ if title.is_some() => title.map(Label::text).unwrap_or_default(),
-        (true, 0) => panel.trans("bulk_actions.deleted", &[("deleted", &succeeded)]),
-        (true, _) => panel.trans(
-            "bulk_actions.deleted_and_skipped",
-            &[("deleted", &succeeded), ("skipped", &unprocessed)],
-        ),
-        (false, 0) => panel.trans("bulk_actions.ran", &[("label", &label), ("count", &succeeded)]),
-        (false, _) => panel.trans(
-            "bulk_actions.ran_and_skipped",
-            &[("label", &label), ("count", &succeeded), ("skipped", &unprocessed)],
-        ),
-    };
-    let status = match (succeeded, unprocessed) {
-        (_, 0) => Status::Success,
-        (0, _) => Status::Danger,
-        _ => Status::Warning,
-    };
-    let reasons: Vec<String> = outcome
-        .reasons()
-        .iter()
-        .map(|group| {
-            let records = records(panel, group);
-            let key = match (group.outcome, group.reason.is_some()) {
-                (Outcome::Failed, false) => "bulk_actions.failed",
-                (Outcome::Failed, true) => "bulk_actions.failed_because",
-                (Outcome::NotAttempted, false) => "bulk_actions.not_attempted",
-                (Outcome::NotAttempted, true) => "bulk_actions.not_attempted_because",
-                (_, false) => "bulk_actions.skipped",
-                (_, true) => "bulk_actions.skipped_because",
-            };
-            // The message ends the sentence that a policy's denial is.
-            let reason = group.reason.as_deref().unwrap_or_default();
-            let reason = reason.strip_suffix('.').unwrap_or(reason);
-            panel.trans(key, &[("records", &records), ("reason", &reason)])
-        })
-        .collect();
-    let notification = Notification::new(message).status(status);
-    if reasons.is_empty() {
-        notification
-    } else {
-        notification.body(reasons.join(" "))
-    }
-}
-
-fn records<U: PanelUser>(panel: &AnyPanel<U>, group: &BulkReason) -> String {
-    if group.titles.len() as u64 != group.count {
-        return group.count.to_string();
-    }
-    let named = group
-        .titles
-        .iter()
-        .take(NAMED_RECORDS)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    match group.titles.len().checked_sub(NAMED_RECORDS) {
-        Some(more) if more > 0 => panel.trans("bulk_actions.records_and_more", &[("records", &named), ("more", &more)]),
-        _ => named,
-    }
 }
 
 #[cfg(test)]
@@ -342,7 +311,7 @@ mod tests {
         let all = crate::schema::props::BulkActionRun {
             selection: BulkSelection::All {
                 all: true,
-                except: vec!["3".into()],
+                except: Some(vec!["3".into()]),
             },
             input: Map::new(),
         };

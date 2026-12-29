@@ -1,6 +1,8 @@
 package halogentest
 
 import (
+	"context"
+	"fmt"
 	"net/url"
 	"testing"
 
@@ -22,7 +24,7 @@ import (
 //	halogentest.WithPasswordConfirmed(client.ActingAs(&admin), &admin).PostJSON(change, input)
 func WithPasswordConfirmed(client *laraveltest.Client, user auth.Authenticatable) *laraveltest.Client {
 	return client.WithSession(map[string]any{
-		accountsession.ConfirmedKey: accountsession.Confirmed{User: user.AuthIdentifier(), At: client.Now()},
+		accountsession.ConfirmedKey: accountsession.Confirm(user, client.Now()),
 	})
 }
 
@@ -31,15 +33,25 @@ func WithPasswordConfirmed(client *laraveltest.Client, user auth.Authenticatable
 // one, so that its pages show the banner that stops it. The session is a new
 // one, for a client that acts as user with ActingAs.
 func ImpersonatedBy(client *laraveltest.Client, panel string, impersonator, user auth.Authenticatable) *laraveltest.Client {
-	return client.WithSession(map[string]any{
-		accountsession.ImpersonatorKey: accountsession.Impersonation{Panel: panel, Actor: impersonator.AuthIdentifier(), Target: user.AuthIdentifier()},
+	fingerprint, err := accountsession.Fingerprint(client.Context(), impersonator)
+	if err != nil {
+		panic(fmt.Sprintf("halogentest: %v", err))
+	}
+
+	return client.WithContext(func(ctx context.Context) context.Context {
+		return accountsession.WithImpersonator(ctx, impersonator)
+	}).WithSession(map[string]any{
+		accountsession.ImpersonatorKey: accountsession.Impersonation{
+			Panel: panel, Actor: impersonator.AuthIdentifier(), Target: user.AuthIdentifier(), Fingerprint: fingerprint,
+		},
 	})
 }
 
 // AccountEvent is an account event that AssertSecurityEvent checks with Laravel's fake.
 type AccountEvent interface {
 	accounts.Registered | accounts.EmailChangeRequested | accounts.EmailChanged | accounts.EmailChangeReverted |
-		accounts.PasswordConfirmed | accounts.PasswordConfirmationFailed | accounts.ImpersonationStarted | accounts.ImpersonationStopped
+		accounts.PasswordConfirmed | accounts.PasswordConfirmationFailed | accounts.ImpersonationStarted | accounts.ImpersonationStopped |
+		accounts.AccountDeleted
 }
 
 // VerificationLink returns the latest verification link queued for email.
@@ -58,7 +70,7 @@ func VerificationLink(t testing.TB, emails *mailtest.Fake, email string) string 
 func EmailChangeLinks(t testing.TB, emails *mailtest.Fake, old, email string) (string, string) {
 	t.Helper()
 	var verify, revert string
-	for _, item := range emails.Queued[accounts.EmailChangeLink]() {
+	for _, item := range emails.Queued[accounts.EmailChangeVerification]() {
 		if item.HasTo(email) && item.Mailable.Email == email {
 			verify = item.Mailable.URL
 		}
@@ -104,7 +116,8 @@ func AssertNotImpersonating(t testing.TB, page *webtest.Response) {
 	}
 }
 
-// ConfirmPassword submits a password to the panel's identity check.
+// ConfirmPassword submits a password to the panel's identity check, as the
+// dialog over an action does: 201 for the right one.
 func ConfirmPassword(browser *webtest.Client, panel, password string) *webtest.Response {
 	return browser.WithoutRedirects().PostJSON(panel+"/confirm-password", map[string]string{"password": password})
 }

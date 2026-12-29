@@ -100,6 +100,12 @@ pub(super) fn constructor(parts: Constructor) -> TokenStream {
     let hooks = declaration.hooks();
     let write_checks = &saving.write_checks;
     let (is_manager, is_simple) = (declaration.manager.is_some(), args.simple);
+    let has_pages = declaration.has_pages();
+    let filled_on_create = if args.without_create_page {
+        quote!(::std::vec::Vec::new())
+    } else {
+        quote!(required())
+    };
     // A relation manager's table is its own, and a resource's that of its registration.
     let (table, registration) = match declaration.manager {
         Some(_) => (quote!(<Self as #hooks>::table), TokenStream::new()),
@@ -180,7 +186,9 @@ pub(super) fn constructor(parts: Constructor) -> TokenStream {
                         ));
                     }
                 }
+                // A resource without pages has no form for its `rules` to follow: they check its input.
                 let ruled: &[&str] = &[#(::laravel::model::Column::name(&ResourceModel::#rule_columns)),*];
+                let ruled = if #has_pages { ruled } else { &[] };
                 for column in ruled {
                     if !form.fields().any(|field| field.name() == *column) {
                         problems.push(::std::format!(
@@ -210,15 +218,17 @@ pub(super) fn constructor(parts: Constructor) -> TokenStream {
                 }
                 #check_version_field
                 #child_checks
+                passwords();
                 problems.extend(::halogen::macro_support::related_problems(
                     ::core::stringify!(#resource),
                     &form,
                     model_facts(),
-                    &write_facts().children,
+                    write_facts(),
                     &required(),
                     #is_simple,
                 ));
-                if let ::core::result::Result::Err(error) = form.check(&required()) {
+                // A resource without pages fills its required columns from its input, which the model checks.
+                if let (true, ::core::result::Result::Err(error)) = (#has_pages, form.check(&#filled_on_create)) {
                     problems.push(::std::format!("{}: {error}", ::core::stringify!(#resource)));
                 }
                 let mut table = ::halogen::macro_support::TableSpec::from(
@@ -234,6 +244,10 @@ pub(super) fn constructor(parts: Constructor) -> TokenStream {
                     model_facts(),
                     &[#(#relation_filter_names),*],
                     #is_manager,
+                ));
+                problems.extend(::halogen::macro_support::global_search_problems(
+                    ::core::stringify!(#resource),
+                    model_facts(),
                 ));
                 #boot_checks
                 let infolist = #infolist;
@@ -288,11 +302,38 @@ pub(super) fn facts(parts: &FactParts) -> TokenStream {
     let is_resource = manager.is_none();
     let max_content_width = max_content_width(args.max_content_width.as_ref());
     let form_actions_are_sticky = !args.without_sticky_form_actions;
+    let without_record_navigation = args.without_record_navigation;
     let autosave = autosave(args.autosave.as_ref());
     let cluster = cluster(args);
     let is_simple = args.simple;
-    let has_page = !is_simple;
+    let has_pages = declaration.has_pages();
+    let has_page = !is_simple && has_pages;
+    // A resource without pages creates from its input alone.
+    let creates_without_pages = args.input.is_some();
+    let should_register = *should_register && has_pages;
+    let record_pages = if has_pages {
+        let (view, edit) = (!args.without_view_page, !args.without_edit_page);
+        quote!(::halogen::macro_support::RecordPages {
+            view: #view,
+            edit: #edit,
+            update: true,
+            delete: true,
+        })
+    } else {
+        quote!(::halogen::macro_support::RecordPages {
+            view: false,
+            edit: false,
+            update: false,
+            delete: true,
+        })
+    };
+    let has_page = has_page && !args.without_create_page;
     let (creates, has_create_page, default_registration_slug) = match &args.configuration {
+        Some(_) if args.without_create_page => (
+            quote!(false),
+            quote!(false),
+            quote!(::core::option::Option::Some(#labels.slug)),
+        ),
         Some(_) => (
             quote!(::halogen::ResourceConfiguration::has_create_page(&configuration)),
             if is_simple {
@@ -302,7 +343,19 @@ pub(super) fn facts(parts: &FactParts) -> TokenStream {
             },
             quote!(::core::option::Option::Some(#labels.slug)),
         ),
-        None => (quote!(true), quote!(#has_page), quote!(::core::option::Option::None)),
+        None if has_pages => {
+            let creates = !args.without_create_page;
+            (
+                quote!(#creates),
+                quote!(#has_page),
+                quote!(::core::option::Option::None),
+            )
+        }
+        None => (
+            quote!(#creates_without_pages),
+            quote!(false),
+            quote!(::core::option::Option::None),
+        ),
     };
     let requires_tenant_subscription = &tenancy.requires_subscription;
     let parent_model = match &args.parent {
@@ -312,11 +365,13 @@ pub(super) fn facts(parts: &FactParts) -> TokenStream {
     let has_global_search = args.global_search.is_some();
     let has_activity_log = is_resource && !args.without_activity_log;
     let has_discussions = is_resource && args.discussions;
+    let is_restorable = is_resource && args.restorable;
     quote! {
         ::halogen::macro_support::ResourceFacts {
             title_attribute: #title_column,
             max_content_width: #max_content_width,
             form_actions_are_sticky: #form_actions_are_sticky,
+            without_record_navigation: #without_record_navigation,
             autosave: #autosave,
             required: required(),
             relationships: ::std::vec![#(#relationships),*],
@@ -337,14 +392,18 @@ pub(super) fn facts(parts: &FactParts) -> TokenStream {
             has_create_page: #has_create_page,
             default_registration_slug: #default_registration_slug,
             tenant_ownership: tenant_ownership(),
+            tenant_condition: tenant_reach(),
             requires_tenant_subscription: #requires_tenant_subscription,
             has_record_headings: #has_record_headings,
             parent_model: #parent_model,
             has_global_search: #has_global_search,
             has_activity_log: #has_activity_log,
             has_discussions: #has_discussions,
+            is_restorable: #is_restorable,
             has_development: #is_resource,
             decode: fill_value,
+            record_pages: #record_pages,
+            has_pages: #has_pages,
         }
     }
 }

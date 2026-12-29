@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
 	"go/token"
@@ -12,20 +13,24 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/date"
+	"go.laravel.com/schema"
+
+	"halogenhq.dev/halogen/internal/safeurl"
 )
 
 // installCommand is halogen:install, which writes the application's admin panel
-// for its models.User, drawn by the renderer package that --renderer names,
-// and the test that it boots, each once, and with the storage flags each
+// for its models.User, drawn by the renderer that --renderer names or that
+// the user picks, and the test that it boots, each once, and with the storage flags each
 // store of the panel's that keeps its rows in the application's database,
 // with its table's migration: the users' notifications (--notifications),
-// their saved views of the lists (--saved-views), the activity log
-// (--activity-log), the discussions of records and pages (--discussions),
+// their saved views of the lists (--saved-views), how they arrange the
+// dashboards (--dashboard-layouts), the activity log (--activity-log), the discussions of records and pages (--discussions),
 // the collaborative fields' drafts (--collaboration), the personal access
 // tokens and the OAuth server with which AI clients act as the users (--ai),
 // the assistant's conversations (--assistant), and the tables that run the
@@ -38,6 +43,8 @@ type installCommand struct {
 	renderer string
 	stores   map[string]*bool
 	agents   bool
+	// The table of the panel's users.
+	users string
 }
 
 const (
@@ -54,11 +61,11 @@ func (*installCommand) Name() string { return "halogen:install" }
 // Description returns the command's summary.
 func (*installCommand) Description() string { return "Create the admin panel" }
 
-// Flags declares --dir, the panel's package directory, --renderer, the
-// import path of the renderer's package, and a flag of each store.
+// Flags declares --dir, the panel's package directory, --renderer, which
+// names the renderer, and a flag of each store.
 func (i *installCommand) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&i.dir, "dir", panelDir, "The panel's package directory, which is also its path")
-	flags.StringVar(&i.renderer, "renderer", "", "The import path of the renderer's package, whose New a new panel draws with")
+	flags.StringVar(&i.renderer, "renderer", "", rendererUsage)
 	i.stores = map[string]*bool{}
 	for _, store := range stores {
 		if i.stores[store.flag] == nil {
@@ -99,6 +106,13 @@ var stores = []store{
 		doc:   "keeps the views that users save of the panel's lists in the\n// saved_views table.",
 		table: "saved_views", function: "createSavedViewsTable", migration: "saved_views_migration.go.stub",
 		setter: ".SavedViews(SavedViews)",
+	},
+	{
+		flag: "dashboard-layouts", usage: "Keep how each user arranges the dashboards in the database",
+		file: "dashboard_layouts", name: "DashboardLayouts", constructor: "dashboardlayouts.New",
+		doc:   "keeps how each user arranges the panel's dashboards in the\n// dashboard_layouts table.",
+		table: "dashboard_layouts", function: "createDashboardLayoutsTable", migration: "dashboard_layouts_migration.go.stub",
+		setter: ".DashboardLayouts(DashboardLayouts)",
 	},
 	{
 		flag: "activity-log", usage: "Keep the panel's activity log in the database",
@@ -170,12 +184,10 @@ func (i *installCommand) Run(ctx context.Context, c *console.Console) error {
 	display := filepath.ToSlash(filepath.Join(i.dir, "panel.go"))
 	_, err := os.Stat(filepath.Join(base, i.dir, "panel.go"))
 	hasPanel := err == nil
-	name := path.Base(i.renderer)
-	switch {
-	case i.renderer == "" && !hasPanel:
-		return console.Usagef("--renderer names the import path of the renderer's package, whose New the panel draws with: there's no `%s` yet", display)
-	case i.renderer != "" && (!token.IsIdentifier(name) || token.IsKeyword(name)):
-		return console.Usagef("--renderer names the import path of the renderer's package, whose New the panel draws with")
+	if i.renderer != "" || !hasPanel {
+		if i.renderer, err = rendererPackage(ctx, c, i.renderer); err != nil {
+			return err
+		}
 	}
 	module, err := modulePath(base)
 	if err != nil {
@@ -201,7 +213,7 @@ func (i *installCommand) Run(ctx context.Context, c *console.Console) error {
 		"Module":       module,
 		"Imports":      imports,
 		"Renderer":     i.renderer,
-		"RendererName": name,
+		"RendererName": path.Base(i.renderer),
 		"Setters":      setters,
 	}
 	// A flag for a panel that exists writes what the flag adds alone.
@@ -235,7 +247,7 @@ func (i *installCommand) Run(ctx context.Context, c *console.Console) error {
 	}
 	test := filepath.Join(i.dir, "panel_test.go")
 	if err := write(base, test, "panel_test.go.stub", data); err == nil {
-		c.Successf("Created `%s`, whose TestThePanelBoots fails on what would stop the panel from booting.", filepath.ToSlash(test))
+		c.Successf("Test created at `%s`.", filepath.ToSlash(test))
 	} else if !exists(err) {
 		return err
 	}
@@ -251,9 +263,48 @@ func (i *installCommand) Run(ctx context.Context, c *console.Console) error {
 	if _, ok := c.Input.(*os.File); ok {
 		offerStar(ctx, c)
 	}
-	c.Infof("List it with `%s.Panel()` in Packages in `bootstrap/app.go` and run `go mod tidy`, which adds what the generated tests import. Then add a resource with `make:halogen-resource` and a user with `make:halogen-user`.", i.dir)
+	if err := listPanel(c, base, module, i.dir); err != nil {
+		return err
+	}
+	steps := []string{"go mod tidy", "laravel migrate", "laravel make:halogen-user", "laravel dev"}
+	if !i.migrates() && i.hasUsers(ctx) {
+		steps = slices.Delete(steps, 1, 2)
+	}
+	for at, step := range steps {
+		steps[at] = fmt.Sprintf("  %d. %s", at+1, step)
+	}
+	agents := ""
+	if hasOtherSkills(base) {
+		agents = "\nFor your coding agent: laravel halogen:install --agents"
+		if i.dir != panelDir {
+			agents += " --dir " + i.dir
+		}
+	}
+	c.Successf("Your panel is ready. Next:\n\n%s\n\nThen open %s\nDocs: https://halogenhq.dev/go/docs/0.x/getting-started/quickstart%s",
+		strings.Join(steps, "\n"), safeurl.Address(config.From(ctx).App.URL, "", "/"+i.dir), agents)
 
 	return nil
+}
+
+// Whether the application keeps skills for coding agents, and Halogen's isn't one.
+func hasOtherSkills(base string) bool {
+	if _, err := os.Stat(filepath.Join(base, ".agents", "skills")); err != nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(base, filepath.FromSlash(skillFile)))
+
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+func (i *installCommand) migrates() bool {
+	return slices.ContainsFunc(stores, i.on)
+}
+
+// Without a database yet, the migrations come first too.
+func (i *installCommand) hasUsers(ctx context.Context) bool {
+	has, err := schema.HasTable(ctx, i.users)
+
+	return err == nil && has
 }
 
 func (i *installCommand) installStore(ctx context.Context, c *console.Console, base, module string, store store) error {
@@ -275,7 +326,8 @@ func (i *installCommand) installStore(ctx context.Context, c *console.Console, b
 	}
 	stamp := date.Now(ctx).UTC().Format("2006_01_02_150405")
 	if store.flag == "imports" {
-		if err := workflowTables(c, base, stamp+"_create_workflow_tables"); err != nil {
+		// Laravel Go's workflow.CreateTables creates the tables of the workflows that run the imports.
+		if err := listMigration(c, base, stamp+"_create_workflow_tables", "workflow.CreateTables", "go.laravel.com/workflow"); err != nil {
 			return err
 		}
 	}
@@ -293,7 +345,8 @@ func (i *installCommand) installStore(ctx context.Context, c *console.Console, b
 			what = store.table + " tables have their"
 		}
 		c.Warnf("The %s migration at `%s` already.", what, filepath.ToSlash(rel))
-		return nil
+
+		return listMigration(c, base, strings.TrimSuffix(filepath.Base(rel), ".go"), store.function, "")
 	}
 	key := "ForeignID"
 	if store.migration != "imported_rows_migration.go.stub" {
@@ -307,14 +360,19 @@ func (i *installCommand) installStore(ctx context.Context, c *console.Console, b
 			key = "ForeignID"
 		}
 	}
+	reference := "Constrained()"
+	// Constrained finds the table by the column's name.
+	if i.users != "" && i.users != "users" {
+		reference = fmt.Sprintf("References(%q)", i.users)
+	}
 	name := stamp + "_" + store.migrationName()
 	migration := filepath.Join("database", "migrations", name+".go")
-	if err := write(base, migration, store.migration, map[string]string{"UserKey": key}); err != nil {
+	if err := write(base, migration, store.migration, map[string]string{"UserKey": key, "UserReference": reference}); err != nil {
 		return err
 	}
-	c.Successf("Created `%s`. Add `{Name: %q, Run: %s}` to `All` in `database/migrations/migrations.go`, then run `migrate`.", filepath.ToSlash(migration), name, store.function)
+	c.Successf("Created `%s`. Run `migrate` to create its tables.", filepath.ToSlash(migration))
 
-	return nil
+	return listMigration(c, base, name, store.function, "")
 }
 
 func installSkill(c *console.Console, base string) error {
@@ -334,21 +392,6 @@ func installSkill(c *console.Console, base string) error {
 		}
 	}
 	c.Note("Register the server `halogen` with your coding agent, to start from the application's root", serverCommand)
-
-	return nil
-}
-
-// Laravel for Go's workflow.CreateTables creates the tables.
-func workflowTables(c *console.Console, base, name string) error {
-	source, err := os.ReadFile(filepath.Join(base, "database", "migrations", "migrations.go"))
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if strings.Contains(string(source), "workflow.CreateTables") {
-		c.Warn("The workflow tables have their migration in `database/migrations/migrations.go` already.")
-		return nil
-	}
-	c.Infof("Add `{Name: %q, Run: workflow.CreateTables}` to `All` in `database/migrations/migrations.go`, importing `go.laravel.com/workflow`, for the workflows that run the imports.", name)
 
 	return nil
 }

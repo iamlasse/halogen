@@ -1,6 +1,6 @@
 package samples
 
-//#region testing/pages-and-widgets/1
+//#region test-and-deploy/test-resources/pages-and-widgets-1
 import (
 	"slices"
 	"testing"
@@ -23,7 +23,6 @@ func TestTheDashboardCountsTheMonthsOrdersByStatus(t *testing.T) {
 
 	home := client.ActingAs(&staff).Get("/admin").
 		AssertOK().
-		AssertInertia("Halogen/Dashboard").
 		AssertProp("dashboard.url", "/admin")
 	halogentest.AssertWidgetVisible[widgets.ShopOverview](t, home)
 	halogentest.AssertWidgetVisible[widgets.RevenuePerWeek](t, home)
@@ -46,4 +45,4 @@ func TestTheDashboardCountsTheMonthsOrdersByStatus(t *testing.T) {
 	}
 }
 
-//#endregion testing/pages-and-widgets/1
+//#endregion test-and-deploy/test-resources/pages-and-widgets-1

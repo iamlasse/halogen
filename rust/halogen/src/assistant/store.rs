@@ -13,10 +13,17 @@ use crate::resource::BoxFuture;
 /// reads the messages' model from `#[conversation(messages = ..)]`, `crate::models::ConversationMessage`
 /// unless set.
 ///
-/// `panel` is the panel's path, with the tenant's key after it under a tenant. A user reaches only
-/// their own conversations in one place: another's is `None`, which the routes answer with a `404`.
+/// `panel` is the panel's path, after its domain when it has one, as `admin.example.com/admin`,
+/// with the tenant's key after it under a tenant. A user reaches only their own conversations in
+/// one place: another's is `None`, which the routes answer with a `404`.
 /// A message is read and written by its conversation's ID once its conversation was found that way.
 /// Times are RFC 3339.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't keep the assistant's conversations of a `{U}`",
+    label = "derive `halogen::ConversationStore` for this `#[model]`",
+    note = "add `#[derive(halogen::ConversationStore)]` and `#[conversation(user = {U})]` to `{Self}`, or run \
+            `halogen:install --assistant`, which writes the model and its migration"
+)]
 pub trait ConversationStore<U>: Send + Sync + 'static {
     /// A page of the user's conversations in `panel`, the last one used first, after `after` when it
     /// is given.
@@ -77,9 +84,16 @@ pub trait ConversationStore<U>: Send + Sync + 'static {
     fn spent_tokens(user: &U, since: &str) -> impl Future<Output = laravel::Result<u64>> + Send;
 
     /// Deletes the conversations of `panel` whose last message is older than `before`, with their
-    /// messages, and says how many went. With `tenants`, `panel` is a panel's path, and the
-    /// conversations of each of its tenants go too.
-    fn prune(panel: &str, tenants: bool, before: &str) -> impl Future<Output = laravel::Result<u64>> + Send;
+    /// messages, and says how many went. With `tenants`, `panel` is a panel's place without a
+    /// tenant, and the conversations of each of its tenants go too. `nested` are the places of the
+    /// panels at a path under it, as `/admin/desk` is under `/admin`, whose conversations and their
+    /// tenants' stay.
+    fn prune(
+        panel: &str,
+        tenants: bool,
+        nested: &[String],
+        before: &str,
+    ) -> impl Future<Output = laravel::Result<u64>> + Send;
 
     /// Whether the database has the three tables, which `halogen:doctor` checks.
     fn has_table() -> impl Future<Output = laravel::Result<bool>> + Send;
@@ -87,6 +101,7 @@ pub trait ConversationStore<U>: Send + Sync + 'static {
 
 /// A conversation as its row holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConversationRow {
     /// Its ID, a ULID.
     pub id: String,
@@ -98,8 +113,21 @@ pub struct ConversationRow {
     pub last_message_at: String,
 }
 
+impl ConversationRow {
+    /// The conversation `id`, whose last run ended.
+    pub fn new(id: impl Into<String>, title: impl Into<String>, last_message_at: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            running_message_id: None,
+            last_message_at: last_message_at.into(),
+        }
+    }
+}
+
 /// Where a page of conversations starts: after the last one of the page before.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConversationCursor {
     /// The last one's time.
     pub last_message_at: String,
@@ -107,8 +135,19 @@ pub struct ConversationCursor {
     pub id: String,
 }
 
+impl ConversationCursor {
+    /// The cursor after the conversation `id`.
+    pub fn new(last_message_at: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            last_message_at: last_message_at.into(),
+            id: id.into(),
+        }
+    }
+}
+
 /// A conversation that a first message opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NewConversation {
     /// Its ID, a ULID.
     pub id: String,
@@ -118,8 +157,20 @@ pub struct NewConversation {
     pub running_message_id: String,
 }
 
+impl NewConversation {
+    /// The conversation `id`, which starts with the run of the answer `running_message_id`.
+    pub fn new(id: impl Into<String>, title: impl Into<String>, running_message_id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            running_message_id: running_message_id.into(),
+        }
+    }
+}
+
 /// A message as its row holds it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct MessageRow {
     /// Its ID, a ULID.
     pub id: String,
@@ -143,8 +194,34 @@ pub struct MessageRow {
     pub updated_at: String,
 }
 
+impl MessageRow {
+    /// The message `id` at `position`, written once at `created_at`, without parts, steps or tokens.
+    pub fn new(
+        id: impl Into<String>,
+        position: i32,
+        role: impl Into<String>,
+        status: impl Into<String>,
+        created_at: impl Into<String>,
+    ) -> Self {
+        let created_at = created_at.into();
+        Self {
+            id: id.into(),
+            position,
+            role: role.into(),
+            status: status.into(),
+            parts: Value::Array(Vec::new()),
+            steps: Value::Array(Vec::new()),
+            input_tokens: 0,
+            output_tokens: 0,
+            updated_at: created_at.clone(),
+            created_at,
+        }
+    }
+}
+
 /// A message to store.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct NewMessage {
     /// Its ID, a ULID.
     pub id: String,
@@ -158,6 +235,20 @@ pub struct NewMessage {
     pub parts: Value,
     /// What the provider needs again.
     pub steps: Value,
+}
+
+impl NewMessage {
+    /// The message `id` at `position`, without parts or steps.
+    pub fn new(id: impl Into<String>, position: i32, role: &'static str, status: &'static str) -> Self {
+        Self {
+            id: id.into(),
+            position,
+            role,
+            status,
+            parts: Value::Array(Vec::new()),
+            steps: Value::Array(Vec::new()),
+        }
+    }
 }
 
 pub(crate) trait UserConversations<U>: Send + Sync {
@@ -181,12 +272,21 @@ pub(crate) trait UserConversations<U>: Send + Sync {
     ) -> BoxFuture<'a, ()>;
 
     /// Starts the run of the last of `messages`, which it stores, in one transaction: nothing when
-    /// the conversation's run changed since it held `running`.
-    fn admit<'a>(&'a self, id: &'a str, running: Option<&'a str>, messages: Vec<NewMessage>) -> BoxFuture<'a, bool>;
+    /// the conversation's run changed since it held `running`, or its answer since the request read it
+    /// as `read`. That answer becomes `settled`, as a message that declines its proposals makes it.
+    fn admit<'a>(
+        &'a self,
+        id: &'a str,
+        running: Option<&'a str>,
+        read: Option<&'a MessageRow>,
+        settled: Option<MessageRow>,
+        messages: Vec<NewMessage>,
+    ) -> BoxFuture<'a, bool>;
 
     /// Starts the run of `message` again, from `awaiting_approval`, in one transaction: nothing when
-    /// another run took the conversation or the message was answered since. A waiting answer keeps the
-    /// conversation, so the claim is from the message to itself.
+    /// another run took the conversation, or the message was answered or changed since the request read
+    /// it, as when its run went on to other proposals. A waiting answer keeps the conversation, so the
+    /// claim is from the message to itself.
     fn resume<'a>(&'a self, id: &'a str, message: &'a MessageRow) -> BoxFuture<'a, bool>;
 
     fn rename<'a>(&'a self, user: &'a U, panel: &'a str, id: &'a str, title: &'a str) -> BoxFuture<'a, bool>;
@@ -210,7 +310,7 @@ pub(crate) trait UserConversations<U>: Send + Sync {
 
     fn spent_tokens<'a>(&'a self, user: &'a U, since: &'a str) -> BoxFuture<'a, u64>;
 
-    fn prune<'a>(&'a self, panel: &'a str, tenants: bool, before: &'a str) -> BoxFuture<'a, u64>;
+    fn prune<'a>(&'a self, panel: &'a str, tenants: bool, nested: &'a [String], before: &'a str) -> BoxFuture<'a, u64>;
 
     fn has_table(&self) -> BoxFuture<'static, bool>;
 }
@@ -256,44 +356,60 @@ where
         })
     }
 
-    fn admit<'a>(&'a self, id: &'a str, running: Option<&'a str>, messages: Vec<NewMessage>) -> BoxFuture<'a, bool> {
+    fn admit<'a>(
+        &'a self,
+        id: &'a str,
+        running: Option<&'a str>,
+        read: Option<&'a MessageRow>,
+        settled: Option<MessageRow>,
+        messages: Vec<NewMessage>,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let Some(last) = messages.last().map(|message| message.id.clone()) else {
                 return Ok(false);
             };
-            transaction_on(&connection::<S>()?, async {
-                if !S::claim(id, running, &last).await? {
-                    return Ok(false);
-                }
-                for message in messages {
-                    S::add_message(id, message).await?;
-                }
-                Ok(true)
-            })
-            .await
+            claimed(
+                transaction_on(&connection::<S>()?, async {
+                    if !S::claim(id, running, &last).await? {
+                        return Err(laravel::abort(409));
+                    }
+                    if let Some(read) = read {
+                        unchanged::<S, U>(id, read).await?;
+                        if let Some(settled) = &settled
+                            && !S::save_message(id, &read.status, settled).await?
+                        {
+                            return Err(laravel::abort(409));
+                        }
+                    }
+                    for message in messages {
+                        S::add_message(id, message).await?;
+                    }
+                    Ok(())
+                })
+                .await,
+            )
         })
     }
 
     fn resume<'a>(&'a self, id: &'a str, message: &'a MessageRow) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let resumed = transaction_on(&connection::<S>()?, async {
-                let running = MessageRow {
-                    status: "running".to_owned(),
-                    ..message.clone()
-                };
-                if S::claim(id, Some(&message.id), &message.id).await?
-                    && S::save_message(id, "awaiting_approval", &running).await?
-                {
-                    return Ok(());
-                }
-                Err(laravel::abort(409))
-            })
-            .await;
-            match resumed {
-                Ok(()) => Ok(true),
-                Err(error) if error.status().as_u16() == 409 => Ok(false),
-                Err(error) => Err(error),
-            }
+            claimed(
+                transaction_on(&connection::<S>()?, async {
+                    let running = MessageRow {
+                        status: "running".to_owned(),
+                        ..message.clone()
+                    };
+                    if !S::claim(id, Some(&message.id), &message.id).await? {
+                        return Err(laravel::abort(409));
+                    }
+                    unchanged::<S, U>(id, message).await?;
+                    if !S::save_message(id, "awaiting_approval", &running).await? {
+                        return Err(laravel::abort(409));
+                    }
+                    Ok(())
+                })
+                .await,
+            )
         })
     }
 
@@ -334,12 +450,30 @@ where
         Box::pin(S::spent_tokens(user, since))
     }
 
-    fn prune<'a>(&'a self, panel: &'a str, tenants: bool, before: &'a str) -> BoxFuture<'a, u64> {
-        Box::pin(async move { transaction_on(&connection::<S>()?, S::prune(panel, tenants, before)).await })
+    fn prune<'a>(&'a self, panel: &'a str, tenants: bool, nested: &'a [String], before: &'a str) -> BoxFuture<'a, u64> {
+        Box::pin(async move { transaction_on(&connection::<S>()?, S::prune(panel, tenants, nested, before)).await })
     }
 
     fn has_table(&self) -> BoxFuture<'static, bool> {
         Box::pin(S::has_table())
+    }
+}
+
+// Whether a claim's transaction committed: a `409` within it rolled it back.
+fn claimed(ended: laravel::Result<()>) -> laravel::Result<bool> {
+    match ended {
+        Ok(()) => Ok(true),
+        Err(error) if error.status().as_u16() == 409 => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// A `409` unless the answer is still as the request read it. The claim before it holds the conversation's row until the
+// transaction ends, so no other request's claim changes the answer meanwhile.
+async fn unchanged<S: ConversationStore<U>, U>(conversation: &str, read: &MessageRow) -> laravel::Result<()> {
+    match S::message(conversation, &read.id).await? {
+        Some(now) if super::conversation::is_unchanged(read, &now) => Ok(()),
+        _ => Err(laravel::abort(409)),
     }
 }
 

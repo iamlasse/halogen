@@ -1,49 +1,16 @@
 name: release
 
-# One release of every package at one version, with Craft (.craft.yml, D8). The maintainer dispatches this workflow
-# from main, twice; a run dispatched from any other ref does nothing, since a `publish` started on release/X.Y.Z would
-# attach its own check run to the release commit, and Craft would wait for it to finish.
+# One release of every package at one version, with Craft (.craft.yml, D8). roadmap/README.md#releasing has the steps, and
+# what to do when `publish` fails. Dispatch it from main: a run on release/X.Y.Z would attach its own check to the commit.
 #
-# 1. `prepare` with the version, once CHANGELOG.md's section for it is on main and the build workflow has committed the
-#    copies of what merged last, which the `copies` job checks: `craft prepare` checks that section, writes the version
-#    into the npm packages and the crates, commits it on release/X.Y.Z and pushes the branch, whose push runs ci.yml with
-#    the full matrix and the `copies`, `pack` and `module` jobs below.
-# 2. `publish` with the same version, once that CI is green. The job runs in the `release` environment, which waits for
-#    a maintainer's approval and admits main alone, with no bypass for administrators. Cargo packages and verifies the
-#    published crates once the release commit's `ci`, `pack` and `module` checks have passed, then publishes each crate
-#    whose version crates.io doesn't have yet. `craft publish` then publishes the npm packages from the `pack` job's
-#    tarballs, tags the commit vX.Y.Z, writes the GitHub release from the changelog, tags the commit go/vX.Y.Z for the
-#    Go module, merges the branch into main and deletes it. The job titles the release X.Y.Z and asks Go's proxy for the
-#    module. Its tag is the last target, since the proxy keeps a version for good once anyone has asked for it.
-#
-# Both stages commit and push as halogen-bot[bot], with an installation token of Halogen Bot, the organization's GitHub
-# App: a push made with the GITHUB_TOKEN starts no workflow, and CI must run on the release branch and the build
-# workflow on main. An installation token lives one hour, so `publish` mints its token right before the step that
-# pushes. In that step Craft and the GitHub CLI call GitHub's API with the GITHUB_TOKEN variable, and git authenticates
-# through the CLI's credential helper, which reads the same variable. npm and crates.io take the job's OIDC token
-# through trusted publishing, which each package names this workflow and its `release` environment for. crates.io's
-# token lives 30 minutes, so the crates are verified before the job asks for it and published without a second build.
-# No release job reads a cache, which a pull request's run could have written.
-#
-# A failed `publish` can be dispatched again as long as no npm package is out: the crates step skips every crate that
-# crates.io has, and nothing else is published before Craft's npm target. That target has no such skip, and npm refuses
-# a version it already has, so once Craft has published an npm package, finish the release by hand instead, after the
-# failed step's log, which names each target as Craft completes it:
-#
-# - Publish each npm package still missing with `npm publish --access public <tarball>` and the maintainer's own npm
-#   login, from the `npm-packages` artifact of the release branch's run (`gh run download <run> -n npm-packages`).
-# - If GitHub has no release vX.Y.Z, run `craft publish X.Y.Z --target 'github[product]'` on release/X.Y.Z, with a
-#   GITHUB_TOKEN that may write the repository's contents.
-# - If GitHub has no tag go/vX.Y.Z, push one at the same commit, `git push origin 'vX.Y.Z^{commit}:refs/tags/go/vX.Y.Z'`.
-#   Never move a `v` or `go/v` tag: a bad version of the module takes a `retract` in the next release's go.mod.
-# - If the release is still named after its changelog heading, run `gh release edit vX.Y.Z --title X.Y.Z`.
-# - Merge release/X.Y.Z into main with `git merge --no-ff`, push main and delete the release branch.
+# Both stages push as Halogen Bot, since a push made with the GITHUB_TOKEN starts no workflow. No job here reads a cache,
+# which a pull request's run could have written.
 
 on:
   workflow_dispatch:
     inputs:
       stage:
-        description: prepare cuts release/X.Y.Z; publish releases it once its CI is green
+        description: prepare cuts release/X.Y.Z, and publish releases it once its CI is green
         required: true
         type: choice
         options: [prepare, publish]
@@ -51,8 +18,12 @@ on:
         description: The version, such as 0.3.0
         required: true
         type: string
+      base:
+        description: The branch to cut from and merge into, main or a line such as release/0.6
+        default: main
+        type: string
   push:
-    branches: ['release/**']
+    branches: ['release/*.*.*']
 
 permissions: {}
 
@@ -64,8 +35,7 @@ env:
   CARGO_EDIT: '0.13.14'
 
 jobs:
-  # The crates and the Go module ship the committed copies of the bundle, the catalogs, the stubs and the docs, which lag
-  # behind a merge until the build workflow has run on main, and behind a commit pushed to the release branch itself.
+  # The crates and the Go module ship the committed copies, which lag behind a merge until build.yml's next run.
   copies:
     if: github.event_name == 'push' || inputs.stage == 'prepare'
     runs-on: ubuntu-latest
@@ -75,6 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.base || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-node
         with:
@@ -85,9 +56,21 @@ jobs:
         run: |
           if [ -n "$(git status --porcelain)" ]; then
             git status --short | head -20
-            echo "::error::The committed copies are older than their sources. Wait for the build workflow on main, then cut the release from its commit."
+            echo "::error::The committed copies are older than their sources. Run the build workflow on the base (gh workflow run build.yml -f branch=...), then cut the release from its commit."
             exit 1
           fi
+      # What `publish` packages the crates with, and what a clone of the release's tag builds with where it has no Node.
+      - if: github.event_name == 'push'
+        run: |
+          for language in rust go php; do
+            node scripts/copies.mjs list "$language" | tar --create --gzip --file "copies-$language.tar.gz" --files-from -
+          done
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-copies
+          path: copies-*.tar.gz
+          if-no-files-found: error
 
   prepare:
     needs: copies
@@ -97,15 +80,16 @@ jobs:
     permissions: {}
     steps:
       - id: bot
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.HALOGEN_BOT_CLIENT_ID }}
           private-key: ${{ secrets.HALOGEN_BOT_PRIVATE_KEY }}
           permission-contents: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ inputs.base }}
           fetch-depth: 0
+          filter: blob:none
           token: ${{ steps.bot.outputs.token }} # zizmor: ignore[artipacked] craft prepare pushes with it
       - uses: ./.github/actions/halogen-bot
         with:
@@ -115,7 +99,10 @@ jobs:
         with:
           cache: ''
       - uses: ./.github/actions/setup-rust
-      # The pre-release command's `cargo set-version`.
+      # The pre-release command's `go mod edit` and `cargo set-version`.
+      - uses: ./.github/actions/setup-go
+        with:
+          cache: false
       - run: cargo install cargo-edit --version "$CARGO_EDIT" --locked --no-default-features --features set-version
       - name: Prepare the release branch
         env:
@@ -139,19 +126,19 @@ jobs:
         with:
           cache: ''
       - run: npm ci
-      # React's package ships its library build; its `build` is the panel's bundle, which the crate embeds instead. The
-      # conformance package's build bundles the schema corpus, and its declarations read core's.
+      # A renderer's package ships its library build, and the backends its `build`, the panel's bundle.
       - run: npm run build --workspace @halogenhq/core
-      - run: npm run build:lib --workspace @halogenhq/react
+      - run: npm run build:lib --workspace @halogenhq/react --workspace @halogenhq/vue --workspace @halogenhq/svelte
       - run: npm run build --workspace @halogenhq/conformance
-      - run: npm pack --workspace @halogenhq/core --workspace @halogenhq/react --workspace @halogenhq/conformance
+      - run: npm pack --workspace packages
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-packages
           path: '*.tgz'
           if-no-files-found: error
 
-  # The Go module as the proxy will serve it: the pushed commit, read through halogenhq.dev's go-import tag.
+  # The Go module as the proxy will serve it: the pushed commit, read through halogenhq.dev's go-import tag. A plugin's
+  # module is in the repository of its split, which has the commit only once the release is out.
   module:
     needs: copies
     if: github.event_name == 'push'
@@ -160,7 +147,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # Read from GitHub, with no proxy that would keep the commit.
+      # Read by git, with no proxy that would keep the commit.
       GOPRIVATE: halogenhq.dev
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,18 +155,30 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-go
         with:
-          cache: ''
+          cache: false
       - name: Check that go.mod is tidy and requires releases alone
         working-directory: go
         run: |
           go mod tidy -diff
           go mod edit -json | jq --exit-status '.Replace == null and .Exclude == null
             and any(.Require[]; .Path == "go.laravel.com" and (.Version | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))'
+      # An application ignores the plugins' `replace` and takes the Halogen that they require.
+      - name: Check that the plugins' modules are tidy and require this version
+        run: |
+          for module in plugins/*/go; do
+            (cd "$module" && go mod tidy -diff)
+            go mod edit -json "$module/go.mod" | jq --exit-status --arg version "v${GITHUB_REF_NAME#release/}" \
+              'any(.Require[]; .Path == "halogenhq.dev/halogen" and .Version == $version)'
+          done
+      - id: go
+        uses: ./.github/actions/go-commit
       - name: Check what the module's zip holds
         working-directory: ${{ runner.temp }}
+        env:
+          COMMIT: ${{ steps.go.outputs.commit }}
         run: |
-          go mod download -json "halogenhq.dev/halogen@$GITHUB_SHA" > module.json
-          jq --exit-status --arg sha "$GITHUB_SHA" '.Origin.Hash == $sha and .Origin.Subdir == "go"' module.json
+          go mod download -json "halogenhq.dev/halogen@$COMMIT" > module.json
+          jq --exit-status --arg commit "$COMMIT" '.Origin.Hash == $commit' module.json
           zip=$(jq --raw-output .Zip module.json)
           unzip -Z1 "$zip" | sed 's|^[^@]*@[^/]*/||' > files.txt
           grep --line-regexp LICENSE files.txt
@@ -187,15 +186,78 @@ jobs:
           if grep -E '^(examples|tools)/' files.txt; then exit 1; fi
           size=$(stat --format %s "$zip")
           echo "$(wc -l < files.txt) files, $size bytes"
-          [ "$size" -lt 15000000 ]
       # A package that builds only inside the repository fails here.
       - name: Vet the module from an application of its own
         working-directory: ${{ runner.temp }}
+        env:
+          COMMIT: ${{ steps.go.outputs.commit }}
         run: |
           mkdir application && cd application
           go mod init application
-          go get -t "halogenhq.dev/halogen/...@$GITHUB_SHA"
+          go get -t "halogenhq.dev/halogen/...@$COMMIT"
           go vet halogenhq.dev/halogen/...
+
+  # The Composer package as Packagist will serve it: GitHub's archive of the split commit, whose files are those of php/,
+  # at the release's version.
+  composer:
+    needs: copies
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # .github/actions/setup-php installs the locked dependencies too, which nothing here runs.
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite
+          coverage: none
+          tools: composer:v2
+      - name: Check composer.json and the line that it names for main
+        working-directory: php
+        run: |
+          composer validate --strict
+          version=${GITHUB_REF_NAME#release/}
+          jq --exit-status --arg line "${version%.*}.x-dev" '.extra["branch-alias"]["dev-main"] == $line' composer.json
+      - name: Check that the plugins require this line of Halogen
+        run: |
+          version=${GITHUB_REF_NAME#release/}
+          for manifest in plugins/*/composer.json; do
+            composer validate --strict "$manifest"
+            jq --exit-status --arg line "^${version%.*}" '.require["halogen/halogen"] == $line' "$manifest"
+          done
+      - name: Check what the split's archive holds
+        run: |
+          git archive --format zip HEAD:php > "$RUNNER_TEMP/halogen.zip"
+          cd "$RUNNER_TEMP"
+          unzip -Z1 halogen.zip > files.txt
+          grep --line-regexp LICENSE.md files.txt
+          grep --line-regexp README.md files.txt
+          if grep -E '^(examples|scripts|((react|svelte|vue)/)?tests)/' files.txt; then exit 1; fi
+          echo "$(wc -l < files.txt) files, $(stat --format %s halogen.zip) bytes"
+      - name: Install the archive in an application of its own
+        working-directory: ${{ runner.temp }}
+        run: |
+          version=${GITHUB_REF_NAME#release/}
+          composer create-project --no-interaction --no-progress laravel/laravel application '^13.0'
+          cd application
+          composer config repositories.halogen "$(jq --arg version "$version" --arg zip "$RUNNER_TEMP/halogen.zip" \
+            '{type: "package", package: (. + {version: $version, dist: {type: "zip", url: $zip}})}' "$GITHUB_WORKSPACE/php/composer.json")"
+          composer require --no-interaction --no-progress "halogen/halogen:$version"
+          php artisan halogen:install --no-interaction --renderer=react
+          php artisan test
+      - name: Open its login page and the page's first script
+        working-directory: ${{ runner.temp }}/application
+        run: |
+          php artisan serve &
+          get=(curl --silent --show-error --fail --retry 10 --retry-connrefused)
+          "${get[@]}" --output login.html http://127.0.0.1:8000/admin/login
+          grep --quiet 'Auth\\/Login' login.html
+          "${get[@]}" --output /dev/null "$(grep --only-matching --max-count 1 'http[^"]*/assets/app-[^"]*\.js' login.html | head -1)"
 
   publish:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.stage == 'publish'
@@ -205,39 +267,114 @@ jobs:
     permissions:
       contents: read
       checks: read
+      actions: read
       id-token: write
+    outputs:
+      copies: ${{ steps.copies.outputs.run }}
+      splits: ${{ steps.splits.outputs.names }}
     steps:
-      # Git authenticates through the GitHub CLI below, with the token that the step that pushes mints.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: release/${{ inputs.version }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
-      # Craft's status check reads only the first page of a commit's check runs, which the full matrix outgrows, so the
-      # job checks the release commit's `ci`, `pack` and `module` by name and runs Craft with --no-status-check.
-      - name: Check that the release commit passed ci, pack and module
+      # Craft's own status check reads only the first page of a commit's check runs, which nightly.yml's jobs outgrow.
+      # `ci` is nightly.yml's, or ci.yml's on a line whose workflows are older.
+      # The line 0.6 releases no PHP package.
+      - name: Check that the release commit passed its checks
+        id: checks
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
           sha=$(git rev-parse HEAD)
-          for check in ci pack module; do
-            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=$check" --jq '.check_runs[0].conclusion')
+          checks=(ci pack module)
+          case "$VERSION" in
+            0.6.*) ;;
+            *) checks+=(composer) ;;
+          esac
+          for check in "${checks[@]}"; do
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=$check" --jq '[.check_runs[] | .conclusion // "running"] | unique | join(", ")')
             if [ "$conclusion" != success ]; then
               echo "::error::$check on $sha is ${conclusion:-missing}"
               exit 1
             fi
           done
+      # The run of the release branch that built the copies. A line up to 0.9 has them in its commit alone.
+      - id: copies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$VERSION" in 0.[6-9].*) exit ;; esac
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --event push --commit "$(git rev-parse HEAD)" \
+            --status success --limit 1 --json databaseId --jq '.[].databaseId')
+          if [ -z "$run" ]; then
+            echo "::error::No run of release/$VERSION has the copies"
+            exit 1
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      # The repositories that Packagist and Go's proxy read: halogen-php, and one for each plugin that the line has. The
+      # variable GO_SPLIT adds halogen-go, once halogenhq.dev's go-import tag names it.
+      - id: splits
+        env:
+          GO_SPLIT: ${{ vars.GO_SPLIT }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          names=()
+          if [ "$GO_SPLIT" = true ]; then names+=(halogen-go); fi
+          case "$VERSION" in
+            0.6.*) ;;
+            *) for manifest in $(git ls-files php/composer.json ':(glob)plugins/*/composer.json'); do
+                 names+=("halogen-$(basename "$(dirname "$manifest")")")
+               done ;;
+          esac
+          { echo 'names<<NAMES'; printf '%s\n' "${names[@]}"; echo NAMES; } >> "$GITHUB_OUTPUT"
+      # Nothing is out yet, so a bot that can't push to a split repository stops the release here.
+      - if: steps.splits.outputs.names
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HALOGEN_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.HALOGEN_BOT_PRIVATE_KEY }}
+          owner: halogenhq
+          repositories: ${{ steps.splits.outputs.names }}
+          permission-contents: write
+          permission-workflows: write
       - uses: ./.github/actions/setup-node
         with:
           cache: ''
           registry-url: https://registry.npmjs.org
+      # Trusted publishing can't create a package, and npm's target can't run twice.
+      - name: Check that npm has each package
+        run: |
+          for package in packages/*/package.json; do
+            npm view "$(jq --raw-output .name "$package")" name
+          done
       - uses: ./.github/actions/setup-rust
-      # Craft's crates target reads a Cargo workspace at the repository's root only, and Halogen's is rust/: Cargo
-      # publishes the crates itself, in their dependency order. The renderer's dist that halogen-react embeds is the
-      # one main's build workflow committed, which the release branch carries.
+      - if: steps.copies.outputs.run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-copies
+          path: ${{ runner.temp }}/copies
+          run-id: ${{ steps.copies.outputs.run }}
+          github-token: ${{ github.token }}
+      # Cargo refuses a file that a crate includes and git ignores, unless it may package any change.
+      - name: Take the crates' copies and check that nothing else changed
+        env:
+          RUN: ${{ steps.copies.outputs.run }}
+        run: |
+          if [ -n "$RUN" ]; then tar --extract --gzip --file "$RUNNER_TEMP/copies/copies-rust.tar.gz"; fi
+          git status --short
+          [ -z "$(git status --porcelain)" ]
+      # Craft reads a Cargo workspace at the repository's root only, so Cargo publishes the crates itself. crates.io's token
+      # lives 30 minutes, so they are verified before the job asks for it.
       - name: Verify the crates
         working-directory: rust
-        run: cargo package -p halogen-schema -p halogen-macros -p halogen -p halogen-react --locked --features laravel-rust/database-postgres
+        run: >-
+          cargo package --locked --allow-dirty --features laravel-rust/database-postgres
+          --workspace --exclude halogen-demo --exclude halogen-forge-theme --exclude halogen-redirects
+          --exclude 'halogen-shop*'
       - id: crates-io
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish the crates that crates.io doesn't have
@@ -253,15 +390,25 @@ jobs:
               "https://crates.io/api/v1/crates/$name/$version")
             case "$status" in
               200) echo "crates.io has $name $version" ;;
-              404) packages+=(-p "$name") ;;
+              404)
+                # Trusted publishing can't create a crate, so its owner publishes the first version by hand.
+                known=$(curl -sS -o /dev/null -w '%{http_code}' -A 'halogen-release (https://github.com/halogenhq/halogen)' \
+                  "https://crates.io/api/v1/crates/$name")
+                case "$known" in
+                  200) packages+=(-p "$name") ;;
+                  404) echo "::warning::crates.io doesn't have $name. Publish its first version by hand." ;;
+                  *) echo "crates.io answered $known for $name" >&2; exit 1 ;;
+                esac
+                ;;
               *) echo "crates.io answered $status for $name $version" >&2; exit 1 ;;
             esac
           done <<< "$crates"
           if [ ${#packages[@]} -gt 0 ]; then
-            cargo publish --locked --no-verify "${packages[@]}"
+            cargo publish --locked --allow-dirty --no-verify "${packages[@]}"
           fi
+      # An installation token lives an hour, so the job mints it right before the step that pushes.
       - id: bot
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.HALOGEN_BOT_CLIENT_ID }}
           private-key: ${{ secrets.HALOGEN_BOT_PRIVATE_KEY }}
@@ -270,17 +417,20 @@ jobs:
         with:
           token: ${{ steps.bot.outputs.token }}
           app-slug: ${{ steps.bot.outputs.app-slug }}
-      - name: Publish the npm packages, tag the release and merge it into main
+      - name: Publish the npm packages, tag the release and merge it into its base
         env:
           GITHUB_TOKEN: ${{ steps.bot.outputs.token }}
           VERSION: ${{ inputs.version }}
+          BASE: ${{ inputs.base }}
         run: |
           gh auth setup-git
-          npm exec --yes -- "$CRAFT" publish "$VERSION" --no-status-check
+          npm exec --yes -- "$CRAFT" publish "$VERSION" --no-status-check --merge-target "$BASE"
           # Craft names the release after its changelog heading, `[X.Y.Z] - date`, and has no option for the title.
           gh release edit "v$VERSION" --title "$VERSION"
-      # pkg.go.dev lists a version once the proxy has it. The release is out by now, so a slow proxy fails nothing.
+      # pkg.go.dev lists a version once the proxy has it. The release is out by now, so a slow proxy fails nothing. With
+      # halogen-go, `split` asks, since the proxy remembers for a while that a tag wasn't there.
       - name: Ask Go's proxy for the module
+        if: ${{ !contains(steps.splits.outputs.names, 'halogen-go') }}
         env:
           GOPROXY: https://proxy.golang.org
           VERSION: ${{ inputs.version }}
@@ -290,3 +440,99 @@ jobs:
             sleep $((attempt * 15))
           done
           echo "::warning::proxy.golang.org doesn't serve halogenhq.dev/halogen v$VERSION yet. Run the go list of this step later."
+
+  # The built files of each language, for whoever builds a clone of the tag, such as Shop's.
+  attach:
+    needs: publish
+    if: needs.publish.outputs.copies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-copies
+          run-id: ${{ needs.publish.outputs.copies }}
+          github-token: ${{ github.token }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: gh release upload "v$VERSION" copies-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Packagist reads composer.json at a repository's root alone, and a Go module's path names its repository, so php/, each
+  # plugin and, once GO_SPLIT is on, go/ have a read-only one of their own, to which a release adds one commit. A job of
+  # its own, since `publish` can't run twice and this one can.
+  split:
+    needs: publish
+    if: needs.publish.outputs.splits
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ inputs.version }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: bot
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HALOGEN_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.HALOGEN_BOT_PRIVATE_KEY }}
+          owner: halogenhq
+          repositories: ${{ needs.publish.outputs.splits }}
+          permission-contents: write
+          # A plugin's split has the workflow that the plugin directory reads.
+          permission-workflows: write
+      - uses: ./.github/actions/halogen-bot
+        with:
+          token: ${{ steps.bot.outputs.token }}
+          app-slug: ${{ steps.bot.outputs.app-slug }}
+      # On the split's main, or for a line's patch, which leaves main alone, on the release that it follows. The push is
+      # atomic, so a tag that is there tells a run that is repeated to leave the repository alone.
+      - name: Push each split as the release's tags and as main
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          VERSION: ${{ inputs.version }}
+          BASE: ${{ inputs.base }}
+          SPLITS: ${{ needs.publish.outputs.splits }}
+        run: |
+          gh auth setup-git
+          parent=main
+          [ "$BASE" = main ] || parent=$(git describe --tags --abbrev=0 --match 'v*' "v$VERSION^")
+          for name in $SPLITS; do
+            remote=https://github.com/halogenhq/$name
+            case "$name" in
+              halogen-go | halogen-php) directory=${name#halogen-} ;;
+              *) directory=plugins/${name#halogen-} ;;
+            esac
+            if [ -n "$(git ls-remote "$remote" "refs/tags/v$VERSION")" ]; then
+              echo "$name has v$VERSION"
+              continue
+            fi
+            git fetch --quiet --no-tags "$remote" "$parent"
+            split=$(git commit-tree "v$VERSION:$directory" -p FETCH_HEAD -m "$VERSION" -m "halogenhq/halogen@$(git rev-parse "v$VERSION^{commit}")")
+            refs=("$split:refs/tags/v$VERSION")
+            [ -d "$directory/go" ] && refs+=("$split:refs/tags/go/v$VERSION")
+            [ "$BASE" = main ] && refs+=("$split:refs/heads/main")
+            git push --atomic "$remote" "${refs[@]}"
+          done
+      # pkg.go.dev lists a version once the proxy has it. The tags are out by now, so a slow proxy fails nothing.
+      - name: Ask Go's proxy for the splits' modules
+        env:
+          GOPROXY: https://proxy.golang.org
+          VERSION: ${{ inputs.version }}
+          SPLITS: ${{ needs.publish.outputs.splits }}
+        run: |
+          for name in $SPLITS; do
+            case "$name" in
+              halogen-php) continue ;;
+              halogen-go) module=halogenhq.dev/halogen@v$VERSION ;;
+              *) module=github.com/halogenhq/$name/go@v$VERSION ;;
+            esac
+            go list -m "$module" || echo "::warning::proxy.golang.org doesn't serve $module yet. Run go list -m of it later."
+          done

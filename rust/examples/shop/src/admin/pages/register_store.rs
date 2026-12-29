@@ -1,9 +1,8 @@
-//#region tenancy/tenant-pages/3
+//#region users-and-access/tenant-pages/3
 use halogen::form::{Form, TextInput};
-use halogen::json::{Map, Value};
 use halogen::{ActionResult, Input};
 use laravel::model::create;
-use laravel::validation::{DatabaseRules, InvalidInput, Rule, Rules};
+use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{Store, StorePolicy, User};
@@ -23,24 +22,18 @@ impl halogen::Page for RegisterStorePage {
             TextInput::new(NewStore::name).required().max_length(255),
             TextInput::new(NewStore::slug)
                 .required()
-                .alpha_dash()
-                .max_length(255),
+                .regex("^[a-z0-9]+(?:-[a-z0-9]+)*$")
+                .max_length(255)
+                .unique_in(Store::slug),
         ))
     }
 
     async fn submit(user: &User, data: NewStore) -> laravel::Result<ActionResult> {
         if halogen::tenancy::is_reserved_slug(&data.slug) {
             return Err(InvalidInput::new()
-                .with("slug", "The panel uses this address for a page of its own.")
+                .with("slug", "This address is taken. Choose another.")
                 .into());
         }
-        let input =
-            Map::from_iter([("slug".to_owned(), Value::from(data.slug.as_str()))]);
-        Rules::new()
-            .field("slug", [Rule::unique(Store::slug)])
-            .validate(&input)
-            .await?;
-
         let store = create!(Store {
             name: &data.name,
             slug: &data.slug,
@@ -50,4 +43,4 @@ impl halogen::Page for RegisterStorePage {
         Ok(ActionResult::none().redirect(halogen::tenancy::url(&store)?))
     }
 }
-//#endregion tenancy/tenant-pages/3
+//#endregion users-and-access/tenant-pages/3

@@ -1,7 +1,6 @@
 import type { EntryStates, Infolist } from '@halogenhq/core';
 import { ChevronRightIcon } from 'lucide-react';
-import { disclosureToggle } from '@/components/fields/control-state';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { InfolistRenderer } from '@/components/infolist-renderer';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/cn';
@@ -23,7 +22,11 @@ export function RowExpansion({ id, infolist, url, recordKey, title }: ExpansionP
     const { data: states, error } = useJson<EntryStates>(`${url}/${encodeURIComponent(recordKey)}/expansion`);
 
     return (
-        <div id={id} className="px-3 py-4 whitespace-normal">
+        <div
+            id={id}
+            data-without-click=""
+            className="px-4 py-4 whitespace-normal group-data-[slot=item]/card:px-0 group-data-[slot=item]/card:pb-1"
+        >
             {states ? (
                 <InfolistRenderer infolist={infolist} record={states.values} entryUrls={states.urls} />
             ) : error !== undefined ? (
@@ -56,7 +59,7 @@ export function ExpandToggle({ expanded, controls, title, onToggle, inline }: Ex
             type="button"
             variant="ghost"
             size="icon-sm"
-            className={cn(disclosureToggle, inline && 'relative hit-area size-6')}
+            className={cn(inline && 'size-6')}
             aria-expanded={expanded}
             aria-controls={controls}
             aria-label={t(expanded ? 'table.expand.hide' : 'table.expand.show', { title })}
@@ -64,10 +67,7 @@ export function ExpandToggle({ expanded, controls, title, onToggle, inline }: Ex
         >
             <ChevronRightIcon
                 aria-hidden
-                className={cn(
-                    'transition-transform duration-(--duration-fast)',
-                    expanded ? 'rotate-90' : 'rtl:rotate-180',
-                )}
+                className={cn('transition-transform duration-100', expanded ? 'rotate-90' : 'rtl:rotate-180')}
             />
         </Button>
     );

@@ -66,16 +66,16 @@ func (p *panel) recordsLabel(ctx context.Context, slug string, count int) string
 }
 
 // proposalSummary is what a proposal of the resource slug writes in one line: its label alone, with the one record by
-// its title, or with how many records.
-func (p *panel) proposalSummary(ctx context.Context, slug, label string, keys []string, records []schema.ProposalRecord) string {
+// its title, or with how many records, and then place.
+func (p *panel) proposalSummary(ctx context.Context, slug, label string, keys []string, records []schema.ProposalRecord, place string) string {
 	switch {
 	case len(keys) == 1 && len(records) > 0:
-		return p.trans(ctx, "assistant.proposal.summary.record", map[string]string{"action": label, "record": "“" + records[0].Title + "”"})
+		return p.trans(ctx, "assistant.proposal.summary.record", map[string]string{"action": label, "record": "“" + records[0].Title + "”" + place})
 	case len(keys) <= 1:
 		return label
 	}
 
-	return replaced(p.transChoice(ctx, "assistant.proposal.summary.records", len(keys)), map[string]string{"action": label, "label": p.recordsLabel(ctx, slug, len(keys))})
+	return replaced(p.transChoice(ctx, "assistant.proposal.summary.records", len(keys)), map[string]string{"action": label, "label": p.recordsLabel(ctx, slug, len(keys)) + place})
 }
 
 // calledAction is the label of the resource's action that a call names, or
@@ -198,7 +198,7 @@ func (p *panel) calledRecords(r *web.Request, answer jsontext.Value) ([]schema.P
 }
 
 // shownRecords are up to ten of the records of keys of the resource slug, each by its title, or its key when it has
-// none or is gone, with its page when the user may open it.
+// none, is gone or isn't the user's to view, with its page when the user may open it.
 func (p *panel) shownRecords(r *web.Request, slug string, keys []string) ([]schema.ProposalRecord, error) {
 	shown, _, err := p.namedRecords(r, slug, keys)
 
@@ -231,7 +231,8 @@ func (p *panel) proposedRecords(r *web.Request, slug string, keys []string) ([]s
 	return shown, nil
 }
 
-// namedRecords are the shownRecords, with the record that each names, nil for one that is gone.
+// namedRecords are the shownRecords, with the record that each names, nil for one that is gone or that the user may not
+// view.
 func (p *panel) namedRecords(r *web.Request, slug string, keys []string) ([]schema.ProposalRecord, []any, error) {
 	keys = keys[:min(len(keys), proposedRecords)]
 	res := p.resourceBySlug(slug)
@@ -258,8 +259,14 @@ func (p *panel) namedRecords(r *web.Request, slug string, keys []string) ([]sche
 	reached := map[string]reachedRecord{}
 	for _, key := range keys {
 		record := found[key]
-		records = append(records, record)
-		if record == nil {
+		if record != nil {
+			if err := res.reach(r, reached, key, record); err != nil {
+				return nil, nil, err
+			}
+		}
+		viewed, ok := reached[key]
+		records = append(records, viewed.record)
+		if !ok {
 			shown = append(shown, schema.ProposalRecord{Title: key})
 			continue
 		}
@@ -267,10 +274,17 @@ func (p *panel) namedRecords(r *web.Request, slug string, keys []string) ([]sche
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := res.reach(r, reached, key, record); err != nil {
-			return nil, nil, err
+		named := schema.ProposalRecord{Title: cmp.Or(title, key)}
+		if res.nested == nil {
+			page, err := res.openURL(r.Context(), record)
+			if err != nil {
+				return nil, nil, err
+			}
+			if page != "" {
+				named.URL = &page
+			}
 		}
-		shown = append(shown, schema.ProposalRecord{Title: cmp.Or(title, key), URL: reached[key].URL})
+		shown = append(shown, named)
 	}
 
 	return shown, records, nil
@@ -294,7 +308,7 @@ func (r *resource) cardDescription(ctx context.Context) (string, error) {
 		if related || computed || strings.Contains(name, ".") {
 			return "", nil
 		}
-		access, err := r.hidingAccess(ctx)
+		access, err := r.readerAccess(ctx, programReader)
 		if err != nil || access.IsHidden(name) {
 			return "", err
 		}

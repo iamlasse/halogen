@@ -2,13 +2,31 @@ import { describe, expect, it, vi } from 'vitest';
 import {
     contextOffers,
     isShared,
+    draftQuestion,
     offerContext,
     shareContext,
     sharedFormValues,
+    sharedPlace,
     subscribeToContextOffers,
     suggestEdits,
+    takeQuestions,
 } from './assistant-context';
 import type { FormField } from './components';
+
+describe("where a message finds a page's resource", () => {
+    it('is its slug, with the key of the parent that the page of a nested one names', () => {
+        expect(sharedPlace({ slug: 'posts', openToAi: true })).toEqual({ resource: 'posts' });
+        expect(sharedPlace({ slug: 'website/tags', openToAi: true })).toEqual({ resource: 'website/tags' });
+        expect(sharedPlace({ slug: 'meetups/a%2Fb/agenda-items', openToAi: true })).toEqual({
+            resource: 'agenda-items',
+            parent: 'a/b',
+        });
+    });
+
+    it("is nowhere for a resource that isn't open to the assistant", () => {
+        expect(sharedPlace({ slug: 'posts' })).toBeUndefined();
+    });
+});
 
 describe("a page's offers", () => {
     it('come and go with what the page shows, which the chips follow', () => {
@@ -94,5 +112,18 @@ describe("a page's offers", () => {
         expect(mine.suggest).toHaveBeenCalledWith(suggestions);
         expect(other.suggest).not.toHaveBeenCalled();
         for (const stop of withdraw) stop();
+    });
+
+    it('hands a question to the composer, also to one that comes after it', () => {
+        const [first, second] = [vi.fn(), vi.fn()];
+        draftQuestion('Is it ready?');
+        const leave = takeQuestions(first);
+        expect(first).toHaveBeenCalledExactlyOnceWith('Is it ready?');
+        draftQuestion('And the cover?');
+        expect(first).toHaveBeenLastCalledWith('And the cover?');
+        leave();
+        const stop = takeQuestions(second);
+        expect(second).not.toHaveBeenCalled();
+        stop();
     });
 });

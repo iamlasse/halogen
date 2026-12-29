@@ -14,11 +14,13 @@
 //!     pub panel: String,
 //!     pub resource: Option<String>,
 //!     pub record_key: Option<String>,
+//!     pub record_title: Option<String>,
 //!     pub event: String,
 //!     pub batch: Option<String>,
 //!     pub tenant: Option<String>,
 //!     pub origin: Option<Json<halogen::events::Origin>>,
 //!     pub changes: Json<Vec<halogen::events::FieldChange>>,
+//!     pub restored_from: Option<String>,
 //!     pub created_at: Timestamp,
 //! }
 //!
@@ -32,17 +34,25 @@
 //!
 //! The panel listens at dispatch to its own write events (D25): [`RecordCreated`], [`RecordUpdated`],
 //! [`RecordDeleted`], [`ActionRan`] and [`BulkActionRan`], so that each entry is written inside the
-//! write's transaction, and commits or rolls back with it. The entries of one bulk run share a
-//! batch, and each entry keeps its event's [`Origin`], which the column leaves empty for the panel's
-//! own pages. A resource that `#[halogen::resource(.., without_activity_log)]` leaves out records none.
+//! write's transaction, and commits or rolls back with it. It keeps the record's title as the write left it, which
+//! the page shows and searches once the record is gone. A title column whose value is secret leaves no title, and a
+//! resource's `record_title` hook leaves what it returns. [`FilesNotDeleted`] follows a delete that
+//! committed. The entries of one bulk run share a batch, and each entry keeps its event's [`Origin`],
+//! which the column leaves empty for the panel's own pages.
+//! A resource that `#[halogen::resource(.., without_activity_log)]` leaves out records none.
 //! The save of a schema page's form, [`PageSaved`], is recorded under the page's slug, without a
 //! record, unless `#[halogen::page(.., without_activity_log)]` leaves it out. So is the run of an
 //! action on no record, with the action's name as its event and no changes: a resource's under its
 //! slug ([`ResourceActionRan`]), a page's header action under the page's ([`PageActionRan`]), and
 //! one of the panel's own, such as the user menu's, under none ([`PanelActionRan`]).
 //! The security events that have an actor are recorded too, without a record, once they are
-//! dispatched: [`LoggedIn`], [`LoggedOut`], [`PasswordReset`], [`AuthorizationDenied`],
-//! [`ExportDownloaded`], [`ImportStarted`] and [`ImportEnded`].
+//! dispatched: [`LoggedIn`], [`LoggedOut`], [`AuthorizationDenied`], [`ExportDownloaded`],
+//! [`ImportStarted`] and [`ImportEnded`], and those that change a user's own way in:
+//! [`LoggedOutForInactivity`], [`PasswordReset`], [`PasswordChanged`], [`OtherDevicesLoggedOut`], [`SecondFactorChanged`],
+//! [`RecoveryCodesRegenerated`],
+//! [`EmailChangeRequested`], [`EmailChanged`], [`EmailChangeReverted`], [`ImpersonationStarted`],
+//! [`ImpersonationStopped`], [`AccessTokenCreated`], [`AccessTokenRevoked`], [`AiClientAuthorized`],
+//! [`AiClientRevoked`] and [`AiScopeElevated`]. An entry holds no password, code, token or secret.
 //!
 //! Only the panel's own writes dispatch the write events, so a write of the host's own code, or of a
 //! job, isn't recorded. Host code that should leave an entry writes it with the model's
@@ -65,13 +75,15 @@
 //! the page, a resource's entries without a record to those who may list it, and what another user
 //! changed on the panel's profile page stays between them and the panel. Under tenants, what no
 //! policy decides, the entries of a record that is gone and those without a record, shows under the
-//! tenant that wrote it alone. A record store tells a record that is gone from one that the user may
-//! not see with [`Capability::Exists`](crate::store::Capability::Exists). An entry of a client names
-//! it after its actor, as "Minh Nguyen via Claude".
+//! tenant that wrote it alone, and one of no tenant, such as a login, where its user may access the
+//! tenant. A record store tells a record that is gone from one that the user may not see with
+//! [`Capability::Exists`](crate::store::Capability::Exists). An entry of a client names it after its
+//! actor, as "Minh Nguyen via Claude".
 //!
 //! [`RecordCreated`]: crate::events::RecordCreated
 //! [`RecordUpdated`]: crate::events::RecordUpdated
 //! [`RecordDeleted`]: crate::events::RecordDeleted
+//! [`FilesNotDeleted`]: crate::events::FilesNotDeleted
 //! [`ActionRan`]: crate::events::ActionRan
 //! [`BulkActionRan`]: crate::events::BulkActionRan
 //! [`LoggedIn`]: crate::events::LoggedIn
@@ -80,15 +92,35 @@
 //! [`ResourceActionRan`]: crate::events::ResourceActionRan
 //! [`PageActionRan`]: crate::events::PageActionRan
 //! [`PanelActionRan`]: crate::events::PanelActionRan
+//! [`LoggedOutForInactivity`]: crate::events::LoggedOutForInactivity
 //! [`PasswordReset`]: crate::events::PasswordReset
+//! [`PasswordChanged`]: crate::events::PasswordChanged
+//! [`OtherDevicesLoggedOut`]: crate::events::OtherDevicesLoggedOut
+//! [`SecondFactorChanged`]: crate::events::SecondFactorChanged
+//! [`RecoveryCodesRegenerated`]: crate::events::RecoveryCodesRegenerated
+//! [`EmailChangeRequested`]: crate::events::EmailChangeRequested
+//! [`EmailChanged`]: crate::events::EmailChanged
+//! [`EmailChangeReverted`]: crate::events::EmailChangeReverted
+//! [`ImpersonationStarted`]: crate::events::ImpersonationStarted
+//! [`ImpersonationStopped`]: crate::events::ImpersonationStopped
+//! [`AccessTokenCreated`]: crate::events::AccessTokenCreated
+//! [`AccessTokenRevoked`]: crate::events::AccessTokenRevoked
+//! [`AiClientAuthorized`]: crate::events::AiClientAuthorized
+//! [`AiClientRevoked`]: crate::events::AiClientRevoked
+//! [`AiScopeElevated`]: crate::events::AiScopeElevated
 //! [`AuthorizationDenied`]: crate::events::AuthorizationDenied
 //! [`ExportDownloaded`]: crate::events::ExportDownloaded
 //! [`ImportEnded`]: crate::events::ImportEnded
 //! [`ImportStarted`]: crate::events::ImportStarted
 //! [`Origin`]: crate::events::Origin
 
+pub(crate) mod items;
+pub(crate) mod links;
 pub(crate) mod listeners;
+pub(crate) mod names;
 pub(crate) mod page;
+pub(crate) mod restore;
+pub(crate) mod runs;
 pub(crate) mod store;
 pub(crate) mod timeline;
 
@@ -101,8 +133,6 @@ pub use self::page::ActivityUrl;
 pub(crate) use self::store::key_text;
 pub use self::store::{ActivityQuery, ActivityRecord, ActivityTimelinePage, NewActivity, StoredActivity};
 use crate::resource::BoxAbility;
-
-pub(crate) const BATCH: &str = "halogen.activity.batch";
 
 // The event of a page's save, whose entry holds the page's slug as its resource and no record.
 pub(crate) const PAGE_SAVED: &str = "page_saved";

@@ -4,11 +4,23 @@
 // reaches the panel, and the suite runs one, so no poll shows here. The seed's queue holds pending, approved and spam
 // comments, each post's comments in one state. It files two comments from
 // readers named for the run as spam, then approves them, and saves a seeded comment unchanged. On a phone, the
-// selection bar takes the toolbar's row above the queue's cards, ungrouped, with the bulk actions, and selecting a card
-// moves no card.
+// selection bar takes the toolbar's row above the queue's cards, ungrouped, with the bulk actions, selecting a card
+// moves no card, and the bar stays in view, under the top bar, as the moderator scrolls the queue. A draft that led no
+// issue lists none, without a search.
 import type { Page } from '@playwright/test';
 
-import { cards, expect, navigation, openDashboard, records, staff, test, toast } from './support';
+import {
+    cards,
+    cellsOf,
+    expect,
+    navigation,
+    openDashboard,
+    records,
+    SELECT_RECORD,
+    staff,
+    test,
+    toast,
+} from './support';
 
 test.use({ storageState: staff('admin') });
 
@@ -16,7 +28,7 @@ const sidebarLink = (page: Page, name: string) => navigation(page).getByRole('li
 const rows = (page: Page) => records(page.getByRole('table', { name: 'Comments' }));
 /** The authors of the rows, from the column after the selection's. */
 const authors = async (page: Page) =>
-    Promise.all((await rows(page).all()).map((row) => row.getByRole('cell').nth(1).innerText()));
+    Promise.all((await rows(page).all()).map((row) => cellsOf(row).nth(1).innerText()));
 const number = (text: string) => Number(text.match(/\d+/)![0]);
 
 /** The number on the sidebar's Comments badge, which counts the pending comments. */
@@ -41,7 +53,7 @@ async function fileSpam(page: Page, name: string) {
     await page.getByRole('combobox', { name: 'Status', exact: true }).click();
     await page.getByRole('option', { name: 'Spam', exact: true }).click();
     await page.getByRole('button', { name: 'Create', exact: true }).click();
-    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
+    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit(\?|$)/);
 }
 
 test("the comments queue's tabs, remembered query and filter", async ({ page, run }) => {
@@ -61,13 +73,13 @@ test("the comments queue's tabs, remembered query and filter", async ({ page, ru
     // The approved comments, searched: an edit and a save, then back to the list by the sidebar.
     await page.getByRole('tab', { name: 'Approved', exact: true }).click();
     await page.waitForURL(/tab=approved/);
-    await page.getByLabel('Search').fill('team');
+    await page.getByRole('textbox', { name: 'Search', exact: true }).fill('team');
     await page.waitForURL(/search=team/);
     await rows(page).first().waitFor();
     const before = await authors(page);
     await rows(page).first().getByRole('button', { name: 'Open actions' }).click();
     await page.getByRole('menuitem', { name: 'Edit' }).click();
-    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
+    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit(\?|$)/);
     await page.getByRole('button', { name: 'Save changes' }).click();
     await toast(page, 'Comment saved').waitFor();
     await sidebarLink(page, 'Comments').click();
@@ -81,11 +93,11 @@ test("the comments queue's tabs, remembered query and filter", async ({ page, ru
     expect(await authors(page), 'the returned page shows the same comments').toEqual(before);
 
     // An empty search: nothing matches, and the empty state's button clears the search.
-    await page.getByLabel('Search').fill('No such phrase');
+    await page.getByRole('textbox', { name: 'Search', exact: true }).fill('No such phrase');
     await page.getByText('No comments match').waitFor();
     await page.getByRole('button', { name: 'Clear search and filters' }).click();
     await page.waitForURL((url) => !url.search.includes('search='));
-    await expect(page.getByLabel('Search'), 'the button clears the search and the input').toHaveValue('');
+    await expect(page.getByRole('textbox', { name: 'Search', exact: true }), 'the button clears the search and the input').toHaveValue('');
 
     // The Spam tab's badge counts what it holds, and falls as a moderator approves it.
     const seededSpam = await spam(page);
@@ -96,7 +108,10 @@ test("the comments queue's tabs, remembered query and filter", async ({ page, ru
     expect(await spam(page), 'the Spam badge counts the new spam').toBe(seededSpam + 2);
     await page.getByRole('checkbox', { name: 'Select page' }).click();
     await page.getByRole('region', { name: 'Selected comments' }).getByRole('button', { name: 'Approve' }).click();
-    await toast(page, 'Approve: done for 2.').waitFor();
+    const approved = toast(page, 'Approve: done for 2');
+    await approved.waitFor();
+    // Its Undo keeps it open, over the corner where the filters' Apply shows below.
+    await approved.getByRole('button', { name: 'Close' }).click();
     await expect(page.getByText('No comments match'), 'the approved comments leave the Spam tab').toBeVisible();
     await expect(
         page.getByRole('tab', { name: `Spam ${seededSpam}`, exact: true }),
@@ -131,9 +146,7 @@ test("the comments queue's tabs, remembered query and filter", async ({ page, ru
         .toBeGreaterThan(5);
 });
 
-test("on a phone, the selection bar takes the toolbar's row, and selecting moves no card", async ({
-    page,
-}) => {
+test("on a phone, the selection bar shows in the row above the cards, and selecting moves no card", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/admin/forge/comments?group=');
     // A phone shows the queue as cards.
@@ -143,7 +156,7 @@ test("on a phone, the selection bar takes the toolbar's row, and selecting moves
     await page.waitForLoadState('networkidle');
     await page.evaluate(() => document.fonts.ready);
     const before = await queue.nth(2).boundingBox();
-    await queue.first().getByRole('checkbox', { name: 'Select row' }).check();
+    await queue.first().getByRole('checkbox', { name: SELECT_RECORD }).check();
     const bar = page.getByRole('region', { name: 'Selected comments' });
     await expect(bar.getByRole('status')).toHaveText('1 selected');
     expect(await queue.nth(2).boundingBox(), 'selecting a card moves no card').toEqual(before);
@@ -151,4 +164,29 @@ test("on a phone, the selection bar takes the toolbar's row, and selecting moves
     const box = (await bar.boundingBox())!;
     const first = (await queue.first().boundingBox())!;
     expect(box.y + box.height, 'the bar sits above the cards').toBeLessThanOrEqual(first.y);
+});
+
+test('on a phone, the selection bar stays in view as the queue scrolls', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/admin/forge/comments?tab=approved&group=');
+    const queue = cards(page, 'Comments');
+    await queue.first().getByRole('checkbox', { name: SELECT_RECORD }).check();
+    const bar = page.getByRole('region', { name: 'Selected comments' });
+    await expect(bar.getByRole('status')).toHaveText('1 selected');
+
+    await queue.last().scrollIntoViewIfNeeded();
+    await expect(queue.first(), 'the selected card scrolls away').not.toBeInViewport();
+    await expect(bar, 'the bar stays').toBeInViewport({ ratio: 1 });
+    // A trial click fails where the top bar or a card covers the button.
+    await bar.getByRole('button', { name: 'Approve' }).click({ trial: true });
+});
+
+test('a list without records shows its empty state alone', async ({ page }) => {
+    await page.goto('/admin/forge/posts/7');
+    // The list takes the place of its skeleton inside the region.
+    const issues = page.getByRole('region', { name: 'Issues that led with it', exact: true });
+    await issues.scrollIntoViewIfNeeded();
+    await expect(issues.getByText('No issues', { exact: true })).toBeVisible();
+    await expect(issues.getByRole('textbox'), 'nothing to search').toHaveCount(0);
+    await expect(issues.getByRole('button', { name: 'Display' }), 'nothing to lay out').toHaveCount(0);
 });

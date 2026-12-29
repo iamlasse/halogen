@@ -1,14 +1,7 @@
-// Package admin holds the panel that requires a second factor of admins, of
-// the Go edition's page "Configure multi-factor authentication"
-// (docs/go/users-and-access/mfa.md).
+// Package admin holds the samples for docs/users/multi-factor-authentication.md.
 package admin
 
-//#region users-and-access/mfa/1
 import (
-	"context"
-
-	"go.laravel.com/auth"
-
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/accounts"
 	"halogenhq.dev/halogen/react"
@@ -18,23 +11,13 @@ import (
 	"shop/policies"
 )
 
-// Panel offers an authenticator app, emailed codes and passkeys, and asks
-// admins to set one of them up.
+// Panel lets each user turn on codes from an authenticator app.
 func Panel() *halogen.Panel[models.User] {
 	return halogen.NewPanel("admin", policies.ViewPanel).
 		Renderer(react.New()).
+		//#region users-and-access/mfa/turn-on
 		Profile(admin.ProfilePage()).
 		MultiFactorAuthentication(accounts.NewMultiFactorAuthentication().
-			App(accounts.NewAppAuthentication().Recoverable()).
-			Email(accounts.NewEmailAuthentication()).
-			Passkeys(accounts.NewPasskeyAuthentication()).
-			RequiredFor(requiresSecondFactor))
+			App(accounts.NewAppAuthentication()))
+	//#endregion users-and-access/mfa/turn-on
 }
-
-func requiresSecondFactor() auth.Ability[models.User] {
-	return func(_ context.Context, user *models.User) error {
-		return auth.Allow(user.Role == models.RoleAdmin)
-	}
-}
-
-//#endregion users-and-access/mfa/1

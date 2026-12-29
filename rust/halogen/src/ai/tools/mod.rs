@@ -7,10 +7,12 @@ mod describe;
 mod get;
 mod links;
 mod list;
+mod relationships;
 mod run_action;
 mod search;
 mod update;
 
+use std::any::TypeId;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
@@ -22,12 +24,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use super::{Decision, Grant, Operation, ResourceScope, Scope, can};
+use super::{Decision, Grant, Operation, ResourceScope, Scope, can, reads};
 use crate::activity_log::timeline::Narrowing;
 use crate::events::FieldChange;
 use crate::macro_support::pinned;
 use crate::panel::AnyPanel;
-use crate::records::{Interface, ResourceError, UserRecords};
+use crate::records::{Interface, ResourceError, StaleRecord, UserRecords, WrittenRecord};
 use crate::schema::{ActivityChange, ProposalInput, ProposalRecord};
 use crate::tenancy::{Identified, TenantOwnership};
 use crate::{PanelUser, Resource};
@@ -113,62 +115,59 @@ impl Tool {
         let (title, description, (input, output)) = match self {
             Self::DescribeResources => (
                 "Describe resources",
-                "Describes the admin panel's resources that you may reach, or the one you name: what each holds, its \
-                 fields with the JSON Schema of their values and their options, the filters, sorts and search of its \
-                 list, the JSON Schemas of what create-record and update-record take, its actions, and the tools that \
-                 apply to it. Call it before you list, read or write a resource's records.",
+                "Describes the resources that you may reach, or the one you name: its fields, its list's tabs, \
+                 lenses, filters, sorts and groups, what a create and an update take, its actions and relationships, \
+                 and the tools that apply to it, with JSON Schemas. Call it before you filter or sort a list, write \
+                 a record or run an action.",
                 schemas::<describe::Arguments, describe::Output>(),
             ),
             Self::ListRecords => (
                 "List records",
-                "Lists a page of a resource's records, as its list in the admin panel does: in one of its tabs or \
-                 lenses, searched, filtered, sorted and grouped by what describe-resources says the list offers, each with \
-                 its key, its title and its attributes, and with `summaries`, its columns' summaries of the page and of \
-                 every record that matches. To count the records that match, ask for one with `per_page` 1 and read \
-                 `count`. Long texts come cut, with their length: get-record with `field` reads one whole. Pass `next` \
-                 back as `cursor`, alone, for the next page.",
+                "Lists a page of a resource's records, as its list in the admin panel does, each with its key, \
+                 title, `url` and attributes. To count the records that match, ask for one with `per_page` 1 and \
+                 read `count`. A long text comes cut, with its length.",
                 schemas::<list::Arguments, list::Output>(),
             ),
             Self::GetRecord => (
                 "Get a record",
-                "Reads one record of a resource as the admin panel's View page shows it, with its `version`, which \
-                 update-record takes, and the related records that get-record reads in turn. Long texts come cut, with \
-                 their length: name one attribute in `field` to read it whole.",
+                "Reads one record as its View page shows it, with its `url`, its `version`, which a write sends \
+                 back, and its related records. A long text comes cut, with its length: name the attribute in \
+                 `field` to read it whole.",
                 schemas::<get::Arguments, get::Output>(),
             ),
             Self::SearchRecords => (
                 "Search records",
-                "Searches the records of every resource that you may search, as the admin panel's global search does, and \
-                 gives each record found with its resource and key, which get-record reads.",
+                "Searches every resource that you may search for records by their words, and gives the resource, \
+                 key, title and `url` of each.",
                 schemas::<search::Arguments, search::Output>(),
             ),
             Self::CreateRecord => (
                 "Create a record",
-                "Creates a record of a resource from `values`, by field name, as the JSON Schema of the resource's `create` \
-                 in describe-resources describes them. Invalid values answer each field's error, and nothing is written.",
+                "Creates a record from `values`, as the resource's `create` schema describes them. An invalid value \
+                 is refused with its field's error, and nothing is written.",
                 schemas::<create::Arguments, Saved>(),
             ),
             Self::UpdateRecord => (
                 "Update a record",
-                "Saves the fields in `values` of a record, and leaves its others as they are, as the JSON Schema of the \
-                 resource's `update` in describe-resources describes them. `version` is the one get-record gave: when \
-                 someone saved the record since, nothing is written, and the error holds the record's current values and \
-                 version to read before you try again. Invalid values answer each field's error.",
+                "Saves the fields in `values` of a record, as the resource's `update` schema describes them, and \
+                 leaves its others as they are. When someone saved the record since `version`, nothing is written, \
+                 and the error holds its current values and version. An invalid value is refused with its field's \
+                 error.",
                 schemas::<update::Arguments, Saved>(),
             ),
             Self::DeleteRecord => (
                 "Delete a record",
-                "Deletes a record of a resource, as the admin panel's delete action does, once the user confirms it.",
+                "Deletes a record, once the user confirms it.",
                 schemas::<delete::Arguments, delete::Output>(),
             ),
             Self::RunAction => (
                 "Run an action",
-                "Runs an action of a resource, as describe-resources lists it with the JSON Schema of its `input`: one that \
-                 runs on a record takes its key in `keys`, a bulk action takes the keys of its records in `keys` or a \
-                 `selection`, and one of the resource as a whole takes none. Without `resource`, it runs an action of the \
-                 admin panel that describe-resources lists in `panelActions`. An action that requires versions takes the \
-                 `version` that get-record gave, or the `versions` of a selection by key. An action that can't be undone \
-                 asks the user to confirm it first. The result holds the action's outcome on each record and its data.",
+                "Runs an action of a resource: one on a record takes its key in `keys`, a bulk action takes `keys` \
+                 or a `selection`, and one of the resource as a whole takes neither. Without `resource`, it runs one \
+                 of the admin panel's own `panelActions`. With `relationship` and `record`, it links the related \
+                 records in `keys` to the record or unlinks them. An action that requires versions takes `version`, \
+                 or `versions` by key for a bulk action. The user confirms an unlink and what can't be undone first. \
+                 The answer gives the outcome on each record.",
                 schemas::<run_action::Arguments, run_action::Output<'static>>(),
             ),
         };
@@ -271,6 +270,8 @@ pub(crate) enum Reply {
     Ran {
         answer: Answer,
         toast: crate::schema::Notification,
+        /// Which of the toast's actions undoes the run.
+        undo: Option<crate::schema::ToolUndo>,
     },
 }
 
@@ -318,6 +319,47 @@ impl Writes {
         }
         self
     }
+
+    // An approval runs on the records that the question names: those that the selection matched then, or those of the
+    // keys that the action took then, and on a record at the version that the question found.
+    pub(crate) fn freeze(&self, tool: Tool, arguments: &mut Map<String, Value>) {
+        if tool == Tool::RunAction {
+            freeze_targets(arguments, &self.keys);
+        }
+        if let Some(version) = &self.version {
+            arguments.insert("version".to_owned(), version.clone());
+        }
+    }
+
+    // What the form takes beside the record's fields, which its hooks act on and no change shows.
+    pub(crate) fn with_extra_inputs(mut self, inputs: Vec<ProposalInput>) -> Self {
+        self.input.extend(inputs);
+        self
+    }
+}
+
+// The records of a frozen run, which the question names. A bulk run stays one when a single record is left, which a record
+// action of the same name would take instead, and a relationship's action takes its related records as keys alone.
+pub(crate) fn freeze_targets(arguments: &mut Map<String, Value>, keys: &[String]) {
+    // A null argument is one that the call leaves out.
+    arguments.retain(|_, value| !value.is_null());
+    if arguments.contains_key("relationship") {
+        if arguments.contains_key("keys") {
+            arguments.insert("keys".to_owned(), json!(keys));
+        }
+        return;
+    }
+    let selected = arguments.remove("selection").is_some();
+    let sent = arguments.remove("keys").map(|sent| sent.as_array().map_or(0, Vec::len));
+    match (selected, sent) {
+        (true, _) | (false, Some(2..)) => {
+            arguments.insert("selection".to_owned(), json!({ "keys": keys }));
+        }
+        (false, Some(_)) => {
+            arguments.insert("keys".to_owned(), json!(keys));
+        }
+        (false, None) => {}
+    }
 }
 
 /// The records that a proposal names.
@@ -325,6 +367,65 @@ pub(crate) const PROPOSED_RECORDS: usize = 10;
 
 impl<U: PanelUser> Toolbox<'_, U> {
     pub(crate) async fn call(
+        &self,
+        tool: Tool,
+        arguments: Map<String, Value>,
+        approval: &dyn Approval,
+    ) -> Result<Reply, Refusal> {
+        let slug = arguments.get("resource").and_then(Value::as_str).map(str::to_owned);
+        match (self.answer(tool, arguments, approval).await, slug) {
+            (Err(Refusal::Tool(error)), Some(slug)) => Err(pinned(|| self.advised(tool, &slug, error)).await?.into()),
+            (reply, _) => reply,
+        }
+    }
+
+    // `error` with what the model corrects the call by, from the tools that the caller is offered alone.
+    async fn advised(&self, tool: Tool, slug: &str, error: ToolError) -> Result<ToolError, Refusal> {
+        if !matches!(error.code, "not_found" | "invalid") {
+            return Ok(error);
+        }
+        let offered = self.offered().await?;
+        let takes = |tool: Tool| {
+            offered
+                .iter()
+                .any(|(offered, slugs)| *offered == tool && slugs.contains(&slug))
+        };
+        if error.code == "not_found" && !takes(tool) {
+            let open = offered
+                .iter()
+                .find(|(offered, slugs)| *offered == tool && !slugs.is_empty());
+            return Ok(match open {
+                Some((_, slugs)) => error.saying(&format!(" {} takes `{}`.", tool.name(), slugs.join("`, `"))),
+                None => error,
+            });
+        }
+        if error.code == "not_found" && error.message == NO_RECORD {
+            let mut finds = Vec::new();
+            if takes(Tool::SearchRecords) {
+                finds.push("search-records finds a record by its words".to_owned());
+            }
+            if takes(Tool::ListRecords) {
+                finds.push(format!("list-records lists those of `{slug}`"));
+            }
+            return Ok(if finds.is_empty() {
+                error
+            } else {
+                error.saying(&format!(" {}.", finds.join(", and ")))
+            });
+        }
+        let names_value = error
+            .details
+            .get("fields")
+            .and_then(Value::as_object)
+            .is_some_and(|fields| fields.keys().any(|name| !matches!(name.as_str(), "cursor" | "version")));
+        Ok(if names_value && takes(Tool::DescribeResources) {
+            error.saying(&format!(" describe-resources says what `{slug}` takes."))
+        } else {
+            error
+        })
+    }
+
+    async fn answer(
         &self,
         tool: Tool,
         arguments: Map<String, Value>,
@@ -370,33 +471,50 @@ impl<U: PanelUser> Toolbox<'_, U> {
 
     /// The tools that the user reaches, each with the resources that it applies to.
     pub(crate) async fn definitions(&self) -> laravel::Result<Vec<Definition>> {
-        let mut reached: Vec<(Tool, Vec<&str>)> = Tool::ALL.into_iter().map(|tool| (tool, Vec::new())).collect();
         let mut is_destructive = false;
         for resource in self.reachable() {
-            for (tool, slugs) in &mut reached {
-                if *tool == Tool::SearchRecords && resource.global_search().is_none() {
-                    continue;
-                }
-                let reaches = match tool.operation() {
-                    Some(operation) => self.can(resource, operation).await?.is_allowed(),
-                    None => {
-                        let actions = run_action::reached(self, resource).await?;
-                        is_destructive |= actions.iter().any(|action| action.needs_confirmation());
-                        !actions.is_empty()
-                    }
-                };
-                if reaches {
-                    slugs.push(resource.identity().slug());
-                }
-            }
+            let actions = run_action::reached(self, resource).await?;
+            is_destructive |= actions.iter().any(|action| action.needs_confirmation());
+            let relations = relationships::reached(self, resource).await?;
+            is_destructive |= relations
+                .iter()
+                .any(|(_, actions)| actions.iter().any(|action| relationships::unlinks(action)));
         }
         let panel_actions = run_action::panel_actions(self).await?;
         is_destructive |= panel_actions.iter().any(|action| action.needs_confirmation());
-        Ok(reached
+        Ok(self
+            .offered()
+            .await?
             .into_iter()
             .filter(|(tool, slugs)| !slugs.is_empty() || (*tool == Tool::RunAction && !panel_actions.is_empty()))
             .map(|(tool, slugs)| tool.definition(&slugs, is_destructive))
             .collect())
+    }
+
+    // Each tool with the slugs of the resources that it applies to.
+    async fn offered(&self) -> laravel::Result<Vec<(Tool, Vec<&str>)>> {
+        let mut offered: Vec<(Tool, Vec<&str>)> = Tool::ALL.into_iter().map(|tool| (tool, Vec::new())).collect();
+        for resource in self.reachable() {
+            for (tool, slugs) in &mut offered {
+                if self.applies(*tool, resource).await? {
+                    slugs.push(resource.identity().slug());
+                }
+            }
+        }
+        Ok(offered)
+    }
+
+    async fn applies(&self, tool: Tool, resource: &dyn Resource<U>) -> laravel::Result<bool> {
+        if tool == Tool::SearchRecords && resource.global_search().is_none() {
+            return Ok(false);
+        }
+        Ok(match tool.operation() {
+            Some(operation) => self.can(resource, operation).await?.is_allowed(),
+            None => {
+                !run_action::reached(self, resource).await?.is_empty()
+                    || !relationships::reached(self, resource).await?.is_empty()
+            }
+        })
     }
 
     fn reachable(&self) -> impl Iterator<Item = &dyn Resource<U>> {
@@ -415,7 +533,20 @@ impl<U: PanelUser> Toolbox<'_, U> {
 
     async fn can(&self, resource: &dyn Resource<U>, operation: Operation<'_>) -> laravel::Result<Decision> {
         let exposure = Interface::Ai.exposure(resource);
-        can(self.user, self.grant, resource, exposure, operation, None).await
+        can(self.panel, self.user, self.grant, resource, exposure, operation, None).await
+    }
+
+    fn reads(&self, resource: &dyn Resource<U>) -> bool {
+        reads(self.grant, resource.identity().slug(), Interface::Ai.exposure(resource))
+    }
+
+    // What a question to the user names the records of `keys` by: their titles, or the keys where the client that gets
+    // the question reads no record of `resource`.
+    async fn named(&self, resource: &dyn Resource<U>, keys: &[String], limit: usize) -> Result<Vec<String>, Refusal> {
+        if self.reads(resource) {
+            return Ok(self.records(resource).titles(keys, limit).await?);
+        }
+        Ok(keys.iter().take(limit).cloned().collect())
     }
 
     // A nested resource without a parent is refused, never read as every parent's.
@@ -550,7 +681,8 @@ impl<U: PanelUser> Toolbox<'_, U> {
             .await?
             .pop()
             .unwrap_or_else(|| key.to_owned());
-        Ok((title, self.record_link(slug, key).await?))
+        let page = self.pages(resource, &[key.to_owned()]).await?.pop().flatten();
+        Ok((title, page))
     }
 
     /// The label of the action `name` of the resource `slug`, as its list shows it.
@@ -566,19 +698,92 @@ impl<U: PanelUser> Toolbox<'_, U> {
         .flatten()
         .flat_map(crate::schema::ActionItem::actions)
         .find(|action| action.name == name)
-        .map(|action| match crate::action::builtin_label_key(name) {
+        .map(|action| match crate::action::builtin_label_key(name, &action.label) {
             Some(key) => self.panel.trans(key, &[]),
             None => action.label.clone(),
         })
     }
 
-    /// The page of the record `key` of the resource `slug` that the user may open.
-    pub(crate) async fn record_link(&self, slug: &str, key: &str) -> laravel::Result<Option<String>> {
-        let Some(resource) = self.reachable().find(|resource| resource.identity().slug() == slug) else {
-            return Ok(None);
+    /// The page of the record `key` of `resource`, where the user may open one.
+    pub(crate) async fn page(&self, resource: &dyn Resource<U>, key: &str) -> laravel::Result<Option<String>> {
+        Ok(self.pages(resource, &[key.to_owned()]).await?.pop().flatten())
+    }
+
+    pub(crate) fn shows_pages(&self) -> bool {
+        links::shows_pages(self.panel)
+    }
+
+    /// The slugs of the resources whose records the caller lists or reads.
+    pub(crate) async fn readable(&self) -> laravel::Result<Vec<&str>> {
+        let mut slugs = Vec::new();
+        for resource in self.reachable() {
+            if self.can(resource, Operation::List).await?.is_allowed()
+                || self.can(resource, Operation::Read).await?.is_allowed()
+            {
+                slugs.push(resource.identity().slug());
+            }
+        }
+        Ok(slugs)
+    }
+
+    /// The form's fields that choose records which the caller doesn't read, or whose resource keeps something of them
+    /// from it: a card would show the records' titles. A polymorphic choice is among them.
+    pub(crate) async fn closed_choices(&self, resource: &dyn Resource<U>) -> laravel::Result<Vec<&'static str>> {
+        let mut closed = Vec::new();
+        for field in resource.schema().form_fields() {
+            let is_open = match (field.morph(), field.relationship()) {
+                (Some(_), _) => false,
+                (None, None) => true,
+                (None, Some(options)) => match options.model() {
+                    Some(model) => self.names(model.into()).await?,
+                    None => false,
+                },
+            };
+            if !is_open {
+                closed.push(field.name());
+            }
+        }
+        Ok(closed)
+    }
+
+    async fn names(&self, model: TypeId) -> laravel::Result<bool> {
+        let Some(related) = self.reachable().find(|resource| resource.identity().model() == model) else {
+            return Ok(false);
         };
-        let links = resource.reads().record_links(self.user, &[key_value(key)]).await?;
-        Ok(links.into_iter().next().flatten())
+        let records = self.records(related);
+        Ok(records.is_whole() && !records.is_represented() && self.can(related, Operation::Read).await?.is_allowed())
+    }
+
+    /// The page of each record of `resource` whose route key is in `keys`, where the user may open one.
+    async fn pages(&self, resource: &dyn Resource<U>, keys: &[String]) -> laravel::Result<Vec<Option<String>>> {
+        if keys.is_empty() || !links::shows_pages(self.panel) {
+            return Ok(vec![None; keys.len()]);
+        }
+        resource.reads().page_links(self.user, keys).await
+    }
+
+    // What a write answers of the record that it saved.
+    async fn saved(
+        &self,
+        resource: &dyn Resource<U>,
+        slug: String,
+        about: String,
+        written: WrittenRecord,
+    ) -> Result<Answer, Refusal> {
+        let WrittenRecord { key, title } = written;
+        let url = self.pages(resource, std::slice::from_ref(&key)).await?.pop().flatten();
+        let version = self.records(resource).version(&key).await?;
+        Ok(Answer {
+            about,
+            value: payload(Saved {
+                resource: slug,
+                title: title.filter(|_| self.reads(resource)),
+                key,
+                url,
+                saved: true,
+                version,
+            }),
+        })
     }
 
     // What a proposal over `keys` of `resource` writes, with the fields of a save as the user sees them.
@@ -590,35 +795,31 @@ impl<U: PanelUser> Toolbox<'_, U> {
         changes: &[FieldChange],
     ) -> laravel::Result<Writes> {
         let named = &keys[..keys.len().min(PROPOSED_RECORDS)];
-        let titles = self.records(resource).described_titles(named).await?;
-        let values: Vec<Value> = named.iter().map(|key| key_value(key)).collect();
-        let links = resource.reads().record_links(self.user, &values).await?;
-        let records = titles
+        let described = self.records(resource).described_titles(named).await?;
+        let links = self.pages(resource, named).await?;
+        let records = described
             .into_iter()
             .zip(links)
-            .map(|((title, description), url)| ProposalRecord {
-                title,
+            .map(|(record, url)| ProposalRecord {
+                title: record.title,
                 url,
-                description,
+                description: record.description,
             })
             .collect::<Vec<_>>();
-        let summary = match (keys.len(), records.first()) {
-            (1, Some(record)) => self.panel.trans(
-                "assistant.proposal.summary.record",
-                &[("action", &label), ("record", &format!("“{}”", record.title))],
-            ),
-            (0 | 1, _) => label.clone(),
-            (count, _) => crate::i18n::replace(
-                &self.panel.trans_choice("assistant.proposal.summary.records", count),
-                &[("action", &label), ("label", &resource.identity().plural_model_label())],
-            ),
-        };
+        let summary = self.summary(
+            &label,
+            keys.len(),
+            &records,
+            &resource.identity().plural_model_label(),
+            "",
+        );
         let changes = if changes.is_empty() {
             Vec::new()
         } else {
             Narrowing::of(self.panel, resource, self.user)
                 .await?
-                .changes(changes, &[])
+                .named_changes(self.panel, self.user, changes)
+                .await?
         };
         Ok(Writes {
             label,
@@ -631,6 +832,21 @@ impl<U: PanelUser> Toolbox<'_, U> {
             version: None,
             input: Vec::new(),
         })
+    }
+
+    // One line of what a proposal writes. `place` says whose relation the records are linked to or unlinked from.
+    fn summary(&self, label: &str, count: usize, records: &[ProposalRecord], plural: &str, place: &str) -> String {
+        match (count, records.first()) {
+            (1, Some(record)) => self.panel.trans(
+                "assistant.proposal.summary.record",
+                &[("action", &label), ("record", &format!("“{}”{place}", record.title))],
+            ),
+            (0 | 1, _) => label.to_owned(),
+            (count, _) => crate::i18n::replace(
+                &self.panel.trans_choice("assistant.proposal.summary.records", count),
+                &[("action", &label), ("label", &format!("{plural}{place}"))],
+            ),
+        }
     }
 
     // Whether the user may take the records of `keys` out of the trash that a delete of `resource` puts them in.
@@ -655,14 +871,6 @@ fn key_text(key: &Value) -> String {
     }
 }
 
-// A route key as the model's key in JSON: a number when it reads as one.
-fn key_value(key: &str) -> Value {
-    match key.parse::<i64>() {
-        Ok(number) => Value::from(number),
-        Err(_) => Value::String(key.to_owned()),
-    }
-}
-
 fn read<A: DeserializeOwned>(arguments: Map<String, Value>) -> Result<A, Refusal> {
     serde_json::from_value(Value::Object(arguments))
         .map_err(|error| ToolError::new("invalid", format!("failed to deserialize parameters: {error}")).into())
@@ -683,6 +891,7 @@ fn allowed(decision: Decision, slug: &str) -> Result<(), Refusal> {
         Decision::Allowed => Ok(()),
         Decision::Closed => Err(unknown_resource(slug)),
         Decision::InsufficientScope(scope) => Err(Refusal::StepUp(scope)),
+        Decision::Unsubscribed(message) => Err(laravel::abort_with(402, message).into()),
         Decision::Denied(access) => Err(access.authorize().err().map_or_else(
             || Refusal::Internal(laravel::Error::msg("a denial allowed the call")),
             Refusal::from,
@@ -695,6 +904,9 @@ struct Saved {
     resource: String,
     key: String,
     title: Option<String>,
+    url: Option<String>,
+    saved: bool,
+    version: Option<Value>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -716,6 +928,9 @@ pub(crate) struct Answer {
     pub(crate) value: Value,
 }
 
+// What every record outside the user's reach answers.
+const NO_RECORD: &str = "No such record, or none that you may read.";
+
 /// Why a tool didn't run.
 #[derive(Debug)]
 pub(crate) enum Refusal {
@@ -729,24 +944,24 @@ pub(crate) enum Refusal {
 
 impl From<laravel::Error> for Refusal {
     /// A failure of the panel's own paths as the tool error it answers: the field errors of invalid
-    /// input, a `404` as "not found", a `403` with the policy's message, a `406` as what only the
-    /// panel's pages run, a `409` as a stale version, a `410` as an expired cursor, a `423` as the
-    /// user's password that only the panel takes, and a `429` as the limit it ran into. Any other is
-    /// the server's own failure.
+    /// input, a `404` as "not found", a `402` as a tenant that hasn't subscribed, a `403` with the
+    /// policy's message, a `406` as what only the panel's pages run, a `409` as a stale version or as
+    /// a refusal with its reason, a `410` as an expired cursor, a `423` as the user's password that
+    /// only the panel takes, and a `429` as the limit it ran into. Any other is the server's own
+    /// failure.
     fn from(error: laravel::Error) -> Self {
         if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
             return Self::Tool(ToolError::invalid(invalid));
         }
         let code = match error.status().as_u16() {
+            402 => "subscription_required",
             404 => {
-                return Self::Tool(ToolError::new(
-                    "not_found",
-                    "No such record, or none that you may read.",
-                ));
+                return Self::Tool(ToolError::new("not_found", NO_RECORD));
             }
             403 => "forbidden",
             406 => "unsupported",
-            409 => "stale",
+            409 if error.downcast_ref::<StaleRecord>().is_some() => "stale",
+            409 => "refused",
             410 => "expired_cursor",
             423 => "password_confirmation_required",
             422 => "invalid",
@@ -801,6 +1016,11 @@ impl ToolError {
 
     pub(crate) fn with(mut self, name: &str, value: Value) -> Self {
         self.details.insert(name.to_owned(), value);
+        self
+    }
+
+    fn saying(mut self, more: &str) -> Self {
+        self.message.push_str(more);
         self
     }
 

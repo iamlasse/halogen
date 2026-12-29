@@ -6,23 +6,24 @@ use std::marker::PhantomData;
 use serde::Serialize;
 use serde_json::Value;
 
-use laravel::time::tz::TimeZone;
-
-use super::{CellStates, Loader, related_loader};
+use super::{CellStates, Loader, keyed_loader, related_loader};
 use crate::action::ActionName;
+use crate::entries::{Peek, PeekSpec};
 use crate::form::fields::rich_editor::sanitize_html;
 use crate::form::{self, List, RelatedValue};
-use crate::i18n::{CatalogLabels, Label};
+use crate::i18n::{self, KeyLabels, Label};
 use crate::model_column::{
-    DateTime, HasRelation, LocaleMap, Marker, ModelColumn, Numeric, RelationSource, RelationValue, Searchable, Text,
-    TimeOfDay,
+    DateTime, HasRelation, LocaleMap, MappedValue, Marker, ModelColumn, Numeric, RelationSource, RelationValue,
+    Searchable, StandardCode, Text, TimeOfDay,
 };
+use crate::options::{EnumColumn, HasColor, HasIcon, HasOptions};
 use crate::resource::{BoxFuture, ErasedRecord, RecordFn};
 use crate::schema::{
-    self, Alignment, CellState, Color, DateFormat, DateStyle, FontFamily, FontWeight, Icon, TextSize, ValueColor,
-    ValueLabel,
+    self, Alignment, CellState, CodeKind, Color, DateFormat, DateStyle, FontFamily, FontWeight, Icon, PhoneFormat,
+    SummaryKind, TextSize, ValueColor, ValueIcon, ValueLabel,
 };
 use crate::table::{Collation, Column, ColumnSpec, IntoSummarizers, Summary, TableColumn, column};
+use laravel::model::Ordered;
 
 /// Shows a column's value as text, or as a badge. `V` is the column's value type, which decides
 /// whether the column is searchable, what its [`colors`](Self::colors) and [`labels`](Self::labels)
@@ -35,22 +36,25 @@ use crate::table::{Collation, Column, ColumnSpec, IntoSummarizers, Summary, Tabl
 ///   database can't search;
 /// - [`Related`]: a column of the record that a relation relates, as in
 ///   [`relationship`](TextColumn::relationship);
-/// - [`Counted`]: how many records a relation relates, as in [`count`](TextColumn::count);
-/// - [`Aggregated`]: whether a relation relates any record, or the sum or average of a column of
-///   those it relates, as in [`exists`](TextColumn::exists), [`sum`](TextColumn::sum) and
-///   [`avg`](TextColumn::avg), which the table can neither sort nor search;
+/// - [`Aggregated`]: how many records a relation relates, or the sum, average, largest or smallest
+///   value of a column of those it relates, as in [`count`](TextColumn::count),
+///   [`sum`](TextColumn::sum), [`avg`](TextColumn::avg), [`max`](TextColumn::max) and
+///   [`min`](TextColumn::min), which the table can sort but not search;
+/// - [`Existence`]: whether a relation relates any record, as in [`exists`](TextColumn::exists),
+///   which the table can neither sort nor search;
 /// - [`Joined`]: a column of the join row that links each record to a relation manager's owner, as
 ///   in [`join_row`](TextColumn::join_row), which the table can neither sort nor search.
 ///
 /// ```ignore
-/// TextColumn::new(Post::status).badge().labels(Status::options()).colors([(Status::Published, Color::Success)])
+/// TextColumn::new(Post::status).badge().enum_labels().colors([(Status::Published, Color::Success)])
 /// TextColumn::new(Post::price).money("EUR").sortable()
 /// TextColumn::new(Post::created_at).date_time().sortable()
 /// TextColumn::computed("full_name", |user: &User| format!("{} {}", user.first_name, user.last_name))
 ///     .sortable_by([User::last_name, User::first_name])
 /// TextColumn::relationship(Post::user, User::name).label("Author").sortable().searchable()
 /// TextColumn::count(Post::comments).sortable()
-/// TextColumn::sum(Post::comments, Comment::votes)
+/// TextColumn::sum(Post::comments, Comment::votes).sortable()
+/// TextColumn::max(Post::comments, Comment::created_at).date()
 /// TextColumn::join_row(Beat::since).date()
 /// ```
 ///
@@ -86,7 +90,7 @@ struct Words {
     suffix: Option<Label>,
     placeholder: Option<Label>,
     tooltip: Option<Label>,
-    labels: CatalogLabels<Value>,
+    labels: KeyLabels<Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,14 +115,15 @@ pub enum Loaded {}
 #[derive(Debug)]
 pub enum Related {}
 
-/// A [`TextColumn`] of the number of related records.
-#[derive(Debug)]
-pub enum Counted {}
-
-/// A [`TextColumn`] or an [`IconColumn`](crate::table::IconColumn) of whether there are related
-/// records, or a [`TextColumn`] of the sum or average of their column.
+/// A [`TextColumn`] of the number of related records, or of the sum, average, largest or smallest
+/// value of their column.
 #[derive(Debug)]
 pub enum Aggregated {}
+
+/// A [`TextColumn`] or an [`IconColumn`](crate::table::IconColumn) of whether there are related
+/// records.
+#[derive(Debug)]
+pub enum Existence {}
 
 /// A [`TextColumn`] or an [`IconColumn`](crate::table::IconColumn) of a column of the join row that
 /// links each record to a relation manager's owner.
@@ -153,20 +158,32 @@ impl<M, V> TextColumn<M, V> {
     ///
     /// # Panics
     ///
-    /// When the column summarizes its values twice the same way, as with two `Sum`s, so that the
-    /// panel fails to boot.
+    /// When the column summarizes its values twice the same way, as with two `Sum`s, or counts its
+    /// icons, which only an [`IconColumn`](crate::table::IconColumn) draws, or adds up amounts whose currency
+    /// [`money_with`](Self::money_with) gives, so that the panel fails to boot.
     #[track_caller]
     pub fn summarize(mut self, summaries: impl IntoSummarizers<V>) -> Self {
         for summary in summaries.into_summaries() {
-            if self.spec.summaries.iter().any(|known| known.kind() == summary.kind()) {
+            assert!(
+                !summary.counts_icons(),
+                "the `{}` column counts its icons, which only an `IconColumn` draws: drop `Count::icons`",
+                self.spec.column.name()
+            );
+            if self
+                .spec
+                .summaries
+                .iter()
+                .any(|known| known.kind() == summary.kind() && known.name() == summary.name())
+            {
                 panic!(
                     "the `{}` column summarizes its values with two {} summaries",
                     self.spec.column.name(),
-                    summary.kind().as_str()
+                    summary.name().unwrap_or(summary.kind().as_str())
                 );
             }
             self.spec.summaries.push(summary);
         }
+        self.spec.check_currencies();
         self
     }
 
@@ -325,21 +342,7 @@ impl<M, V> TextColumn<M, V, Loaded> {
     {
         let mut column = Self::of(Column::computed(name), None);
         column.spec.builtin.lazy = true;
-        column.spec.loader = Some(Box::new(move |records: &[ErasedRecord<'_>]| {
-            let keys: Vec<K> = records.iter().map(|record| key(record.typed())).collect();
-            let loading = load(keys.clone());
-            Box::pin(async move {
-                let values = loading.await?;
-                Ok(keys
-                    .iter()
-                    .map(|key| {
-                        values
-                            .get(key)
-                            .map_or(Value::Null, |value| serde_json::to_value(value).unwrap_or(Value::Null))
-                    })
-                    .collect())
-            })
-        }));
+        column.spec.loader = Some(keyed_loader(key, load));
         column
     }
 }
@@ -357,7 +360,7 @@ impl<M, V> TextColumn<M, V, Loaded> {
     {
         let mut column = Self::of(Column::computed(name), None);
         column.spec.builtin.lazy = true;
-        column.spec.loader = Some(related_loader(value));
+        column.spec.loader = Some(related_loader(value, |value| value));
         column
     }
 }
@@ -394,15 +397,33 @@ impl<M, V> TextColumn<M, V, Related> {
 
     /// Links each record's cell to the page of its related record, in place of
     /// [`url_with`](Self::url_with)'s URL, through the related model's resource in the panel: its
-    /// View page when the policy's `view` lets the user see that record, or else its edit page when
-    /// `update` lets them edit it, or no page, as for a record outside the resource's `query`. The
-    /// URL names the record by the resource's route key. The relation must relate one record, and
+    /// edit page when the policy's `update` lets the user edit that record, or else its View page
+    /// when `view` lets them see it, as a row of the resource's list does, or no page, as for a
+    /// record outside the resource's `query`. The URL names the record by the resource's route key. The relation must relate one record, and
     /// the panel must have a resource of the related model, which it checks at boot. A
     /// `#[belongs_to]` relation's foreign key must hold the related record's primary key. One
     /// `in (..)` query reads a page's related records.
     pub fn url_to_related(mut self) -> Self {
         self.spec.cells.url = None;
         self.spec.column.set_links_related(true);
+        self
+    }
+
+    /// Shows more of the related record in a card, which hovering or focusing the cell's value opens,
+    /// and pressing it: the entries of the infolist of its model's resource, outside its lazy sections.
+    /// The card loads as it first opens, as that resource's View page would: under its `query` and its
+    /// policy's `view`, without which the cell has no card, and with the entries that the infolist shows
+    /// the user. The relation must relate one record, and the related model must have a resource with an
+    /// infolist, which the panel checks at boot. One `in (..)` query reads a page's related records.
+    pub fn peek(mut self) -> Self {
+        self.spec.column.set_peek(PeekSpec::default());
+        self
+    }
+
+    /// [`peek`](Self::peek), with the entries of the infolist that `choose` names, in its order, as in
+    /// `peek_with(|peek| peek.entry(Post::title).relationship(Post::user, User::name))`.
+    pub fn peek_with<N: 'static>(mut self, choose: impl FnOnce(Peek<N>) -> Peek<N>) -> Self {
+        self.spec.column.set_peek(PeekSpec::choosing(choose));
         self
     }
 
@@ -456,7 +477,7 @@ impl<M, V> TextColumn<M, V, Related> {
     }
 }
 
-impl<M> TextColumn<M, i64, Counted> {
+impl<M> TextColumn<M, i64, Aggregated> {
     /// Shows how many records `relation` relates to each record, as in
     /// `TextColumn::count(Post::comments)`.
     pub fn count<R, Q>(_relation: R) -> Self
@@ -466,16 +487,9 @@ impl<M> TextColumn<M, i64, Counted> {
     {
         Self::of_relation::<R>(RelationValue::Count)
     }
-
-    /// Lets users sort the table by this column. A cursor-paginated table can't sort by a count,
-    /// which the panel checks at boot.
-    pub fn sortable(mut self) -> Self {
-        self.spec.column.set_sortable();
-        self
-    }
 }
 
-impl<M> TextColumn<M, bool, Aggregated> {
+impl<M> TextColumn<M, bool, Existence> {
     /// Shows whether `relation` relates any record to each record, as Yes or No in the viewer's
     /// language, as in `TextColumn::exists(Post::comments)`.
     /// [`IconColumn::exists`](crate::table::IconColumn::exists) shows it as a check or a cross.
@@ -489,6 +503,13 @@ impl<M> TextColumn<M, bool, Aggregated> {
 }
 
 impl<M, V> TextColumn<M, V, Aggregated> {
+    /// Lets users sort the table by this column. The records without a value come last. A
+    /// cursor-paginated table can't sort by it, which the panel checks at boot.
+    pub fn sortable(mut self) -> Self {
+        self.spec.column.set_sortable();
+        self
+    }
+
     /// Shows the sum of `column` over the records that `relation` relates to each record, as in
     /// `TextColumn::sum(Post::comments, Comment::votes)`, which is 0 when there are none.
     pub fn sum<R, Q, C>(_relation: R, column: C) -> Self
@@ -513,6 +534,34 @@ impl<M> TextColumn<M, Option<f64>, Aggregated> {
         C::Value: Numeric,
     {
         Self::of_relation::<R>(RelationValue::Avg(column.name()))
+    }
+}
+
+impl<M, V> TextColumn<M, Option<V>, Aggregated> {
+    /// Shows the largest value of `column` over the records that `relation` relates to each
+    /// record, as in `TextColumn::max(Customer::orders, Order::placed_at)`, or nothing when none has a
+    /// value.
+    pub fn max<R, Q, C>(_relation: R, column: C) -> Self
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+        C: ModelColumn<<M as HasRelation<R>>::Related>,
+        C::Value: Ordered<Value = V>,
+    {
+        Self::of_relation::<R>(RelationValue::Max(column.name()))
+    }
+
+    /// Shows the smallest value of `column` over the records that `relation` relates to each
+    /// record, as in `TextColumn::min(Customer::orders, Order::placed_at)`, or nothing when none has a
+    /// value.
+    pub fn min<R, Q, C>(_relation: R, column: C) -> Self
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+        C: ModelColumn<<M as HasRelation<R>>::Related>,
+        C::Value: Ordered<Value = V>,
+    {
+        Self::of_relation::<R>(RelationValue::Min(column.name()))
     }
 }
 
@@ -549,6 +598,13 @@ impl<M, V, S> TextColumn<M, V, S> {
         self
     }
 
+    /// Shows the initials of the person that the value names before it, in a tone that the name
+    /// picks, as in `TextColumn::relationship(Post::user, User::name).avatar()`.
+    pub fn avatar(mut self) -> Self {
+        self.spec.builtin.avatar = true;
+        self
+    }
+
     /// Adds a button that copies the value to the clipboard.
     pub fn copyable(mut self) -> Self {
         self.spec.builtin.copyable = true;
@@ -575,37 +631,147 @@ impl<M, V, S> TextColumn<M, V, S> {
     ///
     /// When a value doesn't serialize to JSON, so that the panel fails to boot.
     #[track_caller]
-    pub fn colors<K: Into<V>>(mut self, colors: impl IntoIterator<Item = (K, Color)>) -> Self
-    where
-        V: Serialize,
-    {
+    pub fn colors<K: MappedValue<V, Kind>, Kind>(mut self, colors: impl IntoIterator<Item = (K, Color)>) -> Self {
         for (value, color) in colors {
-            let value = self.spec.column.value(value.into());
-            self.spec.builtin.colors.retain(|entry| entry.value != value);
-            self.spec.builtin.colors.push(ValueColor { value, color });
+            self.spec.set_color(value.into_mapped(), color);
         }
         self
     }
 
-    /// Shows each value as a label, as in `[("draft", "Draft"), ("review", "In review")]`, or
-    /// `Status::options()` for a type that implements [`HasOptions`](crate::HasOptions). A catalog's key
-    /// reads in the request's locale. A value without one shows as it is. A later label for the same
-    /// value replaces the earlier one.
+    /// Colors each value by its enum's [`HasColor`](crate::HasColor), as [`colors`](Self::colors) does with
+    /// `Status::colors()`.
     ///
     /// # Panics
     ///
     /// When a value doesn't serialize to JSON, so that the panel fails to boot.
     #[track_caller]
-    pub fn labels<K: Into<V>, L: Into<Label>>(mut self, labels: impl IntoIterator<Item = (K, L)>) -> Self
+    pub fn enum_colors(mut self) -> Self
     where
-        V: Serialize,
+        V: EnumColumn<Enum: HasColor>,
     {
-        for (value, label) in labels {
-            let value = self.spec.column.value(value.into());
-            self.spec.builtin.labels.retain(|entry| entry.value != value);
-            let label = self.spec.words.labels.add(value.clone(), label.into());
-            self.spec.builtin.labels.push(ValueLabel { value, label });
+        for (value, color) in V::Enum::colors() {
+            self.spec.set_color(value, color);
         }
+        self
+    }
+
+    /// Shows an icon with each value, as in `[(Status::Draft, Icon::Pencil)]`, or `Status::icons()` for a type
+    /// that implements [`HasIcon`](crate::HasIcon): in its [`badge`](Self::badge), or before a single value shown
+    /// as text. It wins over [`icon`](Self::icon), [`icon_with`](Self::icon_with) wins over it, and a later icon for
+    /// the same value replaces the earlier one.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn icons<K: MappedValue<V, Kind>, Kind>(mut self, icons: impl IntoIterator<Item = (K, Icon)>) -> Self {
+        for (value, icon) in icons {
+            self.spec.set_icon(value.into_mapped(), icon);
+        }
+        self
+    }
+
+    /// Shows the icon that each value's enum gives it with [`HasIcon`](crate::HasIcon), as [`icons`](Self::icons)
+    /// does with `Status::icons()`.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn enum_icons(mut self) -> Self
+    where
+        V: EnumColumn<Enum: HasIcon>,
+    {
+        for (value, icon) in V::Enum::icons() {
+            self.spec.set_icon(value, icon);
+        }
+        self
+    }
+
+    /// Shows each value as a label, as in `[("draft", "Draft"), ("review", "In review")]`, or
+    /// `Status::options()` for a type that implements [`HasOptions`](crate::HasOptions). A value
+    /// without one shows as it is. A later label for the same value replaces the earlier one.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn labels<K: MappedValue<V, Kind>, L: Into<Label>, Kind>(
+        mut self,
+        labels: impl IntoIterator<Item = (K, L)>,
+    ) -> Self {
+        for (value, label) in labels {
+            self.spec.set_label(value.into_mapped(), label.into());
+        }
+        self
+    }
+
+    /// Shows the label that each value's enum gives it with [`HasLabel`](crate::HasLabel), as
+    /// [`labels`](Self::labels) does with `Status::options()`.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn enum_labels(mut self) -> Self
+    where
+        V: EnumColumn,
+    {
+        for (value, label) in V::Enum::options() {
+            self.spec.set_label(value, label);
+        }
+        self
+    }
+
+    /// Shows the name of a time zone of the IANA database with its offset from UTC, as in "Asia/Ho Chi
+    /// Minh (GMT+7)" for `Asia/Ho_Chi_Minh`. A value that the browser knows no name of shows as it
+    /// is, as with each of the three below.
+    pub fn time_zone_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::TimeZone)
+    }
+
+    /// Shows the name of an ISO 3166-1 country code in the viewer's language, as in "Vietnam" for
+    /// `VN`.
+    pub fn country_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::Country)
+    }
+
+    /// Shows the name of an ISO 4217 currency code in the viewer's language, as in "Vietnamese Dong
+    /// (VND)" for `VND`.
+    pub fn currency_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::Currency)
+    }
+
+    /// Shows the name of a BCP 47 language tag in the viewer's language, as in "Vietnamese" for `vi`.
+    pub fn language_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::Language)
+    }
+
+    fn name_of(mut self, kind: CodeKind) -> Self {
+        self.spec.builtin.name_of = Some(kind);
+        self
+    }
+
+    /// Shows a phone number that the column holds in E.164, as [`PhoneInput`](crate::form::PhoneInput) writes it, in
+    /// `format`, as in "+84 24 3826 0199" for `+842438260199`, with a link that calls it. Any other text shows as it
+    /// is.
+    pub fn phone(mut self, format: PhoneFormat) -> Self
+    where
+        V: Text,
+    {
+        self.spec.builtin.phone = Some(format);
         self
     }
 
@@ -678,6 +844,29 @@ impl<M, V, S> TextColumn<M, V, S> {
             self.spec.column.name(),
         );
         self.spec.builtin.numeric.get_or_insert_default().currency = Some(currency.to_ascii_uppercase());
+        self
+    }
+
+    /// Shows the number as an amount of the currency that `currency` gives each record, an ISO 4217
+    /// code, as in `money_with(|order: &Order| order.currency.clone())`, in place of
+    /// [`money`](Self::money)'s, which shows for `None`. An amount without either, or of a code that
+    /// isn't three letters, shows as a plain number. The list runs it on the server, for each row.
+    ///
+    /// # Panics
+    ///
+    /// When the column has a `Sum`, an `Average` or a `Range`, since amounts of several currencies
+    /// don't add up, so that the panel fails to boot.
+    #[track_caller]
+    pub fn money_with<R: Into<Option<String>>>(mut self, currency: impl Fn(&M) -> R + Send + Sync + 'static) -> Self
+    where
+        M: 'static,
+        V: Numeric,
+    {
+        self.spec.builtin.numeric.get_or_insert_default();
+        self.spec.cells.currency = Some(RecordFn::new(move |record: &M| {
+            crate::i18n::currency_of(currency(record).into())
+        }));
+        self.spec.check_currencies();
         self
     }
 
@@ -803,7 +992,8 @@ impl<M, V, S> TextColumn<M, V, S> {
         self
     }
 
-    /// Links each record's cell to the URL that `url` gives it, or to its row's page for `None`, as
+    /// Links each record's cell to the URL that `url` gives it, or to its row's page for `None` or a
+    /// URL that isn't safe to follow, as
     /// in `url_with(|post: &Post| StaffResource::url(ResourcePage::View(&post.user_id)).ok())`. The
     /// list runs it on the server, for each row. A URL into the panel opens as a visit of the panel,
     /// and any other in place of it, unless [`open_url_in_new_tab`](Self::open_url_in_new_tab).
@@ -836,7 +1026,7 @@ impl<M, V, S> TextColumn<M, V, S> {
     }
 
     /// Shows the icon that `icon` gives each record before its value, in place of
-    /// [`icon`](Self::icon)'s, as in `icon_with(|post: &Post| post.featured.then_some(Icon::Pin))`.
+    /// [`icons`](Self::icons) and [`icon`](Self::icon), as in `icon_with(|post: &Post| post.featured.then_some(Icon::Pin))`.
     /// The list runs it on the server, for each row.
     pub fn icon_with(mut self, icon: impl Fn(&M) -> Option<Icon> + Send + Sync + 'static) -> Self
     where
@@ -991,7 +1181,7 @@ impl<M, V, S> TextColumn<M, V, S> {
             "the `{}` column holds a date or a wall time, which no time zone shifts, so it takes no `timezone`",
             self.spec.column.name(),
         );
-        if let Err(error) = TimeZone::get(zone) {
+        if let Err(error) = i18n::time_zone(zone) {
             panic!("`{zone}` isn't a time zone: {error}");
         }
         self.spec.builtin.timezone = Some(zone.to_owned());
@@ -1032,7 +1222,8 @@ impl<M, V, S> TextColumn<M, V, S> {
     ///
     /// # Panics
     ///
-    /// When `divisor` is 0, so that the panel fails to boot.
+    /// When `divisor` is 0, or the column has [`minor_units`](Self::minor_units), so that the panel fails
+    /// to boot.
     #[track_caller]
     pub fn divide_by(mut self, divisor: u32) -> Self
     where
@@ -1044,6 +1235,7 @@ impl<M, V, S> TextColumn<M, V, S> {
             self.spec.column.name()
         );
         self.spec.builtin.numeric.get_or_insert_default().divide_by = Some(divisor);
+        self.spec.check_scale();
         self
     }
 
@@ -1066,6 +1258,22 @@ impl<M, V, S> TextColumn<M, V, S> {
         self
     }
 
+    /// Reads the amount in the minor unit of its currency, as one stored in cents: 500 shows as $5.00
+    /// in US dollars and as ¥500 in yen. An amount without a currency shows as it is.
+    ///
+    /// # Panics
+    ///
+    /// When the column has a [`divide_by`](Self::divide_by), so that the panel fails to boot.
+    #[track_caller]
+    pub fn minor_units(mut self) -> Self
+    where
+        V: Numeric,
+    {
+        self.spec.builtin.numeric.get_or_insert_default().minor_units = true;
+        self.spec.check_scale();
+        self
+    }
+
     /// Shows the number in its short form, as in "1.2K" or "₫12M", for a number whose size reads
     /// better than its digits.
     pub fn compact(mut self) -> Self
@@ -1078,9 +1286,60 @@ impl<M, V, S> TextColumn<M, V, S> {
 }
 
 impl TextColumnSpec {
+    #[track_caller]
+    fn set_color(&mut self, value: impl Serialize, color: Color) {
+        let value = self.column.value(value);
+        self.builtin.colors.retain(|entry| entry.value != value);
+        self.builtin.colors.push(ValueColor { value, color });
+    }
+
+    #[track_caller]
+    fn set_icon(&mut self, value: impl Serialize, icon: Icon) {
+        let value = self.column.value(value);
+        self.builtin.icons.retain(|entry| entry.value != value);
+        self.builtin.icons.push(ValueIcon { value, icon });
+    }
+
+    #[track_caller]
+    fn set_label(&mut self, value: impl Serialize, label: Label) {
+        let value = self.column.value(value);
+        self.builtin.labels.retain(|entry| entry.value != value);
+        let label = self.words.labels.add(value.clone(), label);
+        self.builtin.labels.push(ValueLabel { value, label });
+    }
+
+    #[track_caller]
+    fn check_scale(&self) {
+        let is_twice = |numeric: &schema::NumberFormat| numeric.minor_units && numeric.divide_by.is_some();
+        assert!(
+            !self.builtin.numeric.as_ref().is_some_and(is_twice),
+            "the `{}` column has `minor_units` and `divide_by`, which both divide the amount: keep one of the two",
+            self.column.name(),
+        );
+    }
+
+    #[track_caller]
+    fn check_currencies(&self) {
+        let summary = self.summaries.iter().find(|summary| {
+            matches!(
+                summary.kind(),
+                SummaryKind::Sum | SummaryKind::Average | SummaryKind::Range
+            )
+        });
+        if let (Some(_), Some(summary)) = (&self.cells.currency, summary) {
+            panic!(
+                "the `{}` column's `money_with` gives each record its own currency, and amounts of several currencies \
+                 have no {}: drop the summary, or summarize a column that holds the amounts in one currency",
+                self.column.name(),
+                summary.kind().as_str()
+            );
+        }
+    }
+
     fn to_builtin(&self) -> schema::TextColumn {
         let mut column = self.column.clone();
-        if self.builtin.numeric.is_some() {
+        // Digits line up at the end.
+        if self.builtin.numeric.is_some() || column.is_number_of_relation() {
             column.default_alignment(Alignment::End);
         }
         let mut builtin = schema::TextColumn {
@@ -1118,6 +1377,10 @@ impl ColumnSpec for TextColumnSpec {
 
     fn cell_state(&self, record: &ErasedRecord<'_>) -> Option<CellState> {
         self.cells.of(record)
+    }
+
+    fn currency_of(&self, record: &ErasedRecord<'_>) -> Option<String> {
+        self.cells.currency_of(record)
     }
 
     fn has_cell_icons(&self) -> bool {
@@ -1159,11 +1422,11 @@ mod tests {
     use super::*;
     use crate::HasOptions;
     use crate::entries::tests::record;
-    use crate::i18n::TestCatalog;
+    use crate::i18n::tests::localized as application;
     use crate::model_column::fixtures::{Comment, Post, Tag, User};
     use crate::options::fixtures::Status;
     use crate::schema::ContainerSize;
-    use crate::table::{RelationKey, Table};
+    use crate::table::{Count, RelationKey, Sum, Table};
 
     fn schema<V: 'static, S: 'static>(column: TextColumn<Post, V, S>) -> Value {
         serde_json::to_value(column.spec.to_schema()).unwrap()
@@ -1202,7 +1465,7 @@ mod tests {
 
     #[test]
     fn summaries_are_listed_in_the_order_the_column_adds_them() {
-        use crate::table::{Average, Count, Range, Sum};
+        use crate::table::{Average, Range};
 
         let price = schema(
             TextColumn::new(Post::PRICE)
@@ -1221,6 +1484,12 @@ mod tests {
         );
         assert_eq!(created["summarizers"], json!([{ "kind": "range", "locale": "vi-VN" }]));
         assert_eq!(schema(TextColumn::new(Post::TITLE)).get("summarizers"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "the `title` column counts its icons, which only an `IconColumn` draws")]
+    fn a_text_column_counts_no_icons() {
+        let _ = TextColumn::new(Post::TITLE).summarize(Count::new().icons());
     }
 
     #[test]
@@ -1307,6 +1576,28 @@ mod tests {
     }
 
     #[test]
+    fn a_columns_amount_takes_the_currency_of_its_record() {
+        let of = |code: &'static str| {
+            let column = TextColumn::new(Post::RATING).money_with(move |_: &Post| code.to_owned());
+            column.spec.cell_state(&record(&Post)).and_then(|state| state.currency)
+        };
+        assert_eq!(of("jpy").as_deref(), Some("JPY"));
+        assert_eq!([of(""), of("euros")], [None, None]);
+        let counted = TextColumn::new(Post::RATING)
+            .money_with(|_: &Post| None::<String>)
+            .summarize(Count::new());
+        assert_eq!(schema(counted)["numeric"], json!({}));
+    }
+
+    #[test]
+    #[should_panic(expected = "amounts of several currencies have no sum")]
+    fn amounts_of_several_currencies_have_no_sum() {
+        let _ = TextColumn::new(Post::RATING)
+            .summarize(Sum::new())
+            .money_with(|_: &Post| None::<String>);
+    }
+
+    #[test]
     #[should_panic(expected = "ISO 4217")]
     fn money_takes_a_currency_code() {
         let _ = TextColumn::new(Post::RATING).money("euro");
@@ -1347,19 +1638,10 @@ mod tests {
         assert_eq!(status["default"], json!("draft"));
     }
 
-    fn application() -> laravel::Application {
-        laravel::Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .create()
-    }
-
     #[laravel::test(app = application)]
-    fn a_catalogs_labels_read_in_the_requests_locale(_app: laravel::Application) {
+    fn labels_read_in_the_requests_locale(_app: laravel::Application) {
         let column = TextColumn::new(Post::TITLE)
-            .labels([
-                ("calendar", Label::from(TestCatalog::Calendar)),
-                ("draft", Label::from("Draft")),
-            ])
+            .labels([("calendar", Label::from("Calendar")), ("draft", Label::from("Draft"))])
             .labels([("draft", "In draft")]);
         let labels = |column: &TextColumn<Post, String>| {
             serde_json::to_value(column.spec.to_schema()).unwrap()["labels"].clone()
@@ -1372,7 +1654,7 @@ mod tests {
         assert_eq!(
             labels(&column),
             json!([{ "value": "calendar", "label": "Lịch" }, { "value": "draft", "label": "In draft" }]),
-            "the catalog's label reads in each request's locale, the words as they are"
+            "the translated label reads in each request's locale, the other as written"
         );
     }
 
@@ -1436,13 +1718,15 @@ mod tests {
         assert_eq!(TextColumn::new(Post::TITLE).spec.state(&record(&Post)), None);
     }
 
-    fn relation_keys() -> [RelationKey; 5] {
+    fn relation_keys() -> [RelationKey; 7] {
         [
             RelationKey::new(Post::user, RelationValue::Column("name"), "user__name"),
             RelationKey::new(Post::comments, RelationValue::Count, "comments_count"),
             RelationKey::new(Post::comments, RelationValue::Exists, "comments_exists"),
             RelationKey::new(Post::comments, RelationValue::Sum("votes"), "comments_sum_votes"),
             RelationKey::new(Post::comments, RelationValue::Avg("rating"), "comments_avg_rating"),
+            RelationKey::new(Post::comments, RelationValue::Max("rating"), "comments_max_rating"),
+            RelationKey::new(Post::comments, RelationValue::Min("votes"), "comments_min_votes"),
         ]
     }
 
@@ -1458,6 +1742,8 @@ mod tests {
             TextColumn::exists(Post::comments),
             TextColumn::sum(Post::comments, Comment::VOTES).numeric(0),
             TextColumn::avg(Post::comments, Comment::RATING),
+            TextColumn::max(Post::comments, Comment::RATING).numeric(1),
+            TextColumn::min(Post::comments, Comment::VOTES),
         ));
         let schema = serde_json::to_value(table.to_schema()).unwrap();
         let names: Vec<_> = schema["columns"]
@@ -1475,11 +1761,16 @@ mod tests {
                 (json!("comments_exists"), json!("Comments exists")),
                 (json!("comments_sum_votes"), json!("Comments sum votes")),
                 (json!("comments_avg_rating"), json!("Comments avg rating")),
+                (json!("comments_max_rating"), json!("Comments max rating")),
+                (json!("comments_min_votes"), json!("Comments min votes")),
             ]
         );
         assert_eq!(table.spec.searchable_columns(), ["title", "user__name"]);
         assert_eq!(table.spec.sortable_columns(), ["user__name", "comments_count"]);
-        assert_eq!(schema["columns"][4]["alignment"], json!("end"));
+        let aligned: Vec<_> = (0..names.len())
+            .filter(|&at| schema["columns"][at]["alignment"] == json!("end"))
+            .collect();
+        assert_eq!(aligned, [2, 4, 5, 6]);
     }
 
     #[test]

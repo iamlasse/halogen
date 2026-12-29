@@ -1,13 +1,12 @@
-// Package admin holds the panel whose palette opens with Cmd+K or a slash,
-// of the Go edition's page "Configure the command palette"
-// (docs/go/panels/command-palette.md).
+// Package admin holds the panel whose palette opens with Cmd+K or a slash for
+// docs/panels/command-palette.md.
 package admin
 
-//#region panels/command-palette/1
 import (
 	"time"
 
 	"halogenhq.dev/halogen"
+	"halogenhq.dev/halogen/react"
 
 	"shop/models"
 	"shop/policies"
@@ -17,8 +16,10 @@ import (
 // milliseconds after the last keystroke.
 func Panel() *halogen.Panel[models.User] {
 	return halogen.NewPanel("admin", policies.ViewPanel).
+		Renderer(react.New()).
+		//#region panels/command-palette/1
+		Resources(Orders()).
 		GlobalSearchKeyBindings("mod+k", "/").
 		GlobalSearchDebounce(300 * time.Millisecond)
+	//#endregion panels/command-palette/1
 }
-
-//#endregion panels/command-palette/1

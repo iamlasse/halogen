@@ -58,7 +58,7 @@ pub struct ActionStep {
 }
 
 impl ActionStep {
-    /// The step labelled `label`, words or a catalog's key, such as "Emailed the readers".
+    /// The step labelled `label`, such as "Emailed the readers".
     pub fn new(label: impl Into<Label>) -> Self {
         Self {
             label: label.into().text(),
@@ -115,7 +115,7 @@ impl ActionResult {
         Self::notify(notification.into().status(schema::Status::Danger))
     }
 
-    /// Shows no toast of its own. A page's `submit` then shows the panel's "Saved.".
+    /// Shows no toast of its own. A page's `submit` then shows the panel's "Saved".
     pub fn none() -> Self {
         Self {
             notification: None,
@@ -185,9 +185,10 @@ impl ActionResult {
     }
 
     /// Answers with `download`, a file that the browser saves while the page stays, such as a
-    /// statement that `laravel::http::Download::stream` writes as it sends it. Only a record action
-    /// whose definition [`downloads`](super::ActionDefinition::downloads) may answer with one: the panel
-    /// fails the run of any other with a `500`. A download shows no toast.
+    /// statement that `laravel::http::Download::stream` writes as it sends it. Only an action whose
+    /// definition [`downloads`](super::ActionDefinition::downloads) may answer with one: the panel
+    /// fails the run of any other with a `500`. A download shows no toast. A run that finds nothing to
+    /// put in its file answers with a toast instead.
     pub fn download(download: Download) -> Self {
         Self {
             download: Some(download),
@@ -230,9 +231,9 @@ impl ActionResult {
     /// }
     /// ```
     ///
-    /// The toast offers `A` like any other record action, so `A` authorizes and runs on its own. To
-    /// put back what a run changed on several records, declare the action
-    /// [`undoable`](super::ActionDefinition::undoable) instead.
+    /// The toast offers `A` like any other record action, so `A` authorizes and runs on its own. It takes
+    /// the place of the undo of an [`undoable`](super::ActionDefinition::undoable) action, which puts back
+    /// what a run changed on several records too.
     ///
     /// [`DeleteAction`]: super::DeleteAction
     /// [`RestoreAction`]: super::RestoreAction
@@ -276,7 +277,7 @@ impl ActionResult {
         self
     }
 
-    pub(super) fn pending_download(input: Map<String, Value>) -> Self {
+    pub(crate) fn pending_download(input: Map<String, Value>) -> Self {
         Self {
             pending_download: Some(input),
             ..Self::none()
@@ -312,6 +313,21 @@ impl ActionResult {
 
     pub(crate) fn take_download(&mut self) -> Option<Download> {
         self.download.take()
+    }
+
+    // What a download's link answers: the file, or the page it came from, with the toast that says why there is none.
+    pub(crate) fn respond_file(mut self, panel: &dyn Translate) -> laravel::Result<laravel::http::Response> {
+        use laravel::http::IntoResponse;
+
+        if let Some(download) = self.take_download() {
+            return Ok(download.into_response());
+        }
+        if self.notification.is_none() && self.partial.is_none() {
+            return Err(laravel::Error::msg(
+                "a download action answered without a file: return `ActionResult::download`, or a toast that says why",
+            ));
+        }
+        self.respond(panel, None)
     }
 
     pub(crate) fn into_visit(self, panel: &dyn Translate) -> laravel::Result<(Option<Notification>, Option<String>)> {
@@ -449,7 +465,7 @@ pub(crate) fn start_download() {
     laravel::context::add_hidden(DOWNLOADING, true);
 }
 
-pub(super) fn is_downloading() -> bool {
+pub(crate) fn is_downloading() -> bool {
     laravel::context::Context::current().is_some() && laravel::context::get_hidden::<bool>(DOWNLOADING) == Some(true)
 }
 

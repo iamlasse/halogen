@@ -38,7 +38,8 @@ func TestLocateOnMapPinsTheAddressThatOpenStreetMapFinds(t *testing.T) {
 		{"lat": "21.0245", "lon": "105.8532", "display_name": "12 Hàng Bài, Hoàn Kiếm, Hà Nội"},
 	}))
 	halogentest.ResourceAt("/admin/forge/venues").FormAction("locate-on-map", address()).Send(t, moderator).
-		AssertSet("location", map[string]any{"lat": 21.0245, "lng": 105.8532})
+		AssertSet("latitude", 21.0245).
+		AssertSet("longitude", 105.8532)
 	geocoder.AssertSent(func(req *httpclienttest.Request) bool {
 		return req.Method == http.MethodGet &&
 			strings.HasPrefix(req.URL, admin.Nominatim) &&
@@ -55,15 +56,16 @@ func TestLocateOnMapLeavesThePinWhenOpenStreetMapFindsNothing(t *testing.T) {
 	client := tests.New(t)
 	moderator := tests.As(t, client, models.RoleModerator)
 	pinned := room(t, client, "The pinned loft", 40)
-	if err := model.Update(client.Context(), &pinned, db.Values{"location": db.NewJSON(models.Location{Lat: 21.0, Lng: 105.8})}); err != nil {
+	if err := model.Update(client.Context(), &pinned, db.Values{"latitude": 21.0, "longitude": 105.8}); err != nil {
 		t.Fatal(err)
 	}
 	venues := halogentest.ResourceAt("/admin/forge/venues")
 
 	geocoder := httpclienttest.New(client).Respond("nominatim.openstreetmap.org/*", httpclienttest.JSON([]any{}))
 	venues.FormAction("locate-on-map", address()).Record(pinned.ID).Send(t, moderator).
-		AssertNotSet("location").
-		AssertNotification(schema.StatusWarning, "OpenStreetMap không biết địa chỉ này. Hãy tự đặt ghim trên bản đồ.")
+		AssertNotSet("latitude").
+		AssertNotSet("longitude").
+		AssertNotification(schema.StatusWarning, "OpenStreetMap không biết địa chỉ này. Tự đặt ghim trên bản đồ.")
 
 	// No street, so nothing to search for.
 	venues.FormAction("locate-on-map", map[string]any{"city": "Hanoi"}).Send(t, moderator).Response.AssertUnprocessable()
@@ -88,9 +90,9 @@ func TestScheduleAMeetupPlansANightAtTheVenueInTwoSteps(t *testing.T) {
 	page := moderator.Get(at).AssertOK().
 		AssertProp("headerActions.0.name", "schedule-meetup").
 		AssertProp("headerActions.0.schema.0.component", "Wizard").
-		AssertProp("headerActions.0.schema.0.children.0.label", "Event").
+		AssertProp("headerActions.0.schema.0.children.0.label", "Sự kiện").
 		AssertProp("headerActions.0.schema.0.children.0.key", "event").
-		AssertProp("headerActions.0.schema.0.children.1.label", "Time").
+		AssertProp("headerActions.0.schema.0.children.1.label", "Thời gian").
 		AssertProp("headerActions.0.schema.0.children.1.key", "time")
 	halogentest.AssertHeaderActionVisible(t, page, "edit")
 
@@ -112,7 +114,7 @@ func TestScheduleAMeetupPlansANightAtTheVenueInTwoSteps(t *testing.T) {
 	if want := time.Date(2027, 3, 4, 11, 0, 0, 0, time.UTC); !meetup.StartsAt.Equal(want) {
 		t.Errorf("the meetup starts at %s", meetup.StartsAt)
 	}
-	halogentest.AssertNotified(t, moderator.Get(meetupURL(meetup)+"/edit").AssertOK(), schema.StatusSuccess, "Meetup scheduled.")
+	halogentest.AssertNotified(t, moderator.Get(meetupURL(meetup)+"/edit").AssertOK(), schema.StatusSuccess, "Đã lên lịch buổi gặp mặt")
 }
 
 func TestTheCommunityTeamCancelsAMeetupFromItsVenueInASlideOver(t *testing.T) {
@@ -135,7 +137,7 @@ func TestTheCommunityTeamCancelsAMeetupFromItsVenueInASlideOver(t *testing.T) {
 		AssertRecordActionVisible(coming.ID, "cancel-meetup").
 		AssertRecordActionHidden(held.ID, "cancel-meetup")
 	if actions := table.Table.Resource.Table.RecordActions; len(actions) < 2 || actions[1].Action == nil ||
-		actions[1].Action.Name != "cancel-meetup" || actions[1].Action.Label != "Cancel meetup" ||
+		actions[1].Action.Name != "cancel-meetup" || actions[1].Action.Label != "Hủy buổi gặp mặt" ||
 		actions[1].Action.SlideOver == nil || !*actions[1].Action.SlideOver {
 		t.Errorf("the rows' actions are %+v", actions)
 	}
@@ -151,7 +153,7 @@ func TestTheCommunityTeamCancelsAMeetupFromItsVenueInASlideOver(t *testing.T) {
 	}
 
 	meetups.CallAction(moderator.WithoutRedirects(), coming.ID, "cancel-meetup", reason).AssertFound()
-	halogentest.AssertNotified(t, meetups.Page(moderator).AssertOK(), schema.StatusSuccess, "Meetup cancelled.")
+	halogentest.AssertNotified(t, meetups.Page(moderator).AssertOK(), schema.StatusSuccess, "Đã hủy buổi gặp mặt")
 	cancelled := client.Find[models.Meetup](coming.ID)
 	if cancelled.CancelledAt == nil || cancelled.CancellationReason == nil || *cancelled.CancellationReason != "The loft floods." {
 		t.Errorf("the meetup is cancelled at %v for %v", cancelled.CancelledAt, cancelled.CancellationReason)

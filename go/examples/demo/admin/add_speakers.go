@@ -2,16 +2,15 @@ package admin
 
 import (
 	"context"
-	"fmt"
 
 	"go.laravel.com/db"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/schema"
 
-	"demo/admin/newsroom"
 	"demo/models"
 	"demo/policies"
 )
@@ -38,7 +37,7 @@ func lineup(in *AddSpeakersInput) []form.Component {
 			}).
 			Columns(2).
 			ItemLabel(func(s *models.Speaker) *string { return &s.Name }).
-			AddActionLabel(newsroom.Words.Label("meetups.add_speaker")).
+			AddActionLabel("Add speaker").
 			MinItems(1).
 			MaxItems(lineupSize).
 			// The speakers are appended, so their order in the modal
@@ -59,7 +58,7 @@ type AddSpeakers struct{}
 // Definition asks for the speakers in a slide-over, which a click beside it
 // leaves open: a long list of speakers is costly to type again.
 func (AddSpeakers) Definition(d *action.Definition[models.Meetup, AddSpeakersInput]) *action.Definition[models.Meetup, AddSpeakersInput] {
-	return d.Label(newsroom.Words.Label("meetups.add_speakers")).SlideOver().WithoutClosingByClickingAway().Schema(lineup)
+	return d.Label("Add speakers").PastLabel("Added speakers").SlideOver().WithoutClosingByClickingAway().Schema(lineup)
 }
 
 // Authorize admits the staff who may edit the meetup.
@@ -73,7 +72,7 @@ func (AddSpeakers) Handle(ctx context.Context, meetup *models.Meetup, _ *models.
 		return nil, err
 	}
 
-	return action.Success("Speakers added."), nil
+	return action.Success(lang.Get(ctx, "Speakers added")), nil
 }
 
 // AddSpeakersToSelected adds the same speakers to each selected meetup, such
@@ -86,7 +85,7 @@ type AddSpeakersToSelected struct{}
 // Definition asks for up to eight speakers in a slide-over, and runs the
 // whole selection or none of it.
 func (AddSpeakersToSelected) Definition(d *action.Definition[models.Meetup, AddSpeakersInput]) *action.Definition[models.Meetup, AddSpeakersInput] {
-	return d.Label(newsroom.Words.Label("meetups.add_speakers")).
+	return d.Label("Add speakers").PastLabel("Added speakers").
 		Icon(schema.IconUserPlus).
 		SlideOver().
 		Schema(lineup).
@@ -129,7 +128,7 @@ func (AddSpeakersToSelected) Authorize(ctx context.Context, user *models.User, m
 // they don't fit.
 func (AddSpeakersToSelected) Handle(ctx context.Context, meetup *models.Meetup, _ *models.User, input AddSpeakersInput) error {
 	if len(meetup.Speakers.V)+len(input.Speakers.V) > lineupSize {
-		return action.Fail(fmt.Sprintf("%s's lineup is full", meetup.Title))
+		return action.Fail(lang.Get(ctx, ":title's lineup is full", "title", meetup.Title))
 	}
 
 	return addSpeakers(ctx, meetup, input.Speakers.V)

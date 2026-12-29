@@ -60,14 +60,17 @@ async fn decode<F: Input, U: Send + Sync + 'static>(
         form,
         Operation::Create,
         user,
-        Write::sent(WriteKind::Form, input),
+        // A dashboard's filters come with its page's visit, which no Precognition request makes.
+        Write::new(WriteKind::Form, input, None),
         None,
         Rules::new(),
         &[],
         unique,
     )
     .await?;
-    validated.check_relationships(form, user, related, None, None).await?;
+    validated
+        .check_relationships(form, user, related, None, None, Operation::Create)
+        .await?;
     let values = validated.into_values();
     Ok((F::decode(values.clone())?, values))
 }

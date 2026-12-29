@@ -4,14 +4,24 @@
 //! factor, and the reset that an admin does for a colleague who lost their phone.
 
 use app::admin::actions::ResetMultiFactorAuthentication;
+use app::admin::profile::ProfilePage;
 use app::admin::resources::StaffResource;
 use app::models::{Role, User};
-use halogen::Status;
-use halogen::auth::{AppAuthentication, HasAppAuthentication, HasEmailAuthentication, HasPasskeys};
+use app::policies::AdminPolicy;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use halogen::accounts::{
+    AppAuthentication, HasAppAuthentication, HasEmailAuthentication, HasPasskeys, MultiFactorAuthentication,
+    PasskeyAuthentication,
+};
+use halogen::events::{LoggedIn, LoginFailed, LoginFailure, SecondFactorChanged, SecondFactorFailed};
 use halogen::mail::EmailAuthenticationCode;
 use halogen::testing::prelude::*;
-use halogen::testing::{FakeAuthenticator, app_authentication_code};
+use halogen::testing::{FakeAuthenticator, app_authentication_code, assert_security_event};
+use halogen::{Panel, PanelId, Status, ability};
+use halogen_react::React;
 use laravel::model::create;
+use laravel::str::Uuid;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -63,12 +73,16 @@ async fn a_code_passes_once_and_an_older_one_never(app: Application) -> laravel:
     .assert_redirect_to("/admin");
 
     // The same code on the next login, and the one before it, are spent.
+    let events = laravel::event::fake();
     let login = log_in(&app, &editor).await;
     for code in [code, code_at(&editor, -30)] {
         answer(&app, &login, json!({ "provider": "app", "code": code }))
             .await
             .assert_invalid(&["code"]);
     }
+    assert_security_event::<SecondFactorFailed>(&events, |event| {
+        event.panel == "/admin" && event.actor == json!(editor.id) && event.factor == "app"
+    });
     // The next period's code passes, once the clock reaches it or a period before.
     answer(&app, &login, json!({ "provider": "app", "code": code_at(&editor, 30) }))
         .await
@@ -113,25 +127,34 @@ fn passkey_options(response: &TestResponse) -> Value {
         .expect("the passkey's ceremony")
 }
 
-#[laravel::test]
-async fn a_passkey_answers_the_challenge_that_asked_for_it_and_no_earlier_one(app: Application) -> laravel::Result<()> {
-    let author = staff(Role::Author).await?;
-    let laptop = FakeAuthenticator::with_id(b"forge-work-laptop");
+/// Adds `laptop`'s passkey to `member`'s profile, as its dialog does.
+async fn add_passkey(app: &Application, member: &User, laptop: &FakeAuthenticator) {
+    add_passkey_with(app, member, |options| laptop.create(options)).await;
+}
+
+async fn add_passkey_with(app: &Application, member: &User, create: impl FnOnce(&Value) -> String) {
     let created = app
         .get("/admin/multi-factor-authentication/passkeys/create")
-        .acting_as_past_challenge(&author)
-        .with_password_confirmed(&author)
+        .acting_as_past_challenge(member)
+        .with_password_confirmed(member)
         .header("accept", "application/json")
         .await;
     created.assert_ok().assert_header("cache-control", "no-store");
     app.post("/admin/multi-factor-authentication/passkeys")
         .with_cookies_from(&created)
-        .acting_as_past_challenge(&author)
-        .with_password_confirmed(&author)
-        .json(json!({ "name": "Work laptop", "credential": laptop.create(&created.json()) }))
+        .acting_as_past_challenge(member)
+        .with_password_confirmed(member)
+        .json(json!({ "name": "Work laptop", "credential": create(&created.json()) }))
         .from("/admin/forge/profile")
         .await
         .assert_redirect_to("/admin/forge/profile");
+}
+
+#[laravel::test]
+async fn a_passkey_answers_the_challenge_that_asked_for_it_and_no_earlier_one(app: Application) -> laravel::Result<()> {
+    let author = staff(Role::Author).await?;
+    let laptop = FakeAuthenticator::with_id(b"forge-work-laptop");
+    add_passkey(&app, &author, &laptop).await;
     let author = User::find_or_fail(author.id).await?;
     assert_eq!(
         author
@@ -176,6 +199,119 @@ async fn a_passkey_answers_the_challenge_that_asked_for_it_and_no_earlier_one(ap
     Ok(())
 }
 
+#[laravel::test]
+async fn a_passkey_signs_its_writer_in_from_the_login_page_until_they_remove_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let author = staff(Role::Author).await?;
+    let laptop = FakeAuthenticator::with_id(b"forge-login-laptop");
+    add_passkey(&app, &author, &laptop).await;
+    let sign_in = async |counter| {
+        let options = app.get("/admin/login/passkey").await;
+        options.assert_ok();
+        app.post("/admin/login/passkey")
+            .with_cookies_from(&options)
+            .json(json!({ "credential": laptop.get(&options.json(), counter), "remember": false }))
+            .await
+    };
+
+    let events = laravel::event::fake();
+    let session = sign_in(1).await;
+    session.assert_redirect_to("/admin");
+    assert_security_event::<LoggedIn>(&events, |event| event.actor == json!(author.id));
+    app.get("/admin/forge").with_cookies_from(&session).await.assert_ok();
+
+    let id = User::find_or_fail(author.id).await?.passkeys()[0].id();
+    app.delete(format!("/admin/multi-factor-authentication/passkeys/{id}"))
+        .acting_as_past_challenge(&author)
+        .with_password_confirmed(&author)
+        .from("/admin/forge/profile")
+        .await
+        .assert_redirect_to("/admin/forge/profile");
+    assert_security_event::<SecondFactorChanged>(&events, |event| {
+        event.actor == json!(author.id) && event.factor == "passkey" && !event.enabled
+    });
+    sign_in(2).await.assert_unprocessable().assert_invalid(&["credential"]);
+    assert_security_event::<LoginFailed>(&events, |event| {
+        event.login == "passkey" && event.reason == LoginFailure::Credentials
+    });
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_passkey_of_halogen_0_5_answers_the_challenge_and_signs_its_writer_in(
+    app: Application,
+) -> laravel::Result<()> {
+    let author = staff(Role::Author).await?;
+    let laptop = FakeAuthenticator::with_id(b"forge-former-laptop");
+    // 0.5 made the handle of the ID alone.
+    let former = Uuid::new_v5(
+        &Uuid::from_u128(0x6a7c_1f0e_4d2b_5e83_9c41_0b6f_2d8a_73e5),
+        author.id.to_string().as_bytes(),
+    );
+    add_passkey_with(&app, &author, |options| {
+        let mut options = options.clone();
+        options["publicKey"]["user"]["id"] = json!(URL_SAFE_NO_PAD.encode(former));
+        laptop.create(&options)
+    })
+    .await;
+
+    let login = log_in(&app, &author).await;
+    let options = passkey_options(
+        &app.get(format!("{CHALLENGE}?provider=passkey"))
+            .with_cookies_from(&login)
+            .await,
+    );
+    answer(
+        &app,
+        &login,
+        json!({ "provider": "passkey", "code": laptop.get(&options, 1) }),
+    )
+    .await
+    .assert_redirect_to("/admin");
+    let options = app.get("/admin/login/passkey").await;
+    app.post("/admin/login/passkey")
+        .with_cookies_from(&options)
+        .json(json!({ "credential": laptop.get(&options.json(), 2), "remember": false }))
+        .await
+        .assert_redirect_to("/admin");
+    Ok(())
+}
+
+/// The newsroom's desk, a second staff panel on the Forge's host with a passkey login of its own.
+struct Desk;
+
+impl PanelId for Desk {
+    const ID: &'static str = "desk";
+}
+
+fn with_a_second_passkey_login() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            providers.add(
+                Panel::new(ability!(AdminPolicy::view_panel))
+                    .id::<Desk>()
+                    .path("/desk")
+                    .renderer::<React>()
+                    .profile::<ProfilePage>()
+                    .multi_factor_authentication(
+                        MultiFactorAuthentication::new().passkeys(PasskeyAuthentication::new()),
+                    )
+                    .passkey_login(),
+            );
+        })
+        .create()
+}
+
+#[laravel::test(app = with_a_second_passkey_login)]
+async fn the_first_panel_with_a_passkey_login_on_the_host_answers_its_passkey_endpoints(app: Application) {
+    app.get("/.well-known/passkey-endpoints")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "enroll": "http://localhost/admin", "manage": "http://localhost/admin" }));
+    app.get("/desk/login/passkey").await.assert_ok();
+}
+
 /// Turns `member`'s authenticator app on through their profile, as the set-up dialog does, and
 /// returns the recovery codes that it flashed, with the session's last answer. The member's own
 /// value is then stale: read them again.
@@ -196,6 +332,7 @@ async fn set_up_app(app: &Application, member: &User) -> (Vec<String>, TestRespo
         created.json()
     );
     let code = AppAuthentication::<User>::code_at(&secret, laravel::now().timestamp()).expect("a base32 secret");
+    let events = laravel::event::fake();
     let stored = app
         .post("/admin/multi-factor-authentication/app")
         .with_cookies_from(&created)
@@ -205,6 +342,9 @@ async fn set_up_app(app: &Application, member: &User) -> (Vec<String>, TestRespo
         .from("/admin/forge/profile")
         .await;
     stored.assert_redirect_to("/admin/forge/profile");
+    assert_security_event::<SecondFactorChanged>(&events, |event| {
+        event.actor == json!(member.id) && event.factor == "app" && event.enabled
+    });
     let member = User::find_or_fail(member.id).await.expect("the member");
     let profile = app
         .get("/admin/forge/profile")
@@ -212,7 +352,7 @@ async fn set_up_app(app: &Application, member: &User) -> (Vec<String>, TestRespo
         .acting_as_past_challenge(&member)
         .await;
     let page = profile.assert_halogen();
-    page.assert_notified(Status::Success, "Authenticator app turned on.")
+    page.assert_notified(Status::Success, "Authenticator app turned on")
         .equals("multiFactorAuthentication.app.isEnabled", true)
         .equals("multiFactorAuthentication.app.recoveryCodesRemaining", 8);
     let codes = page.page().flash["recoveryCodes"].clone();
@@ -392,21 +532,42 @@ async fn an_emailed_code_passes_its_own_challenge_for_four_minutes(app: Applicat
 }
 
 #[laravel::test]
+async fn an_emailed_code_is_in_its_readers_language(app: Application) -> laravel::Result<()> {
+    let mail = mail::fake();
+    let mut minh = emailed_author().await?;
+    minh.update().locale("vi").await?;
+    let login = log_in(&app, &minh).await;
+    app.get(CHALLENGE)
+        .header("accept-language", "en")
+        .with_cookies_from(&login)
+        .await
+        .assert_ok();
+    mail.assert_queued_where::<EmailAuthenticationCode>(|email| {
+        email.subject() == "Mã đăng nhập của bạn"
+            && email.html().is_some_and(|html| {
+                html.contains("Nhập mã này để đăng nhập") && html.contains("Mã hết hạn sau 4 phút.")
+            })
+    });
+    Ok(())
+}
+
+#[laravel::test]
 async fn a_third_emailed_code_in_a_minute_waits(app: Application) -> laravel::Result<()> {
     let mail = mail::fake();
     app.freeze_time();
     let author = emailed_author().await?;
     let login = log_in(&app, &author).await;
     app.get(CHALLENGE).with_cookies_from(&login).await.assert_ok();
-    for _ in 0..2 {
+    let ask_again = async || {
         app.post(format!("{CHALLENGE}/codes"))
             .with_cookies_from(&login)
             .json(json!({ "provider": "email" }))
             .from(CHALLENGE)
             .await
-            .assert_redirect_to(CHALLENGE);
-    }
-    // The opening's code and the first new one; the third waits, and the last code still passes.
+    };
+    ask_again().await.assert_redirect_to(CHALLENGE);
+    ask_again().await.assert_status(429).assert_header("retry-after", "30");
+    // The opening's code and the first new one went out, and the last still passes.
     mail.assert_queued_times::<EmailAuthenticationCode>(2);
     let code = mail.email_authentication_code(&author);
     answer(&app, &login, json!({ "provider": "email", "code": code }))
@@ -486,6 +647,38 @@ async fn a_session_logged_in_elsewhere_meets_the_challenge_first(app: Applicatio
 }
 
 #[laravel::test]
+async fn the_challenge_and_the_set_up_share_nothing_of_the_users_panel(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let without_one = User::factory()
+        .has(User::publications, &forge)
+        .without_multi_factor_authentication()
+        .create()
+        .await?;
+    for (page, user) in [(CHALLENGE, &editor), (SET_UP, &without_one)] {
+        let shared = app
+            .get(page)
+            .acting_as(user)
+            .header("accept", "text/html")
+            .await
+            .assert_ok()
+            .assert_halogen()
+            .page()
+            .props
+            .clone();
+        for prop in ["databaseNotifications", "navigationBadges", "queuedRuns", "tenants"] {
+            assert!(shared.get(prop).is_none_or(Value::is_null), "{page} shares `{prop}`");
+        }
+        let navigation = &shared["panel"]["navigation"];
+        assert!(
+            navigation.is_null() || navigation.as_array().is_some_and(Vec::is_empty),
+            "{page} shares {navigation}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test]
 async fn admins_and_editors_set_a_second_factor_up_before_anything_else(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     app.freeze_time();
@@ -529,6 +722,31 @@ async fn admins_and_editors_set_a_second_factor_up_before_anything_else(app: App
         .acting_as_past_challenge(&editor)
         .await
         .assert_ok();
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_user_confirms_twenty_times_in_ten_minutes_whatever_their_network(app: Application) -> laravel::Result<()> {
+    app.freeze_time();
+    let editor = staff(Role::Editor).await?;
+    let confirm = async |network: u8, password: &str| {
+        app.post("/admin/confirm-password")
+            .acting_as_past_challenge(&editor)
+            .with_ip([10, 0, network, 1])
+            .header("accept", "application/json")
+            .json(json!({ "password": password }))
+            .await
+    };
+    for network in 0..20 {
+        confirm(network, "wrong")
+            .await
+            .assert_json_missing_path("errors.password.1");
+    }
+    let refused = confirm(20, "password").await;
+    refused.assert_status(422);
+    assert!(refused.text().contains("Too many"), "{}", refused.text());
+    app.travel(10.minutes());
+    assert!(!confirm(21, "password").await.text().contains("Too many"));
     Ok(())
 }
 
@@ -582,7 +800,7 @@ async fn every_change_of_a_second_factor_waits_for_a_recent_confirmation(app: Ap
     };
     confirm("wrong").await.assert_invalid(&["recovery_code"]);
     let confirmed = confirm(&codes[0]).await;
-    confirmed.assert_redirect_to("/admin/forge/profile");
+    confirmed.assert_status(201);
     app.delete(format!("{FACTORS}/app"))
         .with_cookies_from(&confirmed)
         .acting_as_past_challenge(&author)

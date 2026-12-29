@@ -6,12 +6,11 @@ package savedviews
 import (
 	"context"
 	"slices"
-	"time"
 
-	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/str"
 
+	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -49,9 +48,16 @@ type Changes struct {
 	IsDefault *bool
 }
 
+// Listed is a view with the slug of the resource whose list it is of.
+type Listed struct {
+	Resource string
+	View     schema.SavedView
+}
+
 type row struct {
 	ID        string
 	UserID    string
+	Resource  string
 	Name      string
 	State     db.JSON[schema.TableState]
 	Shared    bool
@@ -75,7 +81,26 @@ func (v *Views) HasTable(ctx context.Context) (bool, error) {
 // List returns user's views of the list and those that others share, the
 // user's first, each by name.
 func (v *Views) List(ctx context.Context, user, scope, resource string) ([]schema.SavedView, error) {
-	rows, err := v.list(scope, resource).
+	listed, err := seen(ctx, v.list(scope, resource), user)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]schema.SavedView, len(listed))
+	for i, view := range listed {
+		views[i] = view.View
+	}
+
+	return views, nil
+}
+
+// ListAll returns user's views of every list of scope and those that others
+// share, the user's first, each by name.
+func (v *Views) ListAll(ctx context.Context, user, scope string) ([]Listed, error) {
+	return seen(ctx, db.Table(v.table).WhereEq("panel", scope), user)
+}
+
+func seen(ctx context.Context, views *db.Query, user string) ([]Listed, error) {
+	rows, err := views.
 		WhereGroup(func(q *db.Query) *db.Query { return q.WhereEq("user_id", user).OrWhereEq("shared", true) }).
 		OrderBy("name").
 		OrderBy("id").
@@ -83,22 +108,22 @@ func (v *Views) List(ctx context.Context, user, scope, resource string) ([]schem
 	if err != nil {
 		return nil, err
 	}
-	views := make([]schema.SavedView, len(rows))
+	listed := make([]Listed, len(rows))
 	for i, r := range rows {
-		views[i] = r.view(user)
+		listed[i] = Listed{Resource: r.Resource, View: r.view(user)}
 	}
-	slices.SortStableFunc(views, func(a, b schema.SavedView) int {
+	slices.SortStableFunc(listed, func(a, b Listed) int {
 		switch {
-		case a.IsOwn == b.IsOwn:
+		case a.View.IsOwn == b.View.IsOwn:
 			return 0
-		case a.IsOwn:
+		case a.View.IsOwn:
 			return -1
 		default:
 			return 1
 		}
 	})
 
-	return views, nil
+	return listed, nil
 }
 
 // Default returns user's default view of the list, and false when they have
@@ -119,7 +144,7 @@ func (v *Views) Create(ctx context.Context, user, scope, resource string, view V
 			return "", err
 		}
 	}
-	id, now := str.ULID(), v.now(ctx)
+	id, now := str.ULID(), dialect.Now(ctx)
 	err := db.Table(v.table).Insert(ctx, db.Values{
 		"id":         id,
 		"user_id":    user,
@@ -148,7 +173,7 @@ func (v *Views) Update(ctx context.Context, user, scope, resource, id string, ch
 			return false, err
 		}
 	}
-	values := db.Values{"updated_at": v.now(ctx)}
+	values := db.Values{"updated_at": dialect.Now(ctx)}
 	if changes.Name != nil {
 		values["name"] = *changes.Name
 	}
@@ -178,11 +203,6 @@ func (v *Views) clearDefault(ctx context.Context, user, scope, resource string) 
 	_, err := v.mine(user, scope, resource).WhereEq("is_default", true).Update(ctx, db.Values{"is_default": false})
 
 	return err
-}
-
-// To the connection's precision.
-func (v *Views) now(ctx context.Context) time.Time {
-	return date.Now(ctx).UTC().Truncate(db.From(ctx).TimePrecision())
 }
 
 func (r row) view(user string) schema.SavedView {

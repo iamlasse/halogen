@@ -16,12 +16,12 @@
 //! # Versions
 //!
 //! Every [`Resource`] and [`Page`] carries [`VERSION`] as `v`. Schema v1 stays open until
-//! Halogen 1.0. Its corpus in `conformance/corpus/v1` pins the wire across both editions.
+//! Halogen 1.0. Its corpus in `conformance/corpus/v1` pins the wire across both implementations.
 //! After 1.0, optional additions keep the schema version. Breaking changes increment it,
 //! and renderers must still accept the preceding version.
 //!
-//! A patch may add an optional field to a public struct that has [`Default`], so end a literal of one
-//! with `..Default::default()`. It adds no field to a struct without it, such as [`Notification`].
+//! A release may add an optional field to any public struct, and a variant to any enum. Build only the
+//! structs that have [`Default`], and end the literal with `..Default::default()`.
 
 #![warn(missing_docs, missing_debug_implementations)]
 
@@ -63,18 +63,22 @@ mod upload;
 mod width;
 
 pub use action::*;
-pub use activity::{ActivityChange, ActivityEntry, ActivityKind, ActivityOrigin, ActivityOriginKind, ActivityPage};
+pub use activity::{
+    ActivityChange, ActivityEntry, ActivityKind, ActivityOrigin, ActivityOriginKind, ActivityPage,
+    ActivityRestorePreview, ActivityRestoreWrite, ActivityRestoredFrom,
+};
 pub use ai::{AiScope, ConsentResource, ConsentScope, OauthAuthorizeProps, OauthClientInfo, OauthServer};
 pub use api::{AcceptedRun, ActionRunResult, PanelActionResult, RecordPage, RunState, RunStatus};
 pub use assistant::*;
 pub use color::Color;
 pub use components::*;
 pub use discussion::{
-    Discussion, DiscussionMessage, DiscussionMessageWrite, DiscussionPosted, DiscussionThread, DiscussionUser,
+    Discussion, DiscussionAnswer, DiscussionAnswerRead, DiscussionAnswerStatus, DiscussionAssistant, DiscussionMessage,
+    DiscussionMessageWrite, DiscussionPosted, DiscussionThread, DiscussionUser,
 };
 pub use expr::{Expr, Operand, in_locale};
 pub use filter::*;
-pub use flash::{Conflict, Flash};
+pub use flash::{Conflict, Flash, UndoneCall};
 pub use form_state::{FieldPatch, FormActionResult, FormStatePatch};
 pub use global_search::*;
 pub use icon::{Icon, IconAlias, IconElement, IconNodes, LUCIDE_VERSION};

@@ -10,6 +10,7 @@ import (
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/messages"
+	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 )
@@ -31,8 +32,7 @@ type countBadge struct {
 }
 
 // LabelFunc sets the trigger's label on each record to the one that label
-// gives it, in place of the action's: words, or a catalog's label, which
-// reads in the request's locale, as one action reads "Feature" or
+// gives it, in place of the action's, as one action reads "Feature" or
 // "Unfeature":
 //
 //	d.LabelFunc(func(_ context.Context, post *models.Post) string {
@@ -101,6 +101,15 @@ func (d *Definition[M, I]) CountBadgeFunc[U any](badge func(ctx context.Context,
 	return d
 }
 
+// PastLabel sets what the activity log says of a run, as "Approved" for an
+// action labelled "Approve". Without it, the log says "Ran Approve", or what
+// the panel's translations give activity.event.approve.
+func (d *Definition[M, I]) PastLabel[L i18n.Words](label L) *Definition[M, I] {
+	d.past, d.pastKey = messages.WordsOf(label)
+
+	return d
+}
+
 // AuthorizationMessage sets what AuthorizationTooltip and
 // AuthorizationNotification show of a denial that gives no message of its
 // own, such as auth.Allow(false), which otherwise hides the action.
@@ -129,6 +138,8 @@ func (d *Definition[M, I]) FailureNotificationTitle[L i18n.Words](title L) *Defi
 
 func (d *Definition[M, I]) bindStyle(action *bind.Action) {
 	action.DeniedMessage, action.SuccessTitle, action.FailureTitle = d.deniedMessage, d.successTitle, d.failureTitle
+	action.Schema.PastLabel = optional.Of(d.past)
+	action.SetText("pastLabel", bind.MessageOf(d.pastKey))
 	action.SetText("deniedMessage", bind.MessageOf(d.deniedMessageKey))
 	action.SetText("successTitle", bind.MessageOf(d.successTitleKey))
 	action.SetText("failureTitle", bind.MessageOf(d.failureTitleKey))

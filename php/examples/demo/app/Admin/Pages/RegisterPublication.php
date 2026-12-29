@@ -1,0 +1,73 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Admin\Pages;
+
+use App\Models\Publication;
+use App\Models\User;
+use Halogen\Attributes\Slug;
+use Halogen\Eloquent\Columns;
+use Halogen\Form\Form;
+use Halogen\Form\TextInput;
+use Halogen\FormPage;
+use Halogen\Tenancy\CurrentTenant;
+use Halogen\Tenancy\ReservedSlug;
+use Illuminate\Container\Attributes\CurrentUser;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Launches a title of the publisher, with the admin as its first member.
+ *
+ * @extends FormPage<NewPublication>
+ */
+#[Slug('new')]
+final class RegisterPublication extends FormPage
+{
+    protected string $data = NewPublication::class;
+
+    public function __construct(#[CurrentUser] private readonly ?User $user, private readonly CurrentTenant $tenants) {}
+
+    public function title(): string
+    {
+        return __('Register publication');
+    }
+
+    public function submitLabel(): string
+    {
+        return __('Register publication');
+    }
+
+    public function ability(): string
+    {
+        return 'create-publication';
+    }
+
+    public function form(Columns $publication): Form
+    {
+        return Form::make([
+            TextInput::make($publication->name)->required()->maxLength(255),
+            TextInput::make($publication->slug)
+                ->required()
+                ->alphaDash()
+                ->maxLength(255)
+                ->uniqueIn((new Columns(Publication::class))->slug)
+                ->rules([new ReservedSlug(__('This address is taken. Choose another.'))]),
+            TextInput::make($publication->tagline)->maxLength(255)->helperText(__('Shown under the name on the website')),
+        ]);
+    }
+
+    public function submit(NewPublication $data): void
+    {
+        DB::transaction(function () use ($data): void {
+            $publication = (new Publication)->forceFill(['name' => $data->name, 'slug' => $data->slug, 'tagline' => $data->tagline]);
+            $publication->save();
+            $publication->users()->attach($this->user);
+        });
+    }
+
+    public function redirectUrl(NewPublication $data): string
+    {
+        return $this->tenants->url(Publication::query()->where('slug', $data->slug)->sole());
+    }
+}

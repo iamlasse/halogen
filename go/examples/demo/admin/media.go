@@ -2,12 +2,12 @@ package admin
 
 import (
 	"halogenhq.dev/halogen"
+	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/api"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 
-	"demo/admin/newsroom"
 	"demo/models"
 	"demo/policies"
 	"demo/stores"
@@ -23,9 +23,9 @@ import (
 func Media() *halogen.StoreResource[stores.MediaFile, models.User] {
 	return halogen.NewStoreResource(stores.MediaStore{}, func(f *stores.MediaFile) *string { return &f.Name }).
 		Slug("media").
-		ModelLabel(newsroom.Words.Label("media.model")).
-		PluralModelLabel(newsroom.Words.Label("media.plural")).
-		NavigationLabel(newsroom.Words.Label("media.navigation")).
+		ModelLabel("image").
+		PluralModelLabel("images").
+		NavigationLabel("Media").
 		NavigationIcon(schema.IconImages).
 		NavigationGroup(deskNewsroom).
 		NavigationSort(3).
@@ -33,23 +33,31 @@ func Media() *halogen.StoreResource[stores.MediaFile, models.User] {
 		// The newsletter's layout script, on an editor's personal access
 		// token, asks for each image that it places by name, since an editor
 		// may have renamed or deleted it.
+		AI(func(*stores.MediaFile) *ai.Access { return ai.NewReadAccess() }).
 		API(func(*stores.MediaFile) *api.Access { return api.NewReadAccess() }).
 		Policy(policies.Media()).
 		WithoutCreatePage().
 		WithoutViewPage().
 		Form(func(f *stores.MediaFile) *form.Form {
-			return form.New(form.NewTextInput(&f.Name).
-				Label(newsroom.Words.Label("media.file_name")).
-				HelperText(newsroom.Words.Label("media.file_name_help")).
-				Required().
-				MaxLength(255))
+			return form.New(
+				// The picture itself, which the editor of an article alone uploads and only Delete deletes.
+				form.NewFileUpload(&f.Image).Label("Image").Image().Disk("local").PanelLayout(schema.PanelLayoutGrid).Openable().Disabled().WithoutDeletingFilesWithRecord(),
+				form.NewTextInput(&f.Name).
+					Label("File name").
+					HelperText("For example, hanoi-meetup-stage.jpg").
+					Required().
+					MaxLength(255),
+			)
 		}).
 		Table(func(f *stores.MediaFile) *table.Table {
 			return table.New(
-				table.NewTextColumn(&f.Name).Label(newsroom.Words.Label("media.file_name")).Searchable().Sortable(),
+				table.NewImageColumn(&f.Image).Decorative().Disk("local").ImageWidth(72).ImageHeight(48).Openable(),
+				table.NewTextColumn(&f.Name).Label("File name").Searchable().Sortable(),
 				// In kilobytes of 1,000 bytes, as a photo is weighed for the web.
-				table.NewTextColumn(&f.Size).DivideBy(1000).Numeric(1).Suffix(" kB").Sortable(),
-				table.NewTextColumn(&f.ModifiedAt).Label(newsroom.Words.Label("media.uploaded")).Since().Sortable(),
+				// An editor clearing the library reads what the files that her
+				// search finds weigh together.
+				table.NewTextColumn(&f.Size).DivideBy(1000).Numeric(1).Suffix(" kB").Sortable().Summarize(table.NewSum()),
+				table.NewTextColumn(&f.ModifiedAt).Label("Uploaded").Since().Sortable(),
 			).DefaultSort(&f.ModifiedAt, table.SortDirectionDesc).Paginated(25, 50)
 		})
 }

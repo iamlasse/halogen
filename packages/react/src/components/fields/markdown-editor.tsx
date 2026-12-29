@@ -1,6 +1,5 @@
 import {
     isBlankText,
-    errorId,
     type FieldProps,
     type MarkdownEditor,
     type MarkdownEditorTool,
@@ -9,6 +8,7 @@ import {
     formatKilobytes,
 } from '@halogenhq/core';
 import { renderMarkdown } from '@halogenhq/core/markdown';
+import { markdownEdit, type Edit } from '@halogenhq/core/markdown-edit';
 import { markdownImage, withImageSources } from '@halogenhq/core/rich-content';
 import { uploadError, uploadFile } from '@halogenhq/core/upload';
 import { matchesShortcut } from '@ui-sdk/core';
@@ -29,30 +29,23 @@ import {
     type LucideIcon,
 } from 'lucide-react';
 import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { controlState, groupControlState } from '@/components/fields/control-state';
 import { EditorToolbar, ToolButton } from '@/components/fields/editor-toolbar';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
-import { Field, FieldError } from '@/components/ui/field';
+import { InputGroup, InputGroupAddon, InputGroupTextarea } from '@/components/ui/input-group';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Textarea } from '@/components/ui/textarea';
-import { cn } from '@/lib/cn';
 import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
 
-// `insert` replaces `from..to`, then the selection is `select`.
-export type Edit = { from: number; to: number; insert: string; select: [number, number] };
+// As high as its row, so that the selected tab's bar lies on the row's rule.
+const TAB = 'h-full focus-visible:ring-inset group-data-horizontal/tabs:after:-bottom-px';
 
-// Undo and redo run the textarea's own, and attaching opens a picker.
-type MarkdownTool = Exclude<MarkdownEditorTool, 'undo' | 'redo' | 'attachFiles'>;
-
-type Tool = { icon: LucideIcon; label: MessageKey; key?: string };
+type Tool = { icon: LucideIcon; label: MessageKey; keys?: string };
 
 const tools: Record<MarkdownEditorTool, Tool> = {
-    bold: { icon: BoldIcon, label: 'forms.fields.editor.bold', key: 'b' },
-    italic: { icon: ItalicIcon, label: 'forms.fields.editor.italic', key: 'i' },
+    bold: { icon: BoldIcon, label: 'forms.fields.editor.bold', keys: 'mod+b' },
+    italic: { icon: ItalicIcon, label: 'forms.fields.editor.italic', keys: 'mod+i' },
     strike: { icon: StrikethroughIcon, label: 'forms.fields.editor.strike' },
-    link: { icon: LinkIcon, label: 'forms.fields.editor.link', key: 'k' },
+    link: { icon: LinkIcon, label: 'forms.fields.editor.link', keys: 'mod+k' },
     heading: { icon: HeadingIcon, label: 'forms.fields.editor.heading' },
     blockquote: { icon: TextQuoteIcon, label: 'forms.fields.editor.blockquote' },
     codeBlock: { icon: CodeXmlIcon, label: 'forms.fields.editor.code_block' },
@@ -60,8 +53,8 @@ const tools: Record<MarkdownEditorTool, Tool> = {
     orderedList: { icon: ListOrderedIcon, label: 'forms.fields.editor.ordered_list' },
     table: { icon: TableIcon, label: 'forms.fields.editor.table' },
     attachFiles: { icon: ImagePlusIcon, label: 'forms.fields.editor.attach_files' },
-    undo: { icon: Undo2Icon, label: 'forms.fields.editor.undo' },
-    redo: { icon: Redo2Icon, label: 'forms.fields.editor.redo' },
+    undo: { icon: Undo2Icon, label: 'forms.fields.editor.undo', keys: 'mod+z' },
+    redo: { icon: Redo2Icon, label: 'forms.fields.editor.redo', keys: 'mod+shift+z' },
 };
 
 type Props = FieldProps<MarkdownEditor> & {
@@ -152,8 +145,9 @@ export function MarkdownEditorField(props: Props) {
 
     const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
         const tool = component.toolbarButtons.flat().find((tool) => {
-            const key = tools[tool].key;
-            return key !== undefined && matchesShortcut(event.nativeEvent, `mod+${key}`);
+            const { keys } = tools[tool];
+            // The textarea undoes and redoes by itself.
+            return keys && tool !== 'undo' && tool !== 'redo' && matchesShortcut(event.nativeEvent, keys);
         });
         if (!tool) return;
         event.preventDefault();
@@ -161,77 +155,78 @@ export function MarkdownEditorField(props: Props) {
     };
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
-            <Tabs
-                value={tab}
-                onValueChange={(next) => next !== null && setTab(next)}
-                className={cn(
-                    'gap-0 overflow-hidden rounded-lg border border-input bg-transparent shadow-xs transition-(--control-transition) focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50',
-                    error && 'border-destructive ring-3 ring-destructive/20 dark:ring-destructive/40',
-                    controlState({ readOnly, disabled }),
-                )}
-            >
-                <TabsList variant="line" className="h-9 w-full justify-start border-b border-border px-1">
-                    <TabsTrigger value="write" className="flex-none px-2">
-                        {t('forms.fields.editor.write')}
-                    </TabsTrigger>
-                    <TabsTrigger value="preview" className="flex-none px-2">
-                        {t('forms.fields.editor.preview')}
-                    </TabsTrigger>
-                </TabsList>
-                <TabsContent value="write" keepMounted>
-                    {!locked && (
-                        <EditorToolbar
-                            groups={component.toolbarButtons}
-                            label={t('forms.fields.editor.toolbar', { label })}
-                            renderTool={(tool) => {
-                                if (tool === 'attachFiles' && !target) return null;
-                                const { icon: ToolIcon, label: toolLabel } = tools[tool];
-                                return (
-                                    <ToolButton key={tool} label={t(toolLabel)} onClick={() => run(tool)}>
-                                        <ToolIcon aria-hidden="true" />
-                                    </ToolButton>
-                                );
+        <>
+            <InputGroup className="h-auto">
+                <Tabs value={tab} onValueChange={(next) => next !== null && setTab(next)} className="w-full gap-0">
+                    <InputGroupAddon align="block-start" className="border-b py-0!">
+                        <TabsList variant="line" className="p-0 group-data-horizontal/tabs:h-12">
+                            <TabsTrigger value="write" className={TAB}>
+                                {t('forms.fields.editor.write')}
+                            </TabsTrigger>
+                            <TabsTrigger value="preview" className={TAB}>
+                                {t('forms.fields.editor.preview')}
+                            </TabsTrigger>
+                        </TabsList>
+                    </InputGroupAddon>
+                    <TabsContent value="write" keepMounted>
+                        {!locked && (
+                            <InputGroupAddon align="block-start" className="border-b">
+                                <EditorToolbar
+                                    groups={component.toolbarButtons}
+                                    label={t('forms.fields.editor.toolbar', { label })}
+                                    renderTool={(tool) => {
+                                        if (tool === 'attachFiles' && !target) return null;
+                                        const { icon: ToolIcon, label: toolLabel, keys } = tools[tool];
+                                        return (
+                                            <ToolButton
+                                                key={tool}
+                                                label={t(toolLabel)}
+                                                keys={keys}
+                                                onClick={() => run(tool)}
+                                            >
+                                                <ToolIcon aria-hidden="true" />
+                                            </ToolButton>
+                                        );
+                                    }}
+                                />
+                            </InputGroupAddon>
+                        )}
+                        <InputGroupTextarea
+                            ref={textarea}
+                            id={id}
+                            name={name}
+                            required={required}
+                            disabled={disabled}
+                            readOnly={readOnly ?? undefined}
+                            placeholder={placeholder ?? undefined}
+                            maxLength={maxLength ?? undefined}
+                            minLength={minLength ?? undefined}
+                            value={text}
+                            onChange={(event) => write(event.target.value)}
+                            onKeyDown={onKeyDown}
+                            onBlur={onBlur}
+                            aria-invalid={!!error}
+                            aria-describedby={ariaDescribedBy}
+                            spellCheck
+                            className="block min-h-(--editor-min-height) w-full resize-y font-mono"
+                            style={{
+                                minHeight: component.minHeight ?? undefined,
+                                maxHeight: component.maxHeight ?? undefined,
                             }}
                         />
-                    )}
-                    <Textarea
-                        ref={textarea}
-                        id={id}
-                        name={name}
-                        required={required}
-                        disabled={disabled}
-                        readOnly={readOnly ?? undefined}
-                        placeholder={placeholder ?? undefined}
-                        maxLength={maxLength ?? undefined}
-                        minLength={minLength ?? undefined}
-                        value={text}
-                        onChange={(event) => write(event.target.value)}
-                        onKeyDown={onKeyDown}
-                        onBlur={onBlur}
-                        aria-invalid={!!error}
-                        aria-describedby={ariaDescribedBy}
-                        spellCheck
-                        // The editor's frame draws the field's border and rings around its tabs, toolbar and text.
-                        className={cn(
-                            'block min-h-40 resize-y rounded-none border-0 bg-transparent px-3 py-2 font-mono text-sm focus-visible:ring-0 aria-invalid:ring-0 disabled:bg-transparent md:text-sm dark:bg-transparent dark:disabled:bg-transparent',
-                            groupControlState({ disabled }),
-                        )}
+                    </TabsContent>
+                    <TabsContent
+                        value="preview"
+                        className="min-h-(--editor-min-height) overflow-y-auto px-2.5 py-2"
                         style={{
                             minHeight: component.minHeight ?? undefined,
                             maxHeight: component.maxHeight ?? undefined,
                         }}
-                    />
-                </TabsContent>
-                <TabsContent
-                    value="preview"
-                    className="min-h-40 overflow-y-auto px-3 py-2"
-                    style={{ minHeight: component.minHeight ?? undefined, maxHeight: component.maxHeight ?? undefined }}
-                >
-                    {tab === 'preview' && <Preview markdown={text} />}
-                </TabsContent>
-            </Tabs>
+                    >
+                        {tab === 'preview' && <Preview markdown={text} />}
+                    </TabsContent>
+                </Tabs>
+            </InputGroup>
             {target && (
                 <input
                     ref={picker}
@@ -256,9 +251,7 @@ export function MarkdownEditorField(props: Props) {
                     {failure}
                 </p>
             )}
-            <FieldHelperText component={component} id={id} value={value} />
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </Field>
+        </>
     );
 }
 
@@ -271,88 +264,4 @@ function Preview({ markdown }: { markdown: string }) {
         return <p className="text-sm text-muted-foreground">{t('forms.fields.editor.nothing_to_preview')}</p>;
     }
     return <div className="rich-content" dangerouslySetInnerHTML={{ __html: html }} />;
-}
-
-// A mark wraps the selection, or unwraps it when it is wrapped already; a block prefixes or unprefixes each line it
-// covers; a code block fences the lines; a table goes in on lines of its own.
-export function markdownEdit(text: string, start: number, end: number, tool: MarkdownTool): Edit {
-    switch (tool) {
-        case 'bold':
-            return wrap(text, start, end, '**');
-        case 'italic':
-            return wrap(text, start, end, '_');
-        case 'strike':
-            return wrap(text, start, end, '~~');
-        case 'link': {
-            const selected = text.slice(start, end);
-            const insert = `[${selected}]()`;
-            // With a selection, the cursor goes where the address is typed; without one, where the text is.
-            const cursor = selected === '' ? start + 1 : start + insert.length - 1;
-            return { from: start, to: end, insert, select: [cursor, cursor] };
-        }
-        case 'heading':
-            return prefixLines(text, start, end, () => '## ', /^#{1,6} /);
-        case 'blockquote':
-            return prefixLines(text, start, end, () => '> ', /^> ?/);
-        case 'bulletList':
-            return prefixLines(text, start, end, () => '- ', /^[-*+] /);
-        case 'orderedList':
-            return prefixLines(text, start, end, (index) => `${index + 1}. `, /^\d+\. /);
-        case 'codeBlock': {
-            const [from, to] = lineRange(text, start, end);
-            const body = text.slice(from, to);
-            const insert = `${from > 0 && text[from - 1] !== '\n' ? '\n' : ''}\`\`\`\n${body}\n\`\`\``;
-            const cursor = from + insert.length - 4;
-            return { from, to, insert, select: body === '' ? [cursor, cursor] : [from + 4, cursor] };
-        }
-        case 'table': {
-            const before =
-                start === 0
-                    ? ''
-                    : text.slice(0, start).endsWith('\n\n')
-                      ? ''
-                      : text[start - 1] === '\n'
-                        ? '\n'
-                        : '\n\n';
-            const insert = `${before}|  |  |\n| --- | --- |\n|  |  |\n`;
-            const cursor = start + before.length + 2;
-            return { from: start, to: end, insert, select: [cursor, cursor] };
-        }
-    }
-}
-
-function wrap(text: string, start: number, end: number, mark: string): Edit {
-    const size = mark.length;
-    if (text.slice(start - size, start) === mark && text.slice(end, end + size) === mark) {
-        const inner = text.slice(start, end);
-        return { from: start - size, to: end + size, insert: inner, select: [start - size, end - size] };
-    }
-    const inner = text.slice(start, end);
-    return { from: start, to: end, insert: `${mark}${inner}${mark}`, select: [start + size, end + size] };
-}
-
-// Takes the prefix off when every line has it.
-function prefixLines(
-    text: string,
-    start: number,
-    end: number,
-    prefix: (index: number) => string,
-    existing: RegExp,
-): Edit {
-    const [from, to] = lineRange(text, start, end);
-    const lines = text.slice(from, to).split('\n');
-    const insert = lines.every((line) => existing.test(line))
-        ? lines.map((line) => line.replace(existing, '')).join('\n')
-        : lines.map((line, index) => prefix(index) + line.replace(existing, '')).join('\n');
-    return {
-        from,
-        to,
-        insert,
-        select: start === end ? [from + insert.length, from + insert.length] : [from, from + insert.length],
-    };
-}
-
-function lineRange(text: string, start: number, end: number): [number, number] {
-    const lineEnd = text.indexOf('\n', end);
-    return [text.lastIndexOf('\n', start - 1) + 1, lineEnd === -1 ? text.length : lineEnd];
 }

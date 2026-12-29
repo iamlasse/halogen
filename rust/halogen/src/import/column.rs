@@ -82,6 +82,13 @@ impl<M> ImportColumn<M> {
         Self::of::<K::Value>(key.name(), Some(title.name()))
     }
 
+    /// An import column that writes the related value of the form's field `name`, which no column of `M` holds, as
+    /// tags by their names in `ImportColumn::related_value("topics")`. The value reads the cell itself, through its
+    /// [`import`](crate::form::RelatedValue::import), and the boot refuses a value that reads none.
+    pub fn related_value(name: &'static str) -> Self {
+        Self::of::<String>(name, None)
+    }
+
     fn of<V: FormValue>(name: &'static str, related: Option<&'static str>) -> Self {
         Self {
             column: Column {
@@ -103,8 +110,7 @@ impl<M> ImportColumn<M> {
         }
     }
 
-    /// Sets the label that the import's dialog shows, and that it matches the file's headers with,
-    /// words or a catalog's key in the request's locale, which defaults to the form field's.
+    /// Sets the label that the import's dialog shows, and that it matches the file's headers with, which defaults to the form field's.
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.column.label = Some(label.into());
         self

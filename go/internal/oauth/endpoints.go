@@ -16,6 +16,7 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/ai"
+	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/internal/users"
 )
 
@@ -28,10 +29,12 @@ type Endpoints struct {
 	// for.
 	Provider *IdentityProvider
 	Users    users.Users
-	// Issuer returns the URL that identifies the server, the panel's, and MCP
-	// that of the panel's MCP server, which an identity provider's grant is
-	// for.
-	Issuer, MCP func(ctx context.Context) string
+	// Issuer returns the URL that identifies the server, the panel's, and
+	// Canonical that URL whichever host the request names, which an identity
+	// provider's assertion is for.
+	Issuer, Canonical func(ctx context.Context) string
+	// MCP is the path of the panel's MCP server under those URLs.
+	MCP string
 	// ConsentOf returns the URL of the consent that a token bound to resource
 	// stands on, or false for a resource that is no server of the panel.
 	ConsentOf func(ctx context.Context, resource string) (string, bool)
@@ -42,12 +45,15 @@ type Endpoints struct {
 	Dispatch func(r *web.Request, event any)
 }
 
-// The route's own limit counts an address, and this one a client.
+// The route's own limit counts a network, and this one a client.
 var clientLimit = rate.PerMinute(60)
 
 // Metadata answers the server's metadata document (RFC 8414).
 func (e *Endpoints) Metadata(r *web.Request) *web.Response {
-	return Document(e.Server.Metadata(e.Issuer(r), e.Provider != nil))
+	issuer := e.Issuer(r)
+
+	// An assertion for the server at another of the application's hosts is refused.
+	return Document(e.Server.Metadata(issuer, e.Provider != nil && issuer == e.Canonical(r)))
 }
 
 // Document answers a metadata document, which any cache may keep for an hour.
@@ -65,9 +71,10 @@ func (e *Endpoints) Token(r *web.Request) *web.Response {
 	if id == "" {
 		return InvalidClient("the request has no `client_id`").Response()
 	}
-	// An identity provider's grant needs no browser, so its client may come here before its document was ever read.
+	// An identity provider's grant needs no browser, so its client may come here before its document was ever read. A
+	// server without one reads no document for a request that anyone may send.
 	known := e.Server.KnownClient
-	if parameters["grant_type"] == JWTBearer {
+	if parameters["grant_type"] == JWTBearer && e.Provider != nil {
 		known = e.Server.Client
 	}
 	client, err := known(r, id)
@@ -119,8 +126,10 @@ func (e *Endpoints) tokens(r *web.Request, client *Client, parameters Parameters
 			return nil, InvalidRequest("the request has no `assertion`")
 		}
 
+		issuer := e.Canonical(r)
+
 		return e.assert(r, client, AssertionRequest{
-			Assertion: parameters["assertion"], ClientID: client.ClientID, Issuer: e.Issuer(r), Resource: e.MCP(r),
+			Assertion: parameters["assertion"], ClientID: client.ClientID, Issuer: issuer, Resource: issuer + e.MCP,
 		})
 	case "":
 		return nil, InvalidRequest("the request has no `grant_type`")
@@ -139,7 +148,7 @@ func (e *Endpoints) assert(r *web.Request, client *Client, request AssertionRequ
 		}
 		return nil, err
 	}
-	e.Dispatch(r, ai.ClientAuthorized{Actor: user, Client: client.ClientID, Grant: assertion.Grant, Issuer: assertion.Issuer})
+	e.Dispatch(r, ai.ClientAuthorized{Actor: user, Client: client.ClientID, Grant: assertion.Grant, Issuer: assertion.Issuer, Name: client.Name})
 
 	return e.Server.IssueFor(r, user, client, assertion.Grant, assertion.Issuer, request.Resource)
 }
@@ -309,7 +318,7 @@ func (e *Endpoints) Register(r *web.Request) *web.Response {
 	}
 	name := []rune(strings.TrimSpace(asked.ClientName))
 	if len(name) == 0 {
-		name = []rune(hostOf(asked.RedirectURIs[0]))
+		name = []rune(HostOf(asked.RedirectURIs[0]))
 	}
 	client, err := e.Server.SaveClient(r, Client{
 		ClientID: "halogen-client-" + strings.ToLower(str.Random(32)), Name: string(name[:min(len(name), maxClientName)]),
@@ -320,7 +329,7 @@ func (e *Endpoints) Register(r *web.Request) *web.Response {
 	}
 
 	return web.JSON(registered{
-		ClientID: client.ClientID, ClientIDIssuedAt: now(r).Unix(), ClientName: client.Name, RedirectURIs: client.RedirectURIs,
+		ClientID: client.ClientID, ClientIDIssuedAt: dialect.Now(r).Unix(), ClientName: client.Name, RedirectURIs: client.RedirectURIs,
 		TokenEndpointAuthMethod: "none", GrantTypes: grantTypes, ResponseTypes: []string{"code"},
 	}).WithStatus(http.StatusCreated).WithHeader("Cache-Control", "no-store")
 }

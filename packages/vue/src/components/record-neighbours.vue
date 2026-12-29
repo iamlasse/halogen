@@ -1,108 +1,98 @@
 <script setup lang="ts">
-import { formatNumber, recordCacheTag, resourceCacheTag, type Resource } from '@halogenhq/core';
-import { withList } from '@halogenhq/core/record-navigation';
+import {
+    formatNumber,
+    recordCacheTag,
+    resourceCacheTag,
+    withList,
+    type RecordNavigation,
+    type Resource,
+} from '@halogenhq/core';
 import { config, Link, router } from '@inertiajs/vue3';
 import { ChevronLeftIcon, ChevronRightIcon } from '@lucide/vue';
-import { computed, type Component } from 'vue';
-import ActionButton from '@/components/patterns/action-button.vue';
-import Tip from '@/components/patterns/tip.vue';
-import ButtonGroup from '@/components/ui/button-group/button-group.vue';
-import type { RecordNavigation } from '@/components/record-navigation';
+import { computed } from 'vue';
+import { Button } from '@/components/patterns/button';
+import { NameTip, SharedTips } from '@/components/patterns/tip';
+import { ButtonGroup } from '@/components/ui/button-group';
 import { useTranslator } from '@/lib/i18n';
 import { useLocale, usePanel } from '@/lib/panel-context';
 import { useKeyBindings } from '@/lib/use-key-bindings';
 
-// The links of the record's navigation, whose code loads for a page that a list led to.
+// The links of `RecordNavigation`, whose code loads for a page that a list led to.
 const { neighbours, resource, page, list } = defineProps<{
     neighbours: RecordNavigation;
     resource: Resource;
     page: 'view' | 'edit';
     list: string;
 }>();
-
 const panel = usePanel();
 const t = useTranslator();
 const locale = useLocale();
-const formattingLocale = computed(() => locale.value.formattingLocale);
-const { previous, next, position, total } = neighbours;
 
-const addressOf = (key: string | null) => {
-    if (key === null) return null;
-    const record = `${panel.value.path}/${resource.slug}/${encodeURIComponent(key)}`;
-    return withList(page === 'edit' ? `${record}/edit` : record, record, list);
-};
-const links = computed(() => ({ previous: addressOf(previous), next: addressOf(next) }));
+function linkTo(name: 'previous' | 'next', key: string | null) {
+    const record = `${panel.value.path}/${resource.slug}/${encodeURIComponent(key ?? '')}`;
+    return {
+        name,
+        icon: name === 'previous' ? ChevronLeftIcon : ChevronRightIcon,
+        label: t(`resources.navigation.${name}`),
+        url: key === null ? null : withList(page === 'edit' ? `${record}/edit` : record, record, list),
+        cacheTags: key === null ? [] : [resourceCacheTag(resource.slug), recordCacheTag(resource.slug, key)],
+    };
+}
+const links = computed(() => [linkTo('previous', neighbours.previous), linkTo('next', neighbours.next)]);
 
-// The list's own keys walk it: one record back and forth, as the links' order holds.
-const binding = (side: 'previous' | 'next', keys: string) => ({
-    id: `halogen:${side}-record`,
-    label: t(`resources.navigation.${side}`),
-    keys,
-    isEnabled: () => links.value[side] !== null,
-    run: () => links.value[side] !== null && router.visit(links.value[side]),
-});
-useKeyBindings([binding('previous', 'k'), binding('next', 'j')]);
-
-const count = (value: number) => formatNumber(value, { locale: formattingLocale.value }) ?? '';
-
-const sides = computed(
-    () =>
-        [
-            { name: 'previous', key: previous, to: links.value.previous, icon: ChevronLeftIcon },
-            { name: 'next', key: next, to: links.value.next, icon: ChevronRightIcon },
-        ] as const satisfies { name: 'previous' | 'next'; key: string | null; to: string | null; icon: Component }[],
+useKeyBindings(() =>
+    links.value.map(({ name, label, url }) => ({
+        id: `halogen:${name}-record`,
+        label,
+        keys: name === 'previous' ? 'k' : 'j',
+        isEnabled: () => url !== null,
+        run: () => url !== null && router.visit(url),
+    })),
 );
 
-const cacheTagsOf = (key: string | null) =>
-    key === null ? [] : [resourceCacheTag(resource.slug), recordCacheTag(resource.slug, key)];
+const count = (value: number) => formatNumber(value, { locale: locale.value.formattingLocale }) ?? '';
+const place = computed(() => {
+    const { position, total } = neighbours;
+    if (position === null) return undefined;
+    if (total === null) return count(position);
+    return t('resources.navigation.position', { position: count(position), total: count(total) });
+});
 </script>
 
-<!-- shortcut: the shared tooltip of both links comes with the tables' slice — each link carries its own for now. -->
 <template>
-    <nav
-        v-if="previous !== null || next !== null"
-        :aria-label="t('resources.navigation.label')"
-        class="flex items-center gap-2"
-    >
-        <span
-            v-if="position !== null"
-            class="text-sm whitespace-nowrap text-muted-foreground tabular-nums @max-lg:sr-only"
-        >
-            {{
-                total === null
-                    ? count(position)
-                    : t('resources.navigation.position', { position: count(position), total: count(total) })
-            }}
-        </span>
-        <ButtonGroup>
-            <Tip v-for="side in sides" :key="side.name" :text="t(`resources.navigation.${side.name}`)" type="label">
-                <template #trigger="{ props }">
-                    <ActionButton
-                        v-bind="props"
-                        view="button"
-                        size="sm"
-                        color="gray"
-                        outlined
-                        :disabled="side.to === null"
-                        focusable-when-disabled
-                    >
-                        <template v-if="side.to !== null" #render="render">
-                            <Link
-                                v-bind="(render.props ?? render) as object"
-                                :href="side.to"
-                                prefetch="click"
-                                :cache-for="config.get('prefetch.cacheFor')"
-                                :cache-tags="cacheTagsOf(side.key)"
-                            >
-                                <component :is="side.icon" aria-hidden="true" class="rtl:rotate-180" />
-                            </Link>
-                        </template>
-                        <template v-else #default>
-                            <component :is="side.icon" aria-hidden="true" class="rtl:rotate-180" />
-                        </template>
-                    </ActionButton>
-                </template>
-            </Tip>
-        </ButtonGroup>
-    </nav>
+    <!-- One tooltip of both links, outside the button group, which rounds its last part. -->
+    <SharedTips v-if="neighbours.previous !== null || neighbours.next !== null">
+        <nav :aria-label="t('resources.navigation.label')" class="flex items-center gap-2">
+            <span
+                v-if="place !== undefined"
+                class="text-sm whitespace-nowrap text-muted-foreground tabular-nums @max-lg:sr-only"
+                >{{ place }}</span
+            >
+            <ButtonGroup>
+                <NameTip v-for="link in links" :key="link.name" :name="link.label">
+                    <template #render="{ props }">
+                        <Button
+                            variant="outline"
+                            size="icon"
+                            :disabled="link.url === null"
+                            focusable-when-disabled
+                            v-bind="props"
+                        >
+                            <template v-if="link.url !== null" #render="{ props: button, children }">
+                                <Link
+                                    :href="link.url"
+                                    prefetch="click"
+                                    :cache-for="config.get('prefetch.cacheFor')"
+                                    :cache-tags="link.cacheTags"
+                                    v-bind="button"
+                                    ><component :is="children"
+                                /></Link>
+                            </template>
+                            <component :is="link.icon" aria-hidden="true" class="rtl:rotate-180" />
+                        </Button>
+                    </template>
+                </NameTip>
+            </ButtonGroup>
+        </nav>
+    </SharedTips>
 </template>

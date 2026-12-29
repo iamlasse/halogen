@@ -25,7 +25,7 @@ use crate::{Colors, PanelUser};
 ///
 /// impl halogen::Theme for Soft {
 ///     const ID: &'static str = "soft-theme";
-///     const CONTRACT: u32 = 1;
+///     const CONTRACT: u32 = 3;
 ///     const ASSETS: Embedded = laravel::embed!("dist");
 ///     const DENSITY: Option<Density> = Some(Density::Compact);
 ///
@@ -38,6 +38,11 @@ use crate::{Colors, PanelUser};
 /// A theme brings no components and no script. It holds in both modes and in every density, which
 /// [`assert_theme_conforms`](crate::testing::assert_theme_conforms) checks, and ships only fonts whose licence lets
 /// it redistribute them.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a theme",
+    label = "no `impl halogen::Theme` for this type",
+    note = "implement `halogen::Theme` for `{Self}` with its `ID`, `CONTRACT` and `ASSETS`"
+)]
 pub trait Theme: 'static {
     /// The theme's ID, a plain name such as `soft-theme`: the crate's name without `halogen-`, under which the panel
     /// serves [`ASSETS`](Self::ASSETS) at `/vendor/{ID}/`.
@@ -64,7 +69,7 @@ pub trait Theme: 'static {
 
 pub(crate) const STYLESHEET: &str = "theme.css";
 
-pub(crate) const CONTRACT: u32 = 1;
+pub(crate) const CONTRACT: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Preset {
@@ -676,10 +681,10 @@ mod tests {
         };
         assert_eq!(targeting(CONTRACT).contract_problem(), None);
         assert_eq!(
-            targeting(0).contract_problem().as_deref(),
+            targeting(1).contract_problem().as_deref(),
             Some(
-                "it targets version 0 of the theme contract, but this Halogen draws version 1: update the theme to its \
-                 release for version 1"
+                "it targets version 1 of the theme contract, but this Halogen draws version 3: update the theme to its \
+                 release for version 3"
             )
         );
     }

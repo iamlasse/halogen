@@ -1,0 +1,17 @@
+{
+  "vue/components/next-meetup.vue": {
+    "file": "next-meetup-UXm9kwzr.js",
+    "name": "next-meetup",
+    "src": "vue/components/next-meetup.vue",
+    "isDynamicEntry": true
+  },
+  "vue/halogen-extensions.ts": {
+    "file": "extensions.js",
+    "name": "halogen-extensions",
+    "src": "vue/halogen-extensions.ts",
+    "isEntry": true,
+    "dynamicImports": [
+      "vue/components/next-meetup.vue"
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "title": "Tables",
+  "index": "Introduction",
+  "pages": [
+    "index",
+    "columns",
+    "searching",
+    "sorting-and-pagination",
+    "filters",
+    "query-builder",
+    "grouping",
+    "summaries",
+    "layout",
+    "board",
+    "calendar",
+    "reordering",
+    "tree",
+    "tabs-and-saved-views",
+    "custom-data",
+    "---Available columns---",
+    "text-column",
+    "icon-column",
+    "image-column",
+    "color-column",
+    "progress-column",
+    "sparkline-column",
+    "relationship-columns",
+    "editable-columns"
+  ]
+}

@@ -1,0 +1,8 @@
+parameters:
+    level: max
+    parseModelCastsMethod: true
+    paths:
+        - app
+        - database
+        - plugins/redirects/src
+        - tests

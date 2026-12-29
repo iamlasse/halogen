@@ -1,8 +1,9 @@
 use std::fmt;
 
-use laravel::ai::ProviderTarget;
 use laravel::config::Section;
-use laravel::config::ai::{Anthropic, OpenAi, OpenAiCompatible};
+
+use super::provider::BoxTextProvider;
+use super::providers::{Anthropic, OpenAi, OpenAiCompatible, shown_url};
 
 /// The provider that the environment names, under the names that Laravel's AI SDK reads. Unset, the
 /// assistant is off, even where a key is present, so an application that has a key for its own use
@@ -19,6 +20,7 @@ use laravel::config::ai::{Anthropic, OpenAi, OpenAiCompatible};
 /// | `openai` | `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` | `gpt-6.2-sol` |
 /// | `ollama` | `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_API_KEY` | None: the host names one |
 #[derive(Clone, Section)]
+#[non_exhaustive]
 pub struct Settings {
     /// The provider: `anthropic`, `openai` or `ollama`.
     #[env("AI_PROVIDER")]
@@ -55,7 +57,7 @@ pub struct Settings {
 impl Settings {
     /// The provider that `AI_PROVIDER` names, `None` when it's unset, or the problem that keeps it from
     /// serving.
-    pub fn provider(&self) -> Result<Option<ProviderTarget>, String> {
+    pub fn provider(&self) -> Result<Option<BoxTextProvider>, String> {
         let set = |value: &Option<String>| value.clone().filter(|value| !value.trim().is_empty());
         let Some(provider) = set(&self.provider) else {
             return Ok(None);
@@ -71,7 +73,7 @@ impl Settings {
                 if let Some(url) = set(&self.anthropic_base_url) {
                     anthropic = anthropic.base_url(url);
                 }
-                ProviderTarget::from(anthropic)
+                BoxTextProvider::new(anthropic)
             }
             "openai" => {
                 let key = set(&self.openai_api_key).ok_or("AI_PROVIDER is openai, and OPENAI_API_KEY isn't set")?;
@@ -82,7 +84,7 @@ impl Settings {
                 if let Some(url) = set(&self.openai_base_url) {
                     openai = openai.base_url(url);
                 }
-                ProviderTarget::from(openai)
+                BoxTextProvider::new(openai)
             }
             "ollama" => {
                 let model = set(&self.ollama_model).ok_or("AI_PROVIDER is ollama, and OLLAMA_MODEL isn't set")?;
@@ -91,7 +93,7 @@ impl Settings {
                 if let Some(key) = set(&self.ollama_api_key) {
                     ollama = ollama.api_key(key);
                 }
-                ProviderTarget::from(ollama)
+                BoxTextProvider::new(ollama)
             }
             other => {
                 return Err(format!(
@@ -109,10 +111,10 @@ impl fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("provider", &self.provider)
             .field("anthropic_model", &self.anthropic_model)
-            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("anthropic_base_url", &self.anthropic_base_url.as_deref().map(shown_url))
             .field("openai_model", &self.openai_model)
-            .field("openai_base_url", &self.openai_base_url)
-            .field("ollama_url", &self.ollama_url)
+            .field("openai_base_url", &self.openai_base_url.as_deref().map(shown_url))
+            .field("ollama_url", &self.ollama_url.as_deref().map(shown_url))
             .field("ollama_model", &self.ollama_model)
             .finish_non_exhaustive()
     }

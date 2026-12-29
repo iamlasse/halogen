@@ -22,6 +22,6 @@ func activityItem() *navigation.Item {
 }
 
 func staffActivity() *action.URLAction[models.User] {
-	return action.NewURLAction[models.User]("Activity").VisibleFor(policies.ViewActivity).
+	return action.NewURLAction[models.User]("Activity").Label("Activity").VisibleFor(policies.ViewActivity).
 		URLFunc(func(ctx context.Context, user *models.User) (string, error) { return halogen.ActivityURL(ctx, user) })
 }

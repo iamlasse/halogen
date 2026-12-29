@@ -1,6 +1,6 @@
-import type { CustomPageProps, SharedProps } from '@halogenhq/core';
+import { reportFailure, type CustomPageProps, type SharedProps } from '@halogenhq/core';
 import { registeredComponent, type Loader } from '@halogenhq/core/registry';
-import { defineAsyncComponent, markRaw, type Component } from 'vue';
+import { defineAsyncComponent, markRaw, type Component, type InjectionKey } from 'vue';
 import type { LayoutProps } from '@/types';
 
 // Like Halogen's own pages, it may pass the panel's layout its title, breadcrumbs and header actions through its
@@ -8,6 +8,9 @@ import type { LayoutProps } from '@/types';
 export type CustomPage<P = unknown> = Component<CustomPageProps<P>> & {
     layout?: (props: CustomPageProps<P> & SharedProps) => LayoutProps;
 };
+
+// Loads again what failed of a component's code, which `HostBoundary` provides.
+export const RETRY_HOST_PART: InjectionKey<() => void> = Symbol('halogen-retry');
 
 // `loaded` is `null` when the code fails to load, and `component` is made on first use, so that it keeps its state
 // across renders.
@@ -27,14 +30,18 @@ function hostComponentEntry(name: string): HostComponentEntry | undefined {
     const started: HostComponentEntry = {
         loading: load().then(
             (module) => void (started.loaded = markRaw(module.default)),
-            (error: unknown) => {
-                console.error(`halogen: the code of the component ${name} failed to load:`, error);
+            (cause: unknown) => {
+                reportFailure(new Error(`halogen: the code of the component ${name} failed to load`, { cause }));
                 started.loaded = null;
             },
         ),
     };
     hostComponents.set(name, started);
     return started;
+}
+
+export function forgetFailedComponent(name: string) {
+    if (hostComponents.get(name)?.loaded === null) hostComponents.delete(name);
 }
 
 // A page's resolve waits for it, so that the component renders with the page. The promise settles when the code fails

@@ -8,6 +8,7 @@ const statuses: Record<number, { title: MessageKey; description: MessageKey }> =
     403: { title: 'errors.forbidden', description: 'errors.descriptions.forbidden' },
     404: { title: 'errors.not_found', description: 'errors.descriptions.not_found' },
     410: { title: 'errors.gone', description: 'errors.descriptions.gone' },
+    419: { title: 'errors.gone', description: 'errors.expired' },
     423: { title: 'errors.locked', description: 'errors.descriptions.locked' },
     405: { title: 'errors.method_not_allowed', description: 'errors.descriptions.method_not_allowed' },
     413: { title: 'errors.content_too_large', description: 'errors.descriptions.content_too_large' },
@@ -24,17 +25,18 @@ export function describeError(t: Translator, status: number): { title: string; d
     return { title: t(title), description: t(description) };
 }
 
-// What both editions' frameworks answer a denial that gives no reason with, which the catalog words for the user.
-const UNEXPLAINED_DENIAL = 'This action is unauthorized.';
+// What both implementations' frameworks answer a denial that gives no reason with, which the catalog words for the user.
+export const UNEXPLAINED_DENIAL = 'This action is unauthorized.';
 
-// A `403` says the policy's message and a `410` what expired, each written for the user; any other status, and a denial
-// without a reason of its own, says the catalog's.
+// A `402` says which tenant isn't subscribed, a `403` the policy's message and a `410` what expired, each written for the
+// user; any other status, and a denial without a reason of its own, says the catalog's.
 export function errorDescription(t: Translator, { status, message }: PageError): string {
     const explained = !!message && !(status === 403 && message === UNEXPLAINED_DENIAL);
-    return (status === 403 || status === 410) && explained ? message : describeError(t, status).description;
+    return [402, 403, 410].includes(status) && explained ? message : describeError(t, status).description;
 }
 
 // The errors of the fields that a request sends under `name`, by the fields' own names, as an export's options'.
+/** @internal */
 export function errorsUnder(errors: Record<string, string>, name: string): Record<string, string> {
     const under = Object.entries(errors).filter(([path]) => path.startsWith(`${name}.`));
     return Object.fromEntries(under.map(([path, message]) => [path.slice(name.length + 1), message]));
@@ -44,6 +46,7 @@ export function errorsUnder(errors: Record<string, string>, name: string): Recor
 const refusedBeforePanel = [405, 413, 423, 503];
 
 // None when the panel leaves such failures to Inertia's error dialog.
+/** @internal */
 export function refusalToast(panel: Panel | undefined, t: Translator, status: number): Notification | undefined {
     if (!panel || panel.withoutErrorNotifications || !refusedBeforePanel.includes(status)) return undefined;
     const worded = panel.errorNotifications?.[status];
@@ -59,11 +62,30 @@ export function refusedWriteToasts({ status, data }: { status: number; data: unk
     if (flash?.toasts?.length) return flash.toasts;
     const { title } = describeError(t, status);
     const body = errorDescription(t, { status, message: page.props?.error?.message ?? '' });
-    return [{ status: 'danger', title, body }];
+    const requestId = page.props?.requestId;
+    return [{ status: 'danger', title, body, ...(requestId && { requestId }) }];
+}
+
+// What a run without a form shows of the errors that the server refused it with: each message once, with the items of a
+// list that it's about, as a copy of a record may have several with the same fault.
+export function errorToasts(errors: Record<string, string>, t: Translator): Notification[] {
+    const items = new Map<string, string[]>();
+    for (const [path, message] of Object.entries(errors)) {
+        const index = /\.(\d+)\./.exec(path)?.[1];
+        const item = index && t('forms.fields.repeater.item', { position: Number(index) + 1 });
+        const known = items.get(message) ?? [];
+        items.set(message, item && !known.includes(item) ? [...known, item] : known);
+    }
+    return [...items].map(([title, about]) => ({
+        status: 'danger',
+        title,
+        ...(about.length > 0 && { body: about.join(', ') }),
+    }));
 }
 
 // The `onHttpException` of a write that the page shows before the server answers: its refusal shows as a toast rather
 // than as the error page. `followSession` answers an ended session.
+/** @internal */
 export function keepPageOnRefusal(
     t: Translator,
     notify: (notification: Notification) => void,

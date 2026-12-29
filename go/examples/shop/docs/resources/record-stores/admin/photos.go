@@ -1,8 +1,7 @@
-// Package admin holds the resource of the Go edition's page "Build a resource
-// over other data" (docs/go/resources/record-stores.md).
+// Package admin holds the resource of the page "Custom Data Sources"
+// (docs/resources/custom-data-sources.md).
 package admin
 
-//#region resources/record-stores/2
 import (
 	"context"
 
@@ -18,12 +17,16 @@ import (
 	"shop/policies"
 )
 
+//#region resources/record-stores/2
+
 // Photos lists the photos that the product form uploads, which arrive and
 // change through that form, largest first.
 func Photos() *halogen.StoreResource[stores.ProductPhoto, models.User] {
 	return halogen.NewStoreResource(stores.ProductPhotos{}, func(p *stores.ProductPhoto) *string { return &p.Name }).
 		Slug("photos").
 		ModelLabel("photo").
+		PluralModelLabel("photos").
+		NavigationLabel("Photos").
 		NavigationIcon(schema.IconImages).
 		NavigationGroup("Catalog").
 		NavigationSort(3).

@@ -3,23 +3,30 @@ package panel
 import (
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/schema"
 
+	"demo/bootstrap"
 	"demo/database/migrations"
 	"demo/tests"
 )
 
 // halogen:doctor and the readiness route, which the deploy checks before a
 // release takes traffic: The Forge's tables match its resources, each
-// title's lists read indexes after the title's column, and a migration that
+// title's lists read indexes after the title's column, a migration that
 // drops the index of the posts' writer or the table of notifications is
-// caught, for a person and as JSON.
+// caught, for a person and as JSON. The route holds traffic for a missing
+// table alone.
 
 func TestTheForgesTablesMatchItsResources(t *testing.T) {
 	client := tests.New(t)
@@ -56,7 +63,7 @@ func TestTheForgesTablesMatchItsResources(t *testing.T) {
 		report.Panels[1].ID != "write" || len(report.Panels[1].Findings) != 0 {
 		t.Fatalf("the report is %+v", report)
 	}
-	if themes := report.Panels[0].Themes; len(themes) != 1 || themes[0].ID != "forge-theme" || themes[0].Contract != 1 {
+	if themes := report.Panels[0].Themes; len(themes) != 1 || themes[0].ID != "forge-theme" || themes[0].Contract != 3 {
 		t.Fatalf("the themes' report is %+v", themes)
 	}
 	posts := report.Panels[0].Resources[0]
@@ -65,13 +72,120 @@ func TestTheForgesTablesMatchItsResources(t *testing.T) {
 	}
 }
 
-func TestAWritersPostsWithoutAnIndexAreFlagged(t *testing.T) {
+func TestATagThatTwoSavesMayStoreTwiceIsFlagged(t *testing.T) {
 	client := tests.New(t)
-	dropWritersIndex(t, client)
-	flagged := "`posts.user_id` is a relation's key with no index"
+	dropTagsIndex(t, client)
+	flagged := "`post_tags.name` is unique with no unique index"
 	client.Command("halogen:doctor").AssertSuccessful().AssertErrorOutputContains(flagged)
 	client.Command("halogen:doctor --strict").AssertExitCode(1).AssertErrorOutputContains(flagged)
+	client.Get("/admin/ready").AssertNoContent()
+}
+
+// The archive's lists slow down only once it is large.
+func TestAWritersPostsWithoutAnIndexStopNoRelease(t *testing.T) {
+	client := tests.New(t)
+	dropWritersIndex(t, client)
+	client.Command("halogen:doctor --strict").AssertSuccessful().AssertErrorOutputContains("No problems found.")
+}
+
+// The tags' list counts and searches its rows, so its table's growth is worth a note, which stops no release.
+func TestATableThatGrewStopsNoRelease(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	forge := tests.Forge(t, ctx)
+	stored, err := db.Table("post_tags").Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	rows := make([]db.Values, 0, 1_000)
+	add := func(name string) {
+		rows = append(rows, db.Values{"publication_id": forge.ID, "name": name, "handle": name, "created_at": now, "updated_at": now})
+	}
+	insert := func() {
+		if err := db.Table("post_tags").Insert(ctx, rows...); err != nil {
+			t.Fatal(err)
+		}
+		rows = rows[:0]
+	}
+	for i := range 99_999 - stored {
+		if add(fmt.Sprintf("bulk%05d", i)); len(rows) == cap(rows) {
+			insert()
+		}
+	}
+	insert()
+	counted := "`post_tags` holds 100,000 rows or more, which each page of the list counts"
+	client.Command("halogen:doctor --strict").AssertSuccessful().AssertOutputMissing(counted)
+
+	add("last")
+	insert()
+	client.Command("halogen:doctor --strict").AssertSuccessful().
+		AssertOutputContains(counted).
+		AssertOutputContains("`post_tags.name` is searched in 100,000 rows or more").
+		AssertErrorOutputContains("No problems found.")
+}
+
+// The queries on the catalog bind a table's name, so SQL that names one reads its rows.
+func TestReadinessCountsNoRows(t *testing.T) {
+	var queries []string
+	options := bootstrap.Options()
+	options.QueryListener = func(_ context.Context, query db.ExecutedQuery) { queries = append(queries, query.SQL) }
+	client := tests.NewOf(t, options)
+	queries = nil
+	client.Get("/admin/ready").AssertNoContent()
+	if len(queries) == 0 {
+		t.Error("the readiness route ran no query")
+	}
+	for _, sql := range queries {
+		if strings.Contains(sql, "posts") || strings.Contains(sql, "post_tags") || strings.Contains(sql, "access_tokens") {
+			t.Errorf("the readiness route ran %s", sql)
+		}
+	}
+}
+
+func TestAServerKeepsWhatItToldAProbeForTenSeconds(t *testing.T) {
+	var queries atomic.Int64
+	options := bootstrap.Options()
+	options.QueryListener = func(context.Context, db.ExecutedQuery) { queries.Add(1) }
+	client := tests.NewOf(t, options)
+	restoreAfter(t, client, migrate("0001_01_01_000016_create_notifications_table"))
+	queries.Store(0)
+	var probes sync.WaitGroup
+	for range 8 {
+		probes.Go(func() { client.Client.NewBrowser().Get("/admin/ready").AssertNoContent() })
+	}
+	probes.Wait()
+	once := queries.Load()
+	client.Travel(11 * time.Second)
+	client.Get("/admin/ready").AssertNoContent()
+	if again := queries.Load() - once; once == 0 || once != again {
+		t.Errorf("eight probes at once ran %d queries, and one ran %d", once, again)
+	}
+
+	if err := schema.Drop(client.Context(), "notifications"); err != nil {
+		t.Fatal(err)
+	}
+	client.Get("/admin/ready").AssertNoContent()
+	client.Travel(11 * time.Second)
 	client.Get("/admin/ready").AssertStatus(http.StatusServiceUnavailable)
+}
+
+func TestTheSettingsThatBreakAProductionPanelAreFlagged(t *testing.T) {
+	production := func(env map[string]string) *laraveltest.CommandResult {
+		env["APP_ENV"] = "production"
+
+		return tests.New(t, laraveltest.Env(env)).Command("halogen:doctor")
+	}
+	production(map[string]string{"APP_DEBUG": "true", "CACHE_STORE": "discard", "MAIL_MAILER": "log", "APP_URL": "http://forge.example.com"}).
+		AssertErrorOutputContains("`APP_DEBUG` is on").
+		AssertErrorOutputContains("The default cache store `discard` keeps nothing").
+		AssertErrorOutputContains("The default mailer `log` sends nothing").
+		AssertErrorOutputContains("`APP_URL` is `http://forge.example.com`")
+	production(map[string]string{"APP_DEBUG": "false", "CACHE_STORE": "database", "MAIL_MAILER": "resend", "RESEND_API_KEY": "key", "APP_URL": "https://forge.example.com"}).
+		AssertErrorOutputMissing("APP_DEBUG").
+		AssertErrorOutputMissing("keeps nothing").
+		AssertErrorOutputMissing("sends nothing").
+		AssertErrorOutputMissing("APP_URL")
 }
 
 func TestAMissingTableOfNotificationsIsFlagged(t *testing.T) {
@@ -84,6 +198,7 @@ func TestAMissingTableOfNotificationsIsFlagged(t *testing.T) {
 	client.Command("halogen:doctor").
 		AssertSuccessful().
 		AssertErrorOutputContains("The database has no table of notifications")
+	client.Get("/admin/ready").AssertStatus(http.StatusServiceUnavailable)
 }
 
 func TestTheImportsTablesAreFlaggedWhenTheDatabaseLacksThem(t *testing.T) {
@@ -122,6 +237,17 @@ func dropWritersIndex(t *testing.T, client *laraveltest.Client) {
 		}
 		table.DropIndex("posts_user_id_published_index")
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func dropTagsIndex(t *testing.T, client *laraveltest.Client) {
+	t.Helper()
+	restoreAfter(t, client, func(ctx context.Context) error {
+		return schema.Alter(ctx, "post_tags", func(table *schema.Blueprint) { table.Unique("publication_id", "name") })
+	})
+	err := schema.Alter(client.Context(), "post_tags", func(table *schema.Blueprint) { table.DropUnique("post_tags_publication_id_name_unique") })
 	if err != nil {
 		t.Fatal(err)
 	}

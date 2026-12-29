@@ -44,10 +44,7 @@ impl TableSource<User> for Clippings {
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Clipping>> {
         let rows = self.rows.lock().unwrap().clone();
         let total = rows.len() as u64;
-        Ok(SourcePage {
-            rows,
-            total: Some(total),
-        })
+        Ok(SourcePage::new(rows).total(total))
     }
 }
 
@@ -68,6 +65,10 @@ impl ClippingPolicy {
 
     pub fn view(_user: &User, _clipping: &Clipping) -> bool {
         true
+    }
+
+    pub fn view_activity(user: &User, clipping: &Clipping) -> bool {
+        clipping.name != "saigon.png" || user.is_editor
     }
 
     pub fn create(_user: &User) -> bool {
@@ -122,6 +123,10 @@ impl halogen::RecordPage for CaptionPage {
         })
     }
 
+    fn submit_label(_user: &User, clipping: &Clipping, _caption: &Caption) -> Option<String> {
+        Some(format!("Caption {}", clipping.name))
+    }
+
     async fn submit(_user: &User, clipping: &Clipping, caption: Caption) -> laravel::Result<ActionResult> {
         let store = laravel::resolve::<Clippings>().await?;
         for row in store.rows.lock().unwrap().iter_mut() {
@@ -162,6 +167,7 @@ impl halogen::RecordPage for ReviewPage {
     policy = ClippingPolicy,
     user = User,
     slug = "clippings",
+    record_title_attribute = Clipping::note,
     without_create_page,
     without_edit_page
 )]
@@ -189,19 +195,16 @@ struct Log {
 
 impl Log {
     fn stored(id: &str, entry: &NewActivity) -> StoredActivity<User> {
-        StoredActivity {
-            id: id.to_owned(),
-            actor: [EDITOR, WRITER].into_iter().find(|user| entry.user == user.id),
-            origin: entry.origin.clone(),
-            resource: entry.resource.clone(),
-            record_key: entry.record_key.clone(),
-            event: entry.event.clone(),
-            batch: None,
-            batch_size: None,
-            tenant: entry.tenant.clone(),
-            changes: entry.changes.clone(),
-            created_at: "2026-12-17T09:00:00Z".to_owned(),
-        }
+        let mut stored = StoredActivity::new(id, entry.event.as_str(), "2026-12-17T09:00:00Z");
+        stored.actor = [EDITOR, WRITER].into_iter().find(|user| entry.user == user.id);
+        stored.origin = entry.origin.clone();
+        stored.resource = entry.resource.clone();
+        stored.record_key = entry.record_key.clone();
+        stored.record_title = entry.record_title.clone();
+        stored.tenant = entry.tenant.clone();
+        stored.changes = entry.changes.clone();
+        stored.restored_from = entry.restored_from.clone();
+        stored
     }
 
     fn newest(keeps: impl Fn(&NewActivity) -> bool) -> Vec<StoredActivity<User>> {
@@ -228,17 +231,17 @@ impl ActivityLogStore<User> for Log {
         _per_page: u64,
         cursor_name: &str,
     ) -> laravel::Result<ActivityTimelinePage<User>> {
-        Ok(ActivityTimelinePage {
-            entries: Self::newest(|entry| {
+        Ok(ActivityTimelinePage::new(
+            Self::newest(|entry| {
                 entry.resource.as_deref() == Some(record.resource) && entry.record_key.as_deref() == Some(record.key)
             }),
-            scroll: ScrollMetadata {
+            ScrollMetadata {
                 page_name: cursor_name.to_owned(),
                 previous_page: None,
                 next_page: None,
                 current_page: None,
             },
-        })
+        ))
     }
 
     async fn list(query: &ActivityQuery) -> laravel::Result<Vec<StoredActivity<User>>> {
@@ -247,11 +250,22 @@ impl ActivityLogStore<User> for Log {
                 .resource
                 .as_ref()
                 .is_some_and(|resource| query.resources.contains(resource))
+                && query.search.as_ref().is_none_or(|search| {
+                    entry.record_key.as_ref() == Some(search)
+                        || entry.record_title.as_ref().is_some_and(|title| title.contains(search))
+                })
         });
         if let Some(before) = &query.before {
             entries.retain(|entry| entry.id < *before);
         }
         Ok(entries)
+    }
+
+    async fn find(_panel: &str, ids: &[String]) -> laravel::Result<Vec<StoredActivity<User>>> {
+        Ok(Self::newest(|_| true)
+            .into_iter()
+            .filter(|entry| ids.contains(&entry.id))
+            .collect())
     }
 
     async fn actors(_panel: &str) -> laravel::Result<Vec<User>> {
@@ -324,6 +338,11 @@ async fn a_record_pages_save_is_its_records_update_which_each_reader_sees_as_its
             note: "As it came".to_owned(),
         })
         .to_vec();
+    app.get("/admin/clippings/hanoi.png/caption")
+        .acting_as(&EDITOR)
+        .await
+        .assert_halogen()
+        .equals("page.submitLabel", "Caption hanoi.png");
     for name in ["hanoi.png", "hue.png"] {
         app.patch(format!("/admin/clippings/{name}/caption"))
             .json(json!({ "note": format!("{name} at dusk"), "credit": "Lan" }))
@@ -354,4 +373,75 @@ async fn a_record_pages_save_is_its_records_update_which_each_reader_sees_as_its
     assert_eq!(seen(&app, &EDITOR, "hanoi.png").await, both());
     assert_eq!(seen(&app, &WRITER, "hanoi.png").await, credit());
     assert_eq!(seen(&app, &WRITER, "hue.png").await, (Vec::new(), Vec::new()));
+}
+
+#[laravel::test(app = create)]
+async fn the_activity_page_leaves_out_a_record_whose_history_the_policy_withholds(app: Application) {
+    let store = app.resolve::<Clippings>().await;
+    *store.rows.lock().unwrap() = ["dalat.png", "saigon.png"]
+        .map(|name| Clipping {
+            name: name.to_owned(),
+            note: "As it came".to_owned(),
+        })
+        .to_vec();
+    for name in ["dalat.png", "saigon.png"] {
+        app.patch(format!("/admin/clippings/{name}/caption"))
+            .json(json!({ "note": "At dusk", "credit": "Lan" }))
+            .acting_as(&EDITOR)
+            .await
+            .assert_redirect();
+    }
+
+    for (reader, expected) in [(&EDITOR, vec!["saigon.png", "dalat.png"]), (&WRITER, vec!["dalat.png"])] {
+        app.halogen()
+            .show::<ClippingResource>("saigon.png")
+            .acting_as(reader)
+            .await
+            .assert_ok();
+        let page = app.get("/admin/activity").acting_as(reader).await.assert_halogen();
+        let listed: Vec<&str> = page
+            .prop("records.data")
+            .and_then(Value::as_array)
+            .expect("the rows")
+            .iter()
+            .filter_map(|row| row["record_key"].as_str())
+            .filter(|key| ["dalat.png", "saigon.png"].contains(key))
+            .collect();
+        assert_eq!(listed, expected, "{}'s page", reader.name);
+    }
+}
+
+#[laravel::test(app = create)]
+async fn an_entry_names_its_record_to_whoever_sees_the_title_alone(app: Application) {
+    let store = app.resolve::<Clippings>().await;
+    store.rows.lock().unwrap().push(Clipping {
+        name: "danang.png".to_owned(),
+        note: "The bridge".to_owned(),
+    });
+    app.patch("/admin/clippings/danang.png/caption")
+        .json(json!({ "note": "The dragon at dusk", "credit": "Lan" }))
+        .acting_as(&EDITOR)
+        .await
+        .assert_redirect();
+
+    for (reader, search, expected) in [
+        (&EDITOR, "danang.png", vec!["The dragon at dusk"]),
+        (&EDITOR, "dragon", vec!["The dragon at dusk"]),
+        (&WRITER, "danang.png", vec!["danang.png"]),
+        (&WRITER, "dragon", vec![]),
+    ] {
+        let page = app
+            .get(format!("/admin/activity?search={search}"))
+            .acting_as(reader)
+            .await
+            .assert_halogen();
+        let named: Vec<&str> = page
+            .prop("records.data")
+            .and_then(Value::as_array)
+            .expect("the rows")
+            .iter()
+            .filter_map(|row| row["record"].as_str())
+            .collect();
+        assert_eq!(named, expected, "{} searches {search}", reader.name);
+    }
 }

@@ -1,12 +1,32 @@
 import { colorClass, type DatabaseNotification, type Notification } from '@halogenhq/core';
 import { formatDate } from '@halogenhq/core/formatted-date';
 import { InfiniteScroll } from '@inertiajs/react';
-import { BellOffIcon, CircleCheckIcon, CircleXIcon, InfoIcon, TriangleAlertIcon } from 'lucide-react';
-import { useId } from 'react';
+import {
+    BellOffIcon,
+    CircleCheckIcon,
+    CircleXIcon,
+    EllipsisIcon,
+    InfoIcon,
+    MailIcon,
+    MailOpenIcon,
+    Trash2Icon,
+    TriangleAlertIcon,
+} from 'lucide-react';
+import { type ComponentProps, type ReactNode, useId } from 'react';
 import { Icon } from '@/components/icon';
 import { NotificationActions } from '@/components/notification-actions';
-import { Button } from '@/components/ui/button';
-import { SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { EmptyState } from '@/components/patterns/empty-state';
+import { NameTip, SharedTips, Tip } from '@/components/patterns/tip';
+import { Button } from '@/components/patterns/button';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuGroup,
+    DropdownMenuItem,
+    DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { RunningList } from '@/components/queued-runs';
+import { SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useDatabaseNotifications } from '@/hooks/use-database-notifications';
 import { cn } from '@/lib/cn';
@@ -55,46 +75,60 @@ export function DatabaseNotifications({ open, onClose }: DatabaseNotificationsPr
 
     return (
         <>
-            <SheetHeader className="gap-2 border-b pe-12">
-                <SheetTitle>{t('notifications.heading')}</SheetTitle>
+            <SheetHeader className="min-h-13 flex-row flex-wrap items-center gap-x-2 border-b py-1 pe-12">
+                <SheetTitle className="me-auto">{t('notifications.heading')}</SheetTitle>
                 {notifications && notifications.length > 0 && (
-                    <div className="flex gap-4">
+                    <>
                         {count > 0 && (
-                            <Button
-                                variant="link"
-                                size="sm"
-                                className="h-auto px-0 text-primary-text link-underline"
-                                onClick={markAllAsRead}
-                            >
+                            <Button variant="link" size="sm" onClick={markAllAsRead}>
                                 {t('notifications.mark_all_as_read')}
                             </Button>
                         )}
-                        <Button variant="link" size="sm" className="h-auto px-0 text-destructive" onClick={clear}>
-                            {t('notifications.clear')}
-                        </Button>
-                    </div>
+                        <DropdownMenu>
+                            <DropdownMenuTrigger render={<QuietButton aria-label={t('actions.more')} />}>
+                                <EllipsisIcon aria-hidden="true" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-auto min-w-40">
+                                <DropdownMenuGroup>
+                                    <DropdownMenuItem variant="destructive" onClick={clear}>
+                                        {t('notifications.clear')}
+                                    </DropdownMenuItem>
+                                </DropdownMenuGroup>
+                            </DropdownMenuContent>
+                        </DropdownMenu>
+                    </>
                 )}
             </SheetHeader>
             <div className="min-h-0 flex-1 overflow-y-auto">
+                <RunningList />
                 {notifications === undefined ? (
                     <Loading rows={3} />
                 ) : notifications.length === 0 ? (
-                    <Empty />
-                ) : open ? (
-                    // Pages through `databaseNotifications` alone, leaving the page's address as it is. A closing
-                    // drawer drops it, as the visit that follows may leave the page that the list was loaded on.
-                    <InfiniteScroll
-                        data="databaseNotifications"
-                        as="ul"
-                        preserveUrl
-                        onlyNext
-                        manual={writing}
-                        loading={<Loading rows={1} />}
-                    >
-                        {items}
-                    </InfiniteScroll>
+                    <EmptyState
+                        size="compact"
+                        icon={<BellOffIcon />}
+                        title={t('notifications.empty.heading')}
+                        titleAs="p"
+                    />
                 ) : (
-                    <ul>{items}</ul>
+                    <SharedTips>
+                        {open ? (
+                            // Pages through `databaseNotifications` alone, leaving the page's address as it is. A closing
+                            // drawer drops it, as the visit that follows may leave the page that the list was loaded on.
+                            <InfiniteScroll
+                                data="databaseNotifications"
+                                as="ul"
+                                preserveUrl
+                                onlyNext
+                                manual={writing}
+                                loading={<Loading rows={1} />}
+                            >
+                                {items}
+                            </InfiniteScroll>
+                        ) : (
+                            <ul>{items}</ul>
+                        )}
+                    </SharedTips>
                 )}
             </div>
         </>
@@ -121,71 +155,98 @@ function Item({ stored, panelPath, onMark, onRemove, onAction, onClose }: ItemPr
     });
 
     return (
-        <li className={cn('flex gap-3 border-b px-4 py-3', !readAt && 'bg-muted/50')}>
+        <li className="flex gap-3 border-b px-4 pt-3 pb-2">
             <NotificationIcon notification={notification} />
             <div className="min-w-0 flex-1">
-                {/* A long word, such as a URL, breaks rather than widening the drawer, which fills a phone's screen. */}
-                <p id={title} className="flex items-center gap-2 text-sm font-medium">
-                    {!readAt && <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-primary" />}
-                    <span className="min-w-0 wrap-anywhere">
+                <div className="flex items-baseline gap-3">
+                    {/* A long word, such as a URL, breaks rather than widening the drawer, which fills a phone's screen. */}
+                    <p
+                        id={title}
+                        className={cn('min-w-0 flex-1 text-sm wrap-anywhere', readAt ? 'font-normal' : 'font-semibold')}
+                    >
                         {!readAt && <span className="sr-only">{t('notifications.unread_label')} </span>}
                         {notification.title}
-                    </span>
-                </p>
+                        {!readAt && (
+                            <span
+                                aria-hidden="true"
+                                className="ms-2 inline-block size-2 rounded-full bg-primary align-middle forced-colors:bg-[CanvasText]"
+                            />
+                        )}
+                    </p>
+                    {date && (
+                        <Tip
+                            text={date.full}
+                            render={<time dateTime={date.machine} className="shrink-0 text-xs text-muted-foreground" />}
+                        >
+                            {date.text}
+                        </Tip>
+                    )}
+                </div>
                 {notification.bodyHtml ? (
                     // Rendered from Markdown and sanitized on the server.
                     <div
-                        className="rich-content mt-0.5 wrap-anywhere text-muted-foreground"
+                        className="rich-content wrap-anywhere text-muted-foreground"
                         dangerouslySetInnerHTML={{ __html: notification.bodyHtml }}
                     />
                 ) : (
                     notification.body && (
-                        <p className="mt-0.5 text-sm wrap-anywhere text-muted-foreground">{notification.body}</p>
+                        <p className="text-sm wrap-anywhere text-muted-foreground">{notification.body}</p>
                     )
                 )}
-                {date && (
-                    <time
-                        dateTime={date.machine}
-                        title={date.full}
-                        className="mt-1 block text-xs text-muted-foreground"
+                <div className="mt-1 flex items-center gap-4">
+                    <div
+                        role="group"
+                        aria-labelledby={title}
+                        className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1"
                     >
-                        {date.text}
-                    </time>
-                )}
-                {notification.actions && (
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 empty:hidden">
-                        <NotificationActions
-                            actions={notification.actions}
-                            panelPath={panelPath}
-                            onAction={onAction}
-                            onClose={onClose}
-                        />
+                        {notification.actions && (
+                            <NotificationActions
+                                actions={notification.actions}
+                                panelPath={panelPath}
+                                onAction={onAction}
+                                onClose={onClose}
+                            />
+                        )}
                     </div>
-                )}
-                {/* Each control names its notification, as the list repeats their labels. */}
-                <div className="mt-2 flex gap-4">
-                    <Button
-                        variant="link"
-                        size="sm"
-                        className="h-auto px-0 text-primary-text link-underline"
-                        aria-describedby={title}
-                        onClick={onMark}
-                    >
-                        {readAt ? t('notifications.mark_as_unread') : t('notifications.mark_as_read')}
-                    </Button>
-                    <Button
-                        variant="link"
-                        size="sm"
-                        className="h-auto px-0 text-destructive"
-                        aria-describedby={title}
-                        onClick={onRemove}
-                    >
-                        {t('notifications.remove')}
-                    </Button>
+                    {/* Each control names its notification, as the list repeats their labels. */}
+                    <div className="-me-1.5 flex shrink-0 gap-1">
+                        <Control
+                            label={readAt ? t('notifications.mark_as_unread') : t('notifications.mark_as_read')}
+                            describedBy={title}
+                            onClick={onMark}
+                        >
+                            {readAt ? <MailIcon aria-hidden="true" /> : <MailOpenIcon aria-hidden="true" />}
+                        </Control>
+                        <Control label={t('notifications.remove')} describedBy={title} onClick={onRemove}>
+                            <Trash2Icon aria-hidden="true" />
+                        </Control>
+                    </div>
                 </div>
             </div>
         </li>
     );
+}
+
+function Control({
+    label,
+    describedBy,
+    onClick,
+    children,
+}: {
+    label: string;
+    describedBy: string;
+    onClick: () => void;
+    children: ReactNode;
+}) {
+    return (
+        <NameTip name={label} render={<QuietButton aria-describedby={describedBy} onClick={onClick} />}>
+            {children}
+        </NameTip>
+    );
+}
+
+function QuietButton(props: ComponentProps<typeof Button>) {
+    return <Button variant="ghost" size="icon-sm" className="text-muted-foreground" {...props} />;
 }
 
 function NotificationIcon({ notification: { icon, iconColor, status } }: { notification: Notification }) {
@@ -209,17 +270,6 @@ function Loading({ rows }: { rows: number }) {
                     </div>
                 </div>
             ))}
-        </div>
-    );
-}
-
-function Empty() {
-    const t = useTranslator();
-    return (
-        <div className="flex flex-col items-center gap-2 px-4 py-12 text-center">
-            <BellOffIcon aria-hidden="true" className="size-8 text-muted-foreground" />
-            <p className="text-sm font-medium">{t('notifications.empty.heading')}</p>
-            <SheetDescription>{t('notifications.empty.description')}</SheetDescription>
         </div>
     );
 }

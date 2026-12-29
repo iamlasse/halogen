@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use laravel::auth::Authenticatable;
+use laravel::queue::BatchId;
 use laravel::storage::{Bytes, Disk};
 use laravel::stream::{BoxStream, Stream, TryStreamExt, try_stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{ExportRequest, ExportSpec, ExportedColumn, Sheet};
+use crate::action::followed::{self, FollowedRun, State};
 use crate::activity_log::key_text;
 use crate::form::disk;
 use crate::hash::stored_name;
@@ -19,7 +21,7 @@ use crate::page::parse_record_page_path;
 use crate::relation_manager::{Managed, reach};
 use crate::resource::ErasedRecord;
 use crate::resource::engine::records::Records;
-use crate::schema::Status;
+use crate::schema::{BuiltinActionName, Status};
 use crate::workplace::Workplace;
 use crate::{Notification, NotificationAction, PanelUser};
 
@@ -33,19 +35,24 @@ pub const RANGE_ROWS: u64 = 10_000;
 /// cancels a plan that runs out, and the user who asked for the export is told that it failed.
 pub const PLAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// How long the job of a range may run.
+pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// The queued work of a resource's export: the job that plans it, which freezes the keys of its
 /// records and queues its batch, then the batch's job for each range of its list's order, and the
-/// callback that writes the file, notifies its user and deletes the jobs' parts. `#[halogen::resource]`
-/// implements it for a resource with `export`, and `halogen::testing` runs them one at a time
-/// ([`AssertsQueuedExports::queued_export_plan`](crate::testing::AssertsQueuedExports::queued_export_plan) and
-/// [`AssertsQueuedExports::queued_export`](crate::testing::AssertsQueuedExports::queued_export)).
+/// callback that queues the last job, which writes the file, notifies its user and deletes the jobs'
+/// parts. The queue tries each of the jobs again. `#[halogen::resource]` implements it for a resource
+/// with `export`, and `halogen::testing` runs them one at a time
+/// ([`AssertsQueuedExports`](crate::testing::AssertsQueuedExports)).
 pub trait ExportJobs {
     /// The job that plans the export.
     type Plan: laravel::queue::Job + Clone;
     /// A job of the batch.
     type Chunk: laravel::queue::Job + Clone;
-    /// The batch's callback, for its `then`, `catch` and `finally`.
+    /// The batch's callback, for its `then` and `catch`, which queues the last job.
     type Finished: laravel::queue::Callback + Clone;
+    /// The last job, which tells the user.
+    type Finish: laravel::queue::Job + Clone;
 }
 
 /// An export on its way through a queue batch, which its jobs and its callback carry:
@@ -96,6 +103,34 @@ impl QueuedExport {
         &self.id
     }
 
+    /// The export as the pages of the user who asked for it follow it.
+    pub fn followed(&self) -> FollowedRun {
+        FollowedRun {
+            id: self.id.clone(),
+            progress: None,
+            is_cancelled: false,
+            owner: self.owner.clone(),
+            workplace: self.workplace.clone(),
+        }
+    }
+
+    /// Has the pages of the user who asked for the export follow `batch`, which writes its rows. The
+    /// jobs go on without it, so an error is only reported.
+    pub async fn follow_batch<U: PanelUser>(&self, batch: BatchId) {
+        if let Err(error) = followed::enter::<U>(&self.followed(), State::Export { batch }).await {
+            laravel::report(error);
+        }
+    }
+
+    /// Whether an earlier try told the user how the export went.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the cache can't be read.
+    pub async fn is_told(&self) -> laravel::Result<bool> {
+        followed::is_told(&self.id).await
+    }
+
     fn directory(&self) -> String {
         workplace_owner(&self.owner, &self.workplace)
     }
@@ -111,7 +146,18 @@ impl QueuedExport {
     /// [`ResourceExports::queue_export`]: crate::resource::ResourceExports::queue_export
     pub async fn plan<U: PanelUser>(self, user: &U) -> laravel::Result<()> {
         let panel = self.workplace.authorize(user).await?;
-        let resource = reach(&panel, user, &self.resource, self.manager.as_ref()).await?;
+        // An earlier try queued the batch.
+        if followed::is_batched::<U>(&self.followed()).await? {
+            return Ok(());
+        }
+        let resource = reach(
+            &panel,
+            user,
+            &self.resource,
+            self.manager.as_ref(),
+            BuiltinActionName::Export.as_str(),
+        )
+        .await?;
         let exports = resource.exports().ok_or_else(|| laravel::abort(404))?;
         exports.queue_export_batch(user, self).await
     }
@@ -120,7 +166,14 @@ impl QueuedExport {
     /// resource or relation manager.
     pub async fn write_chunk<U: PanelUser>(&self, user: &U, chunk: u64) -> laravel::Result<()> {
         let panel = self.workplace.authorize(user).await?;
-        let resource = reach(&panel, user, &self.resource, self.manager.as_ref()).await?;
+        let resource = reach(
+            &panel,
+            user,
+            &self.resource,
+            self.manager.as_ref(),
+            BuiltinActionName::Export.as_str(),
+        )
+        .await?;
         let exports = resource.exports().ok_or_else(|| laravel::abort(404))?;
         exports.export_chunk(user, self, chunk).await
     }
@@ -255,11 +308,17 @@ impl QueuedExport {
             .status(Status::Danger))
     }
 
-    /// Deletes the jobs' parts, once every job has run, whether the export finished or not.
-    pub async fn clean_up(&self) -> laravel::Result<()> {
-        self.disk()?
-            .delete_directory(&work_directory(&self.directory(), &self.place(), &self.id))
-            .await
+    /// Deletes the jobs' parts, once the user is told. An error is only reported, since the panel's
+    /// prune deletes what stays.
+    pub async fn clean_up(&self) {
+        let directory = work_directory(&self.directory(), &self.place(), &self.id);
+        let deleted = match self.disk() {
+            Ok(disk) => disk.delete_directory(&directory).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = deleted {
+            laravel::report(error);
+        }
     }
 
     fn rows(&self, disk: Disk) -> impl Stream<Item = laravel::Result<Vec<Value>>> + Send + 'static {

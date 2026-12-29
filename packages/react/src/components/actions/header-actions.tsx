@@ -1,24 +1,32 @@
 import {
+    builtinName,
+    listOf,
     listUrl,
     recordUrl,
+    resetFailedParts,
     type Action,
-    type ActionGroup,
     type ActionItem,
-    type BuiltinActionName,
     type RecordActionState,
     type Resource,
     type ResourceRecord,
 } from '@halogenhq/core';
-import { actionsOf, linkedAction } from '@halogenhq/core/action-run';
-import type { ActionLink } from '@halogenhq/core/action-link';
+import {
+    dangerOnly,
+    groupKey,
+    headerSlots,
+    linkedOnNone,
+    recordActionRun,
+    type PrimaryChoice,
+} from '@halogenhq/core/action-items';
+import { actionsOf } from '@halogenhq/core/action-run';
+import { usePage } from '@inertiajs/react';
 import { Fragment, useRef, useState, type ReactNode } from 'react';
 import { Suspense } from '@/components/suspense';
 import { chunks } from '@/components/actions/action-chunks';
 import { ActionGroupMenu, MenuItems } from '@/components/actions/action-group-menu';
 import { useActionRunner, type ActionRunner } from '@/components/actions/action-runner';
 import { ActionMenuItem, ActionTrigger } from '@/components/actions/action-trigger';
-import { builtinName } from '@/components/actions/builtin-actions';
-import { recordActionRun } from '@/components/actions/record-actions';
+import { useFoldsActions, useIsPageHeader, usePageDock } from '@/components/patterns/page-header';
 import { Toolbar, type ToolbarItem } from '@/components/patterns/toolbar';
 import { DropdownMenuGroup, DropdownMenuLabel, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { useActionLink } from '@/hooks/use-action-link';
@@ -31,54 +39,6 @@ import { toast } from '@/lib/toast';
 const ImportDialog = lazyExport(chunks.import, 'ImportDialog');
 const ExportDialog = lazyExport(chunks.export, 'ExportDialog');
 
-// Which action is filled: none, as on a form's page, whose Save is; the built-in action of that name when the page
-// shows it; or with `auto`, the first action that the schema fills with a colour.
-export type PrimaryChoice = 'none' | 'auto' | BuiltinActionName;
-
-export type HeaderSlots = { primary?: Action; rest: ActionItem[]; folded: ActionGroup[]; destructive: Action[] };
-
-function groupKey(group: ActionGroup) {
-    return `group:${actionsOf(group.group)
-        .map((action) => action.name)
-        .join(' ')}`;
-}
-
-export function isDestructive(action: Action): boolean {
-    const builtin = builtinName(action);
-    return action.color === 'danger' || builtin === 'delete' || builtin === 'force-delete';
-}
-
-// A group that sets nothing of its trigger would draw a second ellipsis beside the header's "More", so its actions join
-// that menu as a section instead.
-function isFolded(item: ActionItem): item is ActionGroup {
-    if (!('group' in item)) return false;
-    const { label, icon, view, tooltip, badge, color, buttonGroup } = item;
-    return !label && !icon && !view && !tooltip && !badge && !color && !buttonGroup;
-}
-
-// The destructive actions go apart, at the end of the "More" menu, rather than beside the page's other actions (U8).
-export function headerSlots(
-    items: ActionItem[],
-    isShown: (action: Action) => boolean,
-    choice: PrimaryChoice,
-): HeaderSlots {
-    const shown = items.filter((item) => ('group' in item ? actionsOf(item.group).some(isShown) : isShown(item)));
-    const destructive = shown.filter((item): item is Action => !('group' in item) && isDestructive(item));
-    const candidates = shown.filter(
-        (item): item is Action => !('group' in item) && !isDestructive(item) && (item.view ?? 'button') === 'button',
-    );
-    const primary =
-        choice === 'none'
-            ? undefined
-            : (candidates.find((action) => builtinName(action) === choice) ??
-              candidates.find((action) => !!action.color && !action.outlined));
-    const folded = shown.filter(isFolded);
-    const rest = shown.filter(
-        (item) => item !== primary && !destructive.includes(item as Action) && !folded.includes(item as ActionGroup),
-    );
-    return { primary, rest, folded, destructive };
-}
-
 type BarProps = {
     items: ActionItem[];
     // The bar doesn't show an action without a state.
@@ -89,7 +49,7 @@ type BarProps = {
     choice: PrimaryChoice;
     // The page's own primary control, such as a list's New button, in place of an action's.
     primary?: ReactNode;
-    // The page's own controls, such as its Discussion button, which sit before the primary one and never leave the row.
+    // The page's own controls, such as its Discussion button, which sit before the menu and never leave the row.
     controls?: ReactNode;
     // A bar that isn't the page's, as a relation manager's, names itself apart from the page header's.
     label?: string;
@@ -97,8 +57,8 @@ type BarProps = {
 };
 
 export function HeaderActionBar({
-    items,
-    states,
+    items: given,
+    states: givenStates,
     running,
     run,
     choice,
@@ -108,11 +68,23 @@ export function HeaderActionBar({
     className,
 }: BarProps) {
     const t = useTranslator();
+    const isFolded = useFoldsActions();
+    const isPage = useIsPageHeader();
+    const size = isPage ? 'lg' : 'md';
     const more = useRef<HTMLButtonElement>(null);
-    const slots = headerSlots(items, (action) => !!states[action.name], choice);
+    // A page's header has one filled action, in the panel's primary, and a colour there would read as a state. The
+    // declared colours pick the main action before the header leaves them out.
+    const slots = headerSlots(given, (action) => !!givenStates[action.name], choice);
+    const drawn = <T extends ActionItem>(item: T) => (isPage ? (dangerOnly(item, givenStates) as T) : item);
+    const states = isPage
+        ? Object.fromEntries(Object.entries(givenStates).map(([name, state]) => [name, { ...state, color: undefined }]))
+        : givenStates;
+    const primaryAction = slots.primary && drawn(slots.primary);
+    const folded = slots.folded.map(drawn);
+    const destructive = slots.destructive.map(drawn);
     const trigger = (action: Action, style: Partial<Action>) => (
         <ActionTrigger
-            action={{ ...action, size: action.size ?? 'md', ...style }}
+            action={{ ...action, size: action.size ?? size, ...style }}
             state={states[action.name]}
             view="button"
             running={running === action.name}
@@ -128,13 +100,13 @@ export function HeaderActionBar({
             onRun={() => run(action, more.current)}
         />
     );
-    const toolbar: ToolbarItem[] = slots.rest.map((item) =>
+    const toolbar: ToolbarItem[] = slots.rest.map(drawn).map((item) =>
         'group' in item
             ? {
                   key: groupKey(item),
                   control: (
                       <ActionGroupMenu
-                          group={{ ...item, size: item.size ?? 'md' }}
+                          group={{ ...item, size: item.size ?? size }}
                           states={states}
                           running={running}
                           onRun={run}
@@ -152,12 +124,19 @@ export function HeaderActionBar({
                       </DropdownMenuGroup>
                   ),
               }
-            : { key: item.name, control: trigger(item, { outlined: true }), menuItem: menuItem(item) },
+            : {
+                  key: item.name,
+                  control: trigger(item, { outlined: !(isPage && item.color === 'danger') || item.outlined }),
+                  menuItem: menuItem(item),
+              },
     );
-    const filled =
-        slots.primary && trigger(slots.primary, { color: slots.primary.color ?? 'primary', outlined: false });
-    const end = primary ?? filled;
-    const { folded, destructive } = slots;
+    const main =
+        primaryAction &&
+        trigger(
+            primaryAction,
+            choice === 'outlined' ? { outlined: true } : { color: primaryAction.color ?? 'primary', outlined: false },
+        );
+    const end = primary ?? main;
     if (toolbar.length === 0 && !end && !controls && folded.length === 0 && destructive.length === 0) return null;
     const menuEnd = (folded.length > 0 || destructive.length > 0) && (
         <>
@@ -181,20 +160,13 @@ export function HeaderActionBar({
     return (
         <Toolbar
             items={toolbar}
-            primary={
-                controls ? (
-                    // The toolbar's own gap, so that the page's controls sit as its actions do.
-                    <div className="flex items-center gap-2">
-                        {controls}
-                        {end}
-                    </div>
-                ) : (
-                    end
-                )
-            }
+            controls={controls}
+            primary={end}
             menuEnd={menuEnd || undefined}
             label={label ?? t('layout.page_actions')}
             moreRef={more}
+            size={isPage ? 'lg' : 'default'}
+            isFolded={isFolded}
             className={className}
         />
     );
@@ -211,9 +183,12 @@ type Props = {
     controls?: ReactNode;
 };
 
-// The page's address may name an action's modal as a deep link.
+// The page's address may name an action's modal as a deep link. A phone leaves the page's own controls beside the title,
+// and docks the actions at the bottom of the window: the main one at its width with the others in its menu, or all of
+// them in the menu of the form's bar, whose Save is the main one.
 export function HeaderActions({ resource, record, actions, states: given, choice, controls }: Props) {
     const panel = usePanel();
+    const list = listOf(usePage().url);
     const t = useTranslator();
     const base = `${panel.path}/${resource.slug}`;
     const runner = useActionRunner({
@@ -229,22 +204,28 @@ export function HeaderActions({ resource, record, actions, states: given, choice
             resource,
             record,
             recordUrl: recordUrl(base, resource, record),
+            list,
             resourceUrl: base,
             runner,
         },
         t,
+        toast,
     );
     useActionKeyBindings(actionsOf(actions), { states, run, running });
+    const docked = choice === 'outlined' ? 'none' : choice;
+    const { primary } = headerSlots(actions, (action) => !!states[action.name], docked);
+    const dock = usePageDock(!!primary);
+    const bar = { items: actions, states, running, run, choice };
     return (
         <>
-            <HeaderActionBar
-                items={actions}
-                states={states}
-                running={running}
-                run={run}
-                choice={choice}
-                controls={controls}
-            />
+            {dock ? (
+                <>
+                    {dock(<HeaderActionBar {...bar} choice={docked} />)}
+                    {controls}
+                </>
+            ) : (
+                <HeaderActionBar {...bar} controls={controls} />
+            )}
             {runner.modal}
         </>
     );
@@ -264,14 +245,6 @@ type ResourceHeaderProps = {
     deepLinks?: boolean;
     className?: string;
 };
-
-// The one of `actions`, of those that run on no record, that `link` names and the user may run.
-export function linkedOnNone(link: ActionLink, actions: Action[], states: Record<string, RecordActionState>) {
-    if (link.record !== null || link.records.length > 0) return undefined;
-    const action = actions.find((action) => action.name === link.action);
-    const state = action && states[action.name];
-    return state && !state.disabled && state.url === undefined ? linkedAction(action) : undefined;
-}
 
 // An action that the policy denies with `authorizationNotification` shows the denial as a toast, and doesn't run.
 export function ResourceHeaderActions({
@@ -321,7 +294,7 @@ export function ResourceHeaderActions({
 }
 
 // Every matching record without `keys`.
-type ExportSelection = { keys?: string[]; except?: string[]; count?: number };
+type ExportSelection = { action: Action; keys?: string[]; except?: string[]; count?: number };
 
 export type ResourceActionRunner = {
     run: (action: Action, trigger: HTMLElement | null) => void;
@@ -338,18 +311,27 @@ export type ResourceActionRunner = {
 export function useResourceActions(resource: Resource, runner: ActionRunner, url?: string): ResourceActionRunner {
     const panel = usePanel();
     const base = url ?? `${panel.path}/${resource.slug}`;
-    // Whether the import's dialog is open, or `undefined` until it first opens.
-    const [importing, setImporting] = useState<boolean>();
+    // The import's action and whether its dialog is open, or `undefined` until it first opens.
+    const [importing, setImporting] = useState<{ action: Action; open: boolean }>();
     // The records of the export's open dialog, `null` once it closes, or `undefined` until it first opens.
     const [exporting, setExporting] = useState<ExportSelection | null>();
+    // Each opening draws its dialog anew, so that one whose code didn't load tries again.
+    const [opening, setOpening] = useState(0);
+    const opens = (next: { importing?: Action; exporting?: ExportSelection }) => {
+        resetFailedParts();
+        setOpening((count) => count + 1);
+        setImporting(next.importing && { action: next.importing, open: true });
+        setExporting(next.exporting);
+    };
+    const exportSelection = (selection: ExportSelection) => opens({ exporting: selection });
     const actionUrl = (action: Action) => `${base}/actions/${encodeURIComponent(action.name)}`;
     const run = (action: Action, trigger: HTMLElement | null) => {
         switch (builtinName(action)) {
             case 'export':
-                setExporting({});
+                exportSelection({ action });
                 return;
             case 'import':
-                setImporting(true);
+                opens({ importing: action });
                 return;
             default:
                 runner.run(action, actionUrl(action), trigger);
@@ -358,8 +340,8 @@ export function useResourceActions(resource: Resource, runner: ActionRunner, url
     const isRunning = (action: Action) => runner.running === actionUrl(action);
     const { importer, exporter } = resource.table;
     const dialog = (
-        <>
-            {importer && importing !== undefined && (
+        <Fragment key={opening}>
+            {importer && importing && (
                 <Suspense>
                     <ImportDialog
                         importer={importer}
@@ -367,8 +349,9 @@ export function useResourceActions(resource: Resource, runner: ActionRunner, url
                         resourceUrl={base}
                         slug={resource.slug}
                         label={resource.pluralModelLabel}
-                        open={importing}
-                        onOpenChange={setImporting}
+                        action={importing.action}
+                        open={importing.open}
+                        onOpenChange={(open) => setImporting({ ...importing, open })}
                     />
                 </Suspense>
             )}
@@ -379,6 +362,7 @@ export function useResourceActions(resource: Resource, runner: ActionRunner, url
                         url={`${url ?? listUrl(panel.path, resource)}/exports`}
                         resourceUrl={base}
                         label={resource.pluralModelLabel}
+                        action={exporting.action}
                         keys={exporting.keys}
                         except={exporting.except}
                         count={exporting.count}
@@ -387,7 +371,7 @@ export function useResourceActions(resource: Resource, runner: ActionRunner, url
                     />
                 </Suspense>
             )}
-        </>
+        </Fragment>
     );
-    return { run, isRunning, exportSelection: setExporting, dialog };
+    return { run, isRunning, exportSelection, dialog };
 }

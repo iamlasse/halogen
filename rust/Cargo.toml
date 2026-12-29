@@ -1,47 +1,32 @@
 [workspace]
 resolver = "3"
 members = [
+    # By name: Dependabot reads `halogen*` as the directories inside `halogen`, and `../plugins/*/rust` as none.
     "halogen",
-    "halogen-schema",
     "halogen-macros",
     "halogen-react",
+    "halogen-vue",
+    "halogen-svelte",
+    "halogen-schema",
     "examples/demo",
-    "examples/demo/plugins/redirects",
-    "examples/demo/themes/forge",
+    "examples/demo/plugins/*",
+    "examples/demo/themes/*",
     "examples/shop",
-    "examples/shop/docs/actions",
-    "examples/shop/docs/concepts",
-    "examples/shop/docs/deployment",
-    "examples/shop/docs/extending",
-    "examples/shop/docs/forms",
-    "examples/shop/docs/forms-fields",
-    "examples/shop/docs/forms-rich-fields",
-    "examples/shop/docs/getting-started",
-    "examples/shop/docs/infolists",
-    "examples/shop/docs/integrations",
-    "examples/shop/docs/layouts",
-    "examples/shop/docs/notifications",
-    "examples/shop/docs/pages",
-    "examples/shop/docs/panels",
-    "examples/shop/docs/plugins",
-    "examples/shop/docs/previews",
-    "examples/shop/docs/realtime",
-    "examples/shop/docs/reference",
-    "examples/shop/docs/resources",
-    "examples/shop/docs/resources-data",
-    "examples/shop/docs/resources-structure",
-    "examples/shop/docs/tables",
-    "examples/shop/docs/tables-columns",
-    "examples/shop/docs/tables-filters",
-    "examples/shop/docs/tenancy",
-    "examples/shop/docs/testing",
-    "examples/shop/docs/tutorial",
-    "examples/shop/docs/users-and-access",
-    "examples/shop/docs/widgets",
+    "examples/shop/docs/*",
+    "../plugins/backup/rust",
+    "../plugins/feature-flags/rust",
+    "../plugins/health/rust",
+    "../plugins/maps/rust",
+    "../plugins/media-library/rust",
+    "../plugins/operations/rust",
+    "../plugins/permissions/rust",
+    "../plugins/settings/rust",
+    "../plugins/tags/rust",
+    "../plugins/translatable/rust",
 ]
 
 [workspace.package]
-version = "0.5.0-dev.0"
+version = "0.10.0-dev.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -51,15 +36,15 @@ keywords = ["admin", "admin-panel", "dashboard", "crud", "laravel"]
 categories = ["web-programming"]
 
 [workspace.dependencies]
-halogen-schema = { path = "halogen-schema", version = "=0.5.0-dev.0" }
-laravel-rust = "0.4.0"
+halogen-schema = { path = "halogen-schema", version = "=0.10.0-dev.0" }
+laravel-rust = "0.7.0"
 base64 = "0.23.1"
-# Validates JSON against Halogen's contract: halogen-schema's tests, and `halogen::testing` with `contract-checks`.
-jsonschema = { version = "0.65.0", default-features = false }
+# Validates JSON against Halogen's contract: halogen-schema's tests, `halogen::testing` and the assistant's screens.
+jsonschema = { version = "0.66.1", default-features = false }
 libtest-mimic = "0.8.2"
 p256 = { version = "0.14.0", features = ["pkcs8"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
-rust_xlsxwriter = "0.105.0"
+rust_xlsxwriter = "0.106.0"
 # The JSON Schema 2020-12 of what a write takes or a read returns, which MCP's tools and the API's document carry.
 schemars = { version = "1.2.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -72,8 +57,11 @@ tracing-subscriber = "0.3.23"
 trybuild = "1"
 yrs = "0.28.2"
 
-[workspace.lints.clippy]
-match_bool = "warn"
+# What docs/prologue/support-policy.md lets a release add: a field, and an enum's case wherever it stands.
+[workspace.metadata.cargo-semver-checks.lints]
+constructible_struct_adds_field = "allow"
+enum_no_repr_variant_discriminant_changed = "allow"
+enum_variant_added = "allow"
 
 # CI's builds: the dev profile without debug info, which keeps the workspace's test binaries within a hosted runner's
 # memory and disk.
@@ -85,10 +73,3 @@ debug = false
 [workspace.metadata.cargo-machete.renamed]
 inertia-laravel-rust = "inertia"
 laravel-rust = "laravel"
-
-# A plugin of The Forge's from its own repository builds on this commit's Halogen, as the Forge does. Laravel's 0.x until
-# 0.5 is tagged (D75), the macros of its models included, which Spatie's ports name.
-[patch.crates-io]
-halogen = { path = "halogen" }
-laravel-rust = { git = "https://github.com/laravel/rust-framework", branch = "0.x" }
-laravel-rust-database-macros = { git = "https://github.com/laravel/rust-framework", branch = "0.x" }

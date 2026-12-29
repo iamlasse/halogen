@@ -18,8 +18,7 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
-    versioning-strategy: increase-if-necessary
-    # The lock file holds laravel-rust's minimum, which every pull request tests; full.yml tests its latest (D20). Its
+    # The lock file holds laravel-rust's minimum, which every pull request tests; nightly.yml tests its latest (D20). Its
     # Inertia crate moves with it.
     ignore:
       - dependency-name: 'laravel-rust*'
@@ -29,17 +28,32 @@ updates:
         patterns: ['*']
 
   - package-ecosystem: gomod
-    directories: ['/go', '/go/tools', '/go/examples/*', '/go/examples/demo/plugins/redirects']
+    directories: ['/go', '/go/tools', '/go/examples/*', '/go/examples/demo/plugins/redirects', '/plugins/*/go']
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
       semver-major-days: 14
-    # go.mod requires Laravel for Go's minimum, which every pull request tests; full.yml tests its latest (D20).
+    # go.mod requires Laravel Go's minimum, which every pull request tests; nightly.yml tests its latest (D20).
     ignore:
       - dependency-name: go.laravel.com
     groups:
       go:
+        patterns: ['*']
+
+  - package-ecosystem: composer
+    directories: ['/php', '/php/examples/demo', '/php/examples/shop', '/plugins']
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    versioning-strategy: increase-if-necessary
+    # The lock file holds Laravel's minimum, which every pull request tests; nightly.yml tests its latest (D20).
+    ignore:
+      - dependency-name: laravel/framework
+    groups:
+      composer:
         patterns: ['*']
 
   - package-ecosystem: npm
@@ -53,6 +67,10 @@ updates:
     ignore:
       # The contract lists the icons of one Lucide release, so a release is raised by hand with the contract.
       - dependency-name: 'lucide-*'
+      - dependency-name: '@lucide/*'
+      # svelte-check and the Vue and Svelte packages' tests read the compiler API, which TypeScript 7.0 doesn't have.
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
       # Node's types follow `.node-version`.
       - dependency-name: '@types/node'
         update-types: ['version-update:semver-major']

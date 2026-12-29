@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
+use laravel::auth::Access;
 #[cfg(feature = "dev-mcp")]
 use schemars::Schema;
 use serde_json::{Map, Value};
@@ -11,7 +12,7 @@ use super::record::{Kind, RecordAction};
 use super::record_less::{RecordLessAction, ResourceAction};
 use super::run::ActionsAccess;
 use super::url::{ResourceUrlAction, UrlAction};
-use super::{Action, Definition};
+use super::{ActionDefinition, ActionOf, Definition, Replica};
 use crate::form::FormSpec;
 use crate::panel::AbilityList;
 use crate::panel_id::PanelKey;
@@ -112,7 +113,10 @@ impl<R: ModelResource> Actions<R> {
     /// that it isn't, or when the action's modal can't be submitted: its fields' conditions read one
     /// another in a cycle, or a field is `unique` without the column that `unique_in` names, since an
     /// action's input has no table of its own to check against.
-    pub fn add<A: Action<R>>(self) -> Self {
+    pub fn add<A>(self) -> Self
+    where
+        A: ActionOf<R, Model = R::Model, User = R::User>,
+    {
         self.add_with::<A>(|definition| definition)
     }
 
@@ -123,7 +127,10 @@ impl<R: ModelResource> Actions<R> {
     ///
     /// As [`add`](Self::add) does, and when the definition opens a page in a modal for an action
     /// other than `ViewAction`.
-    pub fn add_with<A: Action<R>>(mut self, configure: impl FnOnce(Definition<A, R>) -> Definition<A, R>) -> Self {
+    pub fn add_with<A>(mut self, configure: impl FnOnce(Definition<A, R>) -> Definition<A, R>) -> Self
+    where
+        A: ActionOf<R, Model = R::Model, User = R::User>,
+    {
         let action = RecordAction::new::<A, R>(configure);
         self.spec.add(None, Entry::Action(Box::new(action)));
         self
@@ -157,7 +164,7 @@ impl<R: ModelResource> Actions<R> {
     /// actions
     ///     .in_panel::<Admin>(|actions| actions.add::<SubmitForReview>())
     ///     .in_panel::<Write>(|actions| {
-    ///         actions.add_with::<SubmitForReview>(|action| action.label(Portal::SubmitForReview).button())
+    ///         actions.add_with::<SubmitForReview>(|action| action.label("Submit for review").button())
     ///     })
     /// ```
     ///
@@ -206,7 +213,17 @@ impl<R: ModelResource> Actions<R> {
     ///
     /// When the place shows the export already.
     pub fn add_export(self) -> Self {
-        self.add_record_less(RecordLessAction::builtin(BuiltinActionName::Export))
+        self.add_export_with(|definition| definition)
+    }
+
+    /// Adds the export as [`add_export`](Self::add_export) does, with its trigger and its dialog's words as `configure`
+    /// changes them: `actions.add_export_with(|definition| definition.label("Download the list"))`.
+    ///
+    /// # Panics
+    ///
+    /// When the place shows the export already.
+    pub fn add_export_with(self, configure: impl FnOnce(ActionDefinition<()>) -> ActionDefinition<()>) -> Self {
+        self.add_record_less(RecordLessAction::builtin_with(BuiltinActionName::Export, configure))
     }
 
     /// Adds the import that the resource's `fn import` configures, whose dialog writes records from a
@@ -217,7 +234,17 @@ impl<R: ModelResource> Actions<R> {
     ///
     /// When the place shows the import already.
     pub fn add_import(self) -> Self {
-        self.add_record_less(RecordLessAction::builtin(BuiltinActionName::Import))
+        self.add_import_with(|definition| definition)
+    }
+
+    /// Adds the import as [`add_import`](Self::add_import) does, with its trigger and its dialog's words as `configure`
+    /// changes them: `actions.add_import_with(|definition| definition.label("Add from a file"))`.
+    ///
+    /// # Panics
+    ///
+    /// When the place shows the import already.
+    pub fn add_import_with(self, configure: impl FnOnce(ActionDefinition<()>) -> ActionDefinition<()>) -> Self {
+        self.add_record_less(RecordLessAction::builtin_with(BuiltinActionName::Import, configure))
     }
 
     fn add_record_less(mut self, action: RecordLessAction<R::User>) -> Self {
@@ -272,6 +299,15 @@ impl<U: Send + Sync + 'static> ActionsSpec<U> {
     /// read-only.
     pub async fn schema_for(&self, user: &U) -> laravel::Result<Vec<schema::ActionItem>> {
         Ok(self.to_schema_for(&self.access(user).await?))
+    }
+
+    /// The actions of a page's header that `user` sees, which are those that `states` holds.
+    pub(crate) async fn header_for(
+        &self,
+        user: &U,
+        states: &BTreeMap<String, schema::RecordActionState>,
+    ) -> laravel::Result<Vec<schema::ActionItem>> {
+        Ok(with_state(self.schema_for(user).await?, states))
     }
 
     /// What `user` may do in the modals of the actions, by the policy methods of their fields'
@@ -385,19 +421,25 @@ impl<U: Send + Sync + 'static> ActionsSpec<U> {
 
     /// What each action is on `record` for `user`, by name, as the page receives it beside the
     /// record: the actions that the record hides are left out, and so are the actions that run on no
-    /// record and that the user may not run.
+    /// record and that the user may not run. `update` is what a relation manager's related policy
+    /// answers of an update of the record, which the actions that change it need too.
     pub async fn states(
         &self,
         user: &U,
         record: &ErasedRecord<'_>,
+        update: Option<&Access>,
     ) -> laravel::Result<BTreeMap<String, schema::RecordActionState>> {
         let mut states = self.record_less_states(user).await?;
         for action in self.actions() {
-            if let Some(state) = action.record_state(user, record).await? {
+            if let Some(state) = action.record_state(user, record, update).await? {
                 states.insert(action.name().to_owned(), state);
             }
         }
         Ok(states)
+    }
+
+    pub(crate) fn offers(&self, name: &str) -> bool {
+        self.record_less().any(|action| action.name() == name) || self.actions().any(|action| action.name() == name)
     }
 
     // The action named `name` as the place shows it to `user`, with its state on `record`: the policy answers for no
@@ -418,7 +460,7 @@ impl<U: Send + Sync + 'static> ActionsSpec<U> {
         let Some(action) = self.actions().find(|action| action.name() == name) else {
             return Ok(None);
         };
-        let mut state = action.record_state(user, record).await?;
+        let mut state = action.record_state(user, record, None).await?;
         if let Some(state) = state.as_mut().filter(|_| action.requires_version) {
             state.version = version.cloned();
         }
@@ -479,24 +521,25 @@ impl<U: Send + Sync + 'static> ActionsSpec<U> {
         self.actions().map(RecordAction::name).collect()
     }
 
-    /// The related values that its `ReplicateAction`s leave out of their copies, in every panel, each with the
-    /// action's name.
-    pub(crate) fn excluded_related_values(&self) -> Vec<(&str, &'static str)> {
+    /// What its `ReplicateAction`s leave out of their copies and take for them, in every panel, each with the action's
+    /// name.
+    pub(crate) fn replicas(&self) -> impl Iterator<Item = (&str, &Replica)> {
         let actions = self.entries.iter().flat_map(|(_, entry)| entry.actions());
-        actions
-            .filter_map(|action| Some((action.name(), action.replica()?)))
-            .flat_map(|(name, replica)| {
-                replica
-                    .excluded_related_values()
-                    .iter()
-                    .map(move |value| (name, *value))
-            })
-            .collect()
+        actions.filter_map(|action| Some((action.name(), action.replica()?)))
     }
 
     /// The names of the actions that run on no record, which a row can't show.
     pub fn record_less_names(&self) -> Vec<&str> {
         self.record_less().map(RecordLessAction::name).collect()
+    }
+
+    /// Whether the place shows a [`ReplicateAction`](super::ReplicateAction).
+    pub(crate) fn copies_records(&self) -> bool {
+        self.actions().any(|action| action.replica().is_some())
+    }
+
+    pub(crate) fn download_names(&self) -> impl Iterator<Item = &str> {
+        self.actions().flat_map(RecordAction::download_names)
     }
 
     pub(crate) fn offers_impersonation(&self) -> bool {
@@ -576,6 +619,22 @@ pub(crate) fn assert_same_panel(inner: Option<PanelKey>, panel: PanelKey) {
             panel.name, inner.name
         );
     }
+}
+
+fn with_state(
+    items: Vec<schema::ActionItem>,
+    states: &BTreeMap<String, schema::RecordActionState>,
+) -> Vec<schema::ActionItem> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            schema::ActionItem::Action(action) => states.contains_key(&action.name).then(|| (*action).into()),
+            schema::ActionItem::Group(mut group) => {
+                group.group = with_state(group.group, states);
+                (!group.group.is_empty()).then_some(schema::ActionItem::Group(group))
+            }
+        })
+        .collect()
 }
 
 pub(super) async fn record_less_states<'a, U: Send + Sync + 'static>(

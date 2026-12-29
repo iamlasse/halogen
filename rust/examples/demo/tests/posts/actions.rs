@@ -13,13 +13,13 @@ use app::models::{Category, DatabaseNotification, Post, PostPolicy, Role, Stage,
 use halogen::action::{Actions, BulkActions, RecordOutcome};
 use halogen::events::{ActionRan, FieldChange};
 use halogen::form::{Form, Select, TextInput};
-use halogen::macro_support::ResourceCapabilities;
+use halogen::macro_support::{ResourceCapabilities, RunInput};
 use halogen::schema::props::OptionLabel;
 use halogen::table::{Table, TextColumn};
 use halogen::testing::assert_write_event;
 use halogen::testing::prelude::*;
 use halogen::{Action, ActionDefinition, ActionResult, BulkAction, Input, Notification, Resource, Status};
-use laravel::auth::Access;
+use laravel::auth::{Access, policy};
 use laravel::db;
 use laravel::event;
 use laravel::foundation::Providers;
@@ -30,10 +30,9 @@ use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::{Timestamp, ToSpan};
 use laravel::{notification, queue};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::edit_of;
-use crate::support::{forge, staff};
+use crate::support::{edit_of, forge, staff};
 
 #[laravel::test]
 async fn publishing_a_draft_writes_it_and_dispatches_action_ran(app: Application) -> laravel::Result<()> {
@@ -53,7 +52,7 @@ async fn publishing_a_draft_writes_it_and_dispatches_action_ran(app: Application
         .await
         .assert_halogen()
         .component("Halogen/Resources/Index")
-        .flash("toasts.0.title", "Published.")
+        .flash("toasts.0.title", "Published")
         .flash("toasts.0.body", "Draft")
         .flash("toasts.0.status", "success")
         .flash("toasts.0.duration", "persistent")
@@ -67,13 +66,7 @@ async fn publishing_a_draft_writes_it_and_dispatches_action_ran(app: Application
             && event.key == json!(post.id)
             && event.actor == json!(editor.id)
             && event.action == "publish"
-            && event.change("published")
-                == Some(&FieldChange {
-                    field: "published".into(),
-                    label: None,
-                    old: json!(false),
-                    new: json!(true),
-                })
+            && event.change("published") == Some(&FieldChange::new("published", json!(false), json!(true)))
     });
     Ok(())
 }
@@ -128,7 +121,7 @@ async fn publishing_a_post_that_its_writer_changed_since_writes_nothing(app: App
         .assert_halogen()
         .component("Halogen/Resources/Index")
         .assert_action_halted()
-        .assert_notified(Status::Danger, "The post changed since you opened it.");
+        .assert_notified(Status::Danger, "The post has changed. Reload and try again.");
     assert!(
         !Post::find_or_fail(post.id).await?.published,
         "the stale publish writes nothing"
@@ -139,7 +132,7 @@ async fn publishing_a_post_that_its_writer_changed_since_writes_nothing(app: App
     publish(json!(1))
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Published.");
+        .assert_notified(Status::Success, "Published");
     assert!(Post::find_or_fail(post.id).await?.published);
     Ok(())
 }
@@ -296,8 +289,8 @@ async fn one_action_features_a_post_or_unfeatures_it(app: Application) -> larave
         .assert_record_action_hidden::<Feature>(draft.id);
 
     for (post, featured, toast) in [
-        (&post, true, "Featured on the home page."),
-        (&pinned, false, "Taken off the home page."),
+        (&post, true, "Featured on the home page"),
+        (&pinned, false, "Taken off the home page"),
     ] {
         app.halogen()
             .tenant(&forge)
@@ -330,7 +323,7 @@ async fn a_writer_learns_who_features_posts(app: Application) -> laravel::Result
         .assert_halogen()
         .equals(
             &format!("recordActions.{}.feature.authorizationNotification", post.id),
-            "An editor features posts on the home page.",
+            "An editor features posts on the home page",
         );
     app.halogen()
         .tenant(&forge)
@@ -359,17 +352,11 @@ async fn changing_the_author_writes_it_and_dispatches_action_ran(app: Applicatio
         .await
         .assert_halogen()
         .component("Halogen/Resources/Index")
-        .assert_notified(Status::Success, "Author changed.");
+        .assert_notified(Status::Success, "Author changed");
     assert_eq!(Post::find_or_fail(post.id).await?.user_id, author.id);
     assert_write_event::<ActionRan>(&events, |event| {
         event.action == "change-author"
-            && event.change("user_id")
-                == Some(&FieldChange {
-                    field: "user_id".into(),
-                    label: None,
-                    old: json!(editor.id),
-                    new: json!(author.id),
-                })
+            && event.change("user_id") == Some(&FieldChange::new("user_id", json!(editor.id), json!(author.id)))
     });
     Ok(())
 }
@@ -391,7 +378,7 @@ async fn handing_a_post_to_the_writer_who_has_it_halts(app: Application) -> lara
         .await
         .assert_halogen()
         .assert_action_halted()
-        .assert_notified(Status::Danger, "An Pham already writes this post.");
+        .assert_notified(Status::Danger, "An Pham already writes this post");
     events.assert_not_dispatched::<ActionRan>();
     Ok(())
 }
@@ -591,7 +578,7 @@ async fn schedule_instead_opens_on_publishs_time_and_plans_the_post(app: Applica
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Scheduled.");
+        .assert_notified(Status::Success, "Scheduled");
     let post = Post::find_or_fail(post.id).await?;
     assert_eq!(post.stage, Stage::Ready);
     assert!(!post.published, "a scheduled post waits in the calendar");
@@ -660,7 +647,7 @@ fn assert_throttled(response: &TestResponse) {
     assert!(
         toast["body"]
             .as_str()
-            .is_some_and(|body| body.starts_with("Please try again in ")),
+            .is_some_and(|body| body.starts_with("Try again in ")),
         "{toast}"
     );
 }
@@ -734,7 +721,9 @@ async fn hand_over(post: &mut Post, input: HandOverInput) -> laravel::Result<Act
     Ok(ActionResult::none())
 }
 
-impl Action<HandedPostResource> for HandOverByDefault {
+impl Action for HandOverByDefault {
+    type Model = Post;
+    type User = User;
     type Input = HandOverInput;
 
     fn definition(definition: ActionDefinition<Post, HandOverInput>) -> ActionDefinition<Post, HandOverInput> {
@@ -750,7 +739,9 @@ impl Action<HandedPostResource> for HandOverByDefault {
     }
 }
 
-impl Action<HandedPostResource> for HandOverTransformed {
+impl Action for HandOverTransformed {
+    type Model = Post;
+    type User = User;
     type Input = HandOverInput;
 
     fn definition(definition: ActionDefinition<Post, HandOverInput>) -> ActionDefinition<Post, HandOverInput> {
@@ -777,7 +768,7 @@ async fn run_handover(user: &User, post: &Post, action: &str, input: Value) -> l
     let related: [(&str, &dyn Resource<User>); 1] = [("user_id", &staff)];
     HandedPostResource::new()
         .actions()
-        .run_action(user, &post.id.to_string(), action, input, None, &related)
+        .run_action(user, &post.id.to_string(), action, RunInput::new(input), None, &related)
         .await
 }
 
@@ -852,12 +843,10 @@ async fn hand_over_and_authorize(user: &User, post: &Post) -> laravel::Result<Ac
 #[derive(halogen::Action)]
 pub struct PublishContested;
 
-impl Action<ContestedPostResource> for PublishContested {
+impl Action for PublishContested {
+    type Model = Post;
+    type User = User;
     type Input = ();
-
-    fn definition(definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
-        definition
-    }
 
     async fn authorize(user: &User, post: &Post) -> laravel::Result<Access> {
         hand_over_and_authorize(user, post).await
@@ -872,12 +861,10 @@ impl Action<ContestedPostResource> for PublishContested {
 #[derive(halogen::Action)]
 pub struct PublishContestedSelected;
 
-impl BulkAction<ContestedPostResource> for PublishContestedSelected {
+impl BulkAction for PublishContestedSelected {
+    type Model = Post;
+    type User = User;
     type Input = ();
-
-    fn definition(definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
-        definition
-    }
 
     async fn authorize(user: &User, post: &Post) -> laravel::Result<Access> {
         hand_over_and_authorize(user, post).await
@@ -886,6 +873,75 @@ impl BulkAction<ContestedPostResource> for PublishContestedSelected {
     async fn handle(post: &mut Post, _user: &User, _input: &()) -> laravel::Result<()> {
         post.update().published(true).await
     }
+}
+
+/// Decides on a post as `PostPolicy` does, once it has handed the post over as [`hand_over_and_authorize`] does.
+pub struct HandingOverPolicy;
+
+#[policy]
+impl HandingOverPolicy {
+    pub fn view_any(user: &User) -> bool {
+        PostPolicy::view_any(user)
+    }
+
+    pub fn create(user: &User) -> Access {
+        PostPolicy::create(user)
+    }
+
+    pub async fn update(user: &User, post: &Post) -> laravel::Result<Access> {
+        let (user_id, post_id) = (user.id, post.id);
+        db::query!(
+            "UPDATE posts SET user_id = (SELECT id FROM users WHERE id <> {user_id} ORDER BY id LIMIT 1)
+             WHERE id = {post_id} AND user_id = {user_id}"
+        )
+        .update()
+        .await?;
+        Ok(PostPolicy::update(user, post))
+    }
+
+    pub fn delete(user: &User, post: &Post) -> Access {
+        PostPolicy::delete(user, post)
+    }
+}
+
+#[halogen::resource(model = Post, policy = HandingOverPolicy, without_tenant_scope, user = User, slug = "handed-posts")]
+impl halogen::ResourceHooks for HandedOverPostResource {
+    fn form(form: Form<Post>) -> Form<Post> {
+        form.components((TextInput::new(Post::title).required(),))
+    }
+
+    fn table(table: Table<Post>) -> Table<Post> {
+        table.columns((TextColumn::new(Post::title),))
+    }
+}
+
+fn with_handed_over_posts() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            *providers = Providers::default();
+            providers.add(app::admin::panel().resource::<HandedOverPostResource>());
+            providers.add(app::write::panel());
+        })
+        .create()
+}
+
+#[laravel::test(app = with_handed_over_posts)]
+async fn a_save_without_a_version_is_authorized_again_once_it_holds_the_post(app: Application) -> laravel::Result<()> {
+    let (author, editor, post) = contested().await?;
+
+    app.halogen()
+        .tenant(&forge().await?)
+        .update::<HandedOverPostResource>(post.id, FormData::new().set(Post::title, "Changed"))
+        .acting_as_past_challenge(&author)
+        .from("/admin/forge/handed-posts")
+        .follow_redirects()
+        .await
+        .assert_halogen()
+        .assert_notified(Status::Danger, "You can only edit your own posts");
+    let post = Post::find_or_fail(post.id).await?;
+    assert_eq!(post.user_id, editor.id);
+    assert_ne!(post.title, "Changed");
+    Ok(())
 }
 
 /// An author who publishes their own post, and the editor whom a concurrent write hands it to.
@@ -907,7 +963,7 @@ async fn a_record_action_checks_the_record_again_once_it_holds_its_lock(_app: Ap
             &author,
             &post.id.to_string(),
             "publish-contested",
-            Map::new(),
+            RunInput::default(),
             None,
             &[],
         )
@@ -929,7 +985,7 @@ async fn a_bulk_action_skips_a_record_that_no_longer_allows_it_once_locked(_app:
             "publish-contested-selected",
             &[post.id.to_string()],
             Default::default(),
-            Map::new(),
+            RunInput::default(),
         )
         .await?;
     assert_eq!(outcome.records().len(), 1);
@@ -998,7 +1054,7 @@ async fn copy_category_to_selected_writes_only_the_selected_posts_within_the_use
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Copied the category to 1 posts.");
+        .assert_notified(Status::Success, "Copied the category to 1 posts");
     assert_eq!(Post::find_or_fail(mine.id).await?.category_id, Some(rust.id));
     assert_eq!(Post::find_or_fail(unselected.id).await?.category_id, None);
     assert_eq!(Post::find_or_fail(theirs.id).await?.category_id, None);
@@ -1032,14 +1088,19 @@ impl halogen::ResourceHooks for UnhurriedPostResource {
     }
 
     fn toolbar_actions(actions: BulkActions<Self>) -> BulkActions<Self> {
-        actions.add::<PublishUnhurried>()
+        actions
+            .add::<PublishUnhurried>()
+            .add::<PublishEach>()
+            .add::<PublishChecked>()
     }
 }
 
 #[derive(halogen::Action)]
 pub struct PublishUnhurried;
 
-impl BulkAction<UnhurriedPostResource> for PublishUnhurried {
+impl BulkAction for PublishUnhurried {
+    type Model = Post;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
@@ -1053,6 +1114,65 @@ impl BulkAction<UnhurriedPostResource> for PublishUnhurried {
     async fn handle(post: &mut Post, _user: &User, _input: &()) -> laravel::Result<()> {
         post.update().published(true).await?;
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        Ok(())
+    }
+}
+
+// A queued run writes each of these posts alone, and waits at the second one that it takes past its timeout. The
+// database gives the records in an order of its own.
+#[derive(halogen::Action)]
+pub struct PublishEach;
+
+impl BulkAction for PublishEach {
+    type Model = Post;
+    type User = User;
+    type Input = ();
+
+    fn definition(definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
+        definition.label("Publish each").queued().timeout(4.seconds())
+    }
+
+    async fn authorize(_user: &User, _post: &Post) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    async fn handle(post: &mut Post, _user: &User, _input: &()) -> laravel::Result<()> {
+        let is_second = Post::query()
+            .filter(Post::title.is_in(["First", "Second", "Third"]))
+            .filter(Post::published.eq(true))
+            .count()
+            .await?
+            > 0;
+        if is_second {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+        post.update().published(true).await?;
+        Ok(())
+    }
+}
+
+// The policy of the post titled "Broken" can't answer.
+#[derive(halogen::Action)]
+pub struct PublishChecked;
+
+impl BulkAction for PublishChecked {
+    type Model = Post;
+    type User = User;
+    type Input = ();
+
+    fn definition(definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
+        definition.label("Publish checked")
+    }
+
+    async fn authorize(_user: &User, post: &Post) -> laravel::Result<Access> {
+        if post.title == "Broken" {
+            return Err(laravel::Error::msg("the policy's service is down"));
+        }
+        Ok(Access::allow())
+    }
+
+    async fn handle(post: &mut Post, _user: &User, _input: &()) -> laravel::Result<()> {
+        post.update().published(true).await?;
         Ok(())
     }
 }
@@ -1102,6 +1222,9 @@ async fn a_queued_atomic_run_past_its_timeout_publishes_nothing(app: Application
         );
     }
     app.callback(finished).failed_jobs(1).finally().await?;
+    app.job(queue.queued_run_finish::<DatabaseNotification>())
+        .await
+        .assert_succeeded();
 
     for post in &posts {
         assert!(
@@ -1111,9 +1234,124 @@ async fn a_queued_atomic_run_past_its_timeout_publishes_nothing(app: Application
         );
     }
     notifications.assert_database_notification_sent::<Notification>(&editor, |notification| {
-        notification.title == "Publish: done for 0, skipped 2."
+        notification.title == "Publish: done for 0, skipped 2"
             && notification.body.as_deref() == Some("2 failed: out of time.")
             && notification.status == Status::Danger
     });
+    Ok(())
+}
+
+/// A post of The Forge's for each of `titles`, in their order.
+async fn drafts(editor: &User, titles: [&str; 3]) -> laravel::Result<Vec<Post>> {
+    let forge = forge().await?;
+    let mut posts = Vec::new();
+    for title in titles {
+        posts.push(
+            create!(Post::factory() { user: editor, title: title, published: false })
+                .recycle(&forge)
+                .await?,
+        );
+    }
+    Ok(posts)
+}
+
+async fn published(posts: &[Post]) -> laravel::Result<usize> {
+    let mut published = 0;
+    for post in posts {
+        published += usize::from(Post::find_or_fail(post.id).await?.published);
+    }
+    Ok(published)
+}
+
+#[laravel::test(app = with_unhurried_posts)]
+async fn a_queued_run_past_its_timeout_reports_the_records_that_it_wrote(app: Application) -> laravel::Result<()> {
+    let editor = staff(Role::Editor).await?;
+    let posts = drafts(&editor, ["First", "Second", "Third"]).await?;
+    let queue = queue::fake();
+    let notifications = notification::fake();
+
+    app.halogen()
+        .tenant(&forge().await?)
+        .call_bulk_action::<UnhurriedPostResource, PublishEach>(posts.iter().map(|post| post.id), ())
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_redirect();
+    let (jobs, finished) = queue.queued_run::<UnhurriedPostResource, DatabaseNotification, _>();
+    for job in jobs {
+        assert!(app.job(job).await.error().is_some());
+    }
+    app.callback(finished).failed_jobs(1).finally().await?;
+    app.job(queue.queued_run_finish::<DatabaseNotification>())
+        .await
+        .assert_succeeded();
+
+    assert_eq!(published(&posts).await?, 1);
+    notifications.assert_database_notification_sent::<Notification>(&editor, |notification| {
+        notification.title == "Publish each: done for 1, skipped 2"
+            && notification
+                .body
+                .as_deref()
+                .is_some_and(|body| body.contains("1 failed: out of time.") && body.contains("1 not attempted"))
+    });
+    Ok(())
+}
+
+#[laravel::test(app = with_unhurried_posts)]
+async fn a_queued_run_whose_worker_died_reports_the_records_that_it_wrote(app: Application) -> laravel::Result<()> {
+    let editor = staff(Role::Editor).await?;
+    let posts = drafts(&editor, ["First", "Second", "Third"]).await?;
+    let queue = queue::fake();
+    let notifications = notification::fake();
+
+    app.halogen()
+        .tenant(&forge().await?)
+        .call_bulk_action::<UnhurriedPostResource, PublishEach>(posts.iter().map(|post| post.id), ())
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_redirect();
+    let (jobs, finished) = queue.queued_run::<UnhurriedPostResource, DatabaseNotification, _>();
+    for job in jobs {
+        let killed = std::time::Duration::from_secs(3);
+        assert!(tokio::time::timeout(killed, app.job(job)).await.is_err());
+    }
+    app.callback(finished).failed_jobs(1).finally().await?;
+    app.job(queue.queued_run_finish::<DatabaseNotification>())
+        .await
+        .assert_succeeded();
+
+    assert_eq!(published(&posts).await?, 1);
+    notifications.assert_database_notification_sent::<Notification>(&editor, |notification| {
+        notification.title == "Publish each: done for 1, skipped 2"
+            && notification
+                .body
+                .as_deref()
+                .is_some_and(|body| body.contains("1 failed: out of time.") && body.contains("1 not attempted"))
+    });
+    Ok(())
+}
+
+#[laravel::test(app = with_unhurried_posts)]
+async fn a_bulk_run_keeps_what_it_wrote_when_a_later_records_policy_fails(app: Application) -> laravel::Result<()> {
+    let editor = staff(Role::Editor).await?;
+    let posts = drafts(&editor, ["First", "Broken", "Last"]).await?;
+    let ran = app
+        .halogen()
+        .tenant(&forge().await?)
+        .call_bulk_action::<UnhurriedPostResource, PublishChecked>(posts.iter().map(|post| post.id), ())
+        .acting_as_past_challenge(&editor)
+        // The posts' own list can't show the one whose policy fails.
+        .from("/admin/forge/posts")
+        .follow_redirects()
+        .await;
+    ran.assert_halogen()
+        .flash("toasts.0.title", "Publish checked: done for 2, skipped 1");
+    for (post, is_published) in posts.iter().zip([true, false, true]) {
+        assert_eq!(
+            Post::find_or_fail(post.id).await?.published,
+            is_published,
+            "{}",
+            post.title
+        );
+    }
     Ok(())
 }

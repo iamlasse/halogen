@@ -44,6 +44,39 @@ func TestTheAssistantAnswersAnEditorFromWhatTheNewsroomHolds(t *testing.T) {
 	})
 }
 
+// One run reads a list twice at once, each read with its own query.
+func TestTwoReadsOfAListInOneRunKeepTheirOwnQueries(t *testing.T) {
+	client := tests.New(t)
+	editor := tests.Staff(t, client.Context(), models.RoleEditor)
+	provider := halogentest.FakeAssistant(t, client).Script(
+		halogentest.CallsReply(
+			halogentest.Call{Tool: "list-records", Input: map[string]any{"resource": "posts", "search": "PostgreSQL 18"}},
+			halogentest.Call{Tool: "list-records", Input: map[string]any{"resource": "posts", "search": "TypeScript 6"}},
+		),
+		halogentest.TextReply("Both lists."),
+	)
+
+	halogentest.NewAssistant(t, client, forgeAssistant, editor).Send("Compare the PostgreSQL and the TypeScript posts.").AssertText("Both lists.")
+
+	var read []string
+	for _, step := range provider.Sent() {
+		for _, message := range step.Messages {
+			for _, part := range message.Content {
+				if result, ok := part.(assistant.ToolResult); ok && result.Name == "list-records" {
+					read = append(read, result.Output)
+				}
+			}
+		}
+	}
+	if len(read) != 2 {
+		t.Fatalf("the run read %d lists", len(read))
+	}
+	if !strings.Contains(read[0], "PostgreSQL 18") || strings.Contains(read[0], "TypeScript 6") ||
+		!strings.Contains(read[1], "TypeScript 6") || strings.Contains(read[1], "PostgreSQL 18") {
+		t.Errorf("the reads answered %q", read)
+	}
+}
+
 func TestAConversationIsItsOwnersAlone(t *testing.T) {
 	client := tests.New(t)
 	ctx := client.Context()
@@ -90,7 +123,10 @@ func TestTheAssistantReadsWhatTheMessageSharesAsItsUser(t *testing.T) {
 		return slices.ContainsFunc(step.Tools, func(tool assistant.ToolDefinition) bool { return tool.Name == "get-shared-context" }) &&
 			!slices.ContainsFunc(step.Tools, func(tool assistant.ToolDefinition) bool { return tool.Name == "suggest-edits" })
 	})
-	provider.AssertSent(func(step assistant.StepRequest) bool { return halogentest.StepContains(step, "sort=-published_at") })
+	// The list's sort, as list-records takes it, in the tool's answer that the step's JSON holds as a string.
+	provider.AssertSent(func(step assistant.StepRequest) bool {
+		return halogentest.StepContains(step, `\"sort\":\"-published_at\"`)
+	})
 }
 
 func TestAMessageThatSharesNothingListsNoSharedTool(t *testing.T) {
@@ -113,6 +149,8 @@ func TestARunsSpansNameItsToolsAndCountsAndHoldNoneOfItsText(t *testing.T) {
 	editor := tests.Staff(t, client.Context(), models.RoleEditor)
 	halogentest.FakeAssistant(t, client).Script(
 		halogentest.CallReply("list-records", map[string]any{"resource": "posts", "search": "zebra crossing"}),
+		// A tool's name that the model made up may hold any text.
+		halogentest.CallReply("find-the-zebra-crossing", map[string]any{}),
 		halogentest.TextReply("The answer about the zebra crossing."),
 	)
 
@@ -241,7 +279,7 @@ func TestAnApprovedUndoableActionOffersItsUndoInItsStep(t *testing.T) {
 	client := tests.New(t)
 	moderator := tests.Staff(t, client.Context(), models.RoleModerator)
 	halogentest.FakeAssistant(t, client).Script(
-		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "read": "pending"}}),
+		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "tab": "pending"}}),
 		halogentest.TextReply("Approved."),
 	)
 	staff := halogentest.NewAssistant(t, client, forgeAssistant, moderator)

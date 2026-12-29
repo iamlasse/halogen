@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-// @vitest-environment-options { "url": "http://localhost/" }
+// The server renders without an address, so the browser's is another than the one that it stands for (`pageAddress`).
+// @vitest-environment-options { "url": "http://panel.test/" }
 import { isScene, type CorpusCase, type ResourcePageScene, type Scene } from '@halogenhq/conformance';
-import { keepPageIconNodes, managerProp, type Resource } from '@halogenhq/core';
+import { iconNode, keepPageIconNodes, type Resource, managerProp } from '@halogenhq/core';
 import messages from '@halogenhq/core/lang/en.json';
 import { http, type InertiaAppSSRResponse, type Page } from '@inertiajs/core';
 import { createInertiaApp } from '@inertiajs/react';
@@ -15,7 +16,7 @@ import { hydrateRoot, type Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { whenLoaded } from '@/components/suspense';
 import { appOptions, loadPage } from '@/lib/panel-app';
-import { scenePage } from '../preview/scene';
+import { scenePage } from '@halogenhq/conformance/scene';
 
 vi.unmock('@inertiajs/react');
 vi.unmock('@/lib/panel-context');
@@ -69,19 +70,26 @@ function page(component: string, scene: Scene, more: object = {}): Page {
             {
                 label: 'Community',
                 collapsible: true,
-                items: [{ label: 'Members', url: 'http://localhost/admin/members', activePattern: '/admin/members*' }],
+                items: [{ label: 'Members', url: 'http://panel.test/admin/members', activePattern: '/admin/members*' }],
             },
         ],
         userMenu: { position: 'topbar', groups: [[{ label: 'Profile', url: '/admin/profile' }]] },
     };
     const auth = { user: { id: 1, name: 'Ada Lovelace', email: 'ada@example.com' } };
+    const shown = { ...props, panel, auth, errors: {}, ...more };
     return {
         component,
         url,
         version: VERSION,
-        props: { ...props, panel, auth, errors: {}, ...more },
+        props: { ...shown, iconNodes: drawingsIn(shown) },
         flash: {},
     } as unknown as Page;
+}
+
+// The drawings that a server sends for the icons that the props name, some of them in a record's values.
+function drawingsIn(props: object) {
+    const words = new Set(JSON.stringify(props).match(/(?<=")[a-z0-9-]+(?=")/g));
+    return Object.fromEntries([...words].map((word) => [word, iconNode(word)]).filter(([, node]) => node));
 }
 
 // The page that shows what a case of the corpus holds.
@@ -125,8 +133,40 @@ const pages: [string, Page][] = [
     ...corpora.flatMap(([path, { cases }]) =>
         cases.map((scene): [string, Page] => [`${path.split('/').pop()} ${scene.name}`, pageOf(scene)]),
     ),
+    [
+        'a list whose cells lead to a related record',
+        page(
+            'Halogen/Resources/Index',
+            resourcePage({
+                resourcePage: 'index',
+                resource: {
+                    ...base,
+                    table: {
+                        ...base.table,
+                        columns: [
+                            ...base.table.columns,
+                            { component: 'TextColumn', name: 'user__name', label: 'Author' },
+                        ],
+                    },
+                } as Resource,
+                records: [
+                    {
+                        ...post,
+                        user__name: 'Bao Le',
+                        $cells: { user__name: { url: 'http://panel.test/admin/staff/4' } },
+                    },
+                ],
+            }),
+        ),
+    ],
     ['the home without a dashboard', page('Halogen/Dashboard', list, { dashboard: null })],
-    ['the activity log', page('Halogen/Activity/Index', list, { recordUrls: {} })],
+    [
+        'the activity log',
+        page('Halogen/Activity/Index', list, {
+            recordUrls: {},
+            records: { ...(index.records as object), data: [{ ...post, entry: { changes: [] } }] },
+        }),
+    ],
     [
         'a schema page',
         page('Halogen/Pages/Show', list, {
@@ -267,11 +307,22 @@ describe("the server's render of a page", () => {
     });
 
     it('names the lazy parts that it drew, whose code the browser loads before it takes the page over', async () => {
-        const at = pages.findIndex(([name]) => name.startsWith('checkbox-list.json'));
+        const at = pages.findIndex(([name]) => name.startsWith('select.json'));
         document.body.innerHTML = rendered[at]!.body;
-        expect(JSON.parse(document.getElementById('halogen-parts')!.textContent!)).toContain('CheckboxListField');
+        expect(JSON.parse(document.getElementById('halogen-parts')!.textContent!)).toContain('SelectField');
         await hydrate(rendered[at]!);
         expect(document.getElementById('halogen-parts')).toBeNull();
+    });
+
+    it("holds a chart's place and its data's toggle, and leaves its drawing to the browser", () => {
+        const at = pages.findIndex(([name]) => name.startsWith('chart-widgets.json'));
+        document.body.innerHTML = rendered[at]!.body;
+        const widget = document.querySelector('[data-halogen-widget="posts-per-week"]')!;
+        expect(widget.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+        expect(widget.textContent).toContain('Show the data');
+        const parts = JSON.parse(document.getElementById('halogen-parts')!.textContent!);
+        expect(parts).toContain('ChartWidget');
+        expect(parts).not.toContain('ChartDrawing');
     });
 
     it('takes no input until it has hydrated', async () => {

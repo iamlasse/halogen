@@ -17,7 +17,7 @@ func TestASecurityEventIsLoggedAtItsKindsLevel(t *testing.T) {
 	defer slog.SetDefault(slog.Default())
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 
-	LoginFailed{Panel: "/admin", Login: "an@example.com", IP: "203.0.113.7"}.log(context.Background())
+	LoginFailed{Panel: "/admin", Login: "an@example.com", Reason: LoginFailureCredentials, IP: "203.0.113.7"}.log(context.Background())
 	LoggedIn{Panel: "/admin", Actor: "7", IP: "203.0.113.7"}.log(context.Background())
 	AuthorizationDenied{Panel: "/admin", Actor: "7", Method: "PATCH", Path: "/admin/posts/42"}.log(context.Background())
 	script := Origin{Kind: schema.ActivityOriginKindAPI, Client: "Digest", Token: "01k7xrwx0e4cmfrgz8f5t0xfjn"}
@@ -25,7 +25,7 @@ func TestASecurityEventIsLoggedAtItsKindsLevel(t *testing.T) {
 
 	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
 	for i, want := range []string{
-		`level=WARN msg="Panel login failed" panel=/admin login=an@example.com ip=203.0.113.7`,
+		`level=WARN msg="Panel login failed" panel=/admin login=an@example.com reason=credentials ip=203.0.113.7`,
 		`level=INFO msg="Panel login" panel=/admin actor=7 ip=203.0.113.7 remembered=false`,
 		`level=WARN msg="Panel authorization denied" panel=/admin actor=7 origin=panel method=PATCH path=/admin/posts/42`,
 		// The log names the client, never its token.
@@ -46,12 +46,12 @@ func TestAnOriginIsThePanelsOwnPagesUntilAClientActs(t *testing.T) {
 	if origin := OriginOf(withOrigin(ctx, claude)); origin != claude {
 		t.Errorf("the client's origin is %+v", origin)
 	}
-	for _, e := range []writeEvent{RecordCreated{}, RecordUpdated{}, RecordDeleted{}, ActionRan{}, BulkActionRan{}} {
+	for _, e := range []writeEvent{RecordCreated{}, RecordUpdated{}, RecordDeleted{}, FilesNotDeleted{}, ActionRan{}, BulkActionRan{}} {
 		if got := reflect.ValueOf(e.from(claude)).FieldByName("Origin").Interface(); got != claude {
 			t.Errorf("%T carries %+v", e, got)
 		}
 	}
-	// The log's column reads as the Rust edition writes it.
+	// The log's column reads as the Rust implementation writes it.
 	stored, err := json.Marshal(claude)
 	if want := `{"kind":"mcp","client":"Claude","token":"01k7xrwx0e4cmfrgz8f5t0xfjn"}`; err != nil || string(stored) != want {
 		t.Errorf("the origin is stored as %s, %v", stored, err)

@@ -2,7 +2,12 @@
 import type { Column } from '@halogenhq/core';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DataTableSummary, DataTableSummaryRow } from '@/components/table/data-table-summary';
+import {
+    CardsFooterSummary,
+    CardsSummary,
+    DataTableSummary,
+    DataTableSummaryRow,
+} from '@/components/table/data-table-summary';
 import { Table, TableBody } from '@/components/ui/table';
 
 afterEach(cleanup);
@@ -31,43 +36,21 @@ const cells = [
 ];
 
 describe('DataTableSummary', () => {
-    it("heads the page's row and all the records' across the columns before the first summarized one", () => {
+    it("heads the row in the first column's own cell when that column summarizes, apart from the selection's", () => {
         render(
             <Table>
                 <DataTableSummary
-                    cells={cells}
+                    cells={[cells[0], cells[2]]}
                     schemaColumns={schemaColumns}
                     label="posts"
-                    summaries={{
-                        page: { fee: { sum: 1250.5, average: 1250.5 } },
-                        all: { fee: { sum: '3750.50', average: '1875.25' } },
-                    }}
+                    summaries={{ all: { fee: { sum: '3750.50', average: '1875.25' } } }}
                 />
             </Table>,
         );
-        const page = screen.getByRole('rowheader', { name: 'This page' });
-        expect(page.getAttribute('colspan')).toBe('2');
-        const all = screen.getByRole('rowheader', { name: 'All posts' }).closest('tr') as HTMLElement;
-        expect(within(all).getByText('Total fees')).toBeTruthy();
+        const all = screen.getByRole<HTMLTableCellElement>('rowheader', { name: 'All posts' });
+        expect(all.cellIndex).toBe(1);
         expect(within(all).getByText('$3,750.50')).toBeTruthy();
-        expect(within(all).getByText('Average')).toBeTruthy();
-        expect(within(all).getByText('$1,875.25')).toBeTruthy();
-        expect(within(all).getByText('$3,750.50').closest('td')?.className).toContain('text-end');
-    });
-
-    it("leaves out the page's row when the list has one page", () => {
-        render(
-            <Table>
-                <DataTableSummary
-                    cells={cells}
-                    schemaColumns={schemaColumns}
-                    label="posts"
-                    summaries={{ all: { fee: { sum: null, average: null } } }}
-                />
-            </Table>,
-        );
-        expect(screen.queryByRole('rowheader', { name: 'This page' })).toBeNull();
-        expect(screen.getAllByText('None')).toHaveLength(2);
+        expect(all.previousElementSibling?.textContent).toBe('');
     });
 
     it("labels the records' summaries before they come", () => {
@@ -97,5 +80,61 @@ describe('DataTableSummary', () => {
         );
         const row = screen.getByRole('rowheader', { name: 'Published' }).closest('tr') as HTMLElement;
         expect(within(row).getAllByText('$1,250.50')).toHaveLength(2);
+    });
+});
+
+describe('CardsSummary', () => {
+    const columns = [...schemaColumns.values()];
+
+    it('shows nothing for columns that summarize no value', () => {
+        const { container } = render(
+            <CardsSummary columns={[schemaColumns.get('title')!]} heading="Published" values={{}} />,
+        );
+        expect(container.innerHTML).toBe('');
+    });
+
+    it("sums up the page's cards and all the records', which wait under their terms until they come", () => {
+        render(
+            <CardsFooterSummary
+                columns={columns}
+                label="posts"
+                summaries={{ page: { fee: { sum: 10, average: 5 } } }}
+            />,
+        );
+        expect(screen.getByRole('region', { name: 'This page' }).getAttribute('aria-busy')).toBeNull();
+        const all = screen.getByRole('region', { name: 'All posts' });
+        expect(all.getAttribute('aria-busy')).toBe('true');
+        expect(within(all).getByText('Total fees')).toBeTruthy();
+    });
+});
+
+describe("an icon column's count", () => {
+    const published = {
+        ...base,
+        component: 'IconColumn',
+        name: 'published',
+        label: 'Published',
+        boolean: true,
+        labels: [
+            { value: true, label: 'Live' },
+            { value: false, label: 'Not live' },
+        ],
+        summarizers: [{ kind: 'count', icons: true }],
+    } as Column;
+    const values = {
+        published: {
+            count: 3,
+            icons: [
+                { value: true, count: 2 },
+                { value: false, count: 1 },
+            ],
+        },
+    };
+
+    it('shows them on the cards too', () => {
+        render(<CardsSummary columns={[published]} heading="All posts" values={values} />);
+        const summary = screen.getByRole('region', { name: 'All posts' });
+        expect(within(summary).getByRole('term').textContent).toBe('Published (Count)');
+        expect(within(summary).getByRole('img', { name: 'Not live' })).toBeTruthy();
     });
 });

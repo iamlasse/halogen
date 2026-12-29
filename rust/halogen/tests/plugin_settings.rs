@@ -3,7 +3,7 @@
 //! Content Security Policy or a widget of the home dashboard keeps the host's own, and one that sets a
 //! setting of one value that the host or another plugin set fails the boot, which names it.
 
-use halogen::auth::{
+use halogen::accounts::{
     Challenge, ChallengeInput, MultiFactorAuthentication, MultiFactorAuthenticationProvider, Prepared,
 };
 use halogen::csp::Directive;
@@ -145,27 +145,6 @@ impl PanelPage for Quiet {
 }
 
 impl Dashboard for Quiet {
-    type Filters = ();
-
-    fn widgets(widgets: Widgets<User>) -> Widgets<User> {
-        widgets.add::<Figures>().without::<Uptime>()
-    }
-}
-
-/// A dashboard at a slug of its own, which shows none of the panel's widgets, and so has none to
-/// leave out.
-struct Reports;
-
-impl PanelPage for Reports {
-    type User = User;
-    const SLUG: &'static str = "reports";
-
-    fn title() -> halogen::i18n::Label {
-        "Reports".into()
-    }
-}
-
-impl Dashboard for Reports {
     type Filters = ();
 
     fn widgets(widgets: Widgets<User>) -> Widgets<User> {
@@ -408,7 +387,7 @@ fn a_plugin_that_sets_what_the_host_set_is_named_in_the_boot_report() {
         "{report}"
     );
 
-    let report = boot_report(&panel().force_dark_mode().plugin::<Dusk>());
+    let report = boot_report(&panel().default_theme_mode(ThemeMode::Light).plugin::<Dusk>());
     assert!(
         report.contains("the `dusk` plugin: it sets `default_theme_mode`, which the panel sets as well"),
         "{report}"
@@ -451,12 +430,6 @@ fn the_boot_refuses_a_panels_widget_that_the_home_dashboard_cant_show() {
     let report = boot_report(&host::<Quiet>());
     assert!(
         report.contains("Quiet leaves out the widget `uptime`, which the panel doesn't add"),
-        "{report}"
-    );
-
-    let report = boot_report(&host::<Home>().dashboard::<Reports>().plugin::<Extras>());
-    assert!(
-        report.contains("Reports leaves out the panel's widget `uptime` with `without`"),
         "{report}"
     );
 }

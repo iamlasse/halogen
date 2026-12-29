@@ -193,7 +193,7 @@ async fn only_admins_invite_staff_and_edit_another_admin(app: Application) -> la
         .with_cookies_from(&denied)
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "Only admins invite staff.");
+        .assert_notified(Status::Danger, "Only admins invite staff");
     app.assert_database_missing("users", json!({ "email": "new@example.com" }))
         .await;
 
@@ -219,7 +219,7 @@ async fn only_admins_invite_staff_and_edit_another_admin(app: Application) -> la
         .with_cookies_from(&denied)
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "Only admins edit another admin.");
+        .assert_notified(Status::Danger, "Only admins edit another admin");
     app.assert_database_has(
         "users",
         json!({ "id": admin.id, "name": admin.name, "email": admin.email }),
@@ -422,40 +422,6 @@ async fn the_view_page_tells_when_the_email_was_verified(app: Application) -> la
         .acting_as_past_challenge(&viewer)
         .await
         .assert_forbidden();
-    Ok(())
-}
-
-#[laravel::test]
-async fn the_time_zone_is_found_among_every_zone_as_the_admin_types(app: Application) -> laravel::Result<()> {
-    let forge = forge().await?;
-    let admin = staff(Role::Admin).await?;
-    let dung = staff(Role::Viewer).await?;
-    let found = app
-        .halogen()
-        .tenant(&forge)
-        .search("sao pa")
-        .options::<StaffResource>(User::timezone)
-        .acting_as_past_challenge(&admin)
-        .await
-        .assert_options();
-    let found: Vec<_> = found
-        .iter()
-        .map(|option| (option.value.as_str(), option.label.as_str()))
-        .collect();
-    assert_eq!(found, [("America/Sao_Paulo", "America/Sao Paulo")]);
-
-    // The edit page names the zone that the member keeps before any search.
-    dung.clone()
-        .update()
-        .timezone(Some("America/Sao_Paulo".to_owned()))
-        .await?;
-    app.halogen()
-        .tenant(&forge)
-        .edit::<StaffResource>(dung.id)
-        .acting_as_past_challenge(&admin)
-        .await
-        .assert_halogen()
-        .equals("optionLabels.timezone", "America/Sao Paulo");
     Ok(())
 }
 

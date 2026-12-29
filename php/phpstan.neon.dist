@@ -1,0 +1,20 @@
+includes:
+    - extension.neon
+
+parameters:
+    level: max
+    parseModelCastsMethod: true
+    paths:
+        - react/src
+        - react/tests
+        - src
+        - tests
+        - svelte/src
+        - svelte/tests
+        - vue/src
+        - vue/tests
+    excludePaths:
+        analyse:
+            - tests/Fixtures/Faults
+    databaseMigrationsPath:
+        - tests/Fixtures/database/migrations

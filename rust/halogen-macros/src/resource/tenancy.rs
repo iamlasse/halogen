@@ -33,6 +33,31 @@ pub(super) fn tenancy(args: &Args, resource: &Ident, user: &syn::Path, lists_its
                 }
             }
         });
+        let unique = if args.tenancy.without_tenant_scope {
+            quote! {
+                #[allow(dead_code)]
+                fn tenant_unique(rule: ::laravel::validation::Unique) -> ::laravel::validation::Unique {
+                    rule
+                }
+            }
+        } else {
+            quote! {
+                /// A `unique` rule of a relation manager kept to the request's tenant's records, as the
+                /// resource that owns the model keeps its own.
+                #[allow(dead_code)]
+                fn tenant_unique(rule: ::laravel::validation::Unique) -> ::laravel::validation::Unique {
+                    let owner = ::halogen::macro_support::owner_of::<
+                        ResourceModel,
+                        ::laravel::db::Condition,
+                        ::laravel::model::CreateBuilder<ResourceModel>,
+                    >(::core::option::Option::None);
+                    match owner.and_then(|owner| (owner.condition)()) {
+                        ::core::option::Option::Some(condition) => rule.filter(condition),
+                        ::core::option::Option::None => rule,
+                    }
+                }
+            }
+        };
         return TenancyCode {
             items: quote! {
                 /// The records of every tenant: a resource that no tenant owns reaches what its `query` does.
@@ -86,14 +111,15 @@ pub(super) fn tenancy(args: &Args, resource: &Ident, user: &syn::Path, lists_its
                     ::core::result::Result::Ok(())
                 }
 
-                #[allow(dead_code)]
-                fn tenant_unique(rule: ::laravel::validation::Unique) -> ::laravel::validation::Unique {
-                    rule
-                }
+                #unique
 
                 #[allow(dead_code)]
                 fn tenant_ownership() -> ::halogen::tenancy::TenantOwnership {
                     #ownership
+                }
+
+                fn tenant_reach() -> ::core::option::Option<fn() -> ::laravel::db::Condition> {
+                    ::core::option::Option::None
                 }
             },
             boot: TokenStream::new(),
@@ -292,6 +318,14 @@ pub(super) fn tenancy(args: &Args, resource: &Ident, user: &syn::Path, lists_its
             TenantOwner::condition(#owner, key)
         }
 
+        /// The condition of the records that a list of the tenants' shared records counts: the request's tenant's, and
+        /// none when no tenant was identified.
+        fn tenant_reach() -> ::core::option::Option<fn() -> ::laravel::db::Condition> {
+            ::core::option::Option::Some(|| {
+                tenant_condition().unwrap_or_else(::halogen::macro_support::no_record::<ResourceModel>)
+            })
+        }
+
         /// `query`, kept to the request's tenant's records, before the resource's `query` hook. It
         /// reaches nothing when no tenant was identified.
         fn tenant_scope(query: ::laravel::db::Builder<ResourceModel>) -> ::laravel::db::Builder<ResourceModel> {
@@ -384,27 +418,7 @@ pub(super) fn tenancy(args: &Args, resource: &Ident, user: &syn::Path, lists_its
         ) {
             problems.push(problem);
         }
-        // What holds the tenant, which no field, column or filter may write or filter: the column
-        // and the relations whose key it is, or the join table's relation; for a parent, its foreign
-        // key, which the form may write.
-        let owning: ::std::vec::Vec<&str> = match tenant_owned_by() {
-            ::halogen::tenancy::Ownership::Column(column) => ::core::iter::once(column)
-                .chain(
-                    <ResourceModel as ::laravel::model::Model>::META
-                        .columns
-                        .iter()
-                        .filter(|field| field.name == column)
-                        .flat_map(|field| field.relations.iter().copied()),
-                )
-                .collect(),
-            ::halogen::tenancy::Ownership::Parent { relation, .. } => <ResourceModel as ::laravel::model::Model>::META
-                .columns
-                .iter()
-                .filter(|field| field.relations.contains(&relation))
-                .map(|field| field.name)
-                .collect(),
-            ::halogen::tenancy::Ownership::Pivot(relation) => ::std::vec![relation],
-        };
+        let owning = ::halogen::macro_support::tenant_owning::<ResourceModel>(tenant_owned_by());
         problems.extend(::halogen::macro_support::tenant_problems(
             ::core::stringify!(#resource),
             tenant_ownership(),

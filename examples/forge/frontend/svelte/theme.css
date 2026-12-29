@@ -1,0 +1,5 @@
+/* The Forge's theme (`react/theme.css`), over the stylesheet of Svelte's renderer. */
+
+@import '@halogenhq/svelte/app.css';
+
+@source '.';

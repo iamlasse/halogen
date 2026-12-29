@@ -1,291 +1,166 @@
 <script setup lang="ts">
+import { errorId, fieldWidth, formatPattern, textValue, type TextInput } from '@halogenhq/core';
 import {
-    errorId,
-    fieldWidth,
-    formatMoney,
-    formatPattern,
-    parseMoney,
-    textValue,
-    type FieldBase,
-    type TextInput,
-} from '@halogenhq/core';
-import { currencyAffix, numberInputText, readNumber } from '@halogenhq/core/number-input';
+    amountInputMode,
+    amountOf,
+    currencyAffix,
+    numberInputText,
+    readNumber,
+    stepOf,
+} from '@halogenhq/core/number-input';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { stepBy, stepFromKey } from '@ui-sdk/core/number';
-import { CopyIcon, EyeIcon, EyeOffIcon } from '@lucide/vue';
-import { computed, ref, shallowRef, watch } from 'vue';
-import FieldHeading from '@/components/fields/field-heading.vue';
-import FieldHelperText from '@/components/fields/field-helper-text.vue';
-import FieldActions from '@/components/fields/form-actions.vue';
+import { computed } from 'vue';
+import { FieldHeading, FieldHelperText, useLabelInside } from '@/components/fields/field-label';
 import { useHasAffixActions } from '@/components/fields/form-actions';
-import { controlState, groupControlState } from '@/components/fields/control-state';
-import Icon from '@/components/icon.vue';
-import FieldError from '@/components/ui/field/field-error.vue';
-import Field from '@/components/ui/field/field.vue';
-import Input from '@/components/ui/input.vue';
-import InputGroup from '@/components/ui/input-group/input-group.vue';
-import InputGroupAddon from '@/components/ui/input-group/input-group-addon.vue';
-import InputGroupButton from '@/components/ui/input-group/input-group-button.vue';
-import InputGroupInput from '@/components/ui/input-group/input-group-input.vue';
-import InputGroupText from '@/components/ui/input-group/input-group-text.vue';
-import { PasswordInput, PasswordInputControl, PasswordInputToggle } from '@ui-sdk/vue/password-input';
-import { copyText } from '@/lib/clipboard';
-import { cn } from '@/lib/cn';
+import PasswordBox from '@/components/fields/password-box.vue';
+import type { ControlEmits, ControlProps } from '@/components/fields/props';
+import TextInputAffixes from '@/components/fields/text-input-affixes.vue';
+import { useTypedText } from '@/components/fields/use-typed-text';
+import { Field, FieldError } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupInput } from '@/components/ui/input-group';
 import { useFormattingLocale } from '@/lib/format';
-import { useTranslator } from '@/lib/i18n';
 
-const textOf = (written: unknown) => (written == null ? '' : String(written));
+// A number input reads what is typed in the page's formatting locale, as "1,5" in Vietnamese, and writes a JSON number,
+// or the text as typed when the locale can't read it, which the server refuses as a field error. A money mask groups
+// with its own separators whatever the locale. A password always starts empty, since the record never sends it.
+const { component, value, id, ariaDescribedBy, error, disabled } = defineProps<ControlProps<TextInput>>();
+const emit = defineEmits<ControlEmits>();
 
-// A text prefix or suffix sits on a muted add-on of its own, apart from what the user types, with a divider in the
-// frame's colour.
-const MUTED_PREFIX = 'self-stretch rounded-s-inherit border-e border-input bg-inset pe-2.5';
-const MUTED_SUFFIX = 'self-stretch rounded-e-inherit border-s border-input bg-inset ps-2.5';
-
-// A number input reads what is typed in the page's formatting locale, as "1,5" in Vietnamese, and writes a JSON
-// number, or the text as typed when the locale can't read it, which the server refuses as a field error. A money mask
-// groups with its own separators whatever the locale. A password always starts empty, since the record never sends it.
-const { component, value, change, blur, id, ariaDescribedBy, error, disabled } = defineProps<{
-    component: TextInput;
-    // What the field holds, as the store's snapshot gave it. A value the input didn't write, such as a reset one,
-    // replaces what the user typed.
-    value: unknown;
-    change: (value: FormDataConvertible) => void;
-    blur?: () => void;
-    id: string;
-    ariaDescribedBy?: string;
-    error?: string;
-    disabled: boolean;
-}>();
-
-const t = useTranslator();
 const locale = useFormattingLocale();
-
-const { name, required, placeholder, maxLength, minLength, pattern, inputMode } = component;
-const { prefix, suffix, prefixIcon, suffixIcon, minValue, maxValue, step, readOnly } = component;
-const { prefixActions, suffixActions, mask, datalist, copyable, currency } = component;
-
-const money = mask && 'money' in mask ? mask.money : undefined;
-const shape = mask && 'pattern' in mask ? mask.pattern : undefined;
-const isNumber = component.type === 'number' || !!currency;
+const money = computed(() => (component.mask && 'money' in component.mask ? component.mask.money : undefined));
+const shape = computed(() => (component.mask && 'pattern' in component.mask ? component.mask.pattern : undefined));
+const isNumber = computed(() => component.type === 'number' || !!component.currency);
 // A number in the page's locale is a spinbutton on a text input, as WAI-ARIA's pattern has it; a money mask's fixed
 // separators keep a plain text box.
-const spins = isNumber && !money;
-const isPassword = component.type === 'password';
-const revealable = isPassword && !!component.revealable;
-
-const read = (text: string) => (money ? parseMoney(text, money) : readNumber(text, locale.value, currency));
-const show = (written: unknown) =>
-    money ? formatMoney(written, money) : numberInputText(written, locale.value, currency);
-
-// As the user typed it, until a value that the input didn't write, such as a reset one, replaces it, which shows as
-// `show` writes it.
-const numberText = ref(show(value));
-const shown = shallowRef(value);
-watch(
-    () => value,
-    (next) => {
-        if (shown.value !== next) {
-            shown.value = next;
-            numberText.value = show(next);
-        }
-    },
+const spins = computed(() => isNumber.value && !money.value);
+const isPassword = computed(() => component.type === 'password');
+const symbol = computed(() => (component.currency ? currencyAffix(locale.value, component.currency) : undefined));
+const copies = computed(() => !!component.copyable && !isPassword.value);
+const listId = computed(() => (component.datalist?.length ? `${id}-suggestions` : undefined));
+const width = computed(() => fieldWidth(component));
+const labelInside = useLabelInside(() => component);
+const hasActions = useHasAffixActions(
+    () => component.prefixActions,
+    () => component.suffixActions,
 );
-const writeNumber = (next: string, written: FormDataConvertible) => {
-    numberText.value = next;
-    shown.value = written;
-};
 
-const symbol = currency ? currencyAffix(locale.value, currency) : undefined;
-const prefixText = symbol?.side === 'start' ? symbol.symbol : prefix;
-const suffixText = symbol?.side === 'end' ? symbol.symbol : suffix;
+const show = (written: FormDataConvertible) => numberInputText(written, locale.value, component);
+const number = useTypedText(() => value, show);
+const text = computed(() => (value == null ? '' : String(amountOf(value, component))));
+const shown = computed(() =>
+    isNumber.value ? number.text.value : isPassword.value ? (typeof value === 'string' ? value : '') : text.value,
+);
 
-const hasActions = useHasAffixActions(prefixActions, suffixActions);
-const listId = datalist?.length ? `${id}-suggestions` : undefined;
-const box = cn('h-control', controlState({ readOnly, disabled }), fieldWidth(component));
+const hasBox = computed(
+    () =>
+        labelInside.value ||
+        !!(symbol.value || component.prefix || component.suffix || component.prefixIcon || component.suffixIcon) ||
+        copies.value ||
+        hasActions.value,
+);
 
-const shownText = () =>
-    isNumber ? numberText.value : isPassword ? (typeof value === 'string' ? value : '') : textOf(value);
-
-const controlAttrs = computed(() => ({
+const control = computed(() => ({
     id,
-    name,
-    type: isNumber ? 'text' : (component.type ?? 'text'),
-    required,
+    type: isNumber.value ? 'text' : (component.type ?? 'text'),
     disabled,
-    readOnly: readOnly ?? undefined,
-    placeholder: placeholder ?? undefined,
-    maxLength: maxLength ?? undefined,
-    minLength: minLength ?? undefined,
-    pattern: pattern ?? undefined,
-    inputMode: money
-        ? money.precision > 0
-            ? 'decimal'
-            : 'numeric'
-        : (inputMode ?? (isNumber ? 'decimal' : undefined)),
-    list: listId,
-    role: spins ? 'spinbutton' : undefined,
-    'aria-valuenow': spins && typeof value === 'number' ? value : undefined,
-    'aria-valuemin': spins ? (minValue ?? undefined) : undefined,
-    'aria-valuemax': spins ? (maxValue ?? undefined) : undefined,
-    autoCapitalize: component.autocapitalize ?? undefined,
-    autoComplete: component.autocomplete ?? (isPassword ? 'new-password' : undefined),
+    readOnly: component.readOnly ?? undefined,
+    placeholder: component.placeholder ?? undefined,
+    maxlength: component.maxLength ?? undefined,
+    minlength: component.minLength ?? undefined,
+    pattern: component.pattern ?? undefined,
+    inputmode: amountInputMode(component) ?? component.inputMode ?? (isNumber.value ? ('decimal' as const) : undefined),
+    list: listId.value,
+    role: spins.value ? 'spinbutton' : undefined,
+    'aria-valuenow': spins.value && typeof value === 'number' ? amountOf(value, component) : undefined,
+    'aria-valuemin': spins.value ? amountOf(component.minValue, component) : undefined,
+    'aria-valuemax': spins.value ? amountOf(component.maxValue, component) : undefined,
+    autocapitalize: component.autocapitalize ?? undefined,
+    autocomplete: component.autocomplete ?? (isPassword.value ? 'new-password' : undefined),
     'aria-invalid': !!error,
     'aria-describedby': ariaDescribedBy,
 }));
 
-const onType = (text: string) => {
-    if (!isNumber) return change(textValue(component, shape ? formatPattern(text, shape) : text));
-    const next = read(text);
-    writeNumber(text, next);
-    change(next);
-};
+function type(typed: string) {
+    if (!isNumber.value) {
+        return emit('change', textValue(component, shape.value ? formatPattern(typed, shape.value) : typed));
+    }
+    const next = readNumber(typed, locale.value, component);
+    number.write(typed, next);
+    emit('change', next);
+}
 
-const onKeyDown = (event: KeyboardEvent) => {
+function onKeydown(event: KeyboardEvent) {
     // Up and Down step the number, while Left, Right, Home and End stay the caret's.
-    const move = spins && !readOnly ? stepFromKey(event, { arrows: 'vertical' }) : null;
+    const move = spins.value && !component.readOnly ? stepFromKey(event, { arrows: 'vertical' }) : null;
     if (!move?.direction) return;
     event.preventDefault();
-    const range = { min: minValue ?? -Infinity, max: maxValue ?? Infinity, step: step ?? 1 };
-    const next = stepBy(typeof value === 'number' ? value : (minValue ?? 0), move, range);
-    writeNumber(show(next), next);
-    change(next);
-};
+    const { minValue, maxValue } = component;
+    // Text whose digits a number would round, or that isn't one, stays as it is.
+    const from = typeof value === 'string' ? readNumber(value) : value;
+    if (typeof from === 'string') return;
+    const range = { min: minValue ?? -Infinity, max: maxValue ?? Infinity, step: stepOf(component) };
+    const next = stepBy(typeof from === 'number' ? from : (minValue ?? 0), move, range);
+    number.write(show(next), next);
+    emit('change', next);
+}
 
-const onEditBlur = () => {
-    if (money || currency) writeNumber(show(value), value as FormDataConvertible);
-    blur?.();
-};
-
-const copy = copyable && !isPassword;
-const copyTextOf = () => copyText(textOf(value), t);
-const copyLabel = computed(() => t('table.copy', { label: component.label }));
-
-const showsGroup = computed(
-    () => !!(prefixText || suffixText || prefixIcon || suffixIcon || revealable || copy || hasActions.value),
-);
-
-// A revealable password is Password Input's: it holds the value and the field's state, and sets the input's type.
-// What the field says of its control, beside what the primitive keeps for itself. A field that says nothing of an
-// attribute leaves the primitive's own in place, as a password's `autocapitalize`.
-const passwordAttrs = computed(() => {
-    const { type: _type, name: _name, required: _required, ...rest } = controlAttrs.value;
-    return Object.fromEntries(Object.entries(rest).filter(([, given]) => given !== undefined));
-});
+function onBlur() {
+    if (money.value || component.currency) number.write(show(value), value);
+    emit('blur');
+}
 </script>
 
 <template>
-    <Field :data-invalid="!!error">
-        <FieldHeading :component :id />
-        <template v-if="showsGroup">
-            <PasswordInput
-                v-if="revealable"
-                :value="typeof value === 'string' ? value : ''"
-                :name
-                :required
-                :disabled
-                :read-only="readOnly ?? undefined"
-                :auto-complete="controlAttrs.autoComplete"
-                @update:value="(next: string) => change(textValue(component, next))"
-            >
-                <!-- A disabled group is inactive as a whole, its prefix and suffix included. -->
-                <template #render="{ props }">
-                    <InputGroup v-bind="props" :aria-disabled="disabled || undefined" :class="box">
-                        <PasswordInputControl>
-                            <!-- The field's own attributes win over the primitive's, so the input keeps the id its
-                                 label names and a saved focus finds. -->
-                            <template #render="{ props: control }">
-                                <InputGroupInput
-                                    v-bind="{ ...control, ...passwordAttrs }"
-                                    :class="groupControlState({ disabled })"
-                                />
-                            </template>
-                        </PasswordInputControl>
-                        <template v-if="prefixText || prefixIcon">
-                            <InputGroupAddon align="inline-start" :class="cn(prefixText && MUTED_PREFIX)">
-                                <InputGroupText v-if="prefixText">{{ prefixText }}</InputGroupText>
-                                <Icon v-if="prefixIcon" :name="prefixIcon" aria-hidden="true" />
-                            </InputGroupAddon>
-                        </template>
-                        <FieldActions :actions="prefixActions" place="affix" align="inline-start" />
-                        <template v-if="suffixText || suffixIcon || copy || revealable">
-                            <InputGroupAddon align="inline-end" :class="cn(suffixText && MUTED_SUFFIX)">
-                                <Icon v-if="suffixIcon" :name="suffixIcon" aria-hidden="true" />
-                                <InputGroupText v-if="suffixText">{{ suffixText }}</InputGroupText>
-                                <InputGroupButton
-                                    v-if="copy"
-                                    size="icon-xs"
-                                    :aria-label="copyLabel"
-                                    :disabled="value == null || value === ''"
-                                    @click="copyTextOf"
-                                >
-                                    <CopyIcon />
-                                </InputGroupButton>
-                                <PasswordInputToggle :aria-label="t('forms.fields.password.show')">
-                                    <template #render="{ props: toggleProps, children }">
-                                        <InputGroupButton size="icon-xs" v-bind="toggleProps">
-                                            <component :is="children" />
-                                        </InputGroupButton>
-                                    </template>
-                                    <template #default="{ state }">
-                                        <EyeOffIcon v-if="state?.visible" />
-                                        <EyeIcon v-else />
-                                    </template>
-                                </PasswordInputToggle>
-                            </InputGroupAddon>
-                        </template>
-                        <FieldActions :actions="suffixActions" place="affix" align="inline-end" />
-                    </InputGroup>
-                </template>
-            </PasswordInput>
-            <InputGroup v-else :aria-disabled="disabled || undefined" :class="box">
-                <!-- The control comes first, as it does in react: an add-on sorts itself beside it, and a screen reader
-                     hears the value before the symbol. -->
-                <InputGroupInput
-                    v-bind="controlAttrs"
-                    :model-value="shownText()"
-                    :class="groupControlState({ disabled })"
-                    @update:model-value="onType"
-                    @keydown="onKeyDown"
-                    @blur="onEditBlur"
-                />
-                <template v-if="prefixText || prefixIcon">
-                    <InputGroupAddon align="inline-start" :class="cn(prefixText && MUTED_PREFIX)">
-                        <InputGroupText v-if="prefixText">{{ prefixText }}</InputGroupText>
-                        <Icon v-if="prefixIcon" :name="prefixIcon" aria-hidden="true" />
-                    </InputGroupAddon>
-                </template>
-                <FieldActions :actions="prefixActions" place="affix" align="inline-start" />
-                <template v-if="suffixText || suffixIcon || copy">
-                    <InputGroupAddon align="inline-end" :class="cn(suffixText && MUTED_SUFFIX)">
-                        <Icon v-if="suffixIcon" :name="suffixIcon" aria-hidden="true" />
-                        <InputGroupText v-if="suffixText">{{ suffixText }}</InputGroupText>
-                        <InputGroupButton
-                            v-if="copy"
-                            size="icon-xs"
-                            :aria-label="copyLabel"
-                            :disabled="value == null || value === ''"
-                            @click="copyTextOf"
-                        >
-                            <CopyIcon />
-                        </InputGroupButton>
-                    </InputGroupAddon>
-                </template>
-                <FieldActions :actions="suffixActions" place="affix" align="inline-end" />
-            </InputGroup>
-        </template>
+    <Field :data-invalid="!!error" :data-disabled="disabled || undefined">
+        <FieldHeading v-if="!labelInside" :id="id" :component="component" />
+        <PasswordBox
+            v-if="isPassword && component.revealable"
+            :value="shown"
+            :name="component.name"
+            :required="component.required"
+            :control="control"
+            :class="width"
+            @value-change="type"
+            @blur="onBlur"
+        >
+            <TextInputAffixes :id="id" :component="component" :label-inside="labelInside" :symbol="symbol" />
+        </PasswordBox>
+        <!-- A disabled group is inactive as a whole, its prefix and suffix included. -->
+        <InputGroup v-else-if="hasBox" :aria-disabled="disabled || undefined" :class="width">
+            <InputGroupInput
+                v-bind="control"
+                :name="component.name"
+                :value="shown"
+                :required="component.required"
+                @value-change="type"
+                @keydown="onKeydown"
+                @blur="onBlur"
+            />
+            <TextInputAffixes
+                :id="id"
+                :component="component"
+                :label-inside="labelInside"
+                :symbol="symbol"
+                :copied="copies ? text : undefined"
+            />
+        </InputGroup>
         <Input
             v-else
-            v-bind="controlAttrs"
-            :model-value="shownText()"
-            :class="box"
-            @update:model-value="onType"
-            @keydown="onKeyDown"
-            @blur="onEditBlur"
+            v-bind="control"
+            :name="component.name"
+            :value="shown"
+            :required="component.required"
+            :class="width"
+            @value-change="type"
+            @keydown="onKeydown"
+            @blur="onBlur"
         />
         <datalist v-if="listId" :id="listId">
-            <option v-for="suggestion in datalist" :key="suggestion" :value="suggestion" />
+            <option v-for="suggestion in component.datalist" :key="suggestion" :value="suggestion" />
         </datalist>
-        <FieldHelperText :component :id :value />
+        <FieldHelperText :id="id" :component="component" :value="value" />
         <FieldError :id="errorId(id)">{{ error }}</FieldError>
     </Field>
 </template>

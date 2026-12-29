@@ -8,6 +8,7 @@ use crate::action::ActionName;
 use crate::entries::tests::record;
 use crate::form::OPTIONS_LIMIT;
 use crate::model_column::fixtures::{Post, User};
+use crate::ready::ready;
 use crate::resource::{PageHeaders, TableQuery};
 use crate::schema::{Color, ColumnLayout, Icon};
 
@@ -23,7 +24,9 @@ fn table() -> Table<Post> {
         .filters((
             TernaryFilter::new(Post::PUBLISHED_AT).name("scheduled"),
             TernaryFilter::new(Post::PUBLISHED),
-            SelectFilter::new(Post::TITLE).label("Exact title"),
+            SelectFilter::new(Post::TITLE)
+                .label("Exact title")
+                .options([("Hello", "Hello")]),
         ))
 }
 
@@ -105,12 +108,12 @@ fn a_filter_or_a_named_sort_without_its_closure_is_a_boot_problem() {
         [
             "Posts's `mine` filter keeps every record: give it its query with `query_with`",
             "Posts's `has_comments` filter keeps every record: give it its query with `query_with`",
-            "Posts's `next` sort orders nothing: give `Sort::named(\"next\", ..)` its order with `query_with`",
+            "Posts's `next` sort orders nothing: give `Sort::named(\"next\", ..)` its order with `order_with`",
         ]
     );
     let given = Table::<Post>::new()
-        .filters((QueryFilter::new("mine").query_with(|query: Vec<String>, _: &String| query),))
-        .default_sort_by([Sort::named("next", SortDirection::Asc).query_with(|query: Vec<String>, _| query)]);
+        .filters((QueryFilter::new("mine").scope(|query: Vec<String>| query),))
+        .default_sort_by([Sort::named("next", SortDirection::Asc).order_with(|query: Vec<String>, _| query)]);
     assert!(given.spec.list_problems("Posts").is_empty());
 }
 
@@ -432,16 +435,25 @@ fn a_nullable_bool_is_filtered_on_its_value() {
     );
 }
 
-fn ready<T>(future: impl Future<Output = T>) -> T {
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match std::pin::pin!(future).poll(&mut context) {
-        std::task::Poll::Ready(output) => output,
-        std::task::Poll::Pending => panic!("the future isn't ready"),
-    }
-}
-
+#[derive(Clone, serde::Serialize)]
 struct Viewer {
     is_admin: bool,
+}
+
+impl laravel::auth::Authenticatable for Viewer {
+    type Id = i64;
+
+    fn auth_id(&self) -> i64 {
+        1
+    }
+
+    fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
 }
 
 fn view_rating(viewer: &Viewer) -> bool {
@@ -589,6 +601,63 @@ fn a_column_shows_only_to_the_users_its_ability_allows() {
     assert_eq!(table.sort_columns("rating"), Some(vec!["rating"]));
     assert_eq!(table.constraints(None, &values).len(), 2);
     assert!(!table.is_withheld("rating") && table.is_withheld("body"));
+}
+
+async fn unread(table: &TableSpec, query: &str) -> Vec<String> {
+    table.unread(&TableQuery::parse(query), &None::<&Viewer>).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_run_on_every_match_names_what_the_table_doesnt_read() {
+    let table = Table::<Post>::new()
+        .columns((
+            TextColumn::new(Post::TITLE).searchable_individually(),
+            TextColumn::new(Post::RATING),
+        ))
+        .filters((
+            TernaryFilter::new(Post::PUBLISHED),
+            SelectFilter::new(Post::RATING)
+                .options([("1", "Poor"), ("5", "Great")])
+                .multiple(),
+            DateFilter::new(Post::PUBLISHED_AT),
+            QueryFilter::new("mine").scope(|query: Vec<String>| query),
+        ))
+        .tabs([Tab::new("all"), Tab::new("published").filter(Post::PUBLISHED, true)])
+        .spec;
+    for read in [
+        "",
+        "filter[]=",
+        "sort=-unknown&group=unknown&page=9",
+        "tab=published&search_columns[title]=ann&filter[published]=0&filter[mine]=1",
+        "filter[rating][]=1&filter[rating][]=5&filter[published_at]=2026-01-01..",
+    ] {
+        assert!(unread(&table, read).await.is_empty(), "{read}");
+    }
+    for (query, name) in [
+        ("tab=archive", "tab"),
+        ("search_columns[rating]=5", "search_columns.rating"),
+        ("search_columns[unknown]=5", "search_columns.unknown"),
+        ("layout=board", "layout"),
+        ("layout=calendar", "layout"),
+        ("filter[unknown]=1", "filters.unknown"),
+        ("filter[published]=maybe", "filters.published"),
+        ("filter[rating][]=1&filter[rating][]=9", "filters.rating"),
+        ("filter[published_at]=last_9_days", "filters.published_at"),
+        ("filter[published_at]=..", "filters.published_at"),
+        ("filter[mine]=x", "filters.mine"),
+    ] {
+        assert_eq!(unread(&table, query).await, [name], "{query}");
+    }
+    let unsearchable = Table::<Post>::new().columns((TextColumn::new(Post::TITLE),)).spec;
+    assert_eq!(unread(&unsearchable, "search=ann&tab=all").await, ["search", "tab"]);
+}
+
+#[tokio::test]
+async fn a_withheld_filter_reads_as_an_unknown_one() {
+    let table = |is_admin| ready(rated().spec.for_user(Some(&Viewer { is_admin }))).unwrap();
+    assert!(unread(&table(true), "filter[rated]=1").await.is_empty());
+    assert_eq!(unread(&table(false), "filter[rated]=1").await, ["filters.rated"]);
+    assert_eq!(unread(&table(false), "filter[rated]=maybe").await, ["filters.rated"]);
 }
 
 #[test]
@@ -1053,44 +1122,31 @@ fn layout_empty_state_and_polling_are_in_the_schema() {
 }
 
 #[test]
-fn a_polling_toggle_needs_a_poll() {
+fn a_polling_toggle_shows_on_a_table_that_polls() {
     let toggled = table().poll(Duration::from_secs(30)).polling_toggle();
     assert_eq!(
         serde_json::to_value(toggled.to_schema()).unwrap()["pollingToggle"],
         json!(true)
     );
-    assert!(toggled.spec.list_problems("Comments").is_empty());
-    assert_eq!(
-        table().polling_toggle().spec.list_problems("Comments"),
-        ["Comments's `polling_toggle()` toggles nothing: add `poll(..)` to the table"]
-    );
+    let still = serde_json::to_value(table().polling_toggle().to_schema()).unwrap();
+    assert!(still.get("pollingToggle").is_none());
 }
 
 #[test]
-fn selection_persistence_density_and_column_manager_are_in_the_schema_and_survive_a_user_check() {
+fn selection_persistence_and_density_are_in_the_schema_and_survive_a_user_check() {
     let plain = serde_json::to_value(table().to_schema()).unwrap();
-    for key in [
-        "selectable",
-        "withoutQueryPersistence",
-        "density",
-        "columnManagerLayout",
-        "columnManagerColumns",
-    ] {
+    for key in ["selectable", "withoutQueryPersistence", "density"] {
         assert!(plain.get(key).is_none(), "{key}");
     }
     let table = table()
         .selectable()
         .without_query_persistence()
-        .density(TableDensity::Comfortable)
-        .column_manager_layout(ColumnManagerLayout::Modal)
-        .column_manager_columns(2);
+        .density(TableDensity::Comfortable);
     let checked = ready(table.spec.for_user(Some(&Viewer { is_admin: false }))).unwrap();
     let schema = serde_json::to_value(checked.to_schema()).unwrap();
     assert_eq!(schema["selectable"], json!(true));
     assert_eq!(schema["withoutQueryPersistence"], json!(true));
     assert_eq!(schema["density"], json!("comfortable"));
-    assert_eq!(schema["columnManagerLayout"], json!("modal"));
-    assert_eq!(schema["columnManagerColumns"], json!(2));
 }
 
 #[test]
@@ -1190,6 +1246,27 @@ fn a_layout_and_a_group_keep_only_the_columns_that_the_user_sees() {
     assert!(reader.column_groups.is_empty());
 }
 
+#[laravel::test(app = crate::i18n::tests::localized)]
+fn a_table_reads_its_groups_and_its_filters_sections_in_each_requests_locale(_app: laravel::Application) {
+    let table = Table::<Post>::new()
+        .column_group(ColumnGroup::new("Calendar", (TextColumn::new(Post::VIEWS),)))
+        .filters([TernaryFilter::new(Post::PUBLISHED)])
+        .filters_form_schema([FiltersSection::new("Calendar")
+            .description("Starts at")
+            .filters(["published"])]);
+    let words = || {
+        let schema = serde_json::to_value(table.to_schema()).unwrap();
+        json!([
+            schema["columnGroups"][0]["label"],
+            schema["filtersFormSchema"][0]["heading"],
+            schema["filtersFormSchema"][0]["description"],
+        ])
+    };
+    assert_eq!(words(), json!(["Calendar", "Calendar", "Starts at"]));
+    crate::i18n::set_locale("vi");
+    assert_eq!(words(), json!(["Lịch", "Lịch", "Bắt đầu"]));
+}
+
 #[test]
 fn a_table_is_read_only_for_the_users_its_ability_allows() {
     let table = Table::<Post>::new()
@@ -1205,18 +1282,16 @@ fn a_table_is_read_only_for_the_users_its_ability_allows() {
 }
 
 #[test]
-fn rows_that_do_something_else_on_a_click_lead_nowhere_and_carry_their_color() {
+fn rows_say_what_a_click_does_and_carry_their_color() {
     let table = Table::<Post>::new()
         .columns((TextColumn::new(Post::TITLE),))
         .record_click(RecordClick::Select)
         .record_color_with(|_: &Post| Some(Color::Danger))
-        .open_record_url_in_new_tab()
         .striped()
         .column_borders()
         .heading("Posts")
         .description("Every post")
         .without_stacked_on_mobile();
-    assert_eq!(table.spec.record_url_of(&record(&Post)), RecordUrl::Disabled);
     assert_eq!(
         table.spec.computed_states(&record(&Post), LazyStates::Inline)[schema::RECORD_COLOR],
         json!("danger")
@@ -1224,7 +1299,6 @@ fn rows_that_do_something_else_on_a_click_lead_nowhere_and_carry_their_color() {
     let schema = serde_json::to_value(table.to_schema()).unwrap();
     for (key, value) in [
         ("recordClick", json!("select")),
-        ("openRecordUrlInNewTab", json!(true)),
         ("striped", json!(true)),
         ("columnBorders", json!(true)),
         ("heading", json!("Posts")),
@@ -1233,8 +1307,6 @@ fn rows_that_do_something_else_on_a_click_lead_nowhere_and_carry_their_color() {
     ] {
         assert_eq!(schema[key], value, "{key}");
     }
-    let page = Table::<Post>::new().record_click(RecordClick::Page);
-    assert_eq!(page.spec.record_url_of(&record(&Post)), RecordUrl::Page);
 }
 
 #[test]

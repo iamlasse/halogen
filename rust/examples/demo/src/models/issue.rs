@@ -1,13 +1,13 @@
-use halogen::i18n::Catalog;
 use halogen_translatable::spatie_translatable::{self, HasTranslations};
 use laravel::auth::{Access, policy};
 use laravel::db::Json;
+use laravel::lang;
 use laravel::model::{BelongsTo, Faker, IntoCreate, MorphTo, MorphType, create, factory, model, morph};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::models::{Meetup, Post, Publication, Records, User};
+use crate::models::{Meetup, Post, Publication, User};
 
 /// Where an issue is on its way to the readers.
 #[derive(
@@ -15,12 +15,12 @@ use crate::models::{Meetup, Post, Publication, Records, User};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum IssueStatus {
-    #[label(Records::IssueStatusDraft)]
+    #[label("Draft")]
     Draft,
     /// Goes out at its `send_at`.
-    #[label(Records::IssueStatusScheduled)]
+    #[label("Scheduled")]
     Scheduled,
-    #[label(Records::IssueStatusSent)]
+    #[label("Sent")]
     Sent,
 }
 
@@ -96,6 +96,10 @@ pub struct Issue {
     /// When a scheduled issue goes out.
     pub send_at: Option<Timestamp>,
     pub sent_at: Option<Timestamp>,
+    /// The readers whom a sent issue goes to.
+    pub readers: Option<i32>,
+    /// The readers whose email has left so far.
+    pub reached: Option<i32>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
@@ -153,7 +157,7 @@ impl IssuePolicy {
     /// Sends the issue to the subscribers, once.
     pub fn send(user: &User, issue: &Issue) -> Access {
         match issue.status {
-            IssueStatus::Sent => Access::deny(Records::IssueSent.message()),
+            IssueStatus::Sent => Access::deny(lang::get!("Already sent")),
             _ => composes(user),
         }
     }
@@ -163,7 +167,7 @@ fn composes(user: &User) -> Access {
     if user.role.can_edit() {
         Access::allow()
     } else {
-        Access::deny(Records::EditorsWriteNewsletter.message())
+        Access::deny(lang::get!("The editors write the newsletter"))
     }
 }
 

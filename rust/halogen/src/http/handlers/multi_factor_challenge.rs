@@ -2,18 +2,21 @@
 // and a user logged in elsewhere.
 
 use laravel::auth::Auth;
+use laravel::http::header;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
-use laravel::rate_limit::TooManyAttempts;
 use laravel::session::Session;
-use laravel::validation::{InvalidInput, Rule, Rules};
+use laravel::validation::{InvalidInput, Rule, Rules, Sometimes};
 
-use crate::auth::multi_factor_authentication::{self as mfa, PendingChallenge, PendingState};
-use crate::auth::{Challenge, ChallengeInput, MultiFactorAuthentication, Prepared, attempt_challenge, confirmation};
-use crate::events::{LoggedIn, dispatch_security};
+use crate::accounts::multi_factor_authentication::{self as mfa, PendingChallenge, PendingState};
+use crate::accounts::{
+    Challenge, ChallengeInput, MultiFactorAuthentication, Prepared, attempt_challenge, confirmation, impersonation,
+};
+use crate::events::{LoggedIn, SecondFactorChanged, SecondFactorFailed, dispatch_security};
 use crate::form::Wording;
 use crate::http::handlers::dashboard;
 use crate::http::middleware::panel_access;
+use crate::http::throttled_toast;
 use crate::panel::AnyPanel;
 use crate::schema::PageComponent;
 use crate::schema::props::{MultiFactorChallengeInput, MultiFactorChallengeProvider};
@@ -32,7 +35,7 @@ pub(crate) struct ChallengeQuery {
 pub(crate) struct ChallengeAnswer {
     provider: Option<String>,
     code: Option<String>,
-    recovery_code: Option<String>,
+    recovery_code: Sometimes<Option<String>>,
 }
 
 #[laravel::input]
@@ -152,9 +155,9 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
     let user = challenged.user();
     attempt(&panel, user).await?;
 
-    let passed = match answer.recovery_code.as_deref().filter(|code| !code.trim().is_empty()) {
-        Some(code) => mfa.verify_recovery_code(user, code).await?,
-        None => {
+    let (passed, factor) = match &answer.recovery_code {
+        Sometimes::Present(Some(code)) => (mfa.verify_recovery_code(user, code).await?, "recovery_code"),
+        _ => {
             let enabled = mfa.enabled(user);
             let provider = match answer.provider.as_deref() {
                 Some(id) => enabled.iter().find(|provider| provider.id() == id),
@@ -162,20 +165,29 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
             };
             let code = answer.code.as_deref().unwrap_or_default();
             let session_id = session.id();
-            match provider {
+            let passed = match provider {
                 Some(provider) if !code.is_empty() => {
                     provider
                         .verify(Challenge::new(user, &panel.path, &session_id), code)
                         .await?
                 }
                 _ => false,
-            }
+            };
+            (passed, provider.map_or("", |provider| provider.id()))
         }
     };
     if !passed {
+        dispatch_security(SecondFactorFailed {
+            panel: panel.path.to_string(),
+            actor: serde_json::to_value(user.auth_id())?,
+            factor: factor.to_owned(),
+            ip: request.ip().to_string(),
+        })
+        .await;
+        // The framework reads an empty recovery code as null: a wrong one, whose error shows where the user types it.
         let (field, key) = match answer.recovery_code {
-            Some(_) => ("recovery_code", "auth.multi_factor.challenge.invalid_recovery_code"),
-            None => ("code", "auth.multi_factor.challenge.invalid"),
+            Sometimes::Present(_) => ("recovery_code", "auth.multi_factor.challenge.invalid_recovery_code"),
+            Sometimes::Missing => ("code", "auth.multi_factor.challenge.invalid"),
         };
         return Err(InvalidInput::new().with(field, panel.trans(key, &[])).into());
     }
@@ -191,7 +203,7 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
         })
         .await;
     }
-    mfa::pass(session, challenged.user())?;
+    mfa::pass(session, challenged.user()).await?;
     Ok(Redirect::intended(dashboard::show::<U, I>, ()).into_response())
 }
 
@@ -232,12 +244,11 @@ pub(crate) fn code_sent<U: PanelUser>(panel: &AnyPanel<U>, prepared: &Prepared) 
             .status(Status::Success)
             .send(),
         Prepared::Throttled { retry_after } => {
-            let seconds = usize::try_from(*retry_after).unwrap_or(usize::MAX).max(1);
-            Notification::new(panel.trans_choice("auth.multi_factor.challenge.code_throttled", seconds))
-                .status(Status::Warning)
-                .send()
+            throttled_toast(panel, u128::from(*retry_after))?;
+            Err(laravel::abort(429).with_header(header::RETRY_AFTER, (*retry_after).max(1)))
         }
-        Prepared::Ready | Prepared::Options(_) => Ok(()),
+        // An app and a passkey send no code.
+        Prepared::Ready | Prepared::Options(_) => Err(laravel::abort(404)),
     }
 }
 
@@ -249,23 +260,32 @@ pub(crate) fn multi_factor_authentication<U>(panel: &AnyPanel<U>) -> laravel::Re
         .ok_or_else(|| laravel::abort(404))
 }
 
+pub(crate) async fn factor_changed<U: PanelUser>(
+    panel: &AnyPanel<U>,
+    user: &U,
+    request: &Request,
+    factor: &str,
+    enabled: bool,
+) -> laravel::Result<()> {
+    dispatch_security(SecondFactorChanged {
+        panel: panel.path.to_string(),
+        actor: serde_json::to_value(user.auth_id())?,
+        factor: factor.to_owned(),
+        enabled,
+        ip: request.ip().to_string(),
+    })
+    .await;
+    Ok(())
+}
+
 pub(crate) async fn attempt<U: PanelUser>(panel: &AnyPanel<U>, user: &U) -> laravel::Result<()> {
     let id = serde_json::to_string(&user.auth_id())?;
     match attempt_challenge(&panel.path, &id).await? {
         Ok(()) => Ok(()),
-        Err(too_many) => Err(too_many_attempts(panel, too_many)),
-    }
-}
-
-fn too_many_attempts<U: PanelUser>(panel: &AnyPanel<U>, too_many: TooManyAttempts) -> laravel::Error {
-    let seconds = too_many.retry_after().as_millis().div_ceil(1000).max(1);
-    let toast = Notification::new(panel.trans("actions.throttled.title", &[]))
-        .body(panel.trans("actions.throttled.body", &[("seconds", &seconds)]))
-        .status(Status::Danger)
-        .send();
-    match toast {
-        Ok(()) => too_many.into(),
-        Err(error) => error,
+        Err(too_many) => {
+            throttled_toast(panel, too_many.retry_after().as_millis().div_ceil(1000))?;
+            Err(too_many.into())
+        }
     }
 }
 
@@ -277,7 +297,7 @@ async fn challenged<U: PanelUser, I: PanelId>(
 ) -> laravel::Result<Result<Challenged<U>, Response>> {
     if let Some(user) = request.user::<U>().await? {
         panel_access(panel, &user).await?.authorize()?;
-        if !mfa.is_enabled(&user) || mfa::has_passed(session, &user)? {
+        if !mfa.is_enabled(&user) || impersonation::has_passed_challenge(panel, session, &user).await? {
             return Ok(Err(Redirect::intended(dashboard::show::<U, I>, ()).into_response()));
         }
         return Ok(Ok(Challenged::LoggedIn(user)));

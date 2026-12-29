@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use laravel::db::Json;
@@ -14,14 +14,15 @@ use serde_json::{Map, Value, json};
 
 use super::fields::file_upload::{StoredFiles, UploadTarget, store_files};
 use super::fields::relation::{add_invalid_choice, attached};
-use super::fields::repeater::item_fields;
+use super::fields::repeater::{item_fields, item_fields_of_page};
 use super::fields::repeater_relationship::ItemKeys;
-use super::fields::tree_select::nests_under;
+use super::item_passwords::ItemPasswords;
 use super::json_schema::{ULID, array_of, nullable, schema, string_matching, string_of};
 use super::state::Reach;
-use super::{Field, FormData, FormSpec, Operation, Written};
+use super::{Field, FormData, FormSpec, Operation, Written, fields_of_page};
 use crate::Resource;
-use crate::auth::current_password::CurrentPasswordCheck;
+use crate::accounts::confirmation;
+use crate::accounts::current_password::CurrentPasswordCheck;
 use crate::form::Wording;
 use crate::form::with_attribute;
 use crate::form::word;
@@ -463,6 +464,33 @@ impl FormValue for Json<BTreeMap<String, String>> {
     }
 }
 
+/// A JSON column that holds text by key as a list of `(key, value)` pairs, in the order that the user
+/// gives them, sent as a JSON array of `[key, value]` arrays.
+impl FormValue for Json<Vec<(String, String)>> {
+    type Input = Json<Vec<(String, String)>>;
+
+    fn decode(value: Value) -> Option<Self::Input> {
+        deserialize(value).map(Json)
+    }
+
+    fn encode(input: Self::Input) -> Value {
+        Value::Array(
+            input
+                .0
+                .into_iter()
+                .map(|(key, text)| Value::Array(vec![Value::String(key), Value::String(text)]))
+                .collect(),
+        )
+    }
+
+    fn json_schema() -> Schema {
+        let text = json!({ "type": "string" });
+        array_of(schema(
+            json!({ "type": "array", "prefixItems": [text, text], "minItems": 2, "maxItems": 2 }),
+        ))
+    }
+}
+
 /// A JSON column of any JSON, such as a translatable field's map of content locales, sent as it is.
 impl FormValue for Json<Value> {
     type Input = Json<Value>;
@@ -692,6 +720,17 @@ impl FormInput {
         }
     }
 
+    /// The input of a resource without pages: `write`'s values, checked already, as the whole of the
+    /// resource's input, which [`take_input`](Self::take_input) decodes.
+    pub(crate) fn whole_input(write: Write) -> Self {
+        let Write { values, check, .. } = write;
+        Self {
+            inputs: values,
+            check,
+            ..Self::of(Map::new())
+        }
+    }
+
     /// Validates the values of `user`'s `write` and keeps what `operation` writes.
     ///
     /// The fields' expressions are evaluated as the browser evaluates them, over the values the page
@@ -726,6 +765,9 @@ impl FormInput {
     /// input holds. An edit of a record over which the form's
     /// [`disabled_when`](crate::form::Form::disabled_when) holds writes no field.
     ///
+    /// A write that a [`SaveButton`](crate::form::SaveButton) sends has the button's values in place of
+    /// its own. An unknown button is a `404`, and one that the page doesn't offer `user` a `403`.
+    ///
     /// Each valid value then goes through its field's `mutate_dehydrated_state`, and on a Precognition
     /// request only those of the fields it validates. The values of the
     /// resource's extra inputs are kept apart, for [`take_input`](Self::take_input).
@@ -740,7 +782,10 @@ impl FormInput {
         required_on_create: &[&str],
         unique: impl FnMut(&'static str) -> R,
     ) -> laravel::Result<Self> {
-        let mut access = form.access(user).await?;
+        let mut access = match operation {
+            Operation::Create => form.access(user).await?,
+            Operation::Edit | Operation::View => form.field_access(user).await?,
+        };
         if let Some(part) = write.part().filter(|_| operation == Operation::Edit) {
             access.lock_others(form, &part);
         }
@@ -748,8 +793,13 @@ impl FormInput {
         let Write {
             values: mut input,
             check,
+            button,
             ..
         } = write;
+        let button = match &button {
+            Some(name) => Some(form.save_button(name).ok_or_else(|| laravel::abort(404))?),
+            None => None,
+        };
         if operation == Operation::Edit {
             form.fill_translations(&mut input, record);
         }
@@ -758,7 +808,17 @@ impl FormInput {
         }
         let keys = ItemKeys::of(form, &input);
         let wording = crate::form::Wording::current().await;
-        let (states, mut input) = form.resolve(operation, input, record, &access, &imported, &wording)?;
+        let lost = match (record, ItemPasswords::of(form.fields())?) {
+            (Some(stored), Some(passwords)) => passwords.keep(&mut input, stored, &access, &wording),
+            _ => InvalidInput::new(),
+        };
+        let open = match button {
+            Some(button) => form.press(button, operation, &mut input, record, &access, &wording)?,
+            None => HashSet::new(),
+        };
+        let confirms = check.is_none() && form.requires_confirmation(operation, &input, record, &access, &open);
+        let (states, mut input) =
+            form.resolve_with_open(operation, input, record, &access, &imported, &open, &wording)?;
         let rules = form
             .fields()
             .filter(|field| {
@@ -776,11 +836,21 @@ impl FormInput {
             form.validate_resolved(operation, &states, &mut input, &access, rules, unique)
                 .await,
         )?;
+        if !lost.is_empty() {
+            asked(Err(lost.into()))?;
+        }
         asked(form.check_dependent_options(operation, &input, &keys, record).await)?;
         asked(form.check_search_results(operation, &input, record).await)?;
+        asked(form.check_new_tags(operation, &input, record, &access).await)?;
         // Each check spends one of the user's guesses, which typing mustn't.
         if check.is_none() {
-            check_current_passwords(form, user, &input).await?;
+            let shown = form.fields().filter(|field| {
+                field.is_current_password() && !field.is_hidden_on(operation) && !states.is_excluded(field.name())
+            });
+            check_current_passwords(shown.collect(), user, &input).await?;
+        }
+        if confirms {
+            confirmation::require_recent::<U>().await?;
         }
         let mut writable: Vec<&str> = form.writable(operation);
         for name in &imported {
@@ -788,7 +858,7 @@ impl FormInput {
                 writable.push(name);
             }
         }
-        mutate_dehydrated(form, &mut input, |field| {
+        mutate_dehydrated(form, operation, &mut input, |field| {
             check.as_ref().is_none_or(|check| check.covers(field))
         })?;
         let inputs: Vec<&str> = form
@@ -839,8 +909,19 @@ impl FormInput {
         related: &[(&str, &dyn Resource<U>)],
         record: Option<&Map<String, Value>>,
         except: Option<&str>,
+        operation: Operation,
     ) -> laravel::Result<()> {
-        check_relationships(form, user, &self.values, related, record, except, self.check()).await
+        check_relationships(
+            form,
+            user,
+            &self.values,
+            related,
+            record,
+            except,
+            self.check(),
+            operation,
+        )
+        .await
     }
 
     /// Stops the save of a Precognition request once its input is valid, before anything is written
@@ -1031,17 +1112,17 @@ impl FormInput {
     }
 }
 
-async fn check_current_passwords<U: Send + Sync + 'static>(
-    form: &FormSpec,
+pub(crate) async fn check_current_passwords<U: Send + Sync + 'static>(
+    fields: Vec<&Field>,
     user: &U,
     input: &Map<String, Value>,
 ) -> laravel::Result<()> {
     let mut errors = InvalidInput::new();
-    for field in form.fields().filter(|field| field.is_current_password()) {
-        let Some(password) = input.get(field.name()).and_then(Value::as_str) else {
-            continue;
-        };
+    for field in fields {
+        let password = input.get(field.name()).and_then(Value::as_str).unwrap_or_default();
         if password.is_empty() {
+            let label = field.field_rules().attribute(&field.label());
+            confirmation::note_blank(field.name(), with_attribute(&word("validation.required").await, &label));
             continue;
         }
         let check = laravel::resolve::<CurrentPasswordCheck<U>>().await?;
@@ -1055,10 +1136,12 @@ async fn check_current_passwords<U: Send + Sync + 'static>(
 // A Precognition request doesn't validate the other fields, whose values may not decode yet.
 fn mutate_dehydrated(
     form: &FormSpec,
+    operation: Operation,
     input: &mut Map<String, Value>,
     validates: impl Fn(&str) -> bool,
 ) -> laravel::Result<()> {
-    for field in form.fields().filter(|field| validates(field.name())) {
+    let fields = fields_of_page(form.fields(), operation).into_iter();
+    for field in fields.filter(|field| validates(field.name())) {
         if let Some(value) = input.remove(field.name()) {
             input.insert(field.name().to_owned(), field.mutate_dehydrated_state(value)?);
         }
@@ -1073,10 +1156,11 @@ async fn can_choose<U: Sync + 'static>(
     options: &RecordOptions,
     key: &Value,
 ) -> laravel::Result<bool> {
-    let resource = related
-        .iter()
-        .map(|(_, resource)| *resource)
-        .find(|resource| options.model() == Some(resource.identity().model()));
+    let resource = related.iter().map(|(_, resource)| *resource).find(|resource| {
+        options
+            .model()
+            .is_some_and(|model| model == resource.identity().model())
+    });
     let Some(resource) = resource else {
         return Ok(false);
     };
@@ -1085,12 +1169,13 @@ async fn can_choose<U: Sync + 'static>(
     }
     let found = resource
         .reads()
-        .record_options_for(user, options, std::slice::from_ref(key))
+        .record_options_for(Some(user), options, std::slice::from_ref(key))
         .await?;
     Ok(found.iter().all(Option::is_some))
 }
 
 // The check of `FormInput::check_relationships`, which an action's modal runs on its input too.
+#[expect(clippy::too_many_arguments, reason = "each is one of the save's")]
 pub(crate) async fn check_relationships<U: Sync + 'static>(
     form: &FormSpec,
     user: &U,
@@ -1099,9 +1184,10 @@ pub(crate) async fn check_relationships<U: Sync + 'static>(
     record: Option<&Map<String, Value>>,
     except: Option<&str>,
     check: Option<&Precognition>,
+    operation: Operation,
 ) -> laravel::Result<()> {
     let mut errors = InvalidInput::new();
-    for field in form.fields() {
+    for field in fields_of_page(form.fields(), operation) {
         let name = field.name();
         if let Some(morph) = field.morph() {
             let allowed = match morph.written(name, values, record) {
@@ -1138,11 +1224,14 @@ pub(crate) async fn check_relationships<U: Sync + 'static>(
                     || (resource.authorization().can_view_any(Some(user)).await?
                         && resource
                             .reads()
-                            .record_options_for(user, &options, std::slice::from_ref(value))
+                            .record_options_for(Some(user), &options, std::slice::from_ref(value))
                             .await?
                             .iter()
                             .all(Option::is_some)
-                        && !nests_under(*resource, &options, value).await?)
+                        && match options.parent().filter(|_| options.is_ignoring_record()) {
+                            Some(parent) => resource.reads().tree_takes(parent, except, value).await?,
+                            None => true,
+                        })
             }
         };
         if !allowed {
@@ -1152,8 +1241,33 @@ pub(crate) async fn check_relationships<U: Sync + 'static>(
     let held = record
         .map(|record| item_fields(form.fields(), record))
         .unwrap_or_default();
-    for item in item_fields(form.fields(), values) {
+    for item in item_fields_of_page(form.fields(), values, operation) {
         let name = item.field.name();
+        if let Some(morph) = item.field.morph() {
+            // The type and the key make one choice, which an item keeps from any of the record's items.
+            let text = |values: &Map<String, Value>, column: &str| values.get(column).and_then(option_text);
+            let kept = held.iter().any(|stored| {
+                stored.path == item.path
+                    && text(stored.values, name).is_some()
+                    && [name, morph.kind]
+                        .iter()
+                        .all(|column| text(stored.values, column) == text(item.values, column))
+            });
+            let allowed = kept
+                || match morph.written(name, item.values, None) {
+                    Written::Kept => true,
+                    Written::Chosen(options, key) => can_choose(related, user, options, key).await?,
+                    Written::Invalid => false,
+                };
+            if !allowed {
+                let label = item.field.field_rules().attribute(&item.field.label());
+                errors.add(
+                    format!("{}.{name}", item.item),
+                    with_attribute(&word("validation.exists").await, &label),
+                );
+            }
+            continue;
+        }
         let (Some(options), Some(value)) = (
             item.field.relationship(),
             item.values.get(name).filter(|value| !value.is_null()),
@@ -1202,7 +1316,7 @@ async fn step_patch<U: Send + Sync + 'static>(
     values: &Map<String, Value>,
 ) -> laravel::Result<Option<FormStatePatch>> {
     let fields: Vec<&Field> = form.fields().collect();
-    let access = form.access(user).await?;
+    let access = form.field_access(user).await?;
     let reach = Reach::new(&fields, &access, operation);
     let Some(hook) = form
         .steps()
@@ -1217,27 +1331,17 @@ async fn step_patch<U: Send + Sync + 'static>(
 }
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use serde_json::json;
 
     use super::*;
     use crate::form::{Form, FormState, Step, TextInput, Wizard};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
     use crate::resource::WriteKind;
 
     fn input(value: Value, writable: &[&str]) -> FormInput {
         let Value::Object(values) = value else { unreachable!() };
         FormInput::new(values, writable, &[])
-    }
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
     }
 
     struct Editor;
@@ -1360,13 +1464,13 @@ mod tests {
         let Value::Object(mut values) = json!({ "title": "rust", "views": "not yet a number" }) else {
             unreachable!()
         };
-        mutate_dehydrated(&form.spec, &mut values, |field| field == "title").unwrap();
+        mutate_dehydrated(&form.spec, Operation::Create, &mut values, |field| field == "title").unwrap();
         assert_eq!(
             Value::Object(values.clone()),
             json!({ "title": "RUST", "views": "not yet a number" })
         );
         assert_eq!(
-            mutate_dehydrated(&form.spec, &mut values, |_| true)
+            mutate_dehydrated(&form.spec, Operation::Create, &mut values, |_| true)
                 .unwrap_err()
                 .status(),
             500
@@ -1553,6 +1657,13 @@ mod tests {
     }
 
     #[test]
+    fn the_error_of_an_objects_member_is_the_fields() {
+        let mut form = input(json!({ "details": { "Floor": "2", "Lift": null } }), &["details"]);
+        assert!(form.take::<Json<BTreeMap<String, String>>>("details").is_none());
+        assert_eq!(form.errors.errors().keys().collect::<Vec<_>>(), ["details"]);
+    }
+
+    #[test]
     fn a_timestamp_needs_an_offset() {
         for (raw, decodes) in [
             ("2026-12-02T10:00:00Z", true),
@@ -1656,6 +1767,32 @@ mod tests {
         for invalid in [json!({ "floor": 2 }), json!(["a"]), json!("a")] {
             assert_eq!(
                 <Json<BTreeMap<String, String>>>::decode(invalid.clone()),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn pairs_of_text_keep_their_order() {
+        let details = Json(vec![
+            ("venue".to_owned(), "Hall A".to_owned()),
+            ("floor".to_owned(), "2".to_owned()),
+        ]);
+        assert_eq!(
+            <Json<Vec<(String, String)>>>::encode(details.clone()),
+            json!([["venue", "Hall A"], ["floor", "2"]])
+        );
+        let sent = <Json<Vec<(String, String)>>>::encode(details.clone());
+        assert_eq!(<Json<Vec<(String, String)>>>::decode(sent), Some(details));
+        for invalid in [
+            json!([["floor"]]),
+            json!([["floor", "2", "3"]]),
+            json!([["floor", 2]]),
+            json!({ "floor": "2" }),
+        ] {
+            assert_eq!(
+                <Json<Vec<(String, String)>>>::decode(invalid.clone()),
                 None,
                 "{invalid}"
             );

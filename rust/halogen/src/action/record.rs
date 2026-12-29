@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
+use laravel::auth::Access;
 use schemars::Schema;
 use serde_json::{Map, Value};
 
@@ -15,19 +16,21 @@ use super::result::{ActionResult, PendingQueue, is_downloading};
 #[cfg(feature = "dev-mcp")]
 use super::run::declared_input;
 use super::run::{
-    ModalAccess, Runner, Typed, check_modal, input_json_schema, modal_access, modal_with, option_labels, throttle,
-    validated, validated_with_files,
+    ModalAccess, RunInput, Runner, Typed, blank_passwords, check_modal, input_json_schema, modal_access, modal_with,
+    option_labels, throttle, validated, validated_with_files, without_password,
 };
 use super::url::{UrlAbility, UrlActionSpec, safe_url};
-use super::{Action, Definition, Footer};
-use crate::auth::confirmation;
+use super::{ActionOf, Footer};
+use crate::accounts::confirmation;
 use crate::form::{FormSpec, StoredFiles, UploadTarget};
+use crate::http::precognition::Precognition;
 use crate::i18n::Label;
 use crate::icon_nodes;
 use crate::panel::{AbilityList, Decider};
 use crate::records::StaleRecord;
-use crate::resource::{BoxFuture, ErasedRecord, ModelResource, RecordFn, ReplacedDelete, ReplacedSave};
-use crate::{NotificationAction, PanelUser, ResourcePage, schema};
+use crate::resource::engine::managers::needs_update;
+use crate::resource::{BoxFuture, ErasedRecord, RecordFn, ReplacedDelete, ReplacedSave};
+use crate::{NotificationAction, PanelUser, schema};
 
 /// An action that [`Actions::add`] or [`Actions::add_url`] registered, with its type erased.
 ///
@@ -84,22 +87,18 @@ pub(super) struct Run<U> {
     footers: Vec<Footer<U>>,
     // The page that a built-in action opens in place of a run.
     page: Option<RecordFn<Option<String>>>,
-    view_url: ViewUrlFn,
 }
-
-type ViewUrlFn = fn(&ErasedRecord<'_>) -> laravel::Result<String>;
 
 struct Declared<U> {
     name: &'static str,
     source: &'static str,
     action: TypeId,
-    resource: TypeId,
     runner: Box<dyn Runner<U>>,
-    view_url: ViewUrlFn,
 }
 
 /// Whether a record offers an action to a user.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionState {
     /// The row offers the action.
     Enabled,
@@ -136,18 +135,20 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         }
     }
 
-    pub(super) fn new<A, R>(configure: impl FnOnce(Definition<A, R>) -> Definition<A, R>) -> Self
+    // `R` is the resource that a built-in checks and writes through. An `Action` runs the same with any, so a footer's is
+    // `()`.
+    pub(super) fn new<A, R>(
+        configure: impl FnOnce(ActionDefinition<A::Model, A::Input>) -> ActionDefinition<A::Model, A::Input>,
+    ) -> Self
     where
-        A: Action<R>,
-        R: ModelResource<User = U>,
+        A: ActionOf<R, User = U>,
+        R: 'static,
     {
         let declared = Declared {
             name: A::NAME,
             source: type_name::<A>(),
             action: TypeId::of::<A>(),
-            resource: TypeId::of::<R>(),
             runner: Box::new(Typed::<A, R>(PhantomData)),
-            view_url: |record| R::page_url(ResourcePage::View(record.downcast_ref()?)),
         };
         Self::defined(declared, configure(A::definition(ActionDefinition::new())).spec)
     }
@@ -187,14 +188,13 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         let footers: Vec<Footer<U>> = std::mem::take(&mut definition.footers)
             .into_iter()
             .map(|entry| {
-                let footer = (entry.resource == declared.resource).then(|| entry.footer.downcast());
-                match footer {
-                    Some(Ok(footer)) => *footer,
-                    _ => panic!(
-                        "the footer action `{}` of `{name}` is an action of another resource",
+                entry.footer.take::<U, _>(|user, panel_user| {
+                    format!(
+                        "the footer action `{}` of `{name}` runs for a `{user}`, but its resource's user is a \
+                         `{panel_user}`",
                         entry.name
-                    ),
-                }
+                    )
+                })
             })
             .collect();
         // `to_schema` refuses what reads a record, which these do.
@@ -226,7 +226,6 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
                 form: definition.form,
                 footers,
                 page: definition.url,
-                view_url: declared.view_url,
             })),
             downloads: definition.downloads,
             replica,
@@ -380,8 +379,13 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
     ) -> laravel::Result<Value> {
         let run = self.running()?;
         let footer = run.footer(name)?;
-        let values = validated(run.form.as_ref(), user, input).await?;
+        let values = without_password(run.form.as_ref(), user, RunInput::new(input)).await?;
         (footer.fill)(record, user, values)
+    }
+
+    /// Whether the modal's content shows files by signed URLs.
+    pub(crate) fn shows_private_files(&self) -> bool {
+        self.record_modal.has_private_files()
     }
 
     pub(super) async fn modal(
@@ -406,7 +410,7 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         if !run.footers.is_empty() {
             let mut states = BTreeMap::new();
             for Footer { action, .. } in &run.footers {
-                if let Some(state) = action.record_state(user, record).await? {
+                if let Some(state) = action.record_state(user, record, None).await? {
                     states.insert(action.name().to_owned(), state);
                 }
             }
@@ -420,8 +424,14 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
     /// when `authorize` denies, unless the action shows the denial as a tooltip or a notification
     /// and the denial has a message; disabled when its `disabled` closure says so. A URL action is
     /// hidden on the records that it gives no URL that it may open, and from the users whom its
-    /// `visible_for` ability denies.
-    pub async fn state(&self, user: &U, record: &ErasedRecord<'_>) -> laravel::Result<ActionState> {
+    /// `visible_for` ability denies. `update` is what a relation manager's related policy answers of an
+    /// update of the record, which decides once the action's own `authorize` allows it.
+    pub async fn state(
+        &self,
+        user: &U,
+        record: &ErasedRecord<'_>,
+        update: Option<&Access>,
+    ) -> laravel::Result<ActionState> {
         if !self.is_visible(record) {
             return Ok(ActionState::Hidden);
         }
@@ -438,7 +448,11 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
                 });
             }
         };
-        let access = run.runner.authorize(user, record).await?;
+        let own = run.runner.authorize(user, record).await?;
+        let access = match update {
+            Some(update) if own.allowed() && needs_update(self.name()) => update.clone(),
+            _ => own,
+        };
         if !access.allowed() {
             return Ok(match (self.authorization.denied, self.authorization.message(access)) {
                 (Denied::Tooltip, Some(message)) => ActionState::Disabled { tooltip: Some(message) },
@@ -454,39 +468,44 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
     }
 
     /// The action under the toast of a run that it undoes (see [`ActionResult::undo`]), which runs it
-    /// on `record` as the record's own trigger does, under its label: none unless `record` offers it
-    /// to `user`.
+    /// on `record`, whose page is at `url`, as the record's own trigger does, under its label: none
+    /// unless `record` offers it to `user`.
     ///
     /// # Errors
     ///
-    /// Fails for an action that collects input or opens a URL, which a toast can't run, and when the
-    /// resource's URLs do.
-    pub async fn undo_offer(&self, user: &U, record: &ErasedRecord<'_>) -> laravel::Result<Option<NotificationAction>> {
-        let run = match &self.kind {
-            Kind::Run(run) if self.schema.schema.is_none() && run.page.is_none() => run,
+    /// Fails for an action that collects input or opens a URL, which a toast can't run.
+    pub(crate) async fn undo_offer(
+        &self,
+        user: &U,
+        record: &ErasedRecord<'_>,
+        url: &str,
+    ) -> laravel::Result<Option<NotificationAction>> {
+        match &self.kind {
+            Kind::Run(run) if self.schema.schema.is_none() && run.page.is_none() => {}
             _ => {
                 return Err(laravel::Error::msg(format!(
                     "the action `{}` undoes a run from its toast, which can't open a modal or a page",
                     self.name()
                 )));
             }
-        };
-        if self.state(user, record).await? != ActionState::Enabled {
+        }
+        if self.state(user, record, None).await? != ActionState::Enabled {
             return Ok(None);
         }
-        let url = format!("{}/actions/{}", (run.view_url)(record)?, self.name());
+        let url = format!("{url}/actions/{}", self.name());
         Ok(Some(NotificationAction::undo_run(self.label_text(), self.name(), url)))
     }
 
     /// What the action is on `record` for `user`, as the page receives it: `None` when the record
     /// hides it, and the URL of a URL action or of a built-in action that opens a page. A disabled
     /// action has no URL, so that its trigger can't open the page.
-    pub async fn record_state(
+    pub(crate) async fn record_state(
         &self,
         user: &U,
         record: &ErasedRecord<'_>,
+        update: Option<&Access>,
     ) -> laravel::Result<Option<schema::RecordActionState>> {
-        let mut state = match self.state(user, record).await? {
+        let mut state = match self.state(user, record, update).await? {
             ActionState::Hidden => return Ok(None),
             ActionState::Disabled { tooltip } => schema::RecordActionState {
                 disabled: true,
@@ -514,10 +533,13 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
     /// endpoint: a request for one is a `404`.
     pub async fn authorize(&self, user: &U, record: &ErasedRecord<'_>) -> laravel::Result<()> {
         let run = self.running()?;
-        if !self.is_visible(record) || self.is_disabled(record) {
-            return Err(laravel::abort(403));
-        }
+        laravel::abort_unless(self.is_open_on(record), 403)?;
         run.runner.authorize(user, record).await?.authorize()
+    }
+
+    // What `authorize` answers alone, whether or not the record shows the action.
+    pub(crate) async fn is_authorized(&self, user: &U, record: &ErasedRecord<'_>) -> laravel::Result<bool> {
+        Ok(self.running()?.runner.authorize(user, record).await?.allowed())
     }
 
     /// Validates `input` against the action's modal, decodes it into the action's input and runs the
@@ -537,9 +559,14 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         &self,
         user: &U,
         record: &mut ErasedRecord<'static>,
-        mut input: Map<String, Value>,
+        input: RunInput,
         uploads: Option<&UploadTarget>,
     ) -> laravel::Result<(ActionResult, StoredFiles)> {
+        let RunInput {
+            values: mut input,
+            check,
+            ..
+        } = input;
         let Run { runner, form, .. } = self.running()?;
         let form = form.as_ref();
         if self.replica.is_some() {
@@ -553,15 +580,15 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         });
         let downloads = self.downloads && !is_downloading();
         if downloads || (self.queued && !super::queued::is_running()) {
-            runner.check(validated(form, user, input.clone()).await?)?;
+            runner.check(validated(form, user, RunInput::sent(input.clone(), check)).await?)?;
             if let Some((field, keys)) = selected {
                 input.insert(field.to_owned(), keys);
             }
             let pending = if downloads {
-                ActionResult::pending_download(input)
+                ActionResult::pending_download(blank_passwords(form, input))
             } else {
                 ActionResult::pending_queue(PendingQueue {
-                    input,
+                    input: blank_passwords(form, input),
                     label: self.label_text(),
                     options: self.run.clone(),
                 })
@@ -571,7 +598,7 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         if self.undoable {
             super::undo::collect();
         }
-        let (mut values, files) = validated_with_files(form, user, input, uploads).await?;
+        let (mut values, files) = validated_with_files(form, user, RunInput::sent(input, check), uploads).await?;
         if let Some((field, keys)) = selected {
             values.insert(field.to_owned(), keys);
         }
@@ -602,12 +629,12 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
     }
 
     /// Whether the action destroys or unlinks its record (see [`ActionDefinition::destructive`]).
-    pub fn is_destructive(&self) -> bool {
+    pub(crate) fn is_destructive(&self) -> bool {
         self.destructive
     }
 
     /// Whether a run offers to put back the fields that it changed (see [`ActionDefinition::undoable`]).
-    pub fn is_undoable(&self) -> bool {
+    pub(crate) fn is_undoable(&self) -> bool {
         self.undoable
     }
 
@@ -615,6 +642,18 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
     /// [`ActionDefinition::downloads`]).
     pub fn is_download(&self) -> bool {
         self.downloads
+    }
+
+    // Its own name and its footer actions', of those that answer with a file.
+    pub(super) fn download_names(&self) -> impl Iterator<Item = &str> {
+        let footers = match &self.kind {
+            Kind::Run(run) => run.footers.as_slice(),
+            Kind::Url(..) => &[],
+        };
+        std::iter::once(self)
+            .chain(footers.iter().map(|footer| &footer.action))
+            .filter(|action| action.downloads)
+            .map(RecordAction::name)
     }
 
     /// The JSON Schema 2020-12 of the input that a run by `user` takes: the modal's fields that
@@ -675,6 +714,16 @@ impl<U: Send + Sync + 'static> RecordAction<U> {
         self.impersonates
     }
 
+    /// Whether the record decides if the action shows, through `visible_with` or `disabled_with`.
+    pub(crate) fn varies_by_record(&self) -> bool {
+        self.visible.is_some() || self.disabled.is_some()
+    }
+
+    /// Whether `record` shows the action enabled, whatever the policy says.
+    pub(crate) fn is_open_on(&self, record: &ErasedRecord<'_>) -> bool {
+        self.is_visible(record) && !self.is_disabled(record)
+    }
+
     fn is_visible(&self, record: &ErasedRecord<'_>) -> bool {
         self.visible.as_ref().is_none_or(|visible| visible.call(record))
     }
@@ -701,7 +750,7 @@ impl<U: Send + Sync + 'static> Run<U> {
         let Value::Object(mut values) = form.format_states(fill)? else {
             return Ok(Map::new());
         };
-        form.access(user).await?.hide_in(&mut values);
+        form.field_access(user).await?.unseen().leave_out_of(&mut values);
         values.retain(|name, _| !form.fields().any(|field| field.name() == name && field.is_password()));
         Ok(values)
     }
@@ -709,11 +758,11 @@ impl<U: Send + Sync + 'static> Run<U> {
 
 impl<U: PanelUser> RecordAction<U> {
     /// Refuses a run when `sent`, the version that the page or a client read, isn't `current`, the
-    /// locked record's: a `409` whose message, "The post changed since you opened it.", names the
+    /// locked record's: a `409` whose message, "The post has changed. Reload and try again.", names the
     /// record by `model_label`, and which the page shows as a danger toast. The page sends a version
     /// for an action that requires it, and an API client for any delete that its `If-Match` names. A
     /// run that sends no version passes.
-    pub async fn check_version(
+    pub(crate) async fn check_version(
         &self,
         sent: Option<&str>,
         current: Option<&Value>,
@@ -736,12 +785,24 @@ impl<U: PanelUser> RecordAction<U> {
     /// that checks it, and a queued action the request that queues it, rather than its job. A run that
     /// [requires a password confirmation](ActionDefinition::requires_password_confirmation) the user
     /// hasn't given recently is a `423`.
-    pub async fn throttle(&self, user: &U, slug: &str, key: &str) -> laravel::Result<()> {
-        confirmation::require::<U>(&self.schema, Some((slug, key))).await?;
+    pub(crate) async fn throttle(
+        &self,
+        user: &U,
+        slug: &str,
+        key: &str,
+        check: Option<&Precognition>,
+    ) -> laravel::Result<()> {
+        confirmation::require::<U>(&self.schema, Some((slug, key)), check).await?;
         if (self.downloads && !is_downloading()) || (self.queued && super::queued::is_running()) {
             return Ok(());
         }
-        throttle(self.rate_limit.as_ref(), user, &format!("{slug}|{}|{key}", self.name())).await
+        throttle(
+            self.rate_limit.as_ref(),
+            user,
+            &format!("{slug}|{}|{key}", self.name()),
+            check,
+        )
+        .await
     }
 }
 

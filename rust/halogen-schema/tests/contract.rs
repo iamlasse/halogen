@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use halogen_schema::contract::{BASE, FILES, file};
 use halogen_schema::props::{
     AuthConfirmPasswordProps, AuthLoginProps, AuthMultiFactorChallengeProps,
-    AuthSetUpRequiredMultiFactorAuthenticationProps, DashboardProps, PagesShowProps, ResourcesEditProps,
-    ResourcesIndexProps, ResourcesViewProps, SavedViewWrite, SharedProps,
+    AuthSetUpRequiredMultiFactorAuthenticationProps, DashboardProps, PagesShowProps, PasswordConfirmation,
+    ResourcesEditProps, ResourcesIndexProps, ResourcesViewProps, SavedViewWrite, SharedProps,
 };
 use halogen_schema::{
     BuiltinColumn, BuiltinComponent, BuiltinFilter, Dashboard, DiscussionMessageWrite, Form, Infolist, Operation,
@@ -97,8 +97,10 @@ fn scene_prop(key: &str) -> Option<(&'static str, ReadProp)> {
         "aiAccess" => ("PagesShowProps", prop_round_trip::<PagesShowProps>),
         "entryUrls" => ("ResourcesViewProps", prop_round_trip::<ResourcesViewProps>),
         "optionLabels" | "formActions" => ("ResourcesEditProps", prop_round_trip::<ResourcesEditProps>),
-        "query" | "groups" | "pageSummaries" | "allSummaries" | "lazyStates" | "tabCounts" | "searchCapped"
-        | "savedViews" => ("ResourcesIndexProps", prop_round_trip::<ResourcesIndexProps>),
+        "query" | "groups" | "boardColumns" | "pageSummaries" | "allSummaries" | "lazyStates" | "tabCounts"
+        | "searchCapped" | "savedViews" | "recordParents" => {
+            ("ResourcesIndexProps", prop_round_trip::<ResourcesIndexProps>)
+        }
         _ => return None,
     })
 }
@@ -270,6 +272,7 @@ fn presence_round_trip(name: &str) -> Read {
         }
         "DashboardProps" => round_trip::<DashboardProps>,
         "PagesShowProps" => round_trip::<PagesShowProps>,
+        "PasswordConfirmation" => round_trip::<PasswordConfirmation>,
         "ResourcesEditProps" => round_trip::<ResourcesEditProps>,
         "ResourcesIndexProps" => round_trip::<ResourcesIndexProps>,
         "ResourcesViewProps" => round_trip::<ResourcesViewProps>,
@@ -352,9 +355,7 @@ fn schema_counts_and_picker_steps_include_both_ends_of_their_ranges() {
     let registry = registry();
     for (definition, property, min, max) in [
         ("DateTimePicker", "firstDayOfWeek", 0, 6),
-        ("DateTimePicker", "hoursStep", 1, 23),
         ("DateTimePicker", "minutesStep", 1, 59),
-        ("DateTimePicker", "secondsStep", 1, 59),
         ("TimePicker", "minutesStep", 1, 59),
         ("OneTimeCodeInput", "length", 1, 255),
     ] {

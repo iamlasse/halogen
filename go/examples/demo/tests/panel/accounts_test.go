@@ -2,6 +2,7 @@ package panel
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/eventtest"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/mail"
 	"go.laravel.com/mailtest"
 	"go.laravel.com/model"
 	"go.laravel.com/webtest"
@@ -29,9 +31,9 @@ func TestTheSignUpSpeaksThePortalsWords(t *testing.T) {
 	tests.New(t).Client.NewBrowser().Get("/write/register").AssertOK().
 		AssertProp("form.components.0.component", "Callout").
 		AssertProp("form.components.0.heading", "Cộng tác viết bài").
-		AssertProp("form.components.0.description", "Sau khi bạn xác minh địa chỉ email, biên tập viên sẽ thêm bạn vào các ấn phẩm mà bạn viết cho.").
+		AssertProp("form.components.0.description", "Sau khi bạn xác minh địa chỉ email, biên tập viên sẽ thêm bạn vào các ấn phẩm mà bạn viết cho").
 		AssertProp("form.components.1.name", "name").
-		AssertProp("form.components.1.helperText", "Tên in dưới các bài viết của bạn.")
+		AssertProp("form.components.1.helperText", "Hiện dưới bài viết của bạn")
 }
 
 func TestAccountsContributorSignsUpAndVerifiesInThePortal(t *testing.T) {
@@ -54,8 +56,7 @@ func TestAccountsContributorSignsUpAndVerifiesInThePortal(t *testing.T) {
 	}
 	halogentest.AssertSecurityEvent(t, events, func(e accounts.Registered) bool { return e.Panel == "/write" && e.Actor == user.AuthIdentifier() })
 	guest.Get("/write/verify-email").AssertRedirect("/write/verify-email")
-	guest.Get(halogentest.VerificationLink(t, emails, user.Email)).AssertRedirect("/write/verify-email")
-	guest.Get("/write/verify-email").AssertRedirect("/write")
+	guest.Get(halogentest.VerificationLink(t, emails, user.Email)).AssertRedirect("/write")
 	guest.Get("/write").AssertForbidden()
 }
 
@@ -67,10 +68,13 @@ func TestAccountsEmailChangeWaitsForVerificationAndCanBeReverted(t *testing.T) {
 	author.PostJSON("/admin/login", map[string]string{"email": "author@example.com", "password": "password"}).AssertRedirect("/admin")
 	profile := map[string]any{"name": "An Pham", "email": "other@example.test", "locale": "en", "avatar": nil, "bio": nil}
 	const page = "/admin/forge/profile"
-	author.PatchJSON(page, profile).AssertUnprocessable().AssertInvalid("current_password")
+	for _, email := range []string{"editor@example.com", "other@example.test"} {
+		profile["email"] = email
+		author.PatchJSON(page, profile).AssertUnprocessable().AssertInvalid("current_password")
+	}
 	profile["current_password"] = "wrong"
 	author.PatchJSON(page, profile).AssertUnprocessable().AssertInvalid("current_password")
-	emails.AssertQueuedTimes[accounts.EmailChangeLink](0)
+	emails.AssertQueuedTimes[accounts.EmailChangeVerification](0)
 	profile["current_password"] = "password"
 	author.WithHeader("Referer", page).PatchJSON(page, profile).AssertRedirect(page)
 	verify, revert := halogentest.EmailChangeLinks(t, emails, "author@example.com", "other@example.test")
@@ -85,6 +89,41 @@ func TestAccountsEmailChangeWaitsForVerificationAndCanBeReverted(t *testing.T) {
 	halogentest.AssertSecurityEvent(t, events, func(e accounts.EmailChangeReverted) bool { return e.Actor == "3" })
 	author.Get(verify).AssertRedirect("/admin")
 	author.Get(page).AssertOK().AssertProp("record.email", "author@example.com")
+}
+
+func TestAnAccountMailIsInItsReadersLanguage(t *testing.T) {
+	client := tests.New(t)
+	emails := mailtest.New(client)
+	author := tests.Staff(t, client.Context(), models.RoleAuthor)
+	if err := model.Update(client.Context(), author, db.Values{"locale": "vi"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// From a browser in English, whose reader isn't logged in.
+	client.Client.NewBrowser().WithHeader("Accept-Language", "en").WithHeader("Referer", "/admin/forgot-password").
+		PostJSON("/admin/forgot-password", map[string]any{"email": author.Email}).AssertOK()
+	emails.AssertQueued(func(_ auth.ResetPasswordEmail, email mail.QueuedEmail) bool {
+		return email.Subject == "Đặt lại mật khẩu của bạn" && strings.Contains(email.HTML, "Chúng tôi nhận được yêu cầu đặt lại mật khẩu")
+	})
+
+	const page = "/admin/forge/profile"
+	profile := map[string]any{"name": "An Pham", "email": "other@example.test", "locale": "vi", "avatar": nil, "bio": nil, "current_password": "password"}
+	tests.AsUser(client, author).WithoutRedirects().WithHeader("Referer", page).PatchJSON(page, profile).AssertRedirect(page)
+	emails.AssertQueued(func(_ accounts.EmailChangeVerification, email mail.QueuedEmail) bool {
+		return email.HasTo("other@example.test") && email.Subject == "Xác minh địa chỉ email mới của bạn" && strings.Contains(email.Text, "Liên kết này hết hạn sau 60 phút.")
+	})
+	emails.AssertQueued(func(_ accounts.EmailChangeNotice, email mail.QueuedEmail) bool {
+		return email.HasTo(author.Email) && email.Subject == "Địa chỉ email của bạn sắp thay đổi" && strings.Contains(email.Text, "thành other@example.test.")
+	})
+
+	uma := invitee(t, client)
+	if err := model.Update(client.Context(), uma, db.Values{"locale": "vi"}); err != nil {
+		t.Fatal(err)
+	}
+	tests.AsUser(client, uma).WithoutRedirects().WithHeader("Referer", "/admin/verify-email").PostJSON("/admin/verify-email", map[string]any{}).AssertRedirect("/admin/verify-email")
+	emails.AssertQueued(func(_ auth.VerificationEmail, email mail.QueuedEmail) bool {
+		return email.Subject == "Xác minh địa chỉ email của bạn"
+	})
 }
 
 // The database cache's keys hold 255 characters.
@@ -130,7 +169,7 @@ func TestAccountsConfirmationUsesThePasswordUnlessASecondFactorIsEnabled(t *test
 	const confirm = "/admin/confirm-password"
 	author.Get(confirm).AssertOK().AssertProp("provider", nil).AssertProp("providers", []any{}).AssertProp("hasPassword", true)
 	halogentest.ConfirmPassword(author, "/admin", "wrong").AssertUnprocessable().AssertInvalid("password")
-	halogentest.ConfirmPassword(author, "/admin", "password").AssertRedirect("/admin")
+	halogentest.ConfirmPassword(author, "/admin", "password").AssertCreated()
 	halogentest.AssertSecurityEvent(t, events, func(e accounts.PasswordConfirmed) bool { return e.Actor == "3" })
 	user := client.Find[models.User](3)
 	if err := model.Update(client.Context(), &user, db.Values{"has_email_authentication": true}); err != nil {
@@ -138,10 +177,10 @@ func TestAccountsConfirmationUsesThePasswordUnlessASecondFactorIsEnabled(t *test
 	}
 	byEmail := tests.As(t, client, models.RoleAuthor).WithoutRedirects()
 	byEmail.Get(confirm).AssertOK().AssertProp("provider", "email")
-	byEmail.WithHeader("Referer", confirm).PostJSON(confirm+"/codes", map[string]string{"provider": "email"}).AssertRedirect(confirm)
+	byEmail.PostJSON(confirm+"/codes", map[string]string{"provider": "email"}).AssertStatus(http.StatusAccepted)
 	emails.AssertQueuedTimes[accounts.EmailAuthenticationCode](2)
 	code := halogentest.EmailAuthenticationCode(t, emails, &user)
-	byEmail.PostJSON(confirm, map[string]string{"provider": "email", "code": code}).AssertRedirect("/admin")
+	byEmail.PostJSON(confirm, map[string]string{"provider": "email", "code": code}).AssertCreated()
 	byEmail.PostJSON(confirm, map[string]string{"provider": "email", "code": code}).AssertUnprocessable().AssertInvalid("code")
 }
 
@@ -159,7 +198,7 @@ func TestAccountsConfirmationProtectsRolesAndInvitations(t *testing.T) {
 	browser.PostJSON(change, map[string]string{"role": "viewer"}).AssertStatus(423)
 	halogentest.ConfirmPassword(browser, "/admin", "password").AssertUnprocessable().AssertInvalid("code")
 	halogentest.AssertSecurityEvent(t, events, func(e accounts.PasswordConfirmationFailed) bool { return e.Actor == "1" })
-	browser.PostJSON(confirm, map[string]string{"provider": "app", "code": halogentest.AppAuthenticationCode(t, client.Context(), &adminUser)}).AssertRedirect("/admin")
+	browser.PostJSON(confirm, map[string]string{"provider": "app", "code": halogentest.AppAuthenticationCode(t, client.Context(), &adminUser)}).AssertCreated()
 	halogentest.AssertSecurityEvent(t, events, func(e accounts.PasswordConfirmed) bool { return e.Actor == "1" })
 	browser.WithHeader("Referer", "/admin/forge/staff").PostJSON(change, map[string]string{"role": "viewer"}).AssertRedirect("/admin/forge/staff")
 	changed := client.Find[models.User](3)

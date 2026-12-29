@@ -1,6 +1,6 @@
 import {
     breadcrumbItems,
-    colorClass,
+    builtinName,
     recordKey,
     type Form,
     type ResourceRecord,
@@ -13,29 +13,31 @@ import { RECORD_MODAL_VISIT, recordModalUrl } from '@halogenhq/core/record-modal
 import {
     awaitingLazyStates,
     LAZY,
+    countsBandChart,
+    emptyStateCreates,
     LIST_PROPS,
     withAskedLazyStates,
     withLazyStates,
     type LazyStateRows,
 } from '@halogenhq/core/table';
-import { Deferred, Link, router, usePage, WhenVisible } from '@inertiajs/react';
+import { Deferred, router, usePage, WhenVisible } from '@inertiajs/react';
+import { PlusIcon } from 'lucide-react';
 import { memo, useEffect, useMemo, useState, type ComponentProps } from 'react';
 import { Suspense } from '@/components/suspense';
-import { builtinName } from '@/components/actions/builtin-actions';
 import { ResourceHeaderActions } from '@/components/actions/header-actions';
-import { CreateLink } from '@/components/create-link';
-import { DataTable, DataTableLoading } from '@/components/table/data-table';
+import { CreateButton } from '@/components/create-button';
+import { DataTable } from '@/components/table/data-table';
+import { DataTableLoading } from '@/components/table/data-table-loading';
 import { RenderHook } from '@/components/render-hook';
+import { CountsSlotContext } from '@/components/table/late-props';
 import { SubNavigation } from '@/components/sub-navigation';
+import { ListBand } from '@/components/widgets/list-band';
 import { Widgets, widgetProp } from '@/components/widgets/widget';
-import { Button } from '@/components/ui/button';
+import { useSlot } from '@/hooks/use-slot';
 import { useAllSummaries } from '@/hooks/use-all-summaries';
 import AppLayout from '@/layouts/app-layout';
-import { cn } from '@/lib/cn';
-import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
 import { chunks, startRecordModal } from '@/lib/page-chunks';
-import { usePanel } from '@/lib/panel-context';
 import type { PageLayout } from '@/types';
 
 type Props = WithOnceProps<ResourcesIndexProps, 'resource'>;
@@ -57,10 +59,13 @@ export default function Index({
     bulkActions,
     recordVersions,
     groups,
+    boardColumns,
+    recordParents,
     pageSummaries,
     allSummaries,
     lazyStates,
     query,
+    filterForms,
     filterIndicators,
     tabCounts,
     searchCapped,
@@ -95,6 +100,9 @@ export default function Index({
                 : undefined,
         [simple, url, schema],
     );
+    const counts = useSlot();
+    const band = countsBandChart(schema.table, headerWidgets);
+    const above = useMemo(() => headerWidgets.filter((widget) => widget !== band), [headerWidgets, band]);
     const saved = [...LIST_PROPS, ...widgetProps];
     const table = records && can && query && (
         <RecordsTable
@@ -109,8 +117,11 @@ export default function Index({
             headerActions={headerActions}
             query={query}
             groups={groups}
+            boardColumns={boardColumns}
+            recordParents={recordParents}
             pageSummaries={pageSummaries}
             allSummaries={allSummaries}
+            filterForms={filterForms}
             filterIndicators={filterIndicators}
             tabCounts={tabCounts}
             searchCapped={searchCapped}
@@ -124,18 +135,21 @@ export default function Index({
     );
     return (
         <SubNavigation items={subNavigation}>
-            <div className="flex flex-col gap-region">
+            <div className="flex flex-col gap-3 sm:gap-5">
                 <RenderHook hook="pageHeaderWidgetsBefore" />
-                <Widgets widgets={headerWidgets} collapsesOnPhone />
+                <Widgets widgets={above} aboveList />
+                {band && <ListBand widget={band} counts={counts} />}
                 <RenderHook hook="pageHeaderWidgetsAfter" />
                 <RenderHook hook="listRecordsTableBefore" />
-                {schema.table.lazyLoaded ? (
-                    <Deferred data={TABLE_PROPS} fallback={<DataTableLoading resource={resource} />}>
-                        {table}
-                    </Deferred>
-                ) : (
-                    table
-                )}
+                <CountsSlotContext value={band ? counts : null}>
+                    {schema.table.lazyLoaded ? (
+                        <Deferred data={TABLE_PROPS} fallback={<DataTableLoading resource={resource} />}>
+                            {table}
+                        </Deferred>
+                    ) : (
+                        table
+                    )}
+                </CountsSlotContext>
                 <RenderHook hook="listRecordsTableAfter" />
                 <RenderHook hook="pageFooterWidgetsBefore" />
                 <Widgets widgets={footerWidgets} />
@@ -174,8 +188,12 @@ type RecordsTableProps = Omit<ComponentProps<typeof DataTable>, 'summaries'> &
 function RecordsTable({ lazyStates, pageSummaries, allSummaries, ...props }: RecordsTableProps) {
     const { resource, records, query } = props;
     const routeKey = resource.recordRouteKeyName;
-    const all = useAllSummaries(allSummaries, query, !!resource.table.clientSide);
-    const summaries = useMemo(() => (all === null ? null : { page: pageSummaries, all }), [pageSummaries, all]);
+    const all = useAllSummaries(allSummaries, query);
+    // A source that pages its own rows sums up the page's alone.
+    const summaries = useMemo(
+        () => (all !== null || pageSummaries ? { page: pageSummaries, all } : null),
+        [pageSummaries, all],
+    );
     const [asked, setAsked] = useState<LazyStateRows>(NO_ROWS);
     const rows = useMemo(
         () => withLazyStates(records, lazyStates, routeKey, asked),
@@ -226,18 +244,6 @@ function modalAction(resource: Props['resource'], name: 'create' | 'edit') {
     return actionsOf(items).find((action) => builtinName(action) === name);
 }
 
-function CreateInModal({ label }: { label: string }) {
-    const { url } = usePage();
-    return (
-        <Button
-            className={cn('h-control', colorClass('primary', 'solid'))}
-            render={<Link href={recordModalUrl(url, null)} {...RECORD_MODAL_VISIT} />}
-        >
-            {label}
-        </Button>
-    );
-}
-
 type PageActionsProps = Pick<Props, 'resource' | 'headerActions' | 'actionStates' | 'canCreate' | 'simple'>;
 
 // Inertia builds the layout's props with each answer, so a memo keeps the actions as they are until their own change.
@@ -248,9 +254,6 @@ const PageActions = memo(function PageActions({
     canCreate,
     simple,
 }: PageActionsProps) {
-    const t = useTranslator();
-    const panel = usePanel();
-    const label = t('resources.actions.new', { label: resource.modelLabel });
     return (
         <ResourceHeaderActions
             resource={resource}
@@ -258,23 +261,29 @@ const PageActions = memo(function PageActions({
             states={actionStates}
             deepLinks
             primary={
-                canCreate &&
-                (simple ? (
-                    <CreateInModal label={label} />
-                ) : (
-                    <Button
-                        className={cn('h-control', colorClass('primary', 'solid'))}
-                        render={<CreateLink href={`${panel.path}/${resource.slug}/create`} />}
-                    >
-                        {label}
-                    </Button>
-                ))
+                canCreate && (
+                    <CreateButton
+                        size="lg"
+                        resource={resource}
+                        isSimple={!!simple}
+                        icon={<PlusIcon data-icon="inline-start" />}
+                    />
+                )
             }
         />
     );
 });
 
-Index.layout = ({ resource, headerActions, actionStates, canCreate, simple, heading }: Props): PageLayout => {
+Index.layout = ({
+    resource,
+    records,
+    query,
+    headerActions,
+    actionStates,
+    canCreate,
+    simple,
+    heading,
+}: Props): PageLayout => {
     // A nested resource's list is a page of its parent record, under the parent's list and record, a resource of a
     // cluster's under the cluster, and a lens under the resource's list.
     const parents = breadcrumbItems(resource.breadcrumbs);
@@ -284,13 +293,14 @@ Index.layout = ({ resource, headerActions, actionStates, canCreate, simple, head
             {
                 title: resource.navigationLabel,
                 maxContentWidth: resource.maxContentWidth,
+                docksActions: true,
                 breadcrumbs: parents.length ? [...parents, { title: resource.navigationLabel }] : undefined,
                 actions: (
                     <PageActions
                         resource={resource}
                         headerActions={headerActions}
                         actionStates={actionStates}
-                        canCreate={canCreate}
+                        canCreate={canCreate && !emptyStateCreates(resource, records, query)}
                         simple={simple}
                     />
                 ),

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use laravel::model::Ordered;
 use laravel::time::Timestamp;
 use laravel::time::tz::TimeZone;
 use serde::Serialize;
@@ -50,8 +51,8 @@ pub(super) struct Column {
     is_protected: bool,
     state: Option<Setting<RecordFn<Value>>>,
     format: Option<Setting<FormatFn>>,
-    prefix: Option<String>,
-    suffix: Option<String>,
+    prefix: Option<Label>,
+    suffix: Option<Label>,
     limit: Option<usize>,
     separator: Option<String>,
 }
@@ -145,6 +146,32 @@ impl<M> ExportColumn<M> {
     {
         ExportColumn::of_relation::<R>(RelationValue::Avg(column.name()))
     }
+
+    /// An export column that writes the largest value of `column` over the records that `relation` relates to each
+    /// record, as in `ExportColumn::max(Customer::orders, Order::placed_at)`, or nothing when none has a
+    /// value.
+    pub fn max<R, Q, C>(_relation: R, column: C) -> ExportColumn<M, Option<<C::Value as Ordered>::Value>>
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+        C: ModelColumn<<M as HasRelation<R>>::Related>,
+        C::Value: Ordered,
+    {
+        ExportColumn::of_relation::<R>(RelationValue::Max(column.name()))
+    }
+
+    /// An export column that writes the smallest value of `column` over the records that `relation` relates to each
+    /// record, as in `ExportColumn::min(Customer::orders, Order::placed_at)`, or nothing when none has a
+    /// value.
+    pub fn min<R, Q, C>(_relation: R, column: C) -> ExportColumn<M, Option<<C::Value as Ordered>::Value>>
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+        C: ModelColumn<<M as HasRelation<R>>::Related>,
+        C::Value: Ordered,
+    {
+        ExportColumn::of_relation::<R>(RelationValue::Min(column.name()))
+    }
 }
 
 impl<M, V> ExportColumn<M, V> {
@@ -161,15 +188,19 @@ impl<M, V> ExportColumn<M, V> {
 
     fn of_relation<R: 'static>(value: RelationValue) -> Self {
         let name = match value {
-            RelationValue::Column(name) | RelationValue::Sum(name) | RelationValue::Avg(name) => name,
+            RelationValue::Column(name)
+            | RelationValue::Sum(name)
+            | RelationValue::Avg(name)
+            | RelationValue::Max(name)
+            | RelationValue::Min(name)
+            | RelationValue::Trend(name) => name,
             RelationValue::Count => "count",
             RelationValue::Exists => "exists",
         };
         Self::of(Column::new(name, Some(RelationSource::of::<R>(value))))
     }
 
-    /// Sets the header, as words or a key of the application's [`Catalog`](crate::i18n::Catalog),
-    /// which defaults to the table column's label, or to the column's name, as in "Canonical url".
+    /// Sets the header, which defaults to the table column's label, or to the column's name, as in "Canonical url".
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.column.label = Some(label.into());
         self
@@ -243,14 +274,16 @@ impl<M, V> ExportColumn<M, V> {
         self
     }
 
-    /// Writes `prefix` before each cell's text that isn't empty.
-    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+    /// Writes `prefix`, which reads in the export's locale, before each cell's
+    /// text that isn't empty.
+    pub fn prefix(mut self, prefix: impl Into<Label>) -> Self {
         self.column.prefix = Some(prefix.into());
         self
     }
 
-    /// Writes `suffix` after each cell's text that isn't empty.
-    pub fn suffix(mut self, suffix: impl Into<String>) -> Self {
+    /// Writes `suffix`, which reads in the export's locale, after each cell's
+    /// text that isn't empty.
+    pub fn suffix(mut self, suffix: impl Into<Label>) -> Self {
         self.column.suffix = Some(suffix.into());
         self
     }
@@ -340,6 +373,7 @@ struct SheetColumn {
     is_protected: bool,
     selected: bool,
     computed: Option<Arc<dyn ColumnSpec>>,
+    shown: Option<Arc<dyn ColumnSpec>>,
     state: Option<RecordFn<Value>>,
     format: Option<FormatFn>,
     prefix: Option<String>,
@@ -349,8 +383,8 @@ struct SheetColumn {
 }
 
 impl Sheet {
-    // An image column has no text to write, and a translatable column writes a column for each of the panel's content
-    // locales.
+    // An image and a sparkline column have no text to write, and a translatable column writes a column for each of the
+    // panel's content locales.
     pub(super) fn new(table: &TableSpec, overrides: &[Column], selected: bool, options: Option<&Options>) -> Self {
         let locales = translatable::current()
             .map(|locales| locales.available)
@@ -372,6 +406,7 @@ impl Sheet {
                     is_protected: true,
                     selected: selected && !schema.toggled_hidden_by_default,
                     computed: column.column().is_computed().then(|| Arc::clone(column)),
+                    shown: Some(Arc::clone(column)),
                     state: None,
                     format: None,
                     prefix: None,
@@ -401,6 +436,7 @@ impl Sheet {
                         is_protected: true,
                         selected,
                         computed: None,
+                        shown: None,
                         state: None,
                         format: None,
                         prefix: None,
@@ -425,8 +461,8 @@ impl Sheet {
                 shown.is_protected = column.is_protected;
                 shown.state = column.state.as_ref().and_then(|state| state.of(options));
                 shown.format = column.format.as_ref().and_then(|format| format.of(options));
-                shown.prefix.clone_from(&column.prefix);
-                shown.suffix.clone_from(&column.suffix);
+                shown.prefix = column.prefix.as_ref().map(Label::text);
+                shown.suffix = column.suffix.as_ref().map(Label::text);
                 shown.limit = column.limit;
                 shown.separator.clone_from(&column.separator);
             }
@@ -499,7 +535,8 @@ impl Sheet {
                     (None, Some(locale)) => stored.get(locale).unwrap_or(&Value::Null),
                     (None, None) => stored,
                 };
-                let text = column.text(value, &zone);
+                let currency = column.shown.as_ref().and_then(|shown| shown.currency_of(record));
+                let text = column.text(value, &zone, currency.as_deref());
                 match value {
                     Value::Number(number) if number.to_string() == text => Value::Number(number.clone()),
                     _ => Value::String(text),
@@ -530,7 +567,7 @@ impl SheetColumn {
         }
     }
 
-    fn text(&self, value: &Value, zone: &TimeZone) -> String {
+    fn text(&self, value: &Value, zone: &TimeZone, currency: Option<&str>) -> String {
         let separator = self.separator.as_deref().unwrap_or(SEPARATOR);
         let text = match &self.format {
             Some(format) => match (format(value), value) {
@@ -544,7 +581,7 @@ impl SheetColumn {
                 }
                 (None, value) => raw(value, separator),
             },
-            None => self.table.text(value, zone, separator),
+            None => self.table.text(value, zone, separator, currency),
         };
         if text.is_empty() {
             return text;
@@ -578,20 +615,21 @@ impl Format {
     fn of(column: &schema::Column) -> Option<Self> {
         match serde_json::to_value(column).and_then(serde_json::from_value::<BuiltinColumn>) {
             Ok(BuiltinColumn::TextColumn(text)) => Some(Self::Text(Box::new(text))),
-            Ok(BuiltinColumn::ImageColumn(_)) => None,
+            Ok(BuiltinColumn::ImageColumn(_) | BuiltinColumn::SparklineColumn(_)) => None,
             Ok(
                 BuiltinColumn::IconColumn(_)
                 | BuiltinColumn::ColorColumn(_)
                 | BuiltinColumn::ToggleColumn(_)
                 | BuiltinColumn::CheckboxColumn(_)
                 | BuiltinColumn::SelectColumn(_)
-                | BuiltinColumn::TextInputColumn(_),
+                | BuiltinColumn::TextInputColumn(_)
+                | BuiltinColumn::ProgressColumn(_),
             )
             | Err(_) => Some(Self::Raw),
         }
     }
 
-    // An amount's currency is in the header, so that its cells stay numbers.
+    // An amount's currency is in the header, so that its cells stay numbers, unless each record has its own.
     fn label(&self, label: String) -> String {
         let currency = match self {
             Self::Text(text) => text.numeric.as_ref().and_then(|numeric| numeric.currency.as_deref()),
@@ -603,7 +641,7 @@ impl Format {
         }
     }
 
-    fn text(&self, value: &Value, zone: &TimeZone, separator: &str) -> String {
+    fn text(&self, value: &Value, zone: &TimeZone, separator: &str, currency: Option<&str>) -> String {
         let Self::Text(column) = self else {
             return raw(value, separator);
         };
@@ -616,44 +654,58 @@ impl Format {
             Value::Array(items) => {
                 let items: Vec<String> = items
                     .iter()
-                    .map(|item| Self::item(column, item, zone, separator))
+                    .map(|item| Self::item(column, item, zone, separator, currency))
                     .collect();
                 items.join(separator)
             }
-            value => Self::item(column, value, zone, separator),
+            value => Self::item(column, value, zone, separator, currency),
         }
     }
 
-    fn item(column: &schema::TextColumn, value: &Value, zone: &TimeZone, separator: &str) -> String {
-        let divided = column
-            .numeric
-            .as_ref()
-            .and_then(|numeric| numeric.divide_by)
-            .and_then(|by| {
-                let amount = match value {
-                    Value::Number(number) => number.as_f64(),
-                    Value::String(text) => text.parse::<f64>().ok(),
-                    _ => None,
-                }?;
-                serde_json::Number::from_f64(amount / f64::from(by)).map(Value::Number)
-            });
+    fn item(
+        column: &schema::TextColumn,
+        value: &Value,
+        zone: &TimeZone,
+        separator: &str,
+        currency: Option<&str>,
+    ) -> String {
+        let numeric = column.numeric.as_ref();
+        let minor = numeric.filter(|numeric| numeric.minor_units).and_then(|numeric| {
+            let code = currency.or(numeric.currency.as_deref())?;
+            Some(crate::codes::minor_units(code))
+        });
+        let divisor = match minor {
+            Some(digits) => Some(10_f64.powi(digits.into())),
+            None => numeric.and_then(|numeric| numeric.divide_by).map(f64::from),
+        };
+        let places = numeric.and_then(|numeric| numeric.decimal_places).or(minor);
+        let divided = divisor.and_then(|by| {
+            let amount = match value {
+                Value::Number(number) => number.as_f64(),
+                Value::String(text) => text.parse::<f64>().ok(),
+                _ => None,
+            }?;
+            serde_json::Number::from_f64(amount / by).map(Value::Number)
+        });
         let value = divided.as_ref().unwrap_or(value);
         let instant = || match value {
             Value::String(text) if column.format.is_some() => text.parse::<Timestamp>().ok(),
             _ => None,
         };
-        let text = match column.labels.iter().find(|label| label.value == *value) {
+        let label = column.labels.iter().find(|label| label.value == *value);
+        let text = match label {
             Some(label) => label.label.clone(),
-            None => match (
-                value,
-                column.numeric.as_ref().and_then(|numeric| numeric.decimal_places),
-            ) {
+            None => match (value, places) {
                 (Value::Number(number), Some(places)) => fixed(number, places),
                 (value, _) => match instant() {
                     Some(at) => at.display_with_offset(zone.to_offset(at)).to_string(),
                     None => raw(value, separator),
                 },
             },
+        };
+        let text = match currency {
+            Some(currency) if label.is_none() => format!("{text} {currency}"),
+            _ => text,
         };
         let (prefix, suffix) = (column.prefix.as_deref(), column.suffix.as_deref());
         format!("{}{text}{}", prefix.unwrap_or_default(), suffix.unwrap_or_default())
@@ -750,6 +802,32 @@ mod tests {
     }
 
     #[test]
+    fn an_amount_in_its_records_currency_is_followed_by_its_code() {
+        let table =
+            Table::<Post>::new().columns([TextColumn::new(Post::RATING).money_with(|_: &Post| "jpy".to_owned())]);
+        let sheet = sheet(table, Vec::<ExportColumn<Post>>::new());
+        assert_eq!(header(&sheet), "\u{feff}Rating\r\n");
+        assert_eq!(row(&sheet, &json!({ "rating": 500 })), "500 JPY\r\n");
+        assert_eq!(row(&sheet, &json!({ "rating": null })), "\r\n");
+    }
+
+    #[test]
+    fn an_amount_in_minor_units_is_divided_by_its_own_currencys() {
+        let cell = |currency: Option<&'static str>| {
+            let own = move |_: &Post| currency.map(str::to_owned);
+            let table = Table::<Post>::new().columns([TextColumn::new(Post::RATING).money_with(own).minor_units()]);
+            row(
+                &sheet(table, Vec::<ExportColumn<Post>>::new()),
+                &json!({ "rating": 500 }),
+            )
+        };
+        assert_eq!(cell(Some("USD")), "5.00 USD\r\n");
+        assert_eq!(cell(Some("JPY")), "500 JPY\r\n");
+        assert_eq!(cell(Some("KWD")), "0.500 KWD\r\n");
+        assert_eq!(cell(None), "500\r\n");
+    }
+
+    #[test]
     fn a_text_column_writes_its_labels_default_affixes_and_decimal_places() {
         let table = Table::<Post>::new().columns((
             TextColumn::new(Post::TITLE).labels([("draft", "Draft")]),
@@ -787,7 +865,7 @@ mod tests {
             sheet
                 .columns
                 .iter()
-                .map(|column| column.text(&record[column.name], &hanoi))
+                .map(|column| column.text(&record[column.name], &hanoi, None))
                 .collect()
         };
         assert_eq!(

@@ -1,6 +1,6 @@
 //! The Media library plugin, the crate `halogen-media-library`: a meetup's photos are Spatie's media of the collection
 //! `photos`, which the community team adds on the meetup, and which the editors keep on the Photos page of the Events
-//! desk, across both titles. The crate's own tests cover the field, the thumbnails and the page in depth.
+//! desk, across both titles. The crate's own tests cover the field, the images and the page in depth.
 
 use app::admin::photos::plugin;
 use app::admin::resources::MeetupResource;
@@ -21,7 +21,7 @@ use crate::{input, meetup};
 
 type PhotosPage = MediaResource<User>;
 
-const STAGE: &[u8] = include_bytes!("../../database/seeders/media/meetups/stage.jpg");
+const STAGE: &[u8] = include_bytes!("../../../../../examples/forge/media/meetups/stage.jpg");
 
 /// The seed's photo of a stage, added to `meetup` as the seed adds it.
 async fn stage(meetup: &Meetup) -> laravel::Result<Media> {
@@ -84,7 +84,7 @@ async fn the_community_team_adds_a_meetups_photos_which_its_page_and_the_list_sh
         .assert_halogen();
     list.reload_only(&["lazyStates"])
         .await
-        .equals(&format!("lazyStates.{}.thumbnails.0.name", saved.id), "The crowd");
+        .equals(&format!("lazyStates.{}.photos.0.name", saved.id), "The crowd");
     Ok(())
 }
 
@@ -103,7 +103,7 @@ async fn the_editors_keep_the_photos_page_which_the_community_team_reads(app: Ap
             .assert_halogen()
             .assert_count_table_records(1)
             .equals("records.data.0.name", "stage")
-            .equals("records.data.0.owner_type", "meetup")
+            .equals("records.data.0.owner", "Rust Hanoi")
             .equals("records.data.0.collection", "photos");
     }
     for member in [&masthead.author, &masthead.contributor, &masthead.viewer] {
@@ -118,12 +118,12 @@ async fn the_editors_keep_the_photos_page_which_the_community_team_reads(app: Ap
         name: "Lan Phan on stage".into(),
     };
     panel
-        .call_action::<PhotosPage, RenameMedia>(stage.id, rename())
+        .call_action::<PhotosPage, RenameMedia<User>>(stage.id, rename())
         .acting_as_past_challenge(&masthead.moderator)
         .await
         .assert_forbidden();
     panel
-        .call_action::<PhotosPage, RenameMedia>(stage.id, rename())
+        .call_action::<PhotosPage, RenameMedia<User>>(stage.id, rename())
         .acting_as_past_challenge(&masthead.editor)
         .await;
     let library = laravel::resolve::<MediaLibrary>().await?;
@@ -155,5 +155,24 @@ async fn a_meetups_photos_stay_with_it_when_its_duplicated_as_next_months(app: A
         (1, 0),
         "this month's photo stays this month's"
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_meetups_form_loads_the_plugins_module_and_the_dashboard_doesnt(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let saved = meetup("Rust Hanoi").await?;
+    let files = r#"href="http://localhost/vendor/media-library-panel/"#;
+    let dashboard = app.get("/admin/forge").acting_as_past_challenge(&editor).await.text();
+    assert!(
+        !dashboard.contains(files),
+        "the dashboard, which shows no photos, loads the Media library plugin's module"
+    );
+    assert!(dashboard.contains(r#"<meta name="halogen-module-stylesheets" content="">"#));
+    let edit = app.halogen().tenant(&forge).edit_url::<MeetupResource>(saved.id);
+    let form = app.get(&edit).acting_as_past_challenge(&editor).await.text();
+    assert!(form.contains(&format!(r#"<link rel="modulepreload" {files}media-library.js?id="#)));
+    assert!(form.contains(&format!(r#"<link rel="stylesheet" {files}media-library.css?id="#)));
     Ok(())
 }

@@ -6,17 +6,26 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
+	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/queuetest"
 	"go.laravel.com/web"
 
+	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/messages"
+	"halogenhq.dev/halogen/internal/registry"
+	"halogenhq.dev/halogen/internal/turn/turntest"
+	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -144,7 +153,58 @@ func (archive) Records(context.Context, SourceQuery, *storyUser) (SourcePage[sto
 	return SourcePage[story]{}, nil
 }
 
-func (archive) Find(context.Context, string, *storyUser) (*story, error) { return &story{ID: 7}, nil }
+func (archive) Find(_ context.Context, key string, _ *storyUser) (*story, error) {
+	id, err := strconv.ParseInt(key, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+
+	return &story{ID: id}, nil
+}
+
+func TestAnInRequestBulkRunStopsBetweenRecordsAfterTwentySeconds(t *testing.T) {
+	client := laraveltest.New(t, laravel.Options{})
+	panel := NewPanel("admin", func() auth.Ability[storyUser] { return func(context.Context, *storyUser) error { return nil } })
+	if problems := panel.engine.languages.boot(); len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	resource := stories(t, func(map[string]*bind.Input) {})
+	resource.resolved.keyColumn, resource.records = "id", storeOf(archive{}, nil)
+	pages := &resourcePages{panel: panel.engine, resource: resource}
+	request := submit(http.MethodPost, "{}").WithContext(auth.WithUser(client.Context(), &storyUser{ID: 1}))
+	keys := []string{"7", "8", "9", "10"}
+	calls := 0
+	action := &bind.Action{
+		Schema: schema.Action{Name: "publish"},
+		Kind:   bind.ActionBulk,
+		Handle: func(context.Context, any, any) (*bind.Result, error) {
+			calls++
+			time.Sleep(10*time.Second + time.Millisecond)
+			return nil, nil
+		},
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		run := actionRun{action: action, batch: "publish"}
+		answer, err := pages.run(request, run.onKeys(keys))
+		if err != nil || calls != 2 || len(answer.outcomes) != len(keys) {
+			t.Fatalf("%d calls, outcomes %v: %v", calls, answer.outcomes, err)
+		}
+		wantOutcomes := []schema.Outcome{
+			schema.OutcomeSucceeded, schema.OutcomeSucceeded,
+			schema.OutcomeNotAttempted, schema.OutcomeNotAttempted,
+		}
+		for i, want := range wantOutcomes {
+			if got := answer.outcomes[i]; got.Key != keys[i] || got.Outcome != want {
+				t.Errorf("story %s: got %+v, want %s", keys[i], got, want)
+			}
+		}
+		toast := panel.engine.bulkSummary(request, "Publish", false, answer.outcomes, "", "").toast
+		if toast.Status != schema.StatusWarning || toast.Title != "Publish: done for 2, skipped 2" || toast.Body == nil || *toast.Body != "2 not attempted: out of time." {
+			t.Errorf("the summary is %+v", toast)
+		}
+	})
+}
 
 // The outcome is stored and read later, so it holds what production tells of the error with APP_DEBUG on too.
 func TestAQueuedRunKeepsWhatProductionTellsOfItsError(t *testing.T) {
@@ -162,18 +222,17 @@ func TestAQueuedRunKeepsWhatProductionTellsOfItsError(t *testing.T) {
 				t.Fatal(problems)
 			}
 			resource := stories(t, func(map[string]*bind.Input) {})
-			resource.keyColumn, resource.records = "id", storeOf(archive{}, nil)
-			resource.actions.bound[placeRecord] = []bind.ActionItem{{Action: &bind.Action{
+			resource.resolved.keyColumn, resource.records = "id", storeOf(archive{}, nil)
+			resource.resolved.actions.bound[placeRecord] = []bind.ActionItem{{Action: &bind.Action{
 				Schema:    schema.Action{Name: "reserve"},
 				Kind:      bind.ActionRecord,
 				Authorize: func(context.Context, any) error { return nil },
-				Prepare:   func(context.Context, map[string]jsontext.Value) (any, error) { return nil, nil },
 				Handle:    func(context.Context, any, any) (*bind.Result, error) { return nil, test.failure },
 			}}}
 			pages := &resourcePages{panel: panel.engine, resource: resource}
 			run := &queuedRun{Action: "reserve", Kind: queuedRecord, Keys: []string{"7"}, Input: jsontext.Value("{}"), Chunk: 1}
 
-			outcomes, err := pages.runQueued(submit(http.MethodPost, "{}").WithContext(auth.WithUser(client.Context(), &storyUser{ID: 1})), run)
+			outcomes, err := pages.runQueued(submit(http.MethodPost, "{}").WithContext(auth.WithUser(client.Context(), &storyUser{ID: 1})), run, nil)
 			if err != nil {
 				t.Fatalf("%s, with APP_DEBUG=%s: the run fails with %v", name, debug, err)
 			}
@@ -186,4 +245,101 @@ func TestAQueuedRunKeepsWhatProductionTellsOfItsError(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestABulkRunOutOfTimeBeforeItsFirstRecordAttemptedNone(t *testing.T) {
+	translator, err := messages.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &panel{}
+	p.languages.translator = translator
+	ctx := laraveltest.New(t, laravel.Options{}).Context()
+	failed, left := schema.OutcomeFailed, schema.OutcomeNotAttempted
+	for _, c := range []struct {
+		name     string
+		kind     queuedKind
+		kept     queuedOutcomes
+		together bool
+		want     []schema.Outcome
+	}{
+		{"a run that began no record", queuedBulk, queuedOutcomes{}, false, []schema.Outcome{left, left}},
+		{"a run on its second record", queuedBulk, queuedOutcomes{Records: []schema.RecordOutcome{{Key: "1", Outcome: schema.OutcomeSucceeded}}, Running: "2"}, false, []schema.Outcome{schema.OutcomeSucceeded, failed}},
+		{"an atomic run", queuedBulk, queuedOutcomes{}, true, []schema.Outcome{failed, failed}},
+	} {
+		run := &queuedRun{Kind: c.kind, Keys: []string{"1", "2"}}
+		var got []schema.Outcome
+		for _, record := range run.outOfTime(ctx, p, c.kept, c.together).Records {
+			got = append(got, record.Outcome)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s reports %v, not %v", c.name, got, c.want)
+		}
+	}
+}
+
+type vaultInput struct {
+	Password string `json:"password"`
+	Note     string `json:"note"`
+}
+
+func TestAQueuedRunKeepsNoCurrentPassword(t *testing.T) {
+	client := laraveltest.New(t, laravel.Options{
+		Jobs:     []any{queuedRunChunk[storyUser]{}, queuedRunFinished[storyUser]{}},
+		Services: func(*config.Env, *laravel.App) any { return &registry.Panels{} },
+	})
+	queued := queuetest.New(client)
+	panel := NewPanel("admin", func() auth.Ability[storyUser] { return func(context.Context, *storyUser) error { return nil } })
+	if problems := panel.engine.languages.boot(); len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	probe, in := bind.NewProbe[vaultInput]()
+	bound, err := form.New(form.NewTextInput(&in.Password).Password().CurrentPassword().Required(), form.NewTextInput(&in.Note)).BindForm(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := &bind.Action{Schema: schema.Action{Name: "seal"}, Inputs: bound.Inputs, NewInput: func() any { return new(vaultInput) }}
+	ctx := auth.WithUser(client.Context(), &storyUser{ID: 1})
+	sent := map[string]jsontext.Value{"password": jsontext.Value(`"secret"`), "note": jsontext.Value(`"Soon"`)}
+
+	pages := &resourcePages{panel: panel.engine}
+	if _, _, err := pages.enqueue(submit(http.MethodPost, "{}").WithContext(ctx), actionRun{action: seal, values: sent}, queuedPage, nil, "vault"); err != nil {
+		t.Fatal(err)
+	}
+	jobs := queued.BatchedJobs[queuedRunChunk[storyUser]]()
+	if len(jobs) != 1 || string(jobs[0].Run.Input) != `{"note":"Soon"}` {
+		t.Fatalf("the run's jobs are %+v", jobs)
+	}
+
+	kept, err := validate.Members(jobs[0].Run.Input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := modalInput(ctx, actionRun{action: seal, values: kept, confirmed: true})
+	if err != nil || input != (vaultInput{Note: "Soon"}) {
+		t.Errorf("the job runs with %+v: %v", input, err)
+	}
+}
+
+func TestARunCanceledWhileTheStoreTakesItsLockGoesOnTheQueue(t *testing.T) {
+	store := turntest.New()
+	client := laraveltest.New(t, laravel.Options{
+		Cache:    store,
+		Jobs:     []any{queuedRunChunk[storyUser]{}, queuedRunFinished[storyUser]{}},
+		Services: func(*config.Env, *laravel.App) any { return &registry.Panels{} },
+	})
+	queued := queuetest.New(client)
+	panel := NewPanel("admin", func() auth.Ability[storyUser] { return func(context.Context, *storyUser) error { return nil } })
+	if problems := panel.engine.languages.boot(); len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	pages := &resourcePages{panel: panel.engine}
+	ctx, cancel := context.WithCancel(auth.WithUser(client.Context(), &storyUser{ID: 1}))
+	store.Cancel = cancel
+	run := actionRun{action: &bind.Action{Schema: schema.Action{Name: "rebuild"}, WithoutOverlapping: true}}
+	_, batch, err := pages.enqueue(submit(http.MethodPost, "{}").WithContext(ctx), run, queuedPage, nil, "maintenance")
+	if err != nil || batch == "" {
+		t.Errorf("the run answered the batch %q, %v", batch, err)
+	}
+	queued.AssertBatchCount(1)
 }

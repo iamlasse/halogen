@@ -1,6 +1,7 @@
 package halogen
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"go.laravel.com/auth"
 	"go.laravel.com/pagination"
 	"go.laravel.com/routing"
+	"go.laravel.com/str"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/form"
@@ -28,55 +30,205 @@ const (
 	activitySlug = "activity"
 	// The store can't ask the policies, so the page reads the entries in chunks and keeps those that its reader may see.
 	activityChunk = 100
+	activityActor = "user_id"
+	// A check of the tenant may cost a query, so a search asks it of this many of the people whom it finds.
+	memberChecks = 200
+	// As long as it has nobody to offer, it goes on up to this many.
+	maxMemberChecks = 1000
 )
 
 type activityRow struct {
-	ID            string               `json:"id"`
-	CreatedAt     time.Time            `json:"created_at"`
-	Actor         *string              `json:"actor"`
-	UserID        *string              `json:"user_id"`
-	Resource      *string              `json:"resource"`
-	ResourceLabel *string              `json:"resource_label"`
-	RecordKey     *string              `json:"record_key"`
-	Event         string               `json:"event"`
-	Label         string               `json:"label"`
-	Entry         schema.ActivityEntry `json:"entry" db:"-"`
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	Actor     *string   `json:"actor"`
+	UserID    *string   `json:"user_id"`
+	Resource  *string   `json:"resource"`
+	// The record's title, or its key, or else the resource or the page that the entry is about.
+	Record     *string              `json:"record"`
+	RecordKind *string              `json:"record_kind"`
+	RecordKey  *string              `json:"record_key"`
+	Event      string               `json:"event"`
+	Label      string               `json:"label"`
+	Entry      schema.ActivityEntry `json:"entry" db:"-"`
+	// The filter of the logins, which no row holds.
+	Logins bool `json:"logins,omitzero"`
 }
 
-// What the page's reader may see entries of, by slug and by path.
+var loginEvents = []string{"logged_in", "logged_out"}
+
+// What the page's reader may see entries of, by name in the log and by path.
 type activityListing struct {
 	panel       *panel
 	resources   map[string]*resource
 	projections map[string]*activityProjection
 	// The labels of the panel's own actions.
-	actions map[string]string
+	actions map[string]runLabel
+	members tenantMembers
+}
+
+// Whether each user, by key, may access the request's tenant, asked once.
+type tenantMembers map[string]bool
+
+func (m tenantMembers) has(ctx context.Context, p *panel, user auth.Authenticatable) (bool, error) {
+	current, ok := tenantOf(ctx)
+	if p.tenancy == nil || !ok {
+		return true, nil
+	}
+	if user == nil {
+		return false, nil
+	}
+	key := user.AuthIdentifier()
+	if member, asked := m[key]; asked {
+		return member, nil
+	}
+	member, err := p.tenancy.isMember(ctx, user, current.Record)
+	if err != nil {
+		return false, err
+	}
+	m[key] = member
+
+	return member, nil
 }
 
 func (p *panel) activityRoute(route *routing.Router) {
-	if p.activity.page != nil {
-		route.Get("/"+activitySlug, func(r *web.Request) *web.Response {
+	if p.activity.page == nil {
+		return
+	}
+	opened := func(handle func(*web.Request) *web.Response) func(*web.Request) *web.Response {
+		return func(r *web.Request) *web.Response {
 			if err := p.activity.page.Check(r); err != nil {
 				return web.Fail(err)
 			}
 
-			return p.activityIndex(r)
-		}).Name(activitySlug + ".index")
+			return handle(r)
+		}
 	}
+	route.Get("/"+activitySlug, opened(p.activityIndex)).Name(activitySlug + ".index")
+	route.Get("/"+activitySlug+"/filters/"+activityActor+"/options", opened(p.activityActors)).Name(activitySlug + ".actors.options")
+}
+
+// The options of the page's filter by user, as a resource's filters answer theirs.
+func (p *panel) activityActors(r *web.Request) *web.Response {
+	asked := optionsQueryOf(r)
+	var found []schema.SelectOption
+	var err error
+	if len(asked.Values) > 0 {
+		found, err = p.chosenActors(r, tenantMembers{}, asked.Values)
+	} else {
+		found, err = p.foundActors(r, asked.Search)
+	}
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(nonNil(found))
+}
+
+// The first people by name whose name holds search, whom the filter by user offers.
+func (p *panel) foundActors(ctx context.Context, search string) ([]schema.SelectOption, error) {
+	actors, err := p.activity.log.actors(ctx, p.rowsPath())
+	if err != nil {
+		return nil, err
+	}
+	type person struct {
+		name   string
+		user   auth.Authenticatable
+		option schema.SelectOption
+	}
+	var people []person
+	for _, user := range actors {
+		option, err := p.actorOption(ctx, user)
+		if err != nil {
+			return nil, err
+		}
+		if name := strings.ToLower(option.Label); strings.Contains(name, strings.ToLower(search)) {
+			people = append(people, person{name, user, option})
+		}
+	}
+	slices.SortFunc(people, func(a, b person) int {
+		return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.option.Value, b.option.Value))
+	})
+	var found []schema.SelectOption
+	members := tenantMembers{}
+	for i, person := range people[:min(len(people), maxMemberChecks)] {
+		if len(found) == optionsLimit || i >= memberChecks && len(found) > 0 {
+			break
+		}
+		if member, err := members.has(ctx, p, person.user); err != nil {
+			return nil, err
+		} else if member {
+			found = append(found, person.option)
+		}
+	}
+
+	return found, nil
+}
+
+// Those of the users keys whom the filter offers: they have an entry, and may access the tenant.
+func (p *panel) chosenActors(ctx context.Context, members tenantMembers, keys []string) ([]schema.SelectOption, error) {
+	actors, err := p.activity.log.actors(ctx, p.rowsPath())
+	if err != nil {
+		return nil, err
+	}
+	var chosen []schema.SelectOption
+	for _, user := range actors {
+		if !slices.Contains(keys, user.AuthIdentifier()) {
+			continue
+		}
+		if member, err := members.has(ctx, p, user); err != nil {
+			return nil, err
+		} else if !member {
+			continue
+		}
+		option, err := p.actorOption(ctx, user)
+		if err != nil {
+			return nil, err
+		}
+		chosen = append(chosen, option)
+	}
+
+	return chosen, nil
+}
+
+func (p *panel) actorOption(ctx context.Context, user auth.Authenticatable) (schema.SelectOption, error) {
+	actor, err := p.panelUser(ctx, user)
+
+	return schema.SelectOption{Value: user.AuthIdentifier(), Label: actor.Name}, err
 }
 
 func (p *panel) activityIndex(r *web.Request) *web.Response {
-	listing, list, err := p.activityListing(r)
+	listing, list, err := p.activityListing(r, r.URL.Query().Get("filter[record_key]"))
 	if err != nil {
 		return web.Fail(err)
 	}
 	query := bind.ParseQuery(r.URL.RawQuery, &list)
 	asked := ActivityQuery{
-		Panel: p.path, Resources: slices.Sorted(maps.Keys(listing.projections)), WithoutRecord: true,
-		RecordKey: optional.Value(query.Search), Limit: activityChunk,
+		Panel: p.rowsPath(), Resources: slices.Sorted(maps.Keys(listing.projections)), WithoutRecord: true,
+		Search: optional.Value(query.Search), Limit: activityChunk,
+	}
+	if key, ok := tenancy.Key[any](r); ok {
+		asked.Tenant = fmt.Sprint(key)
+		for slug, shared := range listing.resources {
+			if shared.spansTenants() {
+				asked.SharedResources = append(asked.SharedResources, slug)
+			}
+		}
+		slices.Sort(asked.SharedResources)
 	}
 	for _, filter := range list.Filters {
 		value, ok := query.Filters[filter.Name]
 		if !ok {
+			continue
+		}
+		if filter.Name == activityActor && value.Fields == nil {
+			chosen, err := p.chosenActors(r, listing.members, append([]string{value.Value}, value.Values...))
+			if err != nil {
+				return web.Fail(err)
+			}
+			asked.Actors = make([]string, len(chosen))
+			for i, actor := range chosen {
+				asked.Actors[i] = actor.Value
+			}
 			continue
 		}
 		constraints, err := filter.Constrain(r, value)
@@ -87,40 +239,36 @@ func (p *panel) activityIndex(r *web.Request) *web.Response {
 			narrowActivity(&asked, constraint)
 		}
 	}
-	records, links, err := listing.records(r, asked, *query.Page, *query.PerPage)
+	records, links, err := listing.records(r, asked, max(1, optional.Value(query.Page)), int64(list.PageSize(query)))
 	if err != nil {
 		return web.Fail(err)
 	}
-	title := p.trans(r, "activity.title", nil)
-	resource := schema.Resource{Slug: activitySlug, NavigationLabel: title, PluralModelLabel: title, ModelLabel: p.trans(r, "activity.entry", nil), RecordRouteKeyName: "id", Table: list.Schema}
+	resource := schema.Resource{
+		Slug: activitySlug, NavigationLabel: p.trans(r, "activity.title", nil), ModelLabel: p.trans(r, "activity.entry", nil), PluralModelLabel: p.trans(r, "activity.entries", nil),
+		RecordRouteKeyName: "id", Table: list.Schema,
+	}
 	resource.IconNodes = icons.Of(resource)
 
-	return pages.Render(pages.ActivityIndex{Resource: resource, Records: records, RecordURLs: links, Query: query}, nil)
+	return pages.Render(pages.ActivityIndex{Resource: resource, Records: records, RecordURLs: links, RecordIconNodes: icons.Of(records), Query: query}, nil)
 }
 
-func (p *panel) activityListing(ctx context.Context) (*activityListing, bind.Table, error) {
-	actors, err := p.activity.log.actors(ctx, p.path)
-	if err != nil {
-		return nil, bind.Table{}, err
-	}
-	listing := &activityListing{panel: p, resources: map[string]*resource{}, projections: map[string]*activityProjection{}}
+// recordKey is the key that the query filters by, as a record's timeline links here, which the table then offers as its
+// one choice.
+func (p *panel) activityListing(ctx context.Context, recordKey string) (*activityListing, bind.Table, error) {
+	listing := &activityListing{panel: p, resources: map[string]*resource{}, projections: map[string]*activityProjection{}, members: tenantMembers{}}
 	tr := func(name string) string { return p.trans(ctx, "activity."+name, nil) }
-	var people, resources, kinds []form.SelectOption
-	for _, user := range actors {
-		actor, err := p.panelUser(ctx, user)
-		if err != nil {
-			return nil, bind.Table{}, err
-		}
-		people = append(people, form.Option(user.AuthIdentifier(), actor.Name))
+	var resources, kinds []form.SelectOption
+	reorders := false
+	for _, written := range writeEvents {
+		kinds = append(kinds, form.Option(written.event, tr("event."+written.event)))
 	}
-	slices.SortFunc(people, func(a, b form.SelectOption) int { return strings.Compare(a.Value, b.Value) })
-	for _, event := range activityEvents {
+	for _, event := range securityEvents {
 		kinds = append(kinds, form.Option(event, tr("event."+event)))
 	}
-	ran := func(actions map[string]string) {
+	ran := func(actions map[string]runLabel) {
 		for _, name := range slices.Sorted(maps.Keys(actions)) {
 			if !slices.ContainsFunc(kinds, func(option form.SelectOption) bool { return option.Value == name }) {
-				kinds = append(kinds, form.Option(name, actions[name]))
+				kinds = append(kinds, form.Option(name, p.runLabel(ctx, name, actions[name])))
 			}
 		}
 	}
@@ -137,9 +285,10 @@ func (p *panel) activityListing(ctx context.Context) (*activityListing, bind.Tab
 		if err != nil {
 			return nil, bind.Table{}, err
 		}
-		labels := logged.Labels()
-		listing.resources[labels.Slug], listing.projections[labels.Slug] = logged, pr
-		resources = append(resources, form.Option(labels.Slug, labels.In(ctx).NavigationLabel))
+		name := logged.logName()
+		listing.resources[name], listing.projections[name] = logged, pr
+		reorders = reorders || logged.resolved.list.Reorder != nil
+		resources = append(resources, form.Option(name, logged.Labels().In(ctx).NavigationLabel))
 		ran(pr.actions)
 	}
 	for _, page := range p.loggedPages() {
@@ -156,28 +305,37 @@ func (p *panel) activityListing(ctx context.Context) (*activityListing, bind.Tab
 		resources = append(resources, form.Option(page.path, pr.label))
 		ran(pr.actions)
 	}
-	if listing.actions, err = p.ownActionLabels(ctx); err != nil {
+	if reorders {
+		kinds = slices.Insert(kinds, len(writeEvents)+len(securityEvents), form.Option(reorderEvent, tr("event."+reorderEvent)))
+	}
+	own, err := p.ownActionLabels(ctx)
+	if err != nil {
 		return nil, bind.Table{}, err
 	}
+	listing.actions = own
 	ran(listing.actions)
 	probe, row := bind.NewProbe[activityRow]()
-	var filters []table.Filter
-	if len(people) > 0 {
-		filters = append(filters, table.NewSelectFilter(&row.UserID).Label(tr("column.actor")).Options(people...).Multiple().Searchable())
-	}
+	filters := []table.Filter{table.NewQuerySelectFilter(activityActor).Label(tr("column.actor")).Multiple().
+		SearchResultsFunc(p.foundActors).
+		OptionLabelsFunc(func(ctx context.Context, keys []string) ([]schema.SelectOption, error) {
+			return p.chosenActors(ctx, listing.members, keys)
+		})}
 	if len(resources) > 0 {
 		filters = append(filters, table.NewSelectFilter(&row.Resource).Label(tr("column.resource")).Options(resources...).Multiple())
 	}
 	filters = append(filters,
 		table.NewSelectFilter(&row.Event).Label(tr("column.event")).Options(kinds...).Multiple(),
+		table.NewTernaryFilter(&row.Logins).Label(tr("logins.label")).TrueLabel(tr("logins.only")).FalseLabel(tr("logins.hidden")).Default(false),
 		table.NewDateFilter(&row.CreatedAt).Label(tr("column.time")),
 	)
+	if recordKey != "" {
+		filters = append(filters, table.NewSelectFilter(&row.RecordKey).Label(tr("column.record")).Options(form.Option(recordKey, recordKey)))
+	}
 	bound, err := table.New(
-		table.NewTextColumn(&row.CreatedAt).Label(tr("column.time")).Since(),
-		table.NewTextColumn(&row.Actor).Label(tr("column.actor")),
-		table.NewTextColumn(&row.Label).Label(tr("column.event")),
-		table.NewTextColumn(&row.ResourceLabel).Label(tr("column.resource")),
-		table.NewTextColumn(&row.RecordKey).Label(tr("column.record")).Searchable(),
+		table.NewTextColumn(&row.Label).Label(tr("column.event")).CardTitle(),
+		table.NewTextColumn(&row.Record).Label(tr("column.record")).Description(&row.RecordKind).Searchable().CardDescription(),
+		table.NewTextColumn(&row.Actor).Label(tr("column.actor")).CardMeta(),
+		table.NewTextColumn(&row.CreatedAt).Label(tr("column.time")).Since().CardMeta(),
 	).Filters(filters...).SearchPlaceholder(tr("search")).EmptyStateHeading(tr("empty")).Paginated(25, 50, 100).BindTable(probe, "")
 
 	return listing, bound, err
@@ -192,32 +350,50 @@ func narrowActivity(query *ActivityQuery, constraint bind.Constraint) {
 	case bind.ConstraintBetween:
 		query.From, query.Until = constraint.Values[0].(time.Time), constraint.Values[1].(time.Time)
 	case bind.ConstraintEq, bind.ConstraintIn:
+		if constraint.Column == "logins" {
+			if constraint.Values[0] == true {
+				keepEvents(query, loginEvents)
+			} else {
+				query.WithoutEvents = loginEvents
+			}
+			return
+		}
 		values := make([]string, len(constraint.Values))
 		for i, value := range constraint.Values {
 			values[i] = fmt.Sprint(value)
 		}
 		switch constraint.Column {
-		case "user_id":
-			query.Actors = values
 		case "event":
-			query.Events = values
+			keepEvents(query, values)
+		case "record_key":
+			query.RecordKey = values[0]
 		case "resource":
 			query.Resources, query.WithoutRecord = values, false
 		}
 	}
 }
 
+func keepEvents(query *ActivityQuery, events []string) {
+	if len(query.Events) == 0 {
+		query.Events = events
+		return
+	}
+	query.Events = slices.DeleteFunc(slices.Clone(query.Events), func(event string) bool { return !slices.Contains(events, event) })
+	if len(query.Events) == 0 {
+		query.Resources, query.WithoutRecord = nil, false
+	}
+}
+
 // Apply the offset only after policy checks: a hidden record must not shorten a page or tell that another follows.
 func (l *activityListing) records(r *web.Request, query ActivityQuery, number, size int64) (schema.Records, schema.RecordURLs, error) {
-	var rows []schema.ResourceRecord
+	var shown []shownRow
+	follows := false
 	links := schema.RecordURLs{}
 	skip := (number - 1) * size
-	var tenant string
-	if key, ok := tenancy.Key[any](r); ok {
-		tenant = fmt.Sprint(key)
-	}
+	// A filter by nobody whom it offers matches nothing.
+	matches := query.Actors == nil || len(query.Actors) > 0
 read:
-	for {
+	for matches {
 		chunk, err := l.panel.activity.log.list(r, query)
 		if err != nil {
 			return schema.Records{}, nil, err
@@ -227,8 +403,11 @@ read:
 			return schema.Records{}, nil, err
 		}
 		for _, stored := range chunk {
+			if l.panel.isUncertain(stored) {
+				continue
+			}
 			pr, listed := l.projections[stored.Resource]
-			elsewhere := tenant != "" && stored.Tenant != tenant
+			elsewhere := query.Tenant != "" && stored.Tenant != query.Tenant
 			var link *string
 			switch {
 			case stored.RecordKey != "":
@@ -245,18 +424,29 @@ read:
 				if stored.Event == pageSaved && l.panel.isProfile(stored.Resource) && stored.Actor != auth.ID(r) {
 					stored.Changes = nil
 				}
-			// A login belongs to no tenant.
-			case stored.Tenant != "" && elsewhere:
+			// A login belongs to no tenant, but its user may access some.
+			case stored.Tenant == "" && elsewhere:
+				if member, err := l.members.has(r, l.panel, stored.user); err != nil {
+					return schema.Records{}, nil, err
+				} else if !member {
+					continue
+				}
+			case elsewhere:
+				continue
+			}
+			if pr == nil || !pr.showsTitles {
+				stored.RecordTitle = ""
+			}
+			// The store finds a title that the reader may not see, which a match would tell them.
+			if query.Search != "" && stored.RecordTitle == "" && stored.RecordKey != query.Search {
 				continue
 			}
 			if skip > 0 {
 				skip--
 				continue
 			}
-			if int64(len(rows)) == size {
-				// A visible entry after the page's: NewSimple reads that
-				// another page follows from the row past the page.
-				rows = append(rows, nil)
+			if int64(len(shown)) == size {
+				follows = true
 				break read
 			}
 			var opens openPages
@@ -265,17 +455,21 @@ read:
 					return schema.Records{}, nil, err
 				}
 			}
-			row, err := l.row(r, stored, pr, link, opens)
-			if err != nil {
-				return schema.Records{}, nil, err
-			}
-			rows = append(rows, row)
+			shown = append(shown, shownRow{stored, pr, link, opens})
 			links[stored.id] = link
 		}
 		if len(chunk) < query.Limit {
 			break
 		}
 		query.Before = chunk[len(chunk)-1].id
+	}
+	rows, err := l.rows(r, shown)
+	if err != nil {
+		return schema.Records{}, nil, err
+	}
+	if follows {
+		// NewSimple reads that another page follows from the row past the page.
+		rows = append(rows, nil)
 	}
 	at := r.Page(int(size))
 	at.Number = int(number)
@@ -307,24 +501,63 @@ func (l *activityListing) reach(ctx context.Context, chunk []storedActivity) (ma
 	return reached, nil
 }
 
-func (l *activityListing) row(ctx context.Context, stored storedActivity, pr *activityProjection, link *string, opens openPages) (schema.ResourceRecord, error) {
-	entry, err := l.panel.activityEntry(ctx, stored, pr, opens)
-	if err != nil {
-		return nil, err
+// A shownRow is an entry that the reader sees on the page, with its record's URL and what they may open of it.
+type shownRow struct {
+	stored storedActivity
+	pr     *activityProjection
+	link   *string
+	opens  openPages
+}
+
+func (l *activityListing) rows(ctx context.Context, shown []shownRow) ([]schema.ResourceRecord, error) {
+	entries := make([]schema.ActivityEntry, len(shown))
+	named := map[*activityProjection][]shownChange{}
+	for i, of := range shown {
+		var err error
+		if entries[i], err = l.panel.activityEntry(ctx, of.stored, of.pr, of.opens); err != nil {
+			return nil, err
+		}
+		if of.pr != nil {
+			named[of.pr] = append(named[of.pr], shownChanges(of.stored.Activity, entries[i].Changes)...)
+		}
 	}
-	if label, ok := l.actions[stored.Event]; ok && stored.Resource == "" {
-		entry.Label = label
+	for pr, changes := range named {
+		if err := pr.name(ctx, changes); err != nil {
+			return nil, err
+		}
 	}
-	entry.RecordURL = link
+	rows := make([]schema.ResourceRecord, len(shown))
+	for i, of := range shown {
+		var err error
+		if rows[i], err = l.row(ctx, of, entries[i]); err != nil {
+			return nil, err
+		}
+	}
+
+	return rows, nil
+}
+
+func (l *activityListing) row(ctx context.Context, of shownRow, entry schema.ActivityEntry) (schema.ResourceRecord, error) {
+	stored := of.stored
+	if ran, ok := l.actions[stored.Event]; ok && stored.Resource == "" {
+		entry.Label = l.panel.runLabel(ctx, stored.Event, ran)
+	}
+	entry.RecordURL = of.link
 	row := activityRow{
-		ID: entry.ID, CreatedAt: stored.createdAt.UTC(), Event: entry.Event, Resource: entry.Resource, ResourceLabel: entry.ResourceLabel,
-		RecordKey: entry.RecordKey, Label: entry.Label, Entry: entry,
+		ID: entry.ID, CreatedAt: stored.createdAt.UTC(), Event: entry.Event, Resource: entry.Resource,
+		Record: cmp.Or(optional.Of(stored.RecordTitle), entry.RecordKey), RecordKey: entry.RecordKey, Label: entry.Label, Entry: entry,
+	}
+	if of.pr != nil && entry.Kind != schema.ActivityKindSecurity {
+		row.RecordKind = new(str.UpperFirst(of.pr.label))
+	}
+	if row.Record == nil {
+		row.Record, row.RecordKind = row.RecordKind, nil
 	}
 	if entry.Actor != nil {
 		row.Actor, row.UserID = new(l.panel.actorName(ctx, entry)), &stored.Actor
 	}
-	if entry.BatchSize != nil {
-		row.Label = strings.ReplaceAll(l.panel.transChoice(ctx, "activity.batch", int(*entry.BatchSize)), ":label", entry.Label)
+	if entry.BatchSize != nil && *entry.BatchSize > 1 {
+		row.Label = strings.ReplaceAll(l.panel.transChoice(ctx, "activity.with_others", int(*entry.BatchSize)-1), ":label", entry.Label)
 	}
 	data, err := json.Marshal(row)
 	if err != nil {
@@ -360,10 +593,11 @@ type reachedRecord struct {
 
 // Only a deleted record falls back to the tenant recorded at write time.
 func (r *resource) activityReach(ctx context.Context, keys []string) (map[string]reachedRecord, error) {
-	if r.isStored() {
-		return r.storedReach(ctx, keys)
-	}
-	found, err := r.underParents(ctx, r.scoped(ctx)).WhereIn(r.keyColumn, keys).Get(ctx)
+	return r.records.reach(ctx, r, keys)
+}
+
+func (tableRecords) reach(ctx context.Context, r *resource, keys []string) (map[string]reachedRecord, error) {
+	found, err := r.underParents(ctx, r.includingTrash(ctx)).WhereIn(r.resolved.keyColumn, keys).Get(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -380,12 +614,12 @@ func (r *resource) activityReach(ctx context.Context, keys []string) (map[string
 		if err != nil {
 			return nil, err
 		}
-		if err := r.reach(ctx, reached, fmt.Sprint(id), record); err != nil {
+		if err := r.reachActivity(ctx, reached, fmt.Sprint(id), record); err != nil {
 			return nil, err
 		}
 	}
 	if len(found) < len(keys) {
-		live, err := r.model.Query().WhereIn(r.keyColumn, keys).Reading(ctx, r.keyColumn)
+		live, err := r.model.Query().WhereIn(r.resolved.keyColumn, keys).Reading(ctx, r.resolved.keyColumn)
 		if err != nil {
 			return nil, err
 		}
@@ -407,26 +641,26 @@ func (r *resource) activityReach(ctx context.Context, keys []string) (map[string
 }
 
 // A record that the store doesn't find may be outside the user's reach as well as gone, which only a StoreExister tells.
-func (r *resource) storedReach(ctx context.Context, keys []string) (map[string]reachedRecord, error) {
+func (s *recordStore) reach(ctx context.Context, r *resource, keys []string) (map[string]reachedRecord, error) {
 	reached := map[string]reachedRecord{}
-	if r.records.find == nil {
+	if s.find == nil {
 		return reached, nil
 	}
 	for _, key := range keys {
-		record, err := r.records.find(ctx, key)
+		record, err := s.find(ctx, key)
 		if err != nil {
 			return nil, err
 		}
 		if record != nil {
-			if err := r.reach(ctx, reached, key, record); err != nil {
+			if err := r.reachActivity(ctx, reached, key, record); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if r.records.exists == nil {
+		if s.exists == nil {
 			continue
 		}
-		exists, err := r.records.exists(ctx, key)
+		exists, err := s.exists(ctx, key)
 		if err != nil {
 			return nil, err
 		}
@@ -438,13 +672,22 @@ func (r *resource) storedReach(ctx context.Context, keys []string) (map[string]r
 	return reached, nil
 }
 
-// The policy alone says who reads a record's entries: a resource without a View page has no link for them.
+// The policy alone says who reads a record's entries.
+func (r *resource) reachActivity(ctx context.Context, reached map[string]reachedRecord, key string, record any) error {
+	if allowed, err := isAllowed(r.authorizeActivity(ctx, record)); err != nil || !allowed {
+		return err
+	}
+
+	return r.reach(ctx, reached, key, record)
+}
+
+// A resource without a View page has no link for the records that the user may view.
 func (r *resource) reach(ctx context.Context, reached map[string]reachedRecord, key string, record any) error {
 	allowed, err := isAllowed(r.authorize(ctx, schema.RecordAbilityView, record))
 	if err != nil || !allowed {
 		return err
 	}
-	if r.nested != nil || r.simple || r.withoutView {
+	if r.nested != nil || r.simple || r.pages.withoutView {
 		reached[key] = reachedRecord{record: record}
 		return nil
 	}

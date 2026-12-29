@@ -1,8 +1,14 @@
+use std::collections::BTreeSet;
+
 use laravel::auth::Access;
 
 use super::{DeclaredResource, RecordMethod, ResourceAuthorization};
 use crate::PolicyAbility;
-use crate::resource::{Abilities, BoxFuture, ErasedRecord, ModelQuery, RecordAbility, ResourceAbility};
+use crate::ai::Scope;
+use crate::resource::engine::source::ModelSource;
+use crate::resource::{
+    Abilities, BoxFuture, ErasedRecord, Exposure, ModelQuery, RecordAbility, Resource, ResourceAbility,
+};
 use crate::schema::props;
 use crate::trace::Trace;
 use crate::{PanelUser, ResourcePage};
@@ -31,9 +37,15 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
         }
     }
 
-    /// What the policy lets `user`, or a guest, do to `record`. A resource whose policy
-    /// has no `view` lets those who may update the record view it.
+    /// Whether the policy lets `user` read the entries of `record` on the Activity page.
+    pub async fn reads_activity(&self, user: &U, record: &ErasedRecord<'_>) -> laravel::Result<bool> {
+        self.policy()?.reads_activity(user, record).await
+    }
+
+    /// What the policy lets `user`, or a guest, do to `record`, with or without a page for it. A resource whose
+    /// policy has no `view` lets those who may update the record view it.
     pub async fn abilities(&self, user: Option<&U>, record: &ErasedRecord<'_>) -> laravel::Result<Abilities> {
+        let pages = self.parts.facts.record_pages;
         let mut can = Vec::new();
         let update = self.allows(user, record, RecordAbility::Update).await?.allowed();
         let view = match self.related_resource() {
@@ -43,10 +55,10 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
         if view {
             can.push(props::RecordAbility::View);
         }
-        if update {
+        if update && pages.update {
             can.push(props::RecordAbility::Update);
         }
-        if self.allows(user, record, RecordAbility::Delete).await?.allowed() {
+        if pages.delete && self.allows(user, record, RecordAbility::Delete).await?.allowed() {
             can.push(props::RecordAbility::Delete);
         }
         Ok(can)
@@ -111,8 +123,24 @@ impl<U: PanelUser> ResourceAuthorization<U> for DeclaredResource<'_, U> {
         Box::pin(async move { Ok(self.parts.facts.creates && self.policy()?.create(user).await?.allowed()) })
     }
 
+    fn authorize_create<'a>(&'a self, user: &'a U) -> BoxFuture<'a, ()> {
+        Box::pin(async move { DeclaredResource::authorize_create(self, Trace::new(self.slug(), "create"), user).await })
+    }
+
+    fn creates_records(&self) -> bool {
+        self.parts.facts.creates
+    }
+
     fn has_create_page(&self) -> bool {
         self.parts.facts.has_create_page
+    }
+
+    fn has_view_page(&self) -> bool {
+        self.parts.facts.record_pages.view
+    }
+
+    fn has_edit_page(&self) -> bool {
+        self.parts.facts.record_pages.edit
     }
 
     fn can<'a>(&'a self, user: &'a U, ability: ResourceAbility) -> BoxFuture<'a, bool> {
@@ -214,20 +242,12 @@ impl<U: PanelUser> ResourceAuthorization<U> for DeclaredResource<'_, U> {
         }
         Box::pin(async move {
             let engine = self.engine(Some(user));
-            let model = engine.model();
-            let wanted = model.parse_route_keys(keys);
-            if wanted.is_empty() {
-                return Ok(Vec::new());
-            }
-            let records = engine
-                .scoped()
-                .filter(model.route_key_column().is_in(wanted))
-                .get()
-                .await?;
+            let source = engine.source();
+            let records = source.find_all(keys).await?;
             let mut viewable = Vec::new();
             for record in records.into_owned(engine.slug()) {
                 if self.allows(Some(user), &record, RecordAbility::View).await?.allowed() {
-                    viewable.push((model.route_key_of(&record)?, record));
+                    viewable.push((source.record().route_key_of(&record)?, record));
                 }
             }
             Ok(viewable)
@@ -245,6 +265,13 @@ impl<U: PanelUser> ResourceAuthorization<U> for DeclaredResource<'_, U> {
                 .authorize()?;
             Ok(record)
         })
+    }
+
+    fn is_in_trash(&self, record: &ErasedRecord<'_>) -> laravel::Result<bool> {
+        match (self.parts.model, self.related_resource()) {
+            (Some(model), None) => model.is_trashed(record),
+            _ => Ok(false),
+        }
     }
 
     fn record<'a>(&'a self, user: &'a U, key: &'a str) -> BoxFuture<'a, ErasedRecord<'static>> {
@@ -265,6 +292,21 @@ impl<U: PanelUser> ResourceAuthorization<U> for DeclaredResource<'_, U> {
         self.typed.scope(user, query)
     }
 
+    fn scoped_query(&self, user: &U) -> Option<ModelQuery> {
+        let engine = self.engine(Some(user));
+        engine.source().query().map(ModelSource::scoped)
+    }
+
+    fn scope_under(
+        &self,
+        user: Option<&U>,
+        query: ModelQuery,
+        parent: &dyn Resource<U>,
+        owner: &ErasedRecord<'_>,
+    ) -> ModelQuery {
+        self.typed.scope_under(user, query, parent, owner)
+    }
+
     fn access<'a>(
         &'a self,
         user: &'a U,
@@ -272,6 +314,18 @@ impl<U: PanelUser> ResourceAuthorization<U> for DeclaredResource<'_, U> {
         ability: RecordAbility,
     ) -> BoxFuture<'a, Access> {
         Box::pin(self.allows(Some(user), record, ability))
+    }
+
+    fn usable_scopes<'a>(
+        &'a self,
+        user: &'a U,
+        accesses: &'a [&'a Exposure],
+        scopes: BTreeSet<Scope>,
+    ) -> BoxFuture<'a, BTreeSet<Scope>> {
+        if self.related_resource().is_some() {
+            return Box::pin(async { Ok(BTreeSet::new()) });
+        }
+        Box::pin(self.scopes_on_records(user, accesses, scopes))
     }
 
     fn revoke_ai_access<'a>(&'a self, user: &'a U, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, Access> {

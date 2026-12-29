@@ -2,40 +2,43 @@ import {
     managerProp,
     recordTitle,
     recordUrl,
-    registerCatalog,
     type ActionsEndpoint,
     type ActionView,
-    type BulkActionNames,
     type EntryAction,
     type HalogenLayoutDetail,
-    type RecordAbilities,
-    type RecordActionStates,
-    type ResourceRecord,
-    type TableQuery,
 } from '@halogenhq/core';
+import { recordActionRun } from '@halogenhq/core/action-items';
 import { actionsOf } from '@halogenhq/core/action-run';
+import { withLazyStates } from '@halogenhq/core/table';
 import {
+    allowed,
     isScene,
-    sceneKind,
+    listProps,
     type ActionScene,
     type CustomPageScene,
     type FormScene,
     type ListScene,
     type MenuScene,
     type NotificationScene,
-    type ResourcePageScene,
+    scenePage,
     type Scene,
 } from '@halogenhq/conformance/scene';
 import { usePage } from '@inertiajs/react';
-import { useEffect, useEffectEvent, useRef, useState, type ComponentType } from 'react';
+import {
+    createElement,
+    lazy,
+    useEffect,
+    useEffectEvent,
+    useRef,
+    useState,
+    type ComponentType,
+    type ReactNode,
+} from 'react';
 import { Loading, Suspense } from '@/components/suspense';
-import messages from '@halogenhq/core/lang/en.json';
-import { withLazyStates } from '@halogenhq/core/table';
 import { useActionRunner } from '@/components/actions/action-runner';
 import { ActionTrigger } from '@/components/actions/action-trigger';
 import { HeaderActionBar, useResourceActions } from '@/components/actions/header-actions';
 import { PageHeaderActions } from '@/components/actions/page-header-actions';
-import { recordActionRun } from '@/components/actions/record-actions';
 import { DataTable } from '@/components/table/data-table';
 import { FormRenderer } from '@/components/form/form-renderer';
 import { HostElement } from '@/components/host-element';
@@ -50,13 +53,9 @@ import { Widgets } from '@/components/widgets/widget';
 import { useFormStore } from '@/hooks/use-form-store';
 import AppLayout from '@/layouts/app-layout';
 import { useTranslator } from '@/lib/i18n';
+import { halogenPage } from '@/lib/panel-app';
 import { PanelProvider } from '@/lib/panel-context';
 import { toast } from '@/lib/toast';
-import DashboardPage from '@/pages/Dashboard';
-import Create from '@/pages/Resources/Create';
-import Edit from '@/pages/Resources/Edit';
-import Index from '@/pages/Resources/Index';
-import View from '@/pages/Resources/View';
 import type { LayoutProps, PageLayout } from '@/types';
 
 /*
@@ -64,52 +63,6 @@ import type { LayoutProps, PageLayout } from '@/types';
  * panel without a server: the renderer's binding of the conformance suites mounts it, and so does the docs' preview
  * frame, which draws the scene that a docs page's sample emits.
  */
-
-const catalogUrl = '/admin/lang/en.js';
-registerCatalog(catalogUrl, messages);
-
-// The components read its props through `usePage`.
-export type ScenePage = { url: string; props: Record<string, unknown> };
-
-// The panel at `/admin`, in `en`, with what `scene` adds to its props. An action's modal, a resource's whole page and a
-// dashboard's page show without the panel's navigation and top bar, which the scene doesn't hold.
-export function scenePage(scene: Scene): ScenePage {
-    const panel = {
-        path: '/admin',
-        locale: 'en',
-        catalogUrl,
-        formattingLocale: 'en',
-        timezone: 'UTC',
-        brandName: 'The Forge',
-        loginField: 'email',
-        navigation: [],
-        sidebar: {},
-    };
-    const page: ScenePage = { url: '/admin', props: { panel, auth: { user: null } } };
-    if (['action', 'resourcePage', 'dashboard'].includes(sceneKind(scene))) {
-        page.props.panel = { ...panel, withoutNavigation: true, withoutTopbar: true, sidebar: { collapsible: 'none' } };
-    }
-    if (isScene(scene, 'form') && scene.props?.aiAccess) page.props.aiAccess = scene.props.aiAccess;
-    if (isScene(scene, 'resourcePage')) {
-        page.url = `/admin/${scene.resource.slug}`;
-        Object.assign(page.props, resourcePageProps(scene));
-    }
-    if (isScene(scene, 'list') && scene.resource.table.headerActions.length > 0) {
-        page.props[managerProp('posts')] = listProps(scene).manager;
-    }
-    if (isScene(scene, 'dashboard')) {
-        page.url = scene.dashboard.url;
-        Object.assign(page.props, { dashboard: scene.dashboard, filters: {}, filterErrors: {}, optionLabels: null });
-    }
-    if (isScene(scene, 'widgets') || isScene(scene, 'dashboard')) {
-        for (const [name, data] of Object.entries(scene.data)) page.props[`widget:${name}`] = data;
-    }
-    if (isScene(scene, 'menu')) Object.assign(page.props, menuProps(scene, page.props.panel as typeof panel));
-    const renderHooks = isScene(scene, 'renderHook') ? scene.renderHooks : 'props' in scene && scene.props?.renderHooks;
-    if (renderHooks) page.props.panel = { ...(page.props.panel as typeof panel), renderHooks };
-    if (isScene(scene, 'customPage')) page.url = scene.page.url;
-    return page;
-}
 
 // Drawn as the View page draws an entry's or a section's action, with no server to run it on.
 function shownAction(view?: ActionView) {
@@ -126,9 +79,16 @@ function shownAction(view?: ActionView) {
 }
 
 export function SceneView({ scene }: { scene: Scene }) {
+    const press = 'props' in scene ? scene.props?.press : undefined;
     return (
         <PanelProvider>
-            <SceneContent scene={scene} />
+            {press ? (
+                <Opened press={press}>
+                    <SceneContent scene={scene} />
+                </Opened>
+            ) : (
+                <SceneContent scene={scene} />
+            )}
         </PanelProvider>
     );
 }
@@ -137,7 +97,6 @@ function SceneContent({ scene }: { scene: Scene }) {
     if (isScene(scene, 'notification')) return <Toasts scene={scene} />;
     if (isScene(scene, 'menu')) return <Menu scene={scene} />;
     if (isScene(scene, 'action')) return <ActionPage scene={scene} />;
-    if (isScene(scene, 'resourcePage')) return <ResourcePage scene={scene} />;
     if (isScene(scene, 'form')) return <FormPage scene={scene} />;
     if (isScene(scene, 'infolist')) {
         return (
@@ -152,24 +111,9 @@ function SceneContent({ scene }: { scene: Scene }) {
     }
     if (isScene(scene, 'list')) return <ListPage scene={scene} />;
     if (isScene(scene, 'widgets')) return <Widgets widgets={scene.widgets} />;
-    if (isScene(scene, 'dashboard')) return <DashboardView />;
     if (isScene(scene, 'renderHook')) return <RenderHook hook={scene.hook} />;
-    return <CustomPage scene={scene} />;
-}
-
-function menuProps(scene: MenuScene, panel: Record<string, unknown>): Record<string, unknown> {
-    const user = { id: 1, name: 'Ada Lovelace', email: 'ada@example.com', avatarUrl: null };
-    if (scene.menu === 'user') {
-        return {
-            auth: { user },
-            panel: {
-                ...panel,
-                userMenu: { position: 'topbar', groups: [[{ label: 'Profile', url: '/admin/profile' }]] },
-            },
-        };
-    }
-    const menu = { withoutSwitcher: true, items: [{ label: 'Masthead', url: '/admin/forge/masthead' }] };
-    return { auth: { user }, panel: { ...panel, tenant: { name: 'The Forge', url: '/admin/forge', menu } } };
+    if (isScene(scene, 'customPage')) return <CustomPage scene={scene} />;
+    return <WholePage scene={scene} />;
 }
 
 // Where the top bar places it.
@@ -196,7 +140,7 @@ function FormPage({ scene }: { scene: FormScene }) {
         live: scene.props?.live,
         actions,
     });
-    return (
+    const fields = (
         <FormRenderer
             store={store}
             resourceUrl="/admin/posts"
@@ -204,61 +148,161 @@ function FormPage({ scene }: { scene: FormScene }) {
             optionLabels={scene.props?.optionLabels}
             entryUrls={scene.props?.entryUrls}
             recordKey={operation === 'create' ? undefined : '1'}
-            files={{ target: { resource: 'posts', record: operation === 'create' ? undefined : '1' } }}
+            files={{
+                target: { resource: 'posts', record: operation === 'create' ? undefined : '1' },
+                urls: scene.props?.fileUrls,
+                downloadUrls: scene.props?.downloadUrls,
+                details: scene.props?.fileDetails,
+            }}
             tableOfContents={form.tableOfContents}
         />
     );
+    return scene.open ? <Opened field={scene.open}>{fields}</Opened> : fields;
 }
 
-// Every ability and every action is allowed.
-function listProps({ resource, records, props }: ListScene) {
-    const key = (record: ResourceRecord) => String(record[resource.recordRouteKeyName]);
-    const each = <T,>(value: (record: ResourceRecord) => T) =>
-        Object.fromEntries(records.map((record) => [key(record), value(record)]));
-    const can: RecordAbilities = each(() => ['view', 'update', 'delete']);
-    const recordActions: RecordActionStates = each(() =>
-        Object.fromEntries(actionsOf(resource.table.recordActions).map((action) => [action.name, {}])),
+// The room that a popup has under what opens it, past which it scrolls, and the space under a shorter one.
+const POPUP_ROOM = 304;
+const POPUP_MARGIN = 24;
+
+// What a popup as tall as the window gets, such as a slide-over: one that followed it would grow for ever.
+const WINDOW_TALL = 480;
+
+const POPUP = ['listbox', 'menu', 'dialog', 'alertdialog'].map((role) => `[role="${role}"]`).join();
+
+function shownPopup() {
+    const last = [...document.querySelectorAll<HTMLElement>(POPUP)].at(-1);
+    return last?.childElementCount ? last : undefined;
+}
+
+function enabledButton(name: string) {
+    return [...document.querySelectorAll<HTMLElement>('button, [role="button"], [role="menuitem"], [role="tab"]')].find(
+        (button) =>
+            button.checkVisibility() &&
+            !button.matches(':disabled, [aria-disabled="true"]') &&
+            (button.getAttribute('aria-label') ?? button.textContent?.trim()) === name,
     );
-    const bulkActions: BulkActionNames = each(() =>
-        actionsOf(resource.table.toolbarActions)
-            .filter((action) => !action.resourceAction)
-            .map((action) => action.name),
+}
+
+// How long the page that embeds the frame has to give it the height that it asks for.
+const FRAME_WAIT = 400;
+
+const CONTROL_WAIT = 5000;
+
+// Its foot from the document's top, by its offsets, as its box grows while it enters. A menu inside another counts from it.
+function footOf(popup: HTMLElement) {
+    let foot = popup.offsetHeight;
+    for (let box: Element | null = popup; box instanceof HTMLElement; box = box.offsetParent) foot += box.offsetTop;
+    return foot;
+}
+
+// Opens the field's list as the keyboard does, or presses the named buttons in order, each once it has drawn. The box
+// reserves room under its content first, and again under a button inside a popup, as a popup without room under its
+// control opens above it. It then fits the popups, which sit over the page rather than in its flow. The scene counts as
+// loading until then.
+function Opened({ field, press = [], children }: { field?: string; press?: string[]; children: ReactNode }) {
+    const box = useRef<HTMLDivElement>(null);
+    const [height, setHeight] = useState(0);
+    const [reserved, setReserved] = useState(0);
+    const [opened, setOpened] = useState(false);
+    const start = useEffectEvent(() => {
+        const names = [...press];
+        // From the moment that a button is found until its press has drawn what it opens. A popup that stands
+        // meanwhile is an earlier press's.
+        let isPressing = false;
+        let control: HTMLElement | undefined;
+        let popup: HTMLElement | undefined;
+        const heightTo = (foot: number) => foot - box.current!.getBoundingClientRect().top;
+        const resizes = new ResizeObserver(() => {
+            if (!control || !popup) return;
+            if (popup.offsetHeight >= innerHeight) {
+                setHeight(WINDOW_TALL);
+                setOpened(true);
+                return;
+            }
+            const bottom = footOf(popup) + POPUP_MARGIN;
+            const room = popup.ariaModal === 'true' ? bottom : control.getBoundingClientRect().bottom + POPUP_ROOM;
+            // A shorter frame shortens a long popup, so the box never shrinks.
+            setHeight((height) => Math.max(height, heightTo(Math.min(bottom, room))));
+            setOpened(true);
+        });
+        const look = () => {
+            if (isPressing) return;
+            if (field && !control) {
+                control = box.current!.querySelector<HTMLElement>(`#${CSS.escape(field)}:not(:disabled)`) ?? undefined;
+                control?.focus({ preventScroll: true });
+                control?.dispatchEvent(
+                    new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+                );
+            }
+            const button = names.length ? enabledButton(names[0]) : undefined;
+            if (button) {
+                const name = names.shift()!;
+                control = button;
+                isPressing = true;
+                const inside = button.closest(POPUP) !== null;
+                if (inside) setReserved(heightTo(button.getBoundingClientRect().bottom + POPUP_ROOM));
+                setTimeout(() => button.click(), inside ? FRAME_WAIT : 0);
+                setTimeout(
+                    () => {
+                        isPressing = false;
+                        // A table draws its rows again once it knows its width, which drops the button that was pressed.
+                        const isDropped = !button.isConnected && !shownPopup();
+                        if (isDropped) names.unshift(name);
+                        const isLast = !names.length;
+                        look();
+                        // A press that opens nothing, as one that adds an item.
+                        if (isLast && !popup) setOpened(true);
+                    },
+                    500 + (inside ? FRAME_WAIT : 0),
+                );
+                return;
+            }
+            if (popup?.isConnected || names.length || !control) return;
+            const last = shownPopup();
+            if (!last) return;
+            popup = last.closest<HTMLElement>('[data-slot$="-content"]') ?? last;
+            resizes.observe(popup);
+        };
+        const changes = new MutationObserver(look);
+        let missing: ReturnType<typeof setTimeout> | undefined;
+        const begin = () => {
+            clearTimeout(waiting);
+            removeEventListener('resize', grown);
+            changes.observe(document.body, {
+                attributeFilter: ['disabled'],
+                childList: true,
+                subtree: true,
+            });
+            look();
+            // A narrow page may not have the control, as a phone's list keeps its views under Display.
+            missing = setTimeout(() => control || setOpened(true), CONTROL_WAIT);
+        };
+        const grown = () => {
+            if (innerHeight >= document.documentElement.getBoundingClientRect().height) begin();
+        };
+        const waiting = setTimeout(begin, FRAME_WAIT);
+        addEventListener('resize', grown);
+        return () => {
+            clearTimeout(waiting);
+            clearTimeout(missing);
+            removeEventListener('resize', grown);
+            changes.disconnect();
+            resizes.disconnect();
+        };
+    });
+    useEffect(() => start(), []);
+    return (
+        <div
+            ref={box}
+            style={{
+                minHeight: opened ? height : reserved,
+                paddingBottom: opened ? undefined : POPUP_ROOM,
+            }}
+        >
+            {children}
+            {!opened && <Loading />}
+        </div>
     );
-    const toolbarStates = Object.fromEntries(
-        actionsOf(resource.table.toolbarActions)
-            .filter((action) => action.resourceAction)
-            .map((action) => [action.name, {}]),
-    );
-    const query: TableQuery = {
-        search: null,
-        searchColumns: {},
-        sort: [],
-        group: null,
-        page: 1,
-        cursor: null,
-        perPage: resource.table.defaultPaginationPageOption || 10,
-        filters: {},
-        tab: null,
-        ...props?.query,
-    };
-    const paginator = {
-        current_page: 1,
-        last_page: 1,
-        per_page: query.perPage ?? 10,
-        total: records.length,
-        from: records.length ? 1 : null,
-        to: records.length || null,
-        links: [],
-        path: '/admin/posts',
-        first_page_url: '/admin/posts?page=1',
-        last_page_url: '/admin/posts?page=1',
-        next_page_url: null,
-        prev_page_url: null,
-        ...props?.paginator,
-        data: records,
-    };
-    const manager = { resource, optionLabels: {}, records: paginator, can, recordActions, query };
-    return { can, recordActions, bulkActions, toolbarStates, query, paginator, manager };
 }
 
 // A relation manager's table when the scene has header actions.
@@ -271,7 +315,6 @@ function ListPage({ scene }: { scene: ListScene }) {
                 name="posts"
                 owner={{ ...resource, slug: 'staff' }}
                 record={{ id: 1, name: 'Ada Lovelace' }}
-                readOnly={false}
             />
         );
     }
@@ -285,6 +328,9 @@ function ListPage({ scene }: { scene: ListScene }) {
             toolbarStates={toolbarStates}
             query={query}
             groups={props?.groups}
+            boardColumns={props?.boardColumns}
+            recordParents={props?.recordParents}
+            filterIndicators={props?.filterIndicators}
             summaries={props?.allSummaries && { page: props.pageSummaries, all: props.allSummaries }}
             tabCounts={props?.tabCounts}
             searchCapped={props?.searchCapped}
@@ -297,7 +343,7 @@ function ListPage({ scene }: { scene: ListScene }) {
 // The page takes its title from the element's `halogen-layout`.
 function CustomPage({ scene: { page: custom } }: { scene: CustomPageScene }) {
     const { title, maxContentWidth, headerActions, props } = custom.props;
-    const states = Object.fromEntries(actionsOf(headerActions).map((action) => [action.name, {}]));
+    const states = allowed(headerActions);
     const [layout, setLayout] = useState<LayoutProps>({
         title,
         maxContentWidth,
@@ -327,7 +373,7 @@ function ActionPage({ scene: { actions, open, resource, record } }: { scene: Act
         uploads: { resource: resource.slug },
     });
     const resourceActions = useResourceActions(resource, runner);
-    const states = Object.fromEntries(actionsOf(actions).map((action) => [action.name, {}]));
+    const states = allowed(actions);
     const recordRun =
         record &&
         recordActionRun(
@@ -341,6 +387,7 @@ function ActionPage({ scene: { actions, open, resource, record } }: { scene: Act
                 runner,
             },
             t,
+            toast,
         ).run;
     const run = recordRun ?? resourceActions.run;
     const [height, setHeight] = useState(0);
@@ -372,69 +419,33 @@ function ActionPage({ scene: { actions, open, resource, record } }: { scene: Act
     );
 }
 
-const RESOURCE_PAGES = { index: Index, create: Create, edit: Edit, view: View } as unknown as Record<
-    ResourcePageScene['resourcePage'],
-    ComponentType<Record<string, unknown>> & { layout: (props: never) => PageLayout }
->;
+type Page = ComponentType<Record<string, unknown>> & { layout: (props: never) => PageLayout };
 
-// Every ability and every action is allowed, as on the list (see `listProps`).
-function resourcePageProps(scene: ResourcePageScene): Record<string, unknown> {
-    const { resource, headerActions, props } = scene;
-    const actionStates = Object.fromEntries(actionsOf(headerActions).map((action) => [action.name, {}]));
-    const formActions = props?.formActions ?? {};
-    const shared = { resource, headerActions, actionStates, headerWidgets: [], footerWidgets: [], subNavigation: [] };
-    const record = {
-        optionLabels: props?.optionLabels ?? {},
-        fileUrls: {},
-        downloadUrls: {},
-        entryUrls: props?.entryUrls ?? {},
-    };
-    switch (scene.resourcePage) {
-        case 'index': {
-            const list = listProps({ resource, records: scene.records ?? [], props });
-            return {
-                ...shared,
-                records: list.paginator,
-                can: list.can,
-                recordActions: list.recordActions,
-                bulkActions: list.bulkActions,
-                query: list.query,
-                groups: props?.groups,
-                pageSummaries: props?.pageSummaries ?? null,
-                allSummaries: props?.allSummaries ?? null,
-                lazyStates: props?.lazyStates,
-                tabCounts: props?.tabCounts,
-                savedViews: props?.savedViews ?? null,
-                canCreate: true,
-                simple: scene.simple ?? false,
-            };
+const wholePages = new Map<string, ComponentType>();
+
+// The page that Inertia renders as `name`, in its layout, with the props of the scene's page.
+function wholePage(name: string): ComponentType {
+    const made = wholePages.get(name);
+    if (made) return made;
+    const WholePage = lazy(async () => {
+        const Page = (await halogenPage(name)) as unknown as Page;
+        function InLayout() {
+            const props = usePage().props as unknown as Record<string, unknown>;
+            const [Layout, layout] = Page.layout(props as never) as [ComponentType<LayoutProps>, LayoutProps];
+            return (
+                <Layout {...layout}>
+                    <Page {...props} />
+                </Layout>
+            );
         }
-        case 'create':
-            return { ...shared, optionLabels: record.optionLabels, formActions };
-        default:
-            return { ...shared, ...record, record: scene.record, formActions, canView: true, relationManagers: [] };
-    }
+        return { default: InLayout };
+    });
+    wholePages.set(name, WholePage);
+    return WholePage;
 }
 
-function ResourcePage({ scene }: { scene: ResourcePageScene }) {
-    const props = usePage().props as unknown as Record<string, unknown>;
-    const Page = RESOURCE_PAGES[scene.resourcePage];
-    const [, layout] = Page.layout(props as never);
-    return (
-        <AppLayout {...layout}>
-            <Page {...props} />
-        </AppLayout>
-    );
-}
-
-function DashboardView() {
-    const props = usePage().props as unknown as Parameters<typeof DashboardPage.layout>[0];
-    const [, layout] = DashboardPage.layout(props);
-    return (
-        <AppLayout {...layout}>
-            <DashboardPage {...props} />
-        </AppLayout>
-    );
+function WholePage({ scene }: { scene: Scene }) {
+    return <Suspense>{createElement(wholePage(scenePage(scene).component))}</Suspense>;
 }
 
 // `bottom-4` and `top-4` in the toaster's region.

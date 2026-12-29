@@ -28,11 +28,12 @@ type CheckboxList struct {
 	groups         []schema.OptionGroup
 	groupKeys      messages.Labels
 	descriptions   optionTexts
-	disabledFor    func(ctx context.Context, value string) bool
+	cards          bool
+	icons          map[string]schema.Icon
 	bulkToggleable bool
 	searchable     bool
-	minItems       int
-	maxItems       int
+	minItems       *int
+	maxItems       *int
 	processing     int
 	relationship   func(probe *bind.Probe) (linked, error)
 	titleColumn    string
@@ -57,14 +58,16 @@ func NewCheckboxList[V any](field *V) *CheckboxList {
 
 // NewBelongsToManyCheckboxList returns a choice of the records that the
 // belongs-to-many relationship of relation links, a pointer to the probe's
-// field of it, shown by their titleColumn, whose join rows a write syncs:
+// field of it, shown by their column that title returns, whose join
+// rows a write syncs:
 //
-//	form.NewBelongsToManyCheckboxList(&p.Tags, "name")
+//	form.NewBelongsToManyCheckboxList(&p.Tags, func(t *models.Tag) *string { return &t.Name })
 //
 // The options come from the field-options endpoint, within the scope of the
 // related model's resource in the panel, and a write chooses among them.
-func NewBelongsToManyCheckboxList[R any](relation *[]R, titleColumn string) *CheckboxList {
-	c := &CheckboxList{processing: maxItemsForProcessing, relationship: linkTo(relation, titleColumn), titleColumn: titleColumn}
+func NewBelongsToManyCheckboxList[R, V any](relation *[]R, title func(record *R) *V) *CheckboxList {
+	titleColumn, problem := bind.ColumnBy(title)
+	c := &CheckboxList{processing: maxItemsForProcessing, relationship: linkTo(relation, titleColumn, problem), titleColumn: titleColumn}
 	c.field = newField(c, relation)
 	c.column = func(probe *bind.Probe) (bind.Field, error) {
 		link, err := c.relationship(probe)
@@ -89,7 +92,7 @@ func NewBelongsToManyCheckboxList[R any](relation *[]R, titleColumn string) *Che
 // refuses a value that is neither an option nor held by the record, or a
 // disabled option that the record doesn't hold, before the value's Check.
 // The options are the value's alone, so the list takes no Options,
-// EnumOptions, OptionGroups, Descriptions or DisabledOptionsFunc.
+// EnumOptions, OptionGroups, Descriptions, Icons or DisabledOptionsFunc.
 func NewRelatedCheckboxList[M, V any](field *V, value RelatedValue[M, V]) *CheckboxList {
 	c := &CheckboxList{processing: maxItemsForProcessing, related: relatedOf[M, V]{value}}
 	c.field = newField(c, field)
@@ -123,7 +126,7 @@ func (c *CheckboxList) Options(options ...SelectOption) *CheckboxList {
 
 // EnumOptions adds an option for each of values, such as each constant of
 // an enum type, labelled by their Label method.
-func (c *CheckboxList) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *CheckboxList {
+func (c *CheckboxList) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *CheckboxList {
 	for _, value := range values {
 		c.options = append(c.options, enumOption(value, &c.optionKeys))
 	}
@@ -135,8 +138,7 @@ func (c *CheckboxList) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *Che
 // OptionGroups adds options in groups under their headings, as
 // NewOptionGroup("Email", form.Option("newsletter", "Newsletter")) gives
 // them, after the groups that the list has and shown after its options
-// without a group, as [Select.OptionGroups] does. A catalog's heading and
-// enum options read in the request's locale.
+// without a group, as [Select.OptionGroups] does.
 func (c *CheckboxList) OptionGroups(groups ...*OptionGroup) *CheckboxList {
 	for _, group := range groups {
 		label := c.groupKeys.Add(strconv.Itoa(len(c.groups)), group.label)
@@ -150,12 +152,34 @@ func (c *CheckboxList) OptionGroups(groups ...*OptionGroup) *CheckboxList {
 	return c
 }
 
-// Descriptions shows a line under the labels of the options of their
-// values: words, or a catalog's label, which reads in the request's locale.
+// Descriptions shows a line under the labels of the options of their values.
 func (c *CheckboxList) Descriptions[T i18n.Words](given map[string]T) *CheckboxList {
 	c.descriptions = optionTextsOf("descriptions", given)
 
 	return c
+}
+
+// Cards draws each option as a card, with its icon, its label and its
+// description. The whole card chooses it, and Columns sets cards beside each
+// other.
+func (c *CheckboxList) Cards() *CheckboxList {
+	c.cards = true
+
+	return c
+}
+
+// Icons shows an icon on the cards of the options of their values, which
+// needs Cards.
+func (c *CheckboxList) Icons(icons map[string]schema.Icon) *CheckboxList {
+	c.icons = icons
+
+	return c
+}
+
+// EnumIcons shows an icon on the card of each of values, such as each
+// constant of an enum type, from their Icon method.
+func (c *CheckboxList) EnumIcons[E schema.Iconed](values ...E) *CheckboxList {
+	return c.Icons(byOption(values, E.Icon))
 }
 
 // The descriptions, the groups and the disabled options as a request reads
@@ -164,12 +188,12 @@ func (c *CheckboxList) Descriptions[T i18n.Words](given map[string]T) *CheckboxL
 func (c *CheckboxList) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
 	described := c.descriptions.requestOwnProps()
 	worded := len(c.groups) > 0 && (len(c.groupKeys) > 0 || len(c.optionKeys) > 0)
-	if described == nil && !worded && c.disabledFor == nil {
-		return nil
+	if described == nil && !worded {
+		return disabling{c.allValues(), c.disabledFunc}.props(nil)
 	}
-	groups, headings, options, values, disabledFor := c.groups, c.groupKeys, c.optionKeys, c.allValues(), c.disabledFor
+	groups, headings, options := c.groups, c.groupKeys, c.optionKeys
 
-	return func(ctx context.Context) (map[string]any, error) {
+	return disabling{c.allValues(), c.disabledFunc}.props(func(ctx context.Context) (map[string]any, error) {
 		props := map[string]any{}
 		if described != nil {
 			own, err := described(ctx)
@@ -189,13 +213,8 @@ func (c *CheckboxList) requestOwnProps() func(ctx context.Context) (map[string]a
 			}
 			props["optionGroups"] = shown
 		}
-		if disabledFor != nil {
-			if disabled := disabledIn(ctx, values, disabledFor); len(disabled) > 0 {
-				props["disabledOptions"] = disabled
-			}
-		}
 		return props, nil
-	}
+	})
 }
 
 // allValues returns the values of the options with and without a group.
@@ -210,26 +229,8 @@ func (c *CheckboxList) allValues() []string {
 	return values
 }
 
-func disabledIn(ctx context.Context, values []string, disabledFor func(ctx context.Context, value string) bool) []string {
-	return slices.DeleteFunc(slices.Clone(values), func(value string) bool { return !disabledFor(ctx, value) })
-}
-
-// The options that a request's DisabledOptionsFunc keeps its user from
-// checking, among those that the list offers.
-type requestIn struct {
-	values      []string
-	disabledFor func(ctx context.Context, value string) bool
-}
-
-// Validate checks the field's value against the options that ctx's user may
-// check, as In does.
-func (r requestIn) Validate(ctx context.Context, field validation.Field) error {
-	disabled := disabledIn(ctx, r.values, r.disabledFor)
-
-	return in(slices.DeleteFunc(slices.Clone(r.values), func(value string) bool { return slices.Contains(disabled, value) })...).Validate(ctx, field)
-}
-
-// BulkToggleable offers to check or uncheck every option at once.
+// BulkToggleable offers to check or uncheck every option at once, and those of
+// each group.
 func (c *CheckboxList) BulkToggleable() *CheckboxList {
 	c.bulkToggleable = true
 
@@ -237,7 +238,7 @@ func (c *CheckboxList) BulkToggleable() *CheckboxList {
 }
 
 // Searchable shows a search box above the options, which shows only those
-// whose label holds what is typed.
+// whose label, description or heading holds each word that is typed.
 func (c *CheckboxList) Searchable() *CheckboxList {
 	c.searchable = true
 
@@ -277,21 +278,21 @@ func (c *CheckboxList) GridDirection(direction schema.GridDirection) *CheckboxLi
 //		return value == "print" && !auth.User[models.User](ctx).IsEditor()
 //	})
 func (c *CheckboxList) DisabledOptionsFunc(disabled func(ctx context.Context, value string) bool) *CheckboxList {
-	c.disabledFor = disabled
+	c.disabledFunc = disabled
 
 	return c
 }
 
-// MinItems requires at least count options checked, when any is.
+// MinItems requires at least count options checked.
 func (c *CheckboxList) MinItems(count int) *CheckboxList {
-	c.minItems = count
+	c.minItems = new(count)
 
 	return c
 }
 
 // MaxItems lets the user check at most count options.
 func (c *CheckboxList) MaxItems(count int) *CheckboxList {
-	c.maxItems = count
+	c.maxItems = new(count)
 
 	return c
 }
@@ -300,14 +301,6 @@ func (c *CheckboxList) MaxItems(count int) *CheckboxList {
 // options before any other rule reads them, in place of 500.
 func (c *CheckboxList) MaxItemsForProcessing(count int) *CheckboxList {
 	c.processing = count
-
-	return c
-}
-
-// WithoutMaxItemsForProcessing reads a request however many options it
-// checks.
-func (c *CheckboxList) WithoutMaxItemsForProcessing() *CheckboxList {
-	c.processing = 0
 
 	return c
 }
@@ -334,15 +327,15 @@ func (c *CheckboxList) bind(probe *bind.Probe) (schema.Component, []bind.Input, 
 	if !loads && !c.fixed {
 		problems = append(problems, fmt.Errorf("the %s checkbox list names no source of options: call Options, EnumOptions or OptionGroups", column.Column))
 	}
-	if c.relationship != nil && (c.fixed || c.disabledFor != nil) {
+	if c.relationship != nil && (c.fixed || c.disabledFunc != nil) {
 		problems = append(problems, fmt.Errorf("the %s checkbox list offers a relationship's records, which take no Options or DisabledOptionsFunc", column.Column))
 	}
 	if c.related != nil {
 		if c.recordOptions == nil {
 			problems = append(problems, fmt.Errorf("the %s checkbox list offers the options of its related value, which offers none: implement form.RelatedOptioner, its Options method", column.Column))
 		}
-		if c.fixed || c.disabledFor != nil || len(c.descriptions.words) > 0 {
-			problems = append(problems, fmt.Errorf("the %s checkbox list offers its related value's options, with their descriptions and disabled ones: drop Options, EnumOptions, OptionGroups, Descriptions and DisabledOptionsFunc", column.Column))
+		if c.fixed || c.disabledFunc != nil || len(c.descriptions.words) > 0 || len(c.icons) > 0 {
+			problems = append(problems, fmt.Errorf("the %s checkbox list offers its related value's options, with their descriptions, icons and disabled ones: drop Options, EnumOptions, OptionGroups, Descriptions, Icons and DisabledOptionsFunc", column.Column))
 		}
 		if c.relatedProblems != nil {
 			for _, problem := range c.relatedProblems() {
@@ -356,22 +349,20 @@ func (c *CheckboxList) bind(probe *bind.Probe) (schema.Component, []bind.Input, 
 		fixed = append(fixed, group.Options...)
 	}
 	offered := choices{options: fixed}
-	problems = append(problems, offered.check(column.Column, column.Type, map[string]map[string]bool{"description": keysOf(c.descriptions.words)})...)
+	problems = append(problems, offered.check(column.Column, column.Type, map[string]map[string]bool{"description": keysOf(c.descriptions.words), "icon": keysOf(c.icons)})...)
 	var own []validation.Rule
-	if c.processing > 0 {
-		own = append(own, itemsCap{max: c.processing})
-	}
+	own = append(own, itemsCap{max: c.processing})
 	own = append(own, rule.List)
-	if c.minItems > 0 {
-		own = append(own, rule.Min(c.minItems))
+	if c.minItems != nil {
+		own = append(own, rule.Min(*c.minItems))
 	}
-	if c.maxItems > 0 {
-		own = append(own, rule.Max(c.maxItems))
+	if c.maxItems != nil {
+		own = append(own, rule.Max(*c.maxItems))
 	}
 	switch {
 	case loads:
-	case c.disabledFor != nil:
-		own = append(own, requestIn{values: values, disabledFor: c.disabledFor})
+	case c.disabledFunc != nil:
+		own = append(own, disabling{values, c.disabledFunc})
 	default:
 		own = append(own, in(values...))
 	}
@@ -382,6 +373,12 @@ func (c *CheckboxList) bind(probe *bind.Probe) (schema.Component, []bind.Input, 
 	if err != nil {
 		problems = append(problems, err)
 	}
+	if resolved.base.Default, err = bind.OptionValue(resolved.base.Default); err != nil {
+		problems = append(problems, err)
+	}
+	if !loads {
+		problems = append(problems, defaultProblem(column.Column, resolved.base.Default, values))
+	}
 	if err := errors.Join(problems...); err != nil {
 		return schema.Component{}, nil, err
 	}
@@ -390,17 +387,15 @@ func (c *CheckboxList) bind(probe *bind.Probe) (schema.Component, []bind.Input, 
 		Columns:       c.columns,
 		Descriptions:  c.descriptions.words,
 		GridDirection: c.gridDirection,
+		Icons:         iconsOfCards(c.cards, c.icons),
 		OptionGroups:  c.groups,
 		Options:       c.options,
 	}
-	if c.minItems > 0 {
-		list.MinItems = new(c.minItems)
-	}
-	if c.maxItems > 0 {
-		list.MaxItems = new(c.maxItems)
-	}
-	setFlags(map[**bool]bool{&list.BulkToggleable: c.bulkToggleable, &list.Searchable: c.searchable, &list.RecordOptions: c.related != nil})
+	list.MinItems = c.minItems
+	list.MaxItems = c.maxItems
+	setFlags(map[**bool]bool{&list.BulkToggleable: c.bulkToggleable, &list.Cards: c.cards, &list.Searchable: c.searchable, &list.RecordOptions: c.related != nil})
 	input := resolved.input
+	input.Choice = true
 	switch {
 	case c.relationship != nil:
 		link, _ := c.relationship(probe)

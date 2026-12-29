@@ -1,6 +1,5 @@
 import {
     breadcrumbItems,
-    linkCacheTags,
     rememberedQuery,
     rememberQuery,
     translator,
@@ -10,12 +9,13 @@ import {
 } from '@halogenhq/core';
 import { router, usePage } from '@inertiajs/react';
 import { useEffect, useEffectEvent, useRef } from 'react';
-import { PanelLink } from '@/components/panel-link';
+import { Home } from '@/components/home';
 import { SubNavigation } from '@/components/sub-navigation';
 import { Suspense } from '@/components/suspense';
-import { Card, CardHeader, CardTitle } from '@/components/ui/card';
-import { DashboardFiltersLoading, DashboardFilterTriggerLoading } from '@/components/widgets/dashboard-filters-loading';
+import { CustomizeDashboard, NoWidgets, useEndCustomizing } from '@/components/widgets/customize-dashboard';
+import { DashboardFilters, DashboardFilterTrigger } from '@/components/widgets/dashboard-filters';
 import { Widgets } from '@/components/widgets/widget';
+import { useIsCustomizing } from '@/hooks/use-customizing';
 import AppLayout from '@/layouts/app-layout';
 import { lazyExport } from '@/lib/lazy';
 import { chunks } from '@/lib/page-chunks';
@@ -24,16 +24,28 @@ import type { PageLayout } from '@/types';
 type Props = DashboardProps;
 
 const PageHeaderActions = lazyExport(chunks.headerActions, 'PageHeaderActions');
-const DashboardFilters = lazyExport(chunks.dashboardFilters, 'DashboardFilters');
-const DashboardFilterTrigger = lazyExport(chunks.dashboardFilters, 'DashboardFilterTrigger');
+const CustomizedWidgets = lazyExport(chunks.dashboardLayout, 'CustomizedWidgets');
 
-// The panel's home page without a dashboard shows a card for each page of its navigation instead.
-export default function Dashboard({ dashboard, filterErrors, subNavigation }: Props) {
+export default function Dashboard({ dashboard, filterErrors, guide, hiddenResources, subNavigation }: Props) {
     useRememberedFilters(dashboard, filterErrors);
-    if (!dashboard) return <NavigationCards />;
+    useEndCustomizing(dashboard?.url);
+    const customizing = useIsCustomizing(dashboard?.url ?? '');
+    if (!dashboard) return <Home guide={guide} hiddenResources={hiddenResources} />;
+    const widgets =
+        dashboard.widgets.length === 0 && dashboard.layout?.hidden.length ? (
+            <NoWidgets />
+        ) : (
+            <Widgets widgets={dashboard.widgets} columns={dashboard.columns} />
+        );
     return (
         <SubNavigation items={subNavigation}>
-            <Widgets widgets={dashboard.widgets} columns={dashboard.columns} />
+            {customizing && dashboard.layout ? (
+                <Suspense fallback={widgets}>
+                    <CustomizedWidgets dashboard={dashboard} />
+                </Suspense>
+            ) : (
+                widgets
+            )}
         </SubNavigation>
     );
 }
@@ -70,25 +82,6 @@ function filtersQuery(search: string) {
     return new URLSearchParams([...params].filter(([name]) => name.startsWith('filters['))).toString();
 }
 
-function NavigationCards() {
-    const { panel } = usePage().props;
-    return (
-        <div className="tile-grid">
-            {(panel.navigation ?? [])
-                .flatMap((group) => group.items)
-                .map((item) => (
-                    <PanelLink key={item.url} href={item.url} prefetch cacheTags={linkCacheTags(panel.path, item.url)}>
-                        <Card className="transition-colors hover:bg-accent">
-                            <CardHeader>
-                                <CardTitle>{item.label}</CardTitle>
-                            </CardHeader>
-                        </Card>
-                    </PanelLink>
-                ))}
-        </div>
-    );
-}
-
 Dashboard.layout = (props: Props & SharedProps): PageLayout => {
     const { dashboard } = props;
     const filters = dashboard?.filters && {
@@ -97,23 +90,25 @@ Dashboard.layout = (props: Props & SharedProps): PageLayout => {
         errors: props.filterErrors ?? {},
         optionLabels: props.optionLabels ?? undefined,
     };
-    const trigger = filters && dashboard.filtersInModal && (
-        <Suspense key={dashboard.url} fallback={<DashboardFilterTriggerLoading values={filters.values} />}>
-            <DashboardFilterTrigger {...filters} />
-        </Suspense>
-    );
-    // The Filters button joins the toolbar as the page's own control, so that the toolbar is the header's and measures
-    // the room the header gives it.
-    const actions = dashboard?.headerActions?.length ? (
+    const trigger = filters && dashboard.filtersInModal && <DashboardFilterTrigger key={dashboard.url} {...filters} />;
+    const isEmpty = !dashboard?.widgets.length && !dashboard?.layout?.hidden.length;
+    const customize = dashboard?.layout && !isEmpty && <CustomizeDashboard key={dashboard.url} dashboard={dashboard} />;
+    const headerActions = dashboard?.headerActions?.length ? dashboard.headerActions : undefined;
+    // They join the toolbar as the page's own controls, so that the toolbar is the header's and measures the room the
+    // header gives it.
+    const controls =
+        trigger || customize ? (
+            <>
+                {trigger}
+                {customize}
+            </>
+        ) : undefined;
+    const actions = headerActions ? (
         <Suspense>
-            <PageHeaderActions
-                actions={dashboard.headerActions}
-                states={props.actionStates ?? {}}
-                controls={trigger || undefined}
-            />
+            <PageHeaderActions actions={headerActions} states={props.actionStates ?? {}} controls={controls} />
         </Suspense>
     ) : (
-        trigger || undefined
+        controls
     );
     return [
         AppLayout,
@@ -122,9 +117,7 @@ Dashboard.layout = (props: Props & SharedProps): PageLayout => {
             breadcrumbs: breadcrumbItems(props.breadcrumbs),
             actions,
             headerFilters: filters && !dashboard.filtersInModal && (
-                <Suspense key={dashboard.url} fallback={<DashboardFiltersLoading filters={dashboard.filters!} />}>
-                    <DashboardFilters {...filters} />
-                </Suspense>
+                <DashboardFilters key={dashboard.url} {...filters} />
             ),
         },
     ];

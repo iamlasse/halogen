@@ -79,6 +79,10 @@ func TestARepeaterDescribesItsItemFormToThePage(t *testing.T) {
 	if github, _ := children[3].(map[string]any); github["prefix"] != "github.com/" || github["label"] != "GitHub" {
 		t.Errorf("a speaker's GitHub account is %v", github)
 	}
+	keynote, _ := children[4].(map[string]any)
+	if hidden, _ := keynote["hiddenWhen"].(map[string]any); hidden["field"] != "../kind" || hidden["value"] != "social" {
+		t.Errorf("a speaker's keynote is hidden when %v", keynote["hiddenWhen"])
+	}
 	// An icon alone on a phone, so that the speaker's name keeps the item's header.
 	if actions, _ := speakers["extraItemActions"].([]any); len(actions) != 1 || actions[0].(map[string]any)["icon"] != "mail" {
 		t.Errorf("an item's extra actions are %v", speakers["extraItemActions"])
@@ -249,11 +253,11 @@ func TestTheViewPageShowsTheSpeakersAsARunningOrder(t *testing.T) {
 	}
 
 	tests.As(t, client, models.RoleModerator).Get(meetupURL(meetup)).AssertOK().
-		AssertProp("resource.infolist.components.11.component", "RepeatableEntry").
-		AssertProp("resource.infolist.components.11.name", "speakers").
-		AssertProp("resource.infolist.components.11.table.0.label", "Diễn giả").
-		AssertProp("resource.infolist.components.11.table.3.hiddenHeaderLabel", true).
-		AssertProp("resource.infolist.components.11.children.3.iconOnly", true).
+		AssertProp("resource.infolist.components.14.component", "RepeatableEntry").
+		AssertProp("resource.infolist.components.14.name", "speakers").
+		AssertProp("resource.infolist.components.14.table.0.label", "Diễn giả").
+		AssertProp("resource.infolist.components.14.table.3.hiddenHeaderLabel", true).
+		AssertProp("resource.infolist.components.14.children.3.iconOnly", true).
 		AssertProp("record.speakers.0.values.name", "Linh").
 		AssertProp("record.speakers.0.values.keynote", true).
 		AssertProp("record.speakers.1.values.name", "Grace").

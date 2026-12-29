@@ -15,7 +15,8 @@ pub(crate) const ENTRY: &str = "app.js";
 
 pub(crate) const VERSION_FILE: &str = "version.json";
 
-pub(crate) const SSR: &str = "ssr.js";
+// Where a renderer's screen document takes the panel's words.
+pub(crate) const SCREEN_WORDS: &str = r#"<script type="application/json"></script>"#;
 
 pub(crate) const BUNDLE: [&str; 5] = [ENTRY, "app.css", "fonts.css", "manifest.json", VERSION_FILE];
 
@@ -72,14 +73,25 @@ pub trait Renderer: Send + Sync + 'static {
     /// A file may have a copy that the build compressed with Brotli beside it, `app.js.br` beside
     /// `app.js`, which a browser that accepts Brotli gets. The panel compresses a file without one
     /// on each request.
+    const ASSETS: Embedded;
+
+    /// The module that renders the pages on the server, for [`Panel::ssr`](crate::Panel::ssr), which
+    /// `include_bytes!` embeds. A renderer has none by default, and offers its own behind a Cargo
+    /// feature, since only a panel with `ssr()` needs its bytes in the binary.
     ///
-    /// A renderer that renders on the server, for [`Panel::ssr`](crate::Panel::ssr), has `ssr.js` as
-    /// well: one ES module that runs on Node with no other package, and reads `halogen.json` beside
+    /// It is one ES module that runs on Node with no other package, and reads `halogen.json` beside
     /// itself, where `halogen:ssr` writes `messages`, the catalog at each `panel.catalogUrl`, and
     /// `versions`, the asset version of each panel. It exports `serve({ host, port })`, which starts
     /// Inertia's SSR server on `127.0.0.1:13714` unless told otherwise, and `render(page)`, which
     /// answers Inertia's `{ head, body }`, or `null` for a page that it leaves to the browser.
-    const ASSETS: Embedded;
+    const SSR: Option<&'static [u8]> = None;
+
+    /// The HTML document that draws a panel's screens as cards in an AI client's chat, which `include_str!`
+    /// embeds. A panel whose renderer has none, the default, doesn't offer `show-screen` on its MCP server.
+    ///
+    /// It is one file that loads nothing, with an empty `<script type="application/json"></script>`, where
+    /// the panel writes its build, its locale and its messages.
+    const SCREEN: Option<&'static str> = None;
 
     /// The directory that [`ASSETS`](Self::ASSETS) embeds, `concat!(env!("CARGO_MANIFEST_DIR"), "/dist")`.
     /// With `APP_DEBUG` on, the panel reads the bundle's files from there while it exists, as
@@ -120,6 +132,8 @@ pub(crate) struct PanelRenderer {
     #[cfg(feature = "generators")]
     stubs: &'static [(&'static str, &'static str)],
     assets: Embedded,
+    pub(crate) ssr: Option<&'static [u8]>,
+    pub(crate) screen: Option<&'static str>,
     shared_modules: &'static [(&'static str, &'static str)],
     chunks: fn(&str) -> PageChunks,
     pub(crate) routes: fn(&mut Router),
@@ -141,6 +155,8 @@ impl PanelRenderer {
             #[cfg(feature = "generators")]
             stubs: R::STUBS,
             assets: R::ASSETS,
+            ssr: R::SSR,
+            screen: R::SCREEN,
             shared_modules: R::SHARED_MODULES,
             chunks: chunks::<R>,
             routes: crate::http::routes::assets::<R>,
@@ -178,10 +194,6 @@ impl PanelRenderer {
 
     pub(crate) fn assets(&self) -> Embedded {
         self.assets
-    }
-
-    pub(crate) fn ssr(&self) -> Option<&'static [u8]> {
-        self.assets.get(SSR)
     }
 
     pub(crate) fn url(&self, file: &str) -> String {
@@ -233,6 +245,11 @@ impl PanelRenderer {
                 "the renderer `{id}` ({name})'s `{VERSION_FILE}` isn't `{{\"schema\": N}}`, the schema version that \
                  its build writes: rebuild it with the `@halogenhq/core` of this Halogen"
             )),
+        }
+        if self.screen.is_some_and(|document| !document.contains(SCREEN_WORDS)) {
+            problems.push(format!(
+                "the renderer `{id}` ({name})'s `SCREEN` has no `{SCREEN_WORDS}` for the panel's words: build it with one"
+            ));
         }
         let missing: Vec<String> = BUNDLE
             .into_iter()

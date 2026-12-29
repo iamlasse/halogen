@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue';
 import { cn } from '@/lib/cn';
-import { useTranslator } from '@/lib/i18n';
 import { useSidebar } from './context';
 
 const { class: className } = defineProps<{ class?: HTMLAttributes['class'] }>();
-const t = useTranslator();
 const { toggleSidebar } = useSidebar();
 
 const classes = [
@@ -22,9 +20,9 @@ const classes = [
     <button
         data-sidebar="rail"
         data-slot="sidebar-rail"
-        :aria-label="t('layout.sidebar.toggle')"
+        aria-label="Toggle Sidebar"
         tabindex="-1"
-        :title="t('layout.sidebar.toggle')"
+        title="Toggle Sidebar"
         :class="cn(classes, className)"
         @click="toggleSidebar"
     />

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{Alignment, ColumnSpan, Responsive, is_false};
-use crate::{Action, Operation, RecordActionState};
+use crate::{Action, IconNodes, Operation, RecordActionState};
 
 /// The props every built-in entry has. An entry shows a value of the record and writes nothing: the
 /// record carries the value under its `name`, and [`EntryStates`] its URL.
@@ -45,7 +45,7 @@ pub struct EntryBase {
     /// Where the component sits in its grid's order: before the others below zero, after them above it.
     #[serde(default, skip_serializing_if = "Responsive::is_empty")]
     pub column_order: Responsive<i16>,
-    /// The action whose button follows the value.
+    /// The action whose button follows the value. Absent on a record that doesn't offer it to the user.
     pub suffix_action: Option<Box<EntryAction>>,
 }
 
@@ -56,18 +56,24 @@ pub struct EntryBase {
 pub struct EntryAction {
     /// The action, as the user may see it.
     pub action: Action,
-    /// What the action is on the record. None when the record hides it.
+    /// What the action is on the record. None where no record is, as in the resource's schema.
     pub state: Option<RecordActionState>,
 }
 
 /// What a record's entries show: their values, and the URLs that those with one link to, by entry
 /// name. A lazy section of an infolist loads its entries' states as one prop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EntryStates {
-    /// The entries' values, by entry name.
+    /// The entries' values, by entry name, with their content locales, maximums, currencies and
+    /// peeks, under [`RECORD_LOCALES`](crate::RECORD_LOCALES), [`MAX_VALUES`](crate::MAX_VALUES),
+    /// [`CURRENCIES`](crate::CURRENCIES) and [`PEEKS`](crate::PEEKS).
     pub values: Map<String, Value>,
     /// The URLs that the entries link to, by entry name.
     pub urls: BTreeMap<String, String>,
+    /// The drawings of the icons that the values of the icon entries name.
+    #[serde(default, skip_serializing_if = "IconNodes::is_empty")]
+    pub icon_nodes: IconNodes,
 }
 
 #[cfg(test)]

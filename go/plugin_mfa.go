@@ -12,12 +12,14 @@ import (
 	"go.laravel.com/rate"
 	"go.laravel.com/routing"
 	"go.laravel.com/urls"
+	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/accounts"
 	"halogenhq.dev/halogen/internal/accountflows"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/names"
+	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/pages"
 	"halogenhq.dev/halogen/internal/panelsession"
 	"halogenhq.dev/halogen/schema"
@@ -62,7 +64,11 @@ func (p *panel) factorProblems() []error {
 	if err := settings.Users.Check(p.users.Type()); err != nil {
 		return []error{fmt.Errorf("halogen: the %s panel's multi-factor authentication %w", p.id, err)}
 	}
+	if err := settings.Required.Problem("multi-factor authentication's RequiredFor"); err != nil {
+		return []error{fmt.Errorf("halogen: the %s panel: %w", p.id, err)}
+	}
 	p.factors = accountflows.NewMultiFactor(p.users, settings)
+	p.factors.ReaderLocale = readerLocale
 	var problems []error
 	if p.profile == nil {
 		problems = append(problems, fmt.Errorf("halogen: the %s panel needs a Profile where users manage multi-factor authentication", p.id))
@@ -154,21 +160,29 @@ func (p *panel) factorManagement(challenged *routing.Router) {
 
 func (p *panel) afterPassword(r *web.Request, user auth.Authenticatable, remember bool) *web.Response {
 	if p.factors != nil {
-		accountflows.Forget(r)
+		accountflows.ForgetPassed(r, user)
 		if p.factors.IsEnabled(user) {
 			if err := accountflows.Begin(r, p.path, user, remember); err != nil {
 				return web.Fail(err)
 			}
-			return web.Redirect(urls.To(r, p.path+challengePath))
+			return web.Redirect(urls.To(r, p.basePath()+challengePath))
 		}
 	}
-	return p.finishLogin(r, user, remember)
+	if elsewhere := p.accounts.LogIn(r, user, remember); elsewhere != nil {
+		return elsewhere
+	}
+	return p.loggedIn(r, user)
 }
 
+// A passkey and the panel's own challenge ask for all that a user has to prove.
 func (p *panel) finishLogin(r *web.Request, user auth.Authenticatable, remember bool) *web.Response {
 	if err := p.users.Login(r, user, remember); err != nil {
 		return web.Fail(err)
 	}
+	return p.loggedIn(r, user)
+}
+
+func (p *panel) loggedIn(r *web.Request, user auth.Authenticatable) *web.Response {
 	accounts.RecordLogin(r, user)
 	if p.factors != nil && p.factors.IsEnabled(user) {
 		accountflows.Pass(r, user)
@@ -182,7 +196,7 @@ func (p *panel) factorGate(r *web.Request, user auth.Authenticatable) (string, e
 		return "", nil
 	}
 	if p.factors.IsEnabled(user) {
-		if !accountflows.HasPassed(r, user) {
+		if !accountflows.HasPassed(r, p.path, user) {
 			return challengePath, nil
 		}
 		return "", nil
@@ -219,13 +233,13 @@ func (p *panel) requireFactor(r *web.Request, path, key string) *web.Response {
 	if r.ExpectsJSON() {
 		return web.Fail(web.Errorf(http.StatusForbidden, "%s", p.trans(r, key, nil)))
 	}
-	return panelsession.Detour(r, p.intendedKey(), web.Redirect(urls.To(r, p.path+path)))
+	return panelsession.Detour(r, p.intendedKey(), web.Redirect(urls.To(r, p.basePath()+path)))
 }
 
 type factorAnswer struct {
-	Provider string `json:"provider"`
-	Code     string `json:"code"`
-	Recovery string `json:"recovery_code"`
+	Provider string                        `json:"provider"`
+	Code     string                        `json:"code"`
+	Recovery validation.Sometimes[*string] `json:"recovery_code"`
 }
 
 func (p *panel) attemptFactor(r *web.Request, user auth.Authenticatable) (factorAnswer, error) {
@@ -234,7 +248,6 @@ func (p *panel) attemptFactor(r *web.Request, user auth.Authenticatable) (factor
 		return input, err
 	}
 	input.Code = strings.TrimSpace(input.Code)
-	input.Recovery = strings.TrimSpace(input.Recovery)
 
 	return input, p.countFactorAttempt(r, user)
 }
@@ -307,8 +320,10 @@ func (p *panel) challenge(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	var accepted bool
-	if input.Recovery != "" {
-		accepted, err = p.factors.SpendRecoveryCode(r, user, input.Recovery)
+	sent, isRecovery := input.Recovery.Get()
+	recovery := optional.Value(sent)
+	if recovery != "" {
+		accepted, err = p.factors.SpendRecoveryCode(r, user, recovery)
 	} else {
 		accepted, err = p.factors.Verify(r, p.path, user, input.Provider, input.Code)
 	}
@@ -316,7 +331,16 @@ func (p *panel) challenge(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	if !accepted {
-		return p.invalidFactor(r, input.Recovery != "")
+		factor := ""
+		switch {
+		case recovery != "":
+			factor = "recovery_code"
+		case slices.Contains(enabled, input.Provider):
+			factor = input.Provider
+		}
+		dispatch(r, SecondFactorFailed{Panel: p.path, Actor: user.AuthIdentifier(), Factor: factor, IP: r.IP()})
+		// The framework reads an empty recovery code as null: a wrong one, whose error shows where the user types it.
+		return p.invalidFactor(r, isRecovery)
 	}
 	if !logged {
 		return p.finishLogin(r, user, remember)
@@ -333,7 +357,7 @@ func (p *panel) showChallenge(r *web.Request, user auth.Authenticatable, logged 
 	props := pages.AuthMultiFactorChallenge{
 		Provider: asked.Provider, Providers: asked.Providers, PasskeyOptions: asked.PasskeyOptions, IsLoggedIn: logged,
 		HasRecovery: p.factors.HasRecovery(user),
-		URL:         urls.To(r, p.path+challengePath), LoginURL: p.loginURL(r), ResendURL: schema.Null[string](),
+		URL:         urls.To(r, p.basePath()+challengePath), LoginURL: p.loginURL(r), ResendURL: schema.Null[string](),
 	}
 	if asked.CodeSent {
 		props.ResendURL = schema.NewNullable(props.URL + "/codes")

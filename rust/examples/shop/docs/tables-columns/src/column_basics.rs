@@ -1,9 +1,9 @@
-//! The samples of docs/rust/tables/column-basics.md.
+//! The samples of docs/tables/columns.md.
 
 pub mod usage {
     //#region tables/column-basics/1
     use halogen::form::{Form, TextInput};
-    use halogen::table::{Alignment, ContainerSize, Table, TextColumn};
+    use halogen::table::{ContainerSize, Table, TextColumn};
     use laravel::auth::policy;
 
     use crate::models::{Customer, CustomerPolicy, Order, User};
@@ -25,7 +25,7 @@ pub mod usage {
     )]
     impl halogen::ResourceHooks for CustomerResource {
         fn form(form: Form<Customer>) -> Form<Customer> {
-            form.components((TextInput::new(Customer::name).required(),))
+            form.components([TextInput::new(Customer::name).required()])
         }
 
         fn table(table: Table<Customer>) -> Table<Customer> {
@@ -37,7 +37,6 @@ pub mod usage {
                     .visible_from(ContainerSize::Md),
                 TextColumn::count(Customer::orders)
                     .label("Orders")
-                    .alignment(Alignment::End)
                     .sortable(),
                 TextColumn::sum(Customer::orders, Order::total)
                     .label("Spent")
@@ -56,25 +55,27 @@ pub mod usage {
 }
 
 pub mod label {
-    use halogen::form::Form;
-    use halogen::table::*;
+    //#region tables/column-basics/2
+    use halogen::form::{Form, TextInput};
+    use halogen::table::{Table, TextColumn};
 
-    use crate::models::*;
+    use crate::models::{Customer, CustomerPolicy};
 
-    #[halogen::resource(model = Customer, policy = CustomerPolicy)]
+    #[halogen::resource(
+        model = Customer,
+        policy = CustomerPolicy,
+        record_title_attribute = Customer::name
+    )]
     impl halogen::ResourceHooks for CustomerResource {
         fn form(form: Form<Customer>) -> Form<Customer> {
-            form
+            form.components([TextInput::new(Customer::name).required()])
         }
 
         fn table(table: Table<Customer>) -> Table<Customer> {
-            table.columns((
-                //#region tables/column-basics/2
-                TextColumn::count(Customer::orders).label("Orders"),
-                //#endregion tables/column-basics/2
-            ))
+            table.columns([TextColumn::count(Customer::orders).label("Orders")])
         }
     }
+    //#endregion tables/column-basics/2
 }
 
 pub mod header_tooltip {
@@ -82,6 +83,7 @@ pub mod header_tooltip {
     use halogen::table::*;
     pub fn table(table: Table<Order>) -> Table<Order> {
         table.columns((
+            TextColumn::new(Order::number),
             //#region tables/column-basics/3
             TextColumn::new(Order::total)
                 .money("USD")
@@ -108,7 +110,7 @@ pub mod wrap_header {
             table.columns((
                 TextColumn::new(Customer::name),
                 TextColumn::count(Customer::orders)
-                    .label("Orders placed this year")
+                    .label("Number of orders placed")
                     .width("1%")
                     .wrap_header(),
             ))
@@ -121,11 +123,11 @@ pub mod sortable {
     use crate::models::*;
     use halogen::table::*;
     pub fn table(table: Table<Order>) -> Table<Order> {
-        table.columns((
+        table.columns([
             //#region tables/column-basics/5
             TextColumn::new(Order::placed_at).date_time().sortable(),
             //#endregion tables/column-basics/5
-        ))
+        ])
     }
 }
 
@@ -133,31 +135,32 @@ pub mod searchable {
     use crate::models::*;
     use halogen::table::*;
     pub fn table(table: Table<Customer>) -> Table<Customer> {
-        table.columns((
+        table.columns([
             //#region tables/column-basics/6
             TextColumn::new(Customer::email).searchable(),
             //#endregion tables/column-basics/6
-        ))
+        ])
     }
 }
 
 pub mod toggleable {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Customer>) -> Table<Customer> {
-        table.columns((
+    pub fn table(table: Table<Customer>) -> Table<Customer> {
+        table.columns([
             //#region tables/column-basics/7
             TextColumn::new(Customer::created_at).date().toggleable(),
             //#endregion tables/column-basics/7
-        ))
+        ])
     }
 }
 
 pub mod toggleable_hidden_default {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Customer>) -> Table<Customer> {
+    pub fn table(table: Table<Customer>) -> Table<Customer> {
         table.columns((
+            TextColumn::new(Customer::name),
             //#region tables/column-basics/8
             TextColumn::new(Customer::phone).toggleable_hidden_by_default(),
             //#endregion tables/column-basics/8
@@ -176,13 +179,13 @@ pub mod visible {
         }
     }
     fn table(table: Table<Customer>) -> Table<Customer> {
-        table.columns((
+        table.columns([
             //#region tables/column-basics/9
             TextColumn::sum(Customer::orders, Order::total)
                 .money("USD")
                 .visible_for(ReportPolicy::view_revenue),
             //#endregion tables/column-basics/9
-        ))
+        ])
     }
 }
 
@@ -190,19 +193,20 @@ pub mod hidden {
     use crate::models::*;
     use halogen::table::*;
     fn table(table: Table<Customer>) -> Table<Customer> {
-        table.columns((
+        table.columns([
             //#region tables/column-basics/10
             TextColumn::new(Customer::phone).hidden(),
             //#endregion tables/column-basics/10
-        ))
+        ])
     }
 }
 
 pub mod visible_2 {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Customer>) -> Table<Customer> {
+    pub fn table(table: Table<Customer>) -> Table<Customer> {
         table.columns((
+            TextColumn::new(Customer::name),
             //#region tables/column-basics/11
             TextColumn::new(Customer::country).visible_from(ContainerSize::Md),
             //#endregion tables/column-basics/11
@@ -224,8 +228,9 @@ pub mod alignment {
 
         fn table(table: Table<Customer>) -> Table<Customer> {
             table.columns((
+                TextColumn::new(Customer::name),
                 //#region tables/column-basics/12
-                TextColumn::count(Customer::orders).alignment(Alignment::End),
+                TextColumn::new(Customer::country).alignment(Alignment::End),
                 //#endregion tables/column-basics/12
             ))
         }
@@ -235,8 +240,9 @@ pub mod alignment {
 pub mod vertical_alignment {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Order>) -> Table<Order> {
+    pub fn table(table: Table<Order>) -> Table<Order> {
         table.columns((
+            TextColumn::new(Order::notes).wrap().width("16rem"),
             //#region tables/column-basics/13
             TextColumn::new(Order::placed_at)
                 .date_time()
@@ -249,8 +255,9 @@ pub mod vertical_alignment {
 pub mod width {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Order>) -> Table<Order> {
+    pub fn table(table: Table<Order>) -> Table<Order> {
         table.columns((
+            TextColumn::new(Order::notes).wrap(),
             //#region tables/column-basics/14
             TextColumn::new(Order::number).width("8rem"),
             //#endregion tables/column-basics/14
@@ -261,8 +268,9 @@ pub mod width {
 pub mod grow {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Order>) -> Table<Order> {
+    pub fn table(table: Table<Order>) -> Table<Order> {
         table.columns((
+            TextColumn::new(Order::number),
             //#region tables/column-basics/15
             TextColumn::new(Order::notes).line_clamp(2).grow(),
             //#endregion tables/column-basics/15
@@ -273,25 +281,28 @@ pub mod grow {
 pub mod sort_nulls {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Order>) -> Table<Order> {
-        table.columns((
+    pub fn table(table: Table<Order>) -> Table<Order> {
+        table.columns([
             //#region tables/column-basics/16
             TextColumn::new(Order::shipped_at)
                 .date_time()
                 .sortable()
                 .sort_nulls(Nulls::First),
             //#endregion tables/column-basics/16
-        ))
+        ])
     }
 }
 
 pub mod card_title_card_description {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Order>) -> Table<Order> {
+    pub fn table(table: Table<Order>) -> Table<Order> {
         table.columns((
             //#region tables/column-basics/17
             TextColumn::new(Order::number).card_title(),
+            TextColumn::new(Order::shipping_country).card_description(),
+            TextColumn::new(Order::status).badge().card_badge(),
+            TextColumn::new(Order::total).money("USD").card_meta(),
             //#endregion tables/column-basics/17
         ))
     }
@@ -300,25 +311,37 @@ pub mod card_title_card_description {
 pub mod url_with {
     use crate::models::*;
     use halogen::table::*;
-    fn table(table: Table<Customer>) -> Table<Customer> {
-        table.columns((
+    pub fn table(table: Table<Customer>) -> Table<Customer> {
+        table.columns([
             //#region tables/column-basics/18
             TextColumn::new(Customer::email).url_with(|customer: &Customer| {
                 Some(format!("mailto:{}", customer.email))
             }),
             //#endregion tables/column-basics/18
-        ))
+        ])
     }
 }
 
 pub mod url_to_related {
-    use crate::models::*;
-    use halogen::table::*;
-    fn table(table: Table<Order>) -> Table<Order> {
-        table.columns((
-            //#region tables/column-basics/19
-            TextColumn::relationship(Order::customer, Customer::name).url_to_related(),
-            //#endregion tables/column-basics/19
-        ))
+    use crate::models::{Customer, Order, OrderPolicy};
+    use halogen::form::Form;
+    use halogen::table::{Table, TextColumn};
+
+    #[halogen::resource(model = Order, policy = OrderPolicy)]
+    impl halogen::ResourceHooks for OrderResource {
+        fn form(form: Form<Order>) -> Form<Order> {
+            form
+        }
+
+        fn table(table: Table<Order>) -> Table<Order> {
+            table.columns([
+                //#region tables/column-basics/19
+                TextColumn::relationship(Order::customer, Customer::name)
+                    .label("Customer")
+                    .url_to_related()
+                    .open_url_in_new_tab(),
+                //#endregion tables/column-basics/19
+            ])
+        }
     }
 }

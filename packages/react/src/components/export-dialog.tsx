@@ -1,26 +1,24 @@
 import {
-    colorClass,
     errorsUnder,
+    type Action,
     type Exporter,
     type ExportFormat,
     type FormStore,
     type Records,
     type Resource,
 } from '@halogenhq/core';
+import { recordHeading } from '@halogenhq/core/action-items';
 import { recordsTotal } from '@halogenhq/core/table';
 import { router, usePage } from '@inertiajs/react';
-import { LoaderCircleIcon } from 'lucide-react';
 import { useId, useState } from 'react';
 import { chunks } from '@/components/actions/action-chunks';
-import { controlSurface } from '@/components/fields/control-state';
 import { Suspense } from '@/components/suspense';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
+import { DIALOG_BODY, ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
 import { Field, FieldContent, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from '@/components/ui/field';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
 import { toast } from '@/lib/toast';
@@ -37,6 +35,8 @@ const FORMATS: Record<string, string> = {
 };
 
 type Props = {
+    // Its modal's words show in place of the dialog's own.
+    action: Action;
     exporter: Exporter;
     url: string;
     // Under which the options' fields find what they show.
@@ -55,7 +55,18 @@ type Props = {
 
 // A file that streams downloads at once, through the one-time link that the server answers with. A queued one sends a
 // notification once it is written, which the server's toast says.
-export function ExportDialog({ exporter, url, resourceUrl, label, keys, except, count, open, onOpenChange }: Props) {
+export function ExportDialog({
+    action,
+    exporter,
+    url,
+    resourceUrl,
+    label,
+    keys,
+    except,
+    count,
+    open,
+    onOpenChange,
+}: Props) {
     const t = useTranslator();
     const id = useId();
     const { url: pageUrl, props } = usePage<{
@@ -117,21 +128,21 @@ export function ExportDialog({ exporter, url, resourceUrl, label, keys, except, 
         );
     };
 
+    const description = action.modalDescription ?? (rows === null ? null : t('exports.dialog.rows', { count: rows }));
+
     return (
         <ResponsiveDialog open={open} onOpenChange={(next) => !processing && onOpenChange(next)}>
             <ResponsiveDialogContent className="sm:max-w-lg!">
                 <DialogHeader>
-                    <DialogTitle>{t('exports.dialog.heading', { label })}</DialogTitle>
-                    <DialogDescription>
-                        {rows === null ? t('exports.dialog.description') : t('exports.dialog.rows', { count: rows })}
-                    </DialogDescription>
+                    <DialogTitle>{recordHeading(action, t) ?? t('exports.dialog.heading', { label })}</DialogTitle>
+                    {description && <DialogDescription>{description}</DialogDescription>}
                 </DialogHeader>
-                <FieldGroup>
+                <FieldGroup className={DIALOG_BODY}>
                     <FieldSet data-invalid={!!errors.columns || undefined}>
                         <FieldLegend variant="label">{t('exports.dialog.columns')}</FieldLegend>
                         <div className="grid gap-3 sm:grid-cols-2">
                             {exporter.columns.map((column, index) => (
-                                <Field key={column.name} orientation="horizontal">
+                                <Field key={column.name} orientation="horizontal" className="choice-row">
                                     <Checkbox
                                         id={`${id}-column-${index}`}
                                         checked={columns.includes(column.name)}
@@ -160,7 +171,7 @@ export function ExportDialog({ exporter, url, resourceUrl, label, keys, except, 
                                 className="flex flex-wrap gap-x-6 gap-y-3"
                             >
                                 {exporter.formats.map((option) => (
-                                    <Field key={option} orientation="horizontal" className="w-auto">
+                                    <Field key={option} orientation="horizontal" className="choice-row w-auto">
                                         <RadioGroupItem id={`${id}-format-${option}`} value={option} />
                                         <FieldLabel htmlFor={`${id}-format-${option}`} className="font-normal">
                                             {exporter.formatLabels?.[option] ?? FORMATS[option] ?? option}
@@ -183,22 +194,15 @@ export function ExportDialog({ exporter, url, resourceUrl, label, keys, except, 
                     )}
                 </FieldGroup>
                 <DialogFooter>
-                    <Button
-                        variant="outline"
-                        className={cn('h-control', controlSurface)}
-                        disabled={processing}
-                        onClick={() => onOpenChange(false)}
-                    >
+                    <Button variant="outline" disabled={processing} onClick={() => onOpenChange(false)}>
                         {t('actions.cancel')}
                     </Button>
                     <Button
-                        className={cn('h-control', colorClass('primary', 'solid'))}
-                        disabled={columns.length === 0 || processing || (!!exporter.options && !options)}
-                        aria-busy={processing || undefined}
+                        pending={processing}
+                        disabled={columns.length === 0 || (!!exporter.options && !options)}
                         onClick={submit}
                     >
-                        {processing && <LoaderCircleIcon className="animate-spin" />}
-                        {t('exports.dialog.submit')}
+                        {action.modalSubmitActionLabel ?? t('exports.dialog.submit')}
                     </Button>
                 </DialogFooter>
             </ResponsiveDialogContent>

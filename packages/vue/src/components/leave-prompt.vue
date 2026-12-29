@@ -1,20 +1,27 @@
+<script lang="ts">
+import { lazyPart } from '@/lib/lazy';
+
+const DiscardDialog = lazyPart(() => import('@/components/actions/discard-dialog.vue'));
+</script>
+
 <script setup lang="ts">
+import { getLeaving, keepEditing, leave, subscribeToLeaving } from '@halogenhq/core';
 import { router } from '@inertiajs/vue3';
-import { onMounted } from 'vue';
-import DiscardDialog from '@/components/actions/discard-dialog.vue';
-import LocaleScope from '@/components/patterns/locale-scope.vue';
-import { keepEditing, leave, leavingSource } from '@/lib/leaving';
+import { onBeforeUnmount, onMounted } from 'vue';
+import PartSuspense from '@/components/suspense.vue';
 import { useSnapshot } from '@/lib/use-snapshot';
 
 // Asks before a visit leaves a changed form (`useUnsavedChanges`). It sits beside the page, whose layout may be a
 // host's own.
-const leaving = useSnapshot(leavingSource, (state) => state);
+const leaving = useSnapshot({ subscribe: subscribeToLeaving, getSnapshot: getLeaving }, (visit) => visit);
 
-onMounted(() => router.on('navigate', keepEditing));
+let stop: (() => void) | undefined;
+onMounted(() => (stop = router.on('navigate', keepEditing)));
+onBeforeUnmount(() => stop?.());
 </script>
 
 <template>
-    <LocaleScope v-if="leaving" :locale="leaving.locale">
+    <PartSuspense v-if="leaving">
         <DiscardDialog :open="leaving.open" @keep="keepEditing" @discard="leave" />
-    </LocaleScope>
+    </PartSuspense>
 </template>

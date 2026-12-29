@@ -1,4 +1,4 @@
-//! The samples of docs/rust/resources/global-search.md.
+//! The samples of docs/resources/global-search.md.
 
 pub mod choose_searchable_columns {
     //#region resources/global-search/1
@@ -22,7 +22,7 @@ pub mod choose_searchable_columns {
         }
 
         fn table(table: Table<Customer>) -> Table<Customer> {
-            table.columns((TextColumn::new(Customer::name).searchable(),))
+            table.columns([TextColumn::new(Customer::name).searchable()])
         }
     }
     //#endregion resources/global-search/1
@@ -31,7 +31,7 @@ pub mod choose_searchable_columns {
 pub mod match_related_values {
     //#region resources/global-search/2
     use halogen::form::{Form, TextInput};
-    use halogen::table::{Table, TextColumn};
+    use halogen::table::{SelectFilter, Table, TextColumn};
 
     use crate::models::{Customer, Order, OrderPolicy};
 
@@ -43,18 +43,19 @@ pub mod match_related_values {
     )]
     impl halogen::ResourceHooks for OrderResource {
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
 
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table
+                .columns([TextColumn::new(Order::number).searchable()])
+                .filters([SelectFilter::relationship(Order::customer, Customer::name)])
         }
     }
     //#endregion resources/global-search/2
 }
 
 pub mod add_useful_result_details {
-    //#region resources/global-search/4
     use halogen::form::{Form, TextInput};
     use halogen::i18n::Label;
     use halogen::table::{Table, TextColumn};
@@ -69,6 +70,7 @@ pub mod add_useful_result_details {
         globally_searchable_attributes = [Order::number, (Order::customer, Customer::name)]
     )]
     impl halogen::ResourceHooks for OrderResource {
+        //#region resources/global-search/4
         fn modify_global_search_query(
             query: Builder<Order>,
             _search: &str,
@@ -82,16 +84,16 @@ pub mod add_useful_result_details {
                 ("Total".into(), format!("${}", order.total)),
             ]
         }
+        //#endregion resources/global-search/4
 
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
 
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table.columns([TextColumn::new(Order::number).searchable()])
         }
     }
-    //#endregion resources/global-search/4
 }
 
 pub mod change_titles_destinations {
@@ -116,16 +118,15 @@ pub mod change_titles_destinations {
         }
         //#endregion resources/global-search/5
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table.columns([TextColumn::new(Order::number).searchable()])
         }
     }
 }
 
 pub mod change_titles_destinations_2 {
-    //#region resources/global-search/6
     use halogen::action::UrlAction;
     use halogen::form::{Form, TextInput};
     use halogen::table::{Table, TextColumn};
@@ -139,31 +140,63 @@ pub mod change_titles_destinations_2 {
         globally_searchable_attributes = [Customer::name, Customer::email]
     )]
     impl halogen::ResourceHooks for CustomerResource {
+        //#region resources/global-search/6
         fn global_search_result_actions() -> Vec<UrlAction<Customer>> {
             vec![
                 UrlAction::new("Email")
                     .url_with(|customer: &Customer| format!("mailto:{}", customer.email)),
+                UrlAction::new("Orders")
+                    .url_with(|customer: &Customer| {
+                        format!("/admin/orders?filter[customer]={}", customer.id)
+                    })
+                    .open_url_in_new_tab(),
             ]
         }
+        //#endregion resources/global-search/6
 
         fn form(form: Form<Customer>) -> Form<Customer> {
-            form.components((TextInput::new(Customer::name).required().max_length(255),))
+            form.components([TextInput::new(Customer::name).required().max_length(255)])
         }
 
         fn table(table: Table<Customer>) -> Table<Customer> {
-            table.columns((TextColumn::new(Customer::name).searchable(),))
+            table.columns([TextColumn::new(Customer::name).searchable()])
         }
     }
-    //#endregion resources/global-search/6
+}
+
+pub mod match_whole_phrase {
+    use halogen::form::{Form, TextInput};
+    use halogen::table::{Table, TextColumn};
+
+    use crate::models::{Product, ProductPolicy};
+
+    //#region resources/global-search/whole-phrase
+    #[halogen::resource(
+        model = Product,
+        policy = ProductPolicy,
+        record_title_attribute = Product::name,
+        globally_searchable_attributes = [Product::name, Product::sku],
+        split_global_search_terms = false
+    )]
+    //#endregion resources/global-search/whole-phrase
+    impl halogen::ResourceHooks for ProductResource {
+        fn form(form: Form<Product>) -> Form<Product> {
+            form.components([TextInput::new(Product::name).required().max_length(255)])
+        }
+
+        fn table(table: Table<Product>) -> Table<Product> {
+            table.columns([TextColumn::new(Product::name).searchable()])
+        }
+    }
 }
 
 pub mod limit_order_results {
-    //#region resources/global-search/7
     use halogen::form::{Form, TextInput};
     use halogen::table::{Table, TextColumn};
 
     use crate::models::{Customer, Order, OrderPolicy};
 
+    //#region resources/global-search/7
     #[halogen::resource(
         model = Order,
         policy = OrderPolicy,
@@ -172,20 +205,44 @@ pub mod limit_order_results {
         global_search_results_limit = 5,
         global_search_sort = 1
     )]
+    //#endregion resources/global-search/7
     impl halogen::ResourceHooks for OrderResource {
-        // ...
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table.columns([TextColumn::new(Order::number).searchable()])
         }
     }
-    //#endregion resources/global-search/7
+}
+
+pub mod rank_order_results {
+    use halogen::form::{Form, TextInput};
+    use halogen::table::{Table, TextColumn};
+
+    use crate::models::{Customer, Order, OrderPolicy};
+
+    //#region resources/global-search/ranking
+    #[halogen::resource(
+        model = Order,
+        policy = OrderPolicy,
+        record_title_attribute = Order::number,
+        globally_searchable_attributes = [Order::number, (Order::customer, Customer::name)],
+        rank_global_search_results
+    )]
+    //#endregion resources/global-search/ranking
+    impl halogen::ResourceHooks for OrderResource {
+        fn form(form: Form<Order>) -> Form<Order> {
+            form.components([TextInput::new(Order::number).required().max_length(20)])
+        }
+
+        fn table(table: Table<Order>) -> Table<Order> {
+            table.columns([TextColumn::new(Order::number).searchable()])
+        }
+    }
 }
 
 pub mod search_own_sources_2 {
-    //#region resources/global-search/10
     use halogen::Panel;
     use halogen_react::React;
 
@@ -196,13 +253,13 @@ pub mod search_own_sources_2 {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
+            //#region resources/global-search/10
             .global_search_provider(Handbook)
+        //#endregion resources/global-search/10
     }
-    //#endregion resources/global-search/10
 }
 
 pub mod configure_request_behaviour {
-    //#region resources/global-search/11
     use std::time::Duration;
 
     use halogen::{Key, KeyBinding, Panel};
@@ -214,13 +271,30 @@ pub mod configure_request_behaviour {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
+            //#region resources/global-search/11
             .global_search_debounce(Duration::from_millis(300))
             .global_search_key_bindings([
                 KeyBinding::primary(Key::K),
                 KeyBinding::primary(Key::Slash),
             ])
+        //#endregion resources/global-search/11
     }
-    //#endregion resources/global-search/11
+}
+
+pub mod turn_search_off {
+    use halogen::Panel;
+    use halogen_react::React;
+
+    use crate::models::User;
+    use crate::policies::AdminPolicy;
+
+    pub fn panel() -> Panel<User> {
+        Panel::new(AdminPolicy::view_panel)
+            .renderer::<React>()
+            //#region resources/global-search/off
+            .without_global_search()
+        //#endregion resources/global-search/off
+    }
 }
 
 pub mod include_nested_records {
@@ -258,14 +332,12 @@ pub mod include_nested_records {
         }
 
         fn form(form: Form<OrderItem>) -> Form<OrderItem> {
-            form.components(
-                (TextInput::new(OrderItem::quantity).required().min_value(1),),
-            )
+            form.components([TextInput::new(OrderItem::quantity).required().min_value(1)])
         }
 
         fn table(table: Table<OrderItem>) -> Table<OrderItem> {
-            table.columns((TextColumn::relationship(OrderItem::product, Product::name)
-                .label("Product"),))
+            table.columns([TextColumn::relationship(OrderItem::product, Product::name)
+                .label("Product")])
         }
     }
     //#endregion resources/global-search/12

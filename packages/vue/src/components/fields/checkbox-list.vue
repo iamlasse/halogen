@@ -1,140 +1,88 @@
 <script setup lang="ts">
-import {
-    trim,
-    descriptionId,
-    errorId,
-    type CheckboxList,
-    type CheckboxListOptions,
-    type SelectOption,
-} from '@halogenhq/core';
-import { gridColumns } from '@halogenhq/core/grid';
-import type { FormDataConvertible } from '@inertiajs/core';
+import { fieldUrl, errorId, type CheckboxList, type CheckboxListOptions, type SelectOption } from '@halogenhq/core';
+import { findOptions, toggleKeys } from '@halogenhq/core/choices';
 import { computed, ref } from 'vue';
-import FieldHeading from '@/components/fields/field-heading.vue';
-import FieldHelperText from '@/components/fields/field-helper-text.vue';
-import ChoiceGrid from '@/components/fields/choice-grid.vue';
-import { controlState, fieldSurface } from '@/components/fields/control-state';
-import Button from '@/components/ui/button.vue';
-import Checkbox from '@/components/ui/checkbox.vue';
-import Field from '@/components/ui/field/field.vue';
-import FieldContent from '@/components/ui/field/field-content.vue';
-import FieldDescription from '@/components/ui/field/field-description.vue';
-import FieldError from '@/components/ui/field/field-error.vue';
-import FieldLabel from '@/components/ui/field/field-label.vue';
-import FieldSet from '@/components/ui/field/field-set.vue';
-import Input from '@/components/ui/input.vue';
-import { useJson } from '@/lib/http';
+import CheckboxOptions from '@/components/fields/checkbox-options.vue';
+import { FieldHeading, FieldHelperText, LEGEND_ROW } from '@/components/fields/field-label';
+import type { ControlEmits, ControlProps } from '@/components/fields/props';
+import { Button } from '@/components/patterns/button';
+import { FieldDescription, FieldError, FieldSet } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/cn';
+import { useJson } from '@/lib/http';
 import { useTranslator } from '@/lib/i18n';
 
-// The list of checkboxes: the field's own options, searched and bulk-toggled on the spot. A relationship's options,
-// and a related value's for the record that `recordKey` names, load under the resource's URL.
-const { component, value, change, blur, id, ariaDescribedBy, error, disabled, optionsUrl, recordKey } = defineProps<{
-    component: CheckboxList;
-    value: unknown;
-    change: (value: FormDataConvertible) => void;
-    blur?: () => void;
-    id: string;
-    ariaDescribedBy?: string;
-    error?: string;
-    disabled: boolean;
-    optionsUrl?: string;
-    recordKey?: string;
-}>();
-
-const { bulkToggleable, searchable, maxItems } = component;
+// A value that no option shows, such as a related record that the user can't see, stays in the list. A disabled option
+// keeps its state, checked or not. A relationship's options, and a related value's for the record that `recordKey`
+// names, load under the resource's URL.
+const { component, value, id, error, disabled, optionsUrl, recordKey } = defineProps<
+    ControlProps<CheckboxList> & { optionsUrl: string; recordKey?: string }
+>();
+const emit = defineEmits<ControlEmits>();
 const t = useTranslator();
 
-// A relationship answers its records as options, and a related value the options of the record with their groups and
-// the disabled ones.
+// A relationship answers its records as options, and a related value the options of the record with their groups and the
+// disabled ones.
 const loads = computed(() => component.relationship !== undefined || component.recordOptions === true);
-const choices = useJson<SelectOption[] | CheckboxListOptions>(
-    computed(() =>
-        loads.value && optionsUrl ? `${optionsUrl}/fields/${encodeURIComponent(component.name)}/options` : null,
-    ),
-    {
-        params: computed(() =>
-            component.recordOptions && recordKey !== undefined ? { record: recordKey } : undefined,
-        ),
-    },
+const loaded = useJson<SelectOption[] | CheckboxListOptions>(() =>
+    loads.value ? fieldUrl(optionsUrl, component.name, 'options', recordKey) : null,
 );
-const loaded = computed(() => {
-    if (!loads.value || !optionsUrl) return null;
-    const answer: Partial<CheckboxListOptions> = Array.isArray(choices.data.value)
-        ? { options: choices.data.value }
-        : (choices.data.value ?? {});
-    return {
-        options: answer.options ?? [],
-        optionGroups: answer.optionGroups ?? [],
-        disabledOptions: answer.disabledOptions ?? [],
-        // The options have come, or failed to.
-        settled: !choices.loading.value,
-        failed: choices.error.value !== undefined,
-    };
+const failed = computed(() => loads.value && loaded.error.value !== undefined);
+const source = computed((): Partial<CheckboxListOptions> => {
+    if (!loads.value) return component;
+    const answer = loaded.data.value;
+    return Array.isArray(answer) ? { options: answer } : (answer ?? {});
 });
 
 const search = ref('');
-const query = computed(() => trim(search.value).toLocaleLowerCase());
-const matches = (options: SelectOption[]) =>
-    query.value ? options.filter((option) => option.label.toLocaleLowerCase().includes(query.value)) : options;
-
-const options = computed(() => matches(loaded.value?.options ?? component.options ?? []));
-const groups = computed(() =>
-    (loaded.value?.optionGroups ?? component.optionGroups ?? [])
-        .map((group) => ({ ...group, options: matches(group.options) }))
-        .filter((group) => group.options.length > 0),
-);
-const descriptions = computed(() => component.descriptions ?? {});
-const disabledOptions = computed(() => new Set(loaded.value?.disabledOptions ?? component.disabledOptions ?? []));
-const shownOptions = computed(() => [...options.value, ...groups.value.flatMap((group) => group.options)]);
+const found = computed(() => findOptions(source.value, search.value, component.descriptions));
+const shown = computed(() => [...found.value.options, ...found.value.optionGroups.flatMap((group) => group.options)]);
+const disabledOptions = computed(() => new Set(source.value.disabledOptions));
 const checked = computed(() => (Array.isArray(value) ? value.map(String) : []));
-const enabled = computed(() => shownOptions.value.filter((option) => !disabledOptions.value.has(option.value)));
-const shown = computed(() => new Set(enabled.value.map((option) => option.value)));
-const allChecked = computed(
-    () => enabled.value.length > 0 && enabled.value.every((option) => checked.value.includes(option.value)),
-);
-const full = computed(() => maxItems != null && checked.value.length >= maxItems);
+const enabled = (options: SelectOption[]) =>
+    options.map((option) => option.value).filter((key) => !disabledOptions.value.has(key));
+const selectsAll = (options: SelectOption[]) =>
+    !!component.bulkToggleable && enabled(options).length > 0 && component.maxItems == null;
+const selectAllLabel = (options: SelectOption[]) =>
+    enabled(options).every((key) => checked.value.includes(key))
+        ? t('forms.fields.checkbox_list.deselect_all')
+        : t('forms.fields.checkbox_list.select_all');
 
-const check = (key: string, on: boolean) =>
-    change(
-        on ? [...checked.value.filter((other) => other !== key), key] : checked.value.filter((other) => other !== key),
-    );
-const checkAll = () =>
-    change(
-        allChecked.value
-            ? checked.value.filter((key) => !shown.value.has(key))
-            : [
-                  ...checked.value,
-                  ...enabled.value.map((option) => option.value).filter((key) => !checked.value.includes(key)),
-              ],
-    );
+const check = (key: string, on: boolean) => {
+    const others = checked.value.filter((other) => other !== key);
+    emit('change', on ? [...others, key] : others);
+};
+const checkAll = (options: SelectOption[]) => emit('change', toggleKeys(checked.value, enabled(options)));
+
+const list = computed(() => ({ component, id, checked: checked.value, disabledOptions: disabledOptions.value }));
 </script>
 
 <template>
-    <FieldSet :data-invalid="!!error">
-        <FieldHeading :component :id :legend-id="`${id}-legend`" />
-        <Input
-            v-if="searchable"
-            type="search"
-            :model-value="search"
-            :placeholder="t('forms.fields.select.search')"
-            :aria-label="t('forms.fields.checkbox_list.search', { label: component.label })"
-            :aria-controls="`${id}-options`"
-            :disabled
-            :class="cn('h-control', controlState({ disabled }))"
-            @update:model-value="(next: string | undefined) => (search = next ?? '')"
-        />
+    <FieldSet
+        :data-invalid="!!error"
+        :class="cn(selectsAll(shown) && [LEGEND_ROW, 'justify-between [&>:not(legend,button)]:basis-full'])"
+    >
+        <FieldHeading :id="id" :component="component" :legend-id="`${id}-legend`" />
         <Button
-            v-if="bulkToggleable && enabled.length > 0 && maxItems == null"
+            v-if="selectsAll(shown)"
             type="button"
             variant="link"
             size="sm"
-            class="h-auto self-start p-0 text-primary-text link-underline"
-            :disabled
-            @click="checkAll"
+            class="-my-1.5 px-0"
+            :disabled="disabled"
+            @click="checkAll(shown)"
         >
-            {{ allChecked ? t('forms.fields.checkbox_list.deselect_all') : t('forms.fields.checkbox_list.select_all') }}
+            {{ selectAllLabel(shown) }}
         </Button>
+        <Input
+            v-if="component.searchable"
+            v-model="search"
+            type="search"
+            :placeholder="t('forms.fields.select.search')"
+            :aria-label="t('forms.fields.checkbox_list.search', { label: component.label })"
+            :aria-controls="`${id}-options`"
+            :disabled="disabled"
+        />
         <div
             :id="`${id}-options`"
             role="group"
@@ -142,104 +90,56 @@ const checkAll = () =>
             :aria-describedby="ariaDescribedBy"
             class="flex flex-col gap-4"
         >
-            <ChoiceGrid
-                v-if="options.length > 0"
-                :columns="gridColumns(component.columns ?? {})"
-                :direction="component.gridDirection"
-                class="gap-3"
-            >
-                <template v-for="option in options" :key="option.value">
-                    <!-- The first checkbox has the field's id, which a failed save focuses. -->
-                    <Field orientation="horizontal">
-                        <Checkbox
-                            :id="shownOptions.indexOf(option) === 0 ? id : `${id}-${shownOptions.indexOf(option)}`"
-                            :checked="checked.includes(option.value)"
-                            :disabled="
-                                disabled ||
-                                disabledOptions.has(option.value) ||
-                                (full && !checked.includes(option.value))
-                            "
-                            :aria-invalid="!!error"
-                            :aria-describedby="
-                                (descriptions[option.value] ?? option.description)
-                                    ? descriptionId(`${id}-${shownOptions.indexOf(option)}`)
-                                    : undefined
-                            "
-                            :class="fieldSurface"
-                            @update:checked="(on: unknown) => check(option.value, on === true)"
-                            @blur="blur"
-                        />
-                        <FieldContent>
-                            <FieldLabel
-                                :for="shownOptions.indexOf(option) === 0 ? id : `${id}-${shownOptions.indexOf(option)}`"
-                                class="font-normal"
-                            >
-                                {{ option.label }}
-                            </FieldLabel>
-                            <FieldDescription
-                                v-if="descriptions[option.value] ?? option.description"
-                                :id="descriptionId(`${id}-${shownOptions.indexOf(option)}`)"
-                            >
-                                {{ descriptions[option.value] ?? option.description }}
-                            </FieldDescription>
-                        </FieldContent>
-                    </Field>
-                </template>
-            </ChoiceGrid>
-            <div v-for="(group, index) in groups" :key="index" class="flex flex-col gap-2">
-                <p :id="`${id}-group-${index}`" class="text-sm font-medium text-muted-foreground">{{ group.label }}</p>
-                <ChoiceGrid
+            <CheckboxOptions
+                v-if="found.options.length > 0"
+                v-bind="list"
+                :options="found.options"
+                :from="0"
+                :invalid="!!error"
+                :disabled="disabled"
+                @check="check"
+                @blur="emit('blur')"
+            />
+            <div v-for="(group, index) in found.optionGroups" :key="index" class="flex flex-col gap-2">
+                <div class="flex items-baseline justify-between gap-4">
+                    <p :id="`${id}-group-${index}`" class="text-sm font-medium text-muted-foreground">
+                        {{ group.label }}
+                    </p>
+                    <Button
+                        v-if="selectsAll(group.options)"
+                        :id="`${id}-group-${index}-all`"
+                        type="button"
+                        variant="link"
+                        size="sm"
+                        class="-my-1.5 px-0"
+                        :aria-labelledby="`${id}-group-${index}-all ${id}-group-${index}`"
+                        :disabled="disabled"
+                        @click="checkAll(group.options)"
+                    >
+                        {{ selectAllLabel(group.options) }}
+                    </Button>
+                </div>
+                <CheckboxOptions
+                    v-bind="list"
+                    :options="group.options"
+                    :from="shown.indexOf(group.options[0])"
+                    :invalid="!!error"
+                    :disabled="disabled"
                     role="group"
                     :aria-labelledby="`${id}-group-${index}`"
-                    :columns="gridColumns(component.columns ?? {})"
-                    :direction="component.gridDirection"
-                    class="gap-3"
-                >
-                    <Field v-for="option in group.options" :key="option.value" orientation="horizontal">
-                        <Checkbox
-                            :id="shownOptions.indexOf(option) === 0 ? id : `${id}-${shownOptions.indexOf(option)}`"
-                            :checked="checked.includes(option.value)"
-                            :disabled="
-                                disabled ||
-                                disabledOptions.has(option.value) ||
-                                (full && !checked.includes(option.value))
-                            "
-                            :aria-invalid="!!error"
-                            :aria-describedby="
-                                (descriptions[option.value] ?? option.description)
-                                    ? descriptionId(`${id}-${shownOptions.indexOf(option)}`)
-                                    : undefined
-                            "
-                            :class="fieldSurface"
-                            @update:checked="(on: unknown) => check(option.value, on === true)"
-                            @blur="blur"
-                        />
-                        <FieldContent>
-                            <FieldLabel
-                                :for="shownOptions.indexOf(option) === 0 ? id : `${id}-${shownOptions.indexOf(option)}`"
-                                class="font-normal"
-                            >
-                                {{ option.label }}
-                            </FieldLabel>
-                            <FieldDescription
-                                v-if="descriptions[option.value] ?? option.description"
-                                :id="descriptionId(`${id}-${shownOptions.indexOf(option)}`)"
-                            >
-                                {{ descriptions[option.value] ?? option.description }}
-                            </FieldDescription>
-                        </FieldContent>
-                    </Field>
-                </ChoiceGrid>
+                    @check="check"
+                    @blur="emit('blur')"
+                />
             </div>
         </div>
-        <FieldDescription v-if="query && shownOptions.length === 0" role="status">
+        <FieldDescription v-if="search.trim() && shown.length === 0" role="status">
             {{ t('forms.fields.checkbox_list.empty') }}
         </FieldDescription>
-        <FieldDescription v-if="loaded?.settled && !loaded.failed && !query && shownOptions.length === 0">
+        <FieldDescription v-if="failed" role="alert">{{ t('forms.fields.select.failed') }}</FieldDescription>
+        <FieldDescription v-else-if="loads && !loaded.loading.value && !search.trim() && shown.length === 0">
             {{ t('forms.fields.select.empty') }}
         </FieldDescription>
-        <FieldDescription v-if="loaded?.failed" role="alert">{{ t('forms.fields.select.failed') }}</FieldDescription>
-        <FieldHelperText :component :id :value />
+        <FieldHelperText :id="id" :component="component" :value="value" />
         <FieldError :id="errorId(id)">{{ error }}</FieldError>
     </FieldSet>
 </template>

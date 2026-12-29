@@ -2,8 +2,7 @@ use std::marker::PhantomData;
 
 use super::actions::{Entry, assert_new};
 use super::trigger::{Trigger, trigger_methods, trigger_style_methods};
-use super::{Action, Definition, RecordAction, UrlAction};
-use crate::Width;
+use super::{ActionOf, Definition, RecordAction, UrlAction};
 use crate::panel::AbilityList;
 use crate::resource::ModelResource;
 use crate::schema::{self, DropdownPlacement};
@@ -30,7 +29,6 @@ pub struct ActionGroup<R: ModelResource> {
 pub(super) struct ActionGroupSpec<U> {
     trigger: Trigger,
     dropdown_placement: Option<DropdownPlacement>,
-    dropdown_width: Option<Width>,
     max_height: Option<u32>,
     button_group: bool,
     entries: Vec<Entry<U>>,
@@ -53,7 +51,6 @@ impl<R: ModelResource> ActionGroup<R> {
             spec: ActionGroupSpec {
                 trigger: Trigger::default(),
                 dropdown_placement: None,
-                dropdown_width: None,
                 max_height: None,
                 button_group: false,
                 entries: Vec::new(),
@@ -71,7 +68,10 @@ impl<R: ModelResource> ActionGroup<R> {
     /// # Panics
     ///
     /// As [`Actions::add`](super::Actions::add) does.
-    pub fn add<A: Action<R>>(self) -> Self {
+    pub fn add<A>(self) -> Self
+    where
+        A: ActionOf<R, Model = R::Model, User = R::User>,
+    {
         self.add_with::<A>(|definition| definition)
     }
 
@@ -80,7 +80,10 @@ impl<R: ModelResource> ActionGroup<R> {
     /// # Panics
     ///
     /// As [`Actions::add_with`](super::Actions::add_with) does.
-    pub fn add_with<A: Action<R>>(mut self, configure: impl FnOnce(Definition<A, R>) -> Definition<A, R>) -> Self {
+    pub fn add_with<A>(mut self, configure: impl FnOnce(Definition<A, R>) -> Definition<A, R>) -> Self
+    where
+        A: ActionOf<R, Model = R::Model, User = R::User>,
+    {
         let action = RecordAction::new::<A, R>(configure);
         self.spec.add(Entry::Action(Box::new(action)));
         self
@@ -113,12 +116,6 @@ impl<R: ModelResource> ActionGroup<R> {
     /// trigger at the foot of the page. It opens below the trigger, up to its end, by default.
     pub fn dropdown_placement(mut self, placement: DropdownPlacement) -> Self {
         self.spec.dropdown_placement = Some(placement);
-        self
-    }
-
-    /// How wide the menu is, which defaults to its longest label.
-    pub fn dropdown_width(mut self, width: Width) -> Self {
-        self.spec.dropdown_width = Some(width);
         self
     }
 
@@ -159,7 +156,6 @@ impl<U: Send + Sync + 'static> ActionGroupSpec<U> {
         schema::ActionGroup {
             group: self.entries.iter().map(Entry::to_schema).collect(),
             dropdown_placement: self.dropdown_placement,
-            dropdown_width: self.dropdown_width,
             max_height: self.max_height,
             button_group: self.button_group,
             ..self.trigger.to_group()

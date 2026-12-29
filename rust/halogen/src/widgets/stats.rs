@@ -1,15 +1,18 @@
+use std::any::TypeId;
 use std::marker::PhantomData;
 
-use laravel::time::{Timestamp, ZonedDateTimeArithmetic};
+use laravel::time::{ExactDuration, Timestamp};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::widget::{Data, WidgetContent, sealed};
 use crate::ModelResource;
+use crate::form::to_wire;
 use crate::i18n::Label;
 use crate::icon_nodes;
 use crate::model_column::ModelColumn;
-use crate::schema::{self, Color, ColumnSpan, DateFormat, Icon, Responsive, StatComparison};
+use crate::progress::{LOWER_IS_BETTER, add_thresholds};
+use crate::schema::{self, Color, ColumnSpan, DateFormat, Icon, Responsive, StatComparison, StatRange};
 use crate::table::FilterValue;
 
 /// A widget's labelled figures, side by side, such as the number of posts and the revenue, each with
@@ -76,7 +79,7 @@ pub struct StatValue {
 impl<V: Into<Value>> From<V> for StatValue {
     fn from(value: V) -> Self {
         Self {
-            value: value.into(),
+            value: to_wire(value.into()),
             format: None,
         }
     }
@@ -129,8 +132,8 @@ impl Formatted {
 
     /// A length of time, such as a `std::time::Duration` or `90.seconds()` with
     /// `laravel::time::ToSpan` imported, in its two largest units, as in "1 min, 30 sec".
-    pub fn duration(length: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let length = crate::time::exact(length);
+    pub fn duration(length: impl Into<ExactDuration>) -> Self {
+        let length = *length.into();
         Self(schema::FormattedValue {
             value: match length.subsec_nanos() {
                 0 => length.as_secs().into(),
@@ -173,7 +176,7 @@ impl Stat {
         self
     }
 
-    /// The text under the figure, such as "32k increase": words or a catalog's key, in the request's
+    /// The text under the figure, such as "32k increase", in the request's
     /// locale.
     pub fn description(mut self, description: impl Into<Label>) -> Self {
         self.0.description = Some(description.into().text());
@@ -186,9 +189,8 @@ impl Stat {
         self
     }
 
-    /// Writes `value` in place of `:name` in the description, in the reader's locale and a moment in
-    /// their time zone, as `:newest` in "Newest :newest". A catalog's message keeps a `:name` that
-    /// its own replacements don't give.
+    /// Writes `value` in place of `:name` in the description, in the reader's locale and a moment
+    /// in their time zone, as `:newest` in "Newest :newest".
     pub fn description_value(mut self, name: &str, value: Formatted) -> Self {
         self.0.description_values.insert(name.to_owned(), value.0);
         self
@@ -238,7 +240,8 @@ impl Stat {
 
     /// The color of the description and of the sparkline, unless
     /// [`description_color`](Self::description_color) or [`chart_color`](Self::chart_color) sets
-    /// one of them apart.
+    /// one of them apart, and of the [`target`](Self::target)'s bar below its
+    /// [`thresholds`](Self::thresholds).
     pub fn color(mut self, color: Color) -> Self {
         self.0.color = Some(color);
         self
@@ -262,6 +265,28 @@ impl Stat {
         self
     }
 
+    /// Fills a bar under the figure toward `target`, a number or the text of an exact one, which the
+    /// renderer writes as it writes the value, as in `Stat::new("Seats reserved", 52).target(80)`. A
+    /// target of `None` or of zero draws no bar.
+    pub fn target(mut self, target: impl Into<Value>) -> Self {
+        self.0.progress.get_or_insert_default().max_value =
+            Some(to_wire(target.into())).filter(|target| !target.is_null());
+        self
+    }
+
+    /// Colors the bar of the [`target`](Self::target) from a share of it up, in percent, as
+    /// [`ProgressColumn::thresholds`](crate::table::ProgressColumn::thresholds) colors a column's.
+    pub fn thresholds(mut self, thresholds: impl IntoIterator<Item = (u16, Color)>) -> Self {
+        add_thresholds(&mut self.0.progress.get_or_insert_default().thresholds, thresholds);
+        self
+    }
+
+    /// Warns as the value nears the [`target`](Self::target), for a figure that is worse the closer it
+    /// is, such as a quota's use: `Color::Warning` from 75% and `Color::Danger` once it reaches it.
+    pub fn lower_is_better(self) -> Self {
+        self.thresholds(LOWER_IS_BETTER)
+    }
+
     pub(crate) fn numeric(mut self) -> Self {
         self.0.numeric.get_or_insert_with(schema::NumberFormat::default);
         self
@@ -269,6 +294,12 @@ impl Stat {
 
     pub(crate) fn comparison(mut self, comparison: StatComparison) -> Self {
         self.0.comparison = Some(comparison);
+        self
+    }
+
+    pub(crate) fn ranged(mut self, range: StatRange, ranges: Vec<StatRange>) -> Self {
+        self.0.range = Some(range);
+        self.0.ranges = ranges;
         self
     }
 }
@@ -320,14 +351,41 @@ impl<R: ModelResource> ListUrl<R> {
     /// # Errors
     ///
     /// Fails when no panel of the resource's users is registered.
-    pub fn url(mut self) -> laravel::Result<String> {
-        let index = R::page_url(crate::ResourcePage::Index)?;
-        let query = self.query.finish();
-        Ok(if query.is_empty() {
-            index
+    pub fn url(self) -> laravel::Result<String> {
+        let link = self.into_link();
+        Ok(link.under(&(link.index)()?))
+    }
+
+    pub(super) fn into_link(mut self) -> ListLink {
+        ListLink {
+            index: || R::page_url(crate::ResourcePage::Index),
+            resource: TypeId::of::<R>(),
+            query: self.query.finish(),
+        }
+    }
+}
+
+// The list of a `ListUrl`, whatever its resource, which a chart keeps until it knows who reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct ListLink {
+    pub(super) index: fn() -> laravel::Result<String>,
+    resource: TypeId,
+    query: String,
+}
+
+impl ListLink {
+    pub(super) fn under(&self, index: &str) -> String {
+        if self.query.is_empty() {
+            index.to_owned()
         } else {
-            format!("{index}?{query}")
-        })
+            format!("{index}?{}", self.query)
+        }
+    }
+}
+
+impl PartialEq for ListLink {
+    fn eq(&self, other: &Self) -> bool {
+        (self.resource, &self.query) == (other.resource, &other.query)
     }
 }
 
@@ -350,7 +408,7 @@ impl<R: ModelResource> Default for ListUrl<R> {
 pub struct EmptyState(schema::WidgetEmptyState);
 
 impl EmptyState {
-    /// An empty state headed `heading`: words or a catalog's key, in the request's locale.
+    /// An empty state headed `heading`, in the request's locale.
     pub fn new(heading: impl Into<Label>) -> Self {
         Self(schema::WidgetEmptyState {
             heading: heading.into().text(),
@@ -358,7 +416,7 @@ impl EmptyState {
         })
     }
 
-    /// The text under the heading, such as what to do next: words or a catalog's key, in the
+    /// The text under the heading, such as what to do next, in the
     /// request's locale.
     pub fn description(mut self, description: impl Into<Label>) -> Self {
         self.0.description = Some(description.into().text());
@@ -391,13 +449,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::i18n::TestCatalog;
+    use crate::i18n::tests::localized as application;
     use crate::widgets::widget::DataKind;
 
     fn data(content: impl WidgetContent) -> Value {
         match content.into_data().unwrap().0 {
             DataKind::Json(value) => value,
-            DataKind::Table(_) => unreachable!("a stats overview isn't a table"),
+            DataKind::Chart(_) | DataKind::Table(_) => unreachable!("a stats overview is JSON"),
         }
     }
 
@@ -462,18 +520,12 @@ mod tests {
         );
     }
 
-    fn application() -> laravel::Application {
-        laravel::Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .create()
-    }
-
     #[laravel::test(app = application)]
     fn an_empty_states_words_read_in_the_requests_locale(_app: laravel::Application) {
         crate::i18n::set_locale("vi");
-        let empty = EmptyState::new(TestCatalog::Calendar)
-            .description(TestCatalog::Calendar)
-            .action(TestCatalog::Calendar, "/admin/meetups/create");
+        let empty = EmptyState::new("Calendar")
+            .description("Calendar")
+            .action("Calendar", "/admin/meetups/create");
         assert_eq!(
             serde_json::to_value(empty.into_schema()).unwrap(),
             json!({
@@ -482,6 +534,35 @@ mod tests {
                 "action": { "label": "Lịch", "url": "/admin/meetups/create" },
             })
         );
+    }
+
+    #[test]
+    fn a_stat_fills_a_bar_toward_its_target() {
+        let progress = |stat: Stat| serde_json::to_value(stat.0.progress).unwrap();
+        assert_eq!(progress(Stat::new("Seats", 52).target(80)), json!({ "maxValue": 80 }));
+        assert_eq!(
+            progress(Stat::new("Storage", 52).target("80.50").lower_is_better()),
+            json!({
+                "maxValue": "80.50",
+                "thresholds": [{ "from": 75, "color": "warning" }, { "from": 100, "color": "danger" }],
+            })
+        );
+        assert_eq!(progress(Stat::new("Seats", 52).target(None::<i64>)), json!({}));
+    }
+
+    #[test]
+    fn a_figure_past_what_a_number_holds_in_the_browser_is_text() {
+        let value = |stat: Stat| stat.0.value;
+        assert_eq!(
+            value(Stat::new("Views", 9_007_199_254_740_991_i64)),
+            9_007_199_254_740_991_i64
+        );
+        assert_eq!(value(Stat::new("Views", 9_007_199_254_740_993_i64)), "9007199254740993");
+        assert_eq!(
+            value(Stat::new("Views", -9_007_199_254_740_993_i64)),
+            "-9007199254740993"
+        );
+        assert_eq!(value(Stat::new("Views", u64::MAX)), "18446744073709551615");
     }
 
     #[test]

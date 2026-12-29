@@ -1,14 +1,15 @@
 import { rows, type RowsOptions } from '@halogenhq/core/rows';
 import { createParts, type PartProps } from '@ui-sdk/react/primitive';
 import { TableBody, TableRow } from '@/components/ui/table';
-import { useRowNavigation } from '@/hooks/use-row-navigation';
+import { useNavigation } from '@/hooks/use-row-navigation';
 import { cn } from '@/lib/cn';
 
 const parts = createParts(rows, { root: 'tbody', row: 'tr' });
 
 // Core's `rows` moves the keyboard along the rows. The shortcut sheet lists its keys while the table shows.
 export function RecordRows(props: RowsOptions & PartProps<'tbody'>) {
-    useRowNavigation();
+    useNavigation('rows');
+    useNavigation('branches', !!props.onBranchToggle);
     return <parts.Root render={<TableBody />} {...props} />;
 }
 
@@ -21,7 +22,7 @@ export function RecordRow({ value, index, className, ...props }: { value: string
             {...props}
             value={value}
             index={index}
-            className={cn('record-row', typeof className === 'string' ? className : undefined)}
+            className={cn('record-row transition-none', typeof className === 'string' ? className : undefined)}
         />
     );
 }

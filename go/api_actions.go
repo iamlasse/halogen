@@ -37,7 +37,7 @@ func requestObject(r *web.Request) (map[string]jsontext.Value, error) {
 	}
 	var object map[string]jsontext.Value
 	if json.Unmarshal(body, &object) != nil || object == nil {
-		return nil, invalidAt("", "The body must be a JSON object.")
+		return nil, refusedInput("", "The body must be a JSON object.")
 	}
 
 	return object, nil
@@ -50,7 +50,7 @@ func inputOf(body map[string]jsontext.Value) (jsontext.Value, error) {
 	case len(input) == 0 || input.Kind() == 'n':
 		return jsontext.Value("{}"), nil
 	case input.Kind() != '{':
-		return nil, invalidAt("input", "The input must be an object.")
+		return nil, refusedInput("input", "The input must be an object.")
 	}
 
 	return input, nil
@@ -62,7 +62,7 @@ func (p *panel) apiActions(r *web.Request, place apiPlace, name string) *web.Res
 		return methodNotAllowed("POST")
 	}
 	kind := bind.OperationAction
-	bulk := slices.ContainsFunc(place.resource.exposures[bind.InterfaceAPI].BulkActions, func(ref bind.ActionRef) bool { return ref.Name == name })
+	bulk := slices.ContainsFunc(place.resource.resolved.exposures[bind.InterfaceAPI].BulkActions, func(ref bind.ActionRef) bool { return ref.Name == name })
 	if bulk {
 		kind = bind.OperationBulkAction
 	}
@@ -92,6 +92,17 @@ func (c *apiCall) runAction(r *web.Request, name string, bulk bool) (*web.Respon
 	if err != nil {
 		return nil, err
 	}
+	if sent := body["selection"]; bulk && (len(sent) == 0 || sent.Kind() == 'n') {
+		return nil, refusedInput("selection", "This action runs on a selection of records: send their `keys`, or `all`.")
+	}
+	if !bulk && (selected.all || len(selected.keys) > 0) {
+		if action, err := c.action(name, runsOnResource); err == nil {
+			if err := c.pages().offers(r, action, nil); err != nil {
+				return nil, err
+			}
+			return nil, refusedInput("selection", "This action runs on no record: name none.")
+		}
+	}
 	run, err := runOn(bulk, selected)
 	if err != nil {
 		return nil, err
@@ -99,7 +110,7 @@ func (c *apiCall) runAction(r *web.Request, name string, bulk bool) (*web.Respon
 	action, err := c.action(name, run.target)
 	if err != nil {
 		if other, ok := c.pages().recordAction(name); ok && other.Kind == bind.ActionRecord && run.target == runsOnResource {
-			return nil, invalidAt("selection.keys", "This action runs on a record: name its key.")
+			return nil, refusedInput("selection.keys", "This action runs on a record: name its key.")
 		}
 		return nil, err
 	}
@@ -158,7 +169,7 @@ func (c *apiCall) queued(r *web.Request, batch string) *web.Response {
 func (p *panel) apiActionPath(action reflect.Type) (string, error) {
 	var paths []string
 	for _, res := range p.resources {
-		exposure := res.exposures[bind.InterfaceAPI]
+		exposure := res.resolved.exposures[bind.InterfaceAPI]
 		for _, ref := range slices.Concat(exposure.Actions, exposure.BulkActions) {
 			if ref.Type == action {
 				paths = append(paths, "/"+res.labels.Slug+"/actions/"+ref.Name)
@@ -198,6 +209,9 @@ func (p *panel) apiPanelAction(r *web.Request, name string) *web.Response {
 	opened, ok := p.panelRun(name)
 	if !ok {
 		return web.Abort(http.StatusNotFound)
+	}
+	if err := opened.subscribed(r); err != nil {
+		return web.Fail(err)
 	}
 	body, err := requestObject(r)
 	if err != nil {
@@ -260,7 +274,7 @@ func (p *panel) apiSearch(r *web.Request) *web.Response {
 	}
 	var searched []*resource
 	for _, resource := range p.searched() {
-		if resource.exposures[bind.InterfaceAPI].KeptOut != nil {
+		if resource.resolved.exposures[bind.InterfaceAPI].KeptOut != nil {
 			continue
 		}
 		decided, err := can(r, caller, resource, through(bind.InterfaceAPI, bind.OperationSearch, ""), nil)
@@ -311,12 +325,15 @@ func (p *panel) relationships(r *web.Request, place apiPlace, key, relation stri
 		}
 		resource = bound
 	}
-	if !slices.Contains(resource.exposures[bind.InterfaceAPI].RelationManagers, relation) {
+	if !slices.Contains(resource.resolved.exposures[bind.InterfaceAPI].RelationManagers, relation) {
 		return nil, web.Errorf(http.StatusNotFound, "Not Found")
 	}
 	slug := resource.ownSlug()
 	if !caller.grant.Allows(ai.ScopeWrite, slug) {
 		return p.insufficientScope(r, caller.grant.Needed(ai.ScopeWrite, slug)), nil
+	}
+	if err := p.refusesUnsubscribed(r, resource, bind.Operation{Kind: bind.OperationRelationship, Action: relation}); err != nil {
+		return nil, err
 	}
 	body, err := requestObject(r)
 	if err != nil {
@@ -324,7 +341,7 @@ func (p *panel) relationships(r *web.Request, place apiPlace, key, relation stri
 	}
 	keys, _ := keysIn(body["keys"])
 	if len(keys) == 0 {
-		return nil, invalidAt("keys", "Name the records by their keys.")
+		return nil, refusedInput("keys", "Name the records by their keys.")
 	}
 	r.SetPathValue("record", key)
 	pg := &resourcePages{panel: p, resource: resource}
@@ -333,48 +350,63 @@ func (p *panel) relationships(r *web.Request, place apiPlace, key, relation stri
 		return nil, err
 	}
 	if unlinks {
-		return mp.unlinkAll(r, keys)
+		action, err := mp.unlinker(r)
+		if err != nil {
+			return nil, err
+		}
+		ctx, tell := gather(r.Context())
+		defer tell()
+		outcomes := mp.unlinkEach(r.WithContext(ctx), action, keys)
+		// The related records' titles are their own resource's, which may keep them from the API.
+		untitle(outcomes)
+		return ranAnswer(ranAction{outcomes: outcomes, data: jsontext.Value("null")}), nil
+	}
+	action, err := mp.linker(r, "")
+	if err != nil {
+		return nil, err
 	}
 	input, err := inputOf(body)
 	if err != nil {
 		return nil, err
 	}
-	if err := mp.linkAll(r, keys, input); err != nil {
+	joined, err := mp.joinedFrom(r, action, input)
+	if err != nil {
+		return nil, err
+	}
+	if err := mp.linkAll(r, action, keys, joined); err != nil {
 		return nil, err
 	}
 
 	return web.NoContent(), nil
 }
 
-// linkAll attaches or associates the records, through whichever of the two the manager offers the user, with the join
-// row that input fills when the attach has a JoinRowForm.
-func (mp *managed) linkAll(r *web.Request, keys []string, input jsontext.Value) error {
+// linker is the attach or the associate named name, or either when name is "", that the manager's header offers the
+// user, who may link records through none other.
+func (mp *managed) linker(r *web.Request, name string) (*bind.Action, error) {
 	offered, err := mp.header(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var action *bind.Action
 	for _, candidate := range bind.Actions(offered) {
-		if candidate.Picker != nil && (candidate.Builtin == bind.BuiltinAttach || candidate.Builtin == bind.BuiltinAssociate) {
-			action = candidate
-			break
+		links := candidate.Builtin == bind.BuiltinAttach || candidate.Builtin == bind.BuiltinAssociate
+		if candidate.Picker != nil && links && (name == "" || candidate.Schema.Name == name) {
+			return candidate, mp.authorizeKey(r, candidate.Builtin)
 		}
 	}
-	if action == nil {
-		return web.Errorf(http.StatusForbidden, "Forbidden")
-	}
-	joined, err := mp.joinedFrom(r, action, input)
-	if err != nil {
-		return err
-	}
-	err = db.Transaction(r, func(ctx context.Context) error {
+
+	return nil, web.Errorf(http.StatusForbidden, "Forbidden")
+}
+
+// linkAll attaches or associates the records through action in one transaction, with the join row's values.
+func (mp *managed) linkAll(r *web.Request, action *bind.Action, keys []string, joined db.Values) error {
+	err := db.Transaction(r, func(ctx context.Context) error {
 		tx := r.WithContext(ctx)
 		for _, key := range keys {
 			if err := mp.link(tx, action, key, joined); err != nil {
 				return err
 			}
 		}
-		return nil
+		return mp.tellLinks(tx, keys, nil)
 	})
 	if invalid, ok := errors.AsType[*web.InputError](err); ok {
 		for i := range invalid.Fields {
@@ -397,7 +429,7 @@ func (mp *managed) joinedFrom(ctx context.Context, action *bind.Action, input js
 		if len(values) > 0 {
 			var invalid validation.Errors
 			for _, name := range slices.Sorted(maps.Keys(values)) {
-				invalid.Add("input."+name, fmt.Sprintf("`%s` isn't a field that this write takes.", name))
+				invalid.Add("input."+name, fmt.Sprintf("`%s` isn't a field that this write takes.%s", name, offered("fields", nil)))
 			}
 			return nil, &web.InputError{Fields: invalid}
 		}
@@ -408,24 +440,22 @@ func (mp *managed) joinedFrom(ctx context.Context, action *bind.Action, input js
 	return joined, under("input", err)
 }
 
-// unlinkAll detaches or dissociates each record as a bulk run does, rejecting alone one that the user may not unlink.
-func (mp *managed) unlinkAll(r *web.Request, keys []string) (*web.Response, error) {
-	var action *bind.Action
+// unlinker is the detach or the dissociate that the manager's toolbar runs on a selection, or else that its rows run on
+// one record at a time.
+func (mp *managed) unlinker(ctx context.Context) (*bind.Action, error) {
 	for _, place := range []actionPlace{placeToolbar, placeRecord} {
 		for _, candidate := range bind.Actions(mp.placed(place)) {
-			if action == nil && (candidate.Builtin == bind.BuiltinDetach || candidate.Builtin == bind.BuiltinDissociate) {
-				action = candidate
+			if candidate.Builtin == bind.BuiltinDetach || candidate.Builtin == bind.BuiltinDissociate {
+				return candidate, mp.authorizeKey(ctx, candidate.Builtin)
 			}
 		}
 	}
-	if action == nil {
-		return nil, web.Errorf(http.StatusForbidden, "Forbidden")
-	}
-	ctx, tell := gather(r.Context())
-	defer tell()
-	outcomes := mp.runEach(r.WithContext(ctx), newTrace(mp.resource, action.Schema.Name), actionRun{action: action, batch: str.ULID()}, keys)
-	// The related records' titles are their own resource's, which may keep them from the API.
-	untitle(outcomes)
 
-	return ranAnswer(ranAction{outcomes: outcomes, data: jsontext.Value("null")}), nil
+	return nil, web.Errorf(http.StatusForbidden, "Forbidden")
+}
+
+// unlinkEach detaches or dissociates each record through action as a bulk run does, rejecting alone one that the user
+// may not unlink.
+func (mp *managed) unlinkEach(r *web.Request, action *bind.Action, keys []string) []schema.RecordOutcome {
+	return mp.runEach(r, newTrace(mp.resource, action.Schema.Name), actionRun{action: action, batch: str.ULID()}, keys)
 }

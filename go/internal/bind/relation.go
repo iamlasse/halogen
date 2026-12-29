@@ -13,7 +13,7 @@ import (
 )
 
 // Relation is a model's relationship that a builder named by a pointer to
-// its field of the probe, read from the field's model tag as Laravel for Go
+// its field of the probe, read from the field's model tag as Laravel Go
 // reads it.
 type Relation struct {
 	// Name is the relationship's name, which its builders and the wire use,
@@ -94,13 +94,20 @@ func (p *Probe) Relation(ptr any) (Relation, error) {
 	return Relation{}, fmt.Errorf("a field of type %s isn't a relationship of %s: pass a pointer to one of its relationships' fields, such as &p.Author", target.Type().Elem(), p.Model())
 }
 
+// Any other tag is an aggregate's or a join row's.
+func isRelationship(tag string) bool {
+	kind, _, _ := strings.Cut(tag, ",")
+
+	return kind != "count" && kind != "join" && !strings.Contains(kind, "=")
+}
+
 // relationOf reads the relationship that field of model declares in its
-// model tag, with the defaults that Laravel for Go gives what the tag leaves
+// model tag, with the defaults that Laravel Go gives what the tag leaves
 // out, and whether field declares one.
 func relationOf(model reflect.Type, field reflect.StructField) (Relation, bool, error) {
 	tag, ok := field.Tag.Lookup("model")
 	kind, options, _ := strings.Cut(tag, ",")
-	if !ok || kind == "count" || strings.Contains(kind, "=") {
+	if !ok || !isRelationship(tag) {
 		return Relation{}, false, nil
 	}
 	relation := Relation{Name: db.ColumnName(field.Name), Kind: kind, Related: field.Type, FieldName: field.Name, Index: field.Index}
@@ -159,9 +166,9 @@ func relationOf(model reflect.Type, field reflect.StructField) (Relation, bool, 
 	return relation, true, nil
 }
 
-// relationNamed returns the relationship of model named name, such as
+// RelationNamed returns the relationship of model named name, such as
 // agenda_items for AgendaItems.
-func relationNamed(model reflect.Type, name string) (Relation, error) {
+func RelationNamed(model reflect.Type, name string) (Relation, error) {
 	for _, field := range reflect.VisibleFields(model) {
 		if !field.IsExported() || field.Anonymous || db.ColumnName(field.Name) != name {
 			continue
@@ -174,10 +181,27 @@ func relationNamed(model reflect.Type, name string) (Relation, error) {
 	return Relation{}, fmt.Errorf("%s has no %s relationship", model.Name(), name)
 }
 
-// morphName is what a polymorphic relationship's type column holds for a
-// record of the model t, as Laravel for Go's model.MorphName gives it: its
+// MorphType returns the type column that keeps r's rows to those of a record
+// of owner, the model that declares r: a morph-one or morph-many
+// relationship's column of the related model, or a morph-to-many or
+// morphed-by-many relationship's column of the join table, with the morph
+// name that it holds for that record. It is the zero TypeColumn for any other
+// kind.
+func (r Relation) MorphType(owner reflect.Type) TypeColumn {
+	switch r.Kind {
+	case "morph_one", "morph_many", "morph_to_many":
+		return TypeColumn{Column: r.Morph + "_type", Name: MorphName(owner)}
+	case "morphed_by_many":
+		return TypeColumn{Column: r.Morph + "_type", Name: MorphName(r.Related)}
+	}
+
+	return TypeColumn{}
+}
+
+// MorphName is what a polymorphic relationship's type column holds for a
+// record of the model t, as Laravel Go's model.MorphName gives it: its
 // MorphName method's name, or its type's name in snake case.
-func morphName(t reflect.Type) string {
+func MorphName(t reflect.Type) string {
 	if named, ok := reflect.New(t).Interface().(interface{ MorphName() string }); ok {
 		return named.MorphName()
 	}
@@ -187,7 +211,7 @@ func morphName(t reflect.Type) string {
 
 // Count returns the attribute that holds the number of records that
 // relation, a relationship of the probe's model, relates to each record: its
-// name and _count, such as comments_count, which Laravel for Go's WithCount
+// name and _count, such as comments_count, which Laravel Go's WithCount
 // loads into the model's field tagged model:"count" and named for the
 // relationship and Count. It fails when the model has no such field, naming
 // the field to add.
@@ -211,11 +235,11 @@ func (p *Probe) Count(relation Relation) (Field, error) {
 
 // Aggregate returns the attribute that holds fn, an aggregate of the
 // records that relation relates to each record, of the related model's
-// column, which Laravel for Go's WithExists, WithSum and WithAvg load into
-// the model's field tagged model:"fn=relation.column", or model:"exists=
-// relation" for exists. Its name is the relationship's, then fn, then the
-// column: author_exists, comments_sum_votes. It fails when the model has no
-// such field, naming the field to add.
+// column, which Laravel Go's WithExists, WithSum, WithAvg, WithMax and
+// WithMin load into the model's field tagged model:"fn=relation.column", or
+// model:"exists=relation" for exists. Its name is the relationship's, then
+// fn, then the column: author_exists, comments_sum_votes. It fails when the
+// model has no such field, naming the field to add.
 func (p *Probe) Aggregate(relation Relation, fn, column string) (Field, error) {
 	model := p.value.Elem().Type()
 	tag, name := fn+"="+relation.Name, relation.Name+"_"+fn
@@ -233,9 +257,12 @@ func (p *Probe) Aggregate(relation Relation, fn, column string) (Field, error) {
 		return Field{Column: name, Index: field.Index, Type: field.Type}, nil
 	}
 	kind := map[string]string{"exists": "*bool", "sum": "*int64", "avg": "*float64"}[fn]
-	if fn == "sum" {
-		if summed, err := ColumnOf(relation.Related, column); err == nil {
-			kind = "*" + sumType(ValueType(summed.Type))
+	if of, err := ColumnOf(relation.Related, column); err == nil {
+		switch fn {
+		case "sum":
+			kind = "*" + sumType(ValueType(of.Type))
+		case "max", "min":
+			kind = "*" + ValueType(of.Type).String()
 		}
 	}
 
@@ -332,6 +359,28 @@ func BelongsTo(t reflect.Type) iter.Seq[Relation] {
 	}
 }
 
+// RecordOf returns the model of a relationship's records: element, or the model
+// that it embeds beside its join row.
+func RecordOf(element reflect.Type) reflect.Type {
+	for i := range element.NumField() {
+		if element.Field(i).Tag.Get("model") != "join" {
+			continue
+		}
+		for j := range element.NumField() {
+			if element.Field(j).Anonymous {
+				return element.Field(j).Type
+			}
+		}
+	}
+
+	return element
+}
+
+// HoldsJoinRow reports whether element embeds its model beside a join row.
+func HoldsJoinRow(element reflect.Type) bool {
+	return RecordOf(element) != element
+}
+
 // KeyColumn returns the column of the key of the model t.
 func KeyColumn(t reflect.Type) (string, error) {
 	key, err := model.KeyField(t)
@@ -347,7 +396,7 @@ func KeyColumn(t reflect.Type) (string, error) {
 	return "", fmt.Errorf("%s's ID is no column", t.Name())
 }
 
-// TableOf returns the table of the model t, as Laravel for Go names it: its
+// TableOf returns the table of the model t, as Laravel Go names it: its
 // TableName, or its name in snake case and in the plural.
 func TableOf(t reflect.Type) string {
 	if named, ok := reflect.New(t).Interface().(interface{ TableName() string }); ok {

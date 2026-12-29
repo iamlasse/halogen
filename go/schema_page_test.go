@@ -179,6 +179,49 @@ func TestAPageHasItsUsersHeadingItsActionsAndItsWidgets(t *testing.T) {
 	as(staffer{ID: 7}).PostJSON("/admin/greetings/actions/archive", map[string]any{}).AssertNotFound()
 }
 
+// A page lists a resource's records in a table widget, which only the user 7
+// may list: the user 8 opens the page without it.
+func TestAPagesTableWidgetShowsToAUserWhoMayListItsResourceAlone(t *testing.T) {
+	anyone := func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }
+	each := func(*tag) auth.Ability[staffer] { return anyone() }
+	desk := func() auth.Ability[staffer] {
+		return func(_ context.Context, u *staffer) error {
+			if u.ID != 7 {
+				return auth.Deny("Only the desk lists the tags.")
+			}
+			return nil
+		}
+	}
+	tags := halogen.For[staffer]().NewResource[tag]().
+		Policy(halogen.Policy[tag, staffer]{ViewAny: desk, Create: anyone, Update: each, Delete: each}).
+		Slug("tags").
+		Table(func(p *tag) *table.Table { return table.New(table.NewTextColumn(&p.Name)) })
+	page := halogen.NewPage[preferences]("Desk", anyone).
+		Form(func(p *preferences) *form.Form { return form.New(form.NewTextInput(&p.Theme)) }).
+		FooterWidgets(widgets.New(tagsTable{}))
+	panel := halogen.NewPanel("admin", anyone).
+		Renderer(halogentest.NewFixtureRenderer()).
+		Resources(tags).
+		Pages(page)
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
+	as := func(who staffer) *webtest.Client {
+		return client.Client.NewBrowser().WithContext(func(ctx context.Context) context.Context { return auth.WithUser(ctx, &who) })
+	}
+
+	as(staffer{ID: 7}).Get("/admin/desk").AssertOK().AssertProp("footerWidgets.0.name", "tags-table")
+	as(staffer{ID: 8}).Get("/admin/desk").
+		AssertOK().
+		AssertInertia("Halogen/Pages/Show").
+		AssertProp("page.title", "Desk").
+		AssertProp("footerWidgets", []any{})
+}
+
+type tagsTable struct{}
+
+func (tagsTable) Content(context.Context, *widgets.Context[staffer, struct{}]) (*widgets.TableWidget[tag], error) {
+	return widgets.NewTableWidget[tag](), nil
+}
+
 func TestALiveFieldOfThePagesFormFillsAnother(t *testing.T) {
 	as := greetingsClient(t, new(int))
 	change := func(field string) map[string]any {
@@ -366,19 +409,18 @@ type emailChange struct {
 }
 
 func TestAPageChecksNoCurrentPasswordThatItsFormDoesntSubmit(t *testing.T) {
-	everyone := func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }
-	page := halogen.NewPage[emailChange]("Email", everyone).
+	page := halogen.NewPage[emailChange]("Email", letIn[colleague]).
 		Form(func(c *emailChange) *form.Form {
 			return form.New(
 				form.NewTextInput(&c.Email),
 				form.NewTextInput(&c.CurrentPassword).Password().CurrentPassword().VisibleWhen(form.Field(&c.Email).Filled()),
 			)
 		}).
-		SubmitFunc(func(context.Context, *staffer, emailChange) (*halogen.Notification, error) { return nil, nil })
-	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{halogen.NewPanel("admin", everyone).Renderer(halogentest.NewFixtureRenderer()).Pages(page)}})
+		SubmitFunc(func(context.Context, *colleague, emailChange) (*halogen.Notification, error) { return nil, nil })
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{halogen.NewPanel("admin", letIn[colleague]).Renderer(halogentest.NewFixtureRenderer()).Pages(page)}})
 	save := func(email string) *webtest.Response {
 		return client.Client.NewBrowser().
-			WithContext(func(ctx context.Context) context.Context { return auth.WithUser(ctx, &staffer{ID: 7}) }).
+			WithContext(func(ctx context.Context) context.Context { return auth.WithUser(ctx, newColleague(7, "ana")) }).
 			WithoutRedirects().PatchJSON("/admin/email", map[string]any{"email": email, "current_password": "wrong"})
 	}
 
@@ -386,9 +428,9 @@ func TestAPageChecksNoCurrentPasswordThatItsFormDoesntSubmit(t *testing.T) {
 	save("").AssertRedirect("/admin/email")
 }
 
-func TestAPagesVersionAndItsActivityLogNeedASave(t *testing.T) {
+func TestAPagesVersionNeedsASave(t *testing.T) {
 	version := func(context.Context, *user) (string, error) { return "1", nil }
-	readOnly := halogen.NewPage[gatewaySettings]("Gateway", everyone).VersionFunc(version).WithoutActivityLog()
+	readOnly := halogen.NewPage[gatewaySettings]("Gateway", everyone).VersionFunc(version)
 	named := halogen.NewPage[gatewaySettings]("Billing", everyone).
 		Form(func(s *gatewaySettings) *form.Form { return form.New(form.NewTextInput(&s.Version)) }).
 		VersionFunc(version).
@@ -397,7 +439,6 @@ func TestAPagesVersionAndItsActivityLogNeedASave(t *testing.T) {
 	message := boot(t, halogen.NewPanel("admin", everyone).Renderer(halogentest.NewFixtureRenderer()).Pages(readOnly, named))
 	for _, want := range []string{
 		"halogen: the gateway page has no SubmitFunc, so it has no save to check: remove its VersionFunc",
-		"halogen: the gateway page has no SubmitFunc and no HeaderActions, so the activity log records nothing of it: remove its WithoutActivityLog",
 		"halogen: the billing page has a VersionFunc, whose version its form sends under the name of its field version: rename the field",
 	} {
 		if !strings.Contains(message, want) {
@@ -471,10 +512,35 @@ func TestAReadOnlyPagesEntriesShowWhatItsMountReads(t *testing.T) {
 		MountFunc(func(context.Context, *staffer) (*overview, error) { return &overview{Visits: 3}, nil })
 	cluster := halogen.NewCluster("Website").NavigationGroup("Administration")
 	panel := halogen.NewPanel("admin", func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }).Renderer(renderer).Pages(page.Cluster(cluster))
-	if cluster.GroupLabel().Key() != "Administration" {
-		t.Errorf("the cluster's group is %q", cluster.GroupLabel().Key())
+	if cluster.GroupLabel().English() != "Administration" {
+		t.Errorf("the cluster's group is %q", cluster.GroupLabel().English())
 	}
 	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
 	client.ActingAs(&staffer{ID: 1}).Get("/admin/website/overview").AssertOK().
 		AssertProp("record.visits", float64(3))
+}
+
+// The entry shows a column beside the field that writes it, and has no ability of its own in a form.
+func TestAPagesEntryGoesByTheAbilityOfTheFieldBesideIt(t *testing.T) {
+	page := halogen.NewPage[greeting]("Greetings", func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }).
+		Form(func(p *greeting) *form.Form {
+			return form.New(
+				form.NewTextInput(&p.Name),
+				form.NewTextInput(&p.Message).VisibleFor(firstStaffer),
+				infolist.NewTextEntry(&p.Message).URLFunc(func(_ context.Context, _ *greeting) (string, error) { return "/messages", nil }),
+			)
+		}).
+		MountFunc(func(context.Context, *staffer) (*greeting, error) {
+			return &greeting{Name: "Lan", Message: "Hello"}, nil
+		})
+	panel := halogen.NewPanel("admin", func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }).
+		Renderer(halogentest.NewFixtureRenderer()).Pages(page)
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
+
+	client.ActingAs(&staffer{ID: 1}).Get("/admin/greetings").AssertOK().
+		AssertProp("record.message", "Hello").
+		AssertProp("entryUrls.message", "/messages")
+	client.ActingAs(&staffer{ID: 2}).Get("/admin/greetings").AssertOK().
+		AssertProp("record", map[string]any{"name": "Lan"}).
+		AssertProp("entryUrls", map[string]any{})
 }

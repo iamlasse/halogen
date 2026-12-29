@@ -5,17 +5,17 @@ use serde_json::Value;
 
 use super::ResourceEngine;
 use super::columns::ColumnKind;
-use super::list::client_query;
 use super::model::ModelFacts;
 use super::query::ModelQuery;
 use super::search::filtered;
 use crate::macro_support::validate_filters;
+use crate::offered::unread_column;
 use crate::resource::{BoxFuture, TableQuery};
-use crate::schema::{Interval, StatComparison};
+use crate::schema::{Interval, StatComparison, StatRange};
 use crate::table::TableSpec;
 use crate::trace::Trace;
 use crate::widgets::{
-    Aggregate, Function, GroupRow, Groups, OTHER, PartitionValue, TrendValue, arranged, compared, last_buckets,
+    Aggregate, Function, GroupRow, Groups, Held, OTHER, PartitionValue, TrendValue, arranged, compared, last_buckets,
     zero_for_no_sum,
 };
 
@@ -102,8 +102,13 @@ pub fn aggregate<'a>(
         engine.authorize_view_any(trace).await?;
         let table = engine.viewer().table(engine.table()).await?;
         let table = table.without(&withheld);
-        let named = Named::of(engine.model(), &table, &aggregation)?;
-        let query = client_query(&table, validate_filters(&table, query).await?);
+        let Some(source) = engine.source().query() else {
+            return Err(InvalidInput::new()
+                .with("aggregate", "These records can't be aggregated.")
+                .into());
+        };
+        let named = Named::of(source.model(), &table, &aggregation)?;
+        let query = validate_filters(&table, query, engine.viewer()).await?;
         let (matching, _) = filtered(&*engine, &table, &query).await?;
         trace.query(run(&*engine, matching, named)).await
     })
@@ -118,11 +123,11 @@ struct Named {
 enum NamedSplit {
     Whole,
     Recent {
-        date: &'static str,
+        date: (&'static str, Held),
         days: u32,
     },
     Time {
-        date: &'static str,
+        date: (&'static str, Held),
         interval: Interval,
         last: u32,
     },
@@ -141,20 +146,15 @@ enum NamedSplit {
 impl Named {
     fn of(model: &ModelFacts, table: &TableSpec, aggregation: &Aggregation) -> laravel::Result<Self> {
         let mut invalid = InvalidInput::new();
-        let seen = |name: &str| {
-            table
-                .iter_columns()
-                .any(|column| column.name() == name)
-                .then(|| model.aggregated_column(name))
-                .flatten()
-        };
+        let seen: Vec<(&'static str, ColumnKind)> = table
+            .iter_columns()
+            .filter_map(|column| model.aggregated_column(column.name()))
+            .collect();
         let column = |field: &str, name: &str, invalid: &mut InvalidInput| {
-            let found = seen(name);
+            let found = seen.iter().copied().find(|(seen, _)| *seen == name);
             if found.is_none() {
-                invalid.add(
-                    field,
-                    format!("These records have no column `{name}` that you may read."),
-                );
+                let names: Vec<&str> = seen.iter().map(|(name, _)| *name).collect();
+                invalid.add(field, unread_column(name, &names));
             }
             found
         };
@@ -182,7 +182,7 @@ impl Named {
             },
         };
         let date = |name: &str, invalid: &mut InvalidInput| match column("date", name, invalid) {
-            Some((name, ColumnKind::Date)) => Some(name),
+            Some((name, ColumnKind::Date(moment))) => Some((name, moment)),
             Some(_) => {
                 invalid.add("date", format!("`{name}` isn't a date column."));
                 None
@@ -241,20 +241,20 @@ fn related(model: &ModelFacts, table: &TableSpec, by: &str) -> Option<NamedSplit
     });
     is_shown.then(|| NamedSplit::Related {
         foreign_key: foreign_key.name,
-        related: relation.related,
+        related: relation.related.into(),
         key: relation.row_key(),
     })
 }
 
 async fn run(engine: &dyn ResourceEngine, matching: ModelQuery, named: Named) -> laravel::Result<Aggregated> {
-    let (model, aggregate) = (engine.model(), named.aggregate);
+    let (model, aggregate) = (engine.query()?.model(), named.aggregate);
     Ok(match named.split {
         NamedSplit::Whole => Aggregated::Figure {
             value: zero_for_no_sum(aggregate, model.aggregate(matching, aggregate, None).await?),
             comparison: None,
         },
         NamedSplit::Recent { date, days } => {
-            let (value, comparison) = compared(aggregate, date, days, |within| {
+            let (value, comparison) = compared(aggregate, date.0, date.1, StatRange::days(days), |within| {
                 model.aggregate(matching.clone(), aggregate, Some(within))
             })
             .await?;
@@ -264,8 +264,8 @@ async fn run(engine: &dyn ResourceEngine, matching: ModelQuery, named: Named) ->
             }
         }
         NamedSplit::Time { date, interval, last } => {
-            let buckets = last_buckets(interval, last, aggregate.function, |grain, from, to| {
-                model.trend(matching, aggregate, date, grain, from, to)
+            let buckets = last_buckets(interval, last, date, aggregate.function, |buckets| {
+                model.trend(matching, aggregate, buckets)
             });
             Aggregated::Trend(buckets.await?)
         }
@@ -276,7 +276,7 @@ async fn run(engine: &dyn ResourceEngine, matching: ModelQuery, named: Named) ->
             let (mut groups, other) = arranged(aggregate.function, rows, &named);
             if let Some(aggregate) = other {
                 let label = viewer.trans(OTHER, &[]).await?;
-                groups.push(PartitionValue { label, aggregate });
+                groups.push(PartitionValue::new(label, aggregate));
             }
             Aggregated::Groups(groups)
         }
@@ -366,7 +366,12 @@ mod tests {
 
     #[test]
     fn a_column_that_the_table_doesnt_show_is_refused_as_one_that_doesnt_exist() {
-        let unknown = |name: &str| vec![format!("These records have no column `{name}` that you may read.")];
+        let unknown = |name: &str| {
+            vec![format!(
+                "These records have no column `{name}` that you may read. The columns are `votes`, `title`, `is_featured`, \
+                 `deleted_at`."
+            )]
+        };
         assert_eq!(
             faults(Function::Sum, Some("author_id"), by("fee")),
             [
@@ -416,7 +421,7 @@ mod tests {
         let invalid = error.downcast_ref::<InvalidInput>().expect("an invalid input");
         assert_eq!(
             invalid.errors()["by"],
-            ["These records have no column `author` that you may read."]
+            ["These records have no column `author` that you may read. The columns are `votes`."]
         );
     }
 

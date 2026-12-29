@@ -15,6 +15,7 @@ import (
 	"go.laravel.com/auth"
 	"go.laravel.com/broadcast"
 	"go.laravel.com/cache"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/inertia"
 	"go.laravel.com/log"
@@ -26,7 +27,10 @@ import (
 	"go.laravel.com/workflow"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/icons"
 	"halogenhq.dev/halogen/internal/names"
+	"halogenhq.dev/halogen/internal/registry"
+	"halogenhq.dev/halogen/internal/turn"
 	"halogenhq.dev/halogen/internal/upload"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
@@ -40,7 +44,11 @@ const (
 	queuedRunLifetime = 24 * time.Hour
 	// A change waits as long for the lock as it holds it at most.
 	queuedRunsLock = 5 * time.Second
-	queuedRunEvent = "halogen.queued-run"
+	// How long a run shows after its end, on every page that asks.
+	endedRunLifetime = time.Minute
+	// How long a run whose jobs are done, or can't be found, waits for its notification.
+	unansweredRunLifetime = 5 * time.Minute
+	queuedRunEvent        = "halogen.queued-run"
 	// The hidden context value of a queued run's job.
 	queuedMarker = "halogen.queued"
 )
@@ -78,6 +86,9 @@ type queuedRun struct {
 	// WithoutTitles keeps the records' titles from the program that started
 	// the run, whose access keeps fields out.
 	WithoutTitles bool `json:"withoutTitles,omitzero"`
+	// NamesViewed keeps the title of each record that the user may not view
+	// from that program.
+	NamesViewed bool `json:"namesViewed,omitzero"`
 	// Queue and Timeout are the action's, which each job takes as its own: its
 	// timeout in nanoseconds, as a time.Duration counts them, since JSON has no
 	// duration type.
@@ -124,6 +135,19 @@ func (run *queuedRun) outcomeKey(chunk int) string {
 type queuedOutcomes struct {
 	Records []schema.RecordOutcome `json:"records"`
 	Toast   *schema.Notification   `json:"toast,omitzero"`
+	// Running is the key of the record that a job which hasn't ended, or was killed, runs on.
+	Running string `json:"running,omitzero"`
+	// settled is whether Records tell what the job wrote, though it ran out of time.
+	settled bool
+	// together is whether the job began to write its records in one transaction.
+	together bool
+}
+
+// isTimedOut reports whether the worker stopped the job of ctx at its timeout.
+func isTimedOut(ctx context.Context) bool {
+	_, timedOut := errors.AsType[*queue.TimeoutError](context.Cause(ctx))
+
+	return timedOut
 }
 
 func isQueued(action *bind.Action) bool {
@@ -140,30 +164,26 @@ func queuedProblem(action *bind.Action) string {
 }
 
 func (pg *resourcePages) queue(r *web.Request, run actionRun, kind queuedKind, keys []string) *web.Response {
-	label, _, err := pg.enqueue(r, run, kind, keys, "")
+	_, _, err := pg.enqueue(r, run, kind, keys, "")
 
-	return pg.queued(r, label, err, web.Back())
+	return pg.queued(r, err, web.Back())
 }
 
 // queueAlone queues the run of an action on no record of a resource's or a page's header.
 func (pg *resourcePages) queueAlone(r *web.Request, run actionRun, place runPlace) *web.Response {
-	label, _, err := pg.enqueue(r, run, place.queued, nil, place.page)
+	_, _, err := pg.enqueue(r, run, place.queued, nil, place.page)
 	back := web.Back()
 	if page, ok := pg.ownPage(r, place); ok {
 		back = web.Redirect(page)
 	}
 
-	return pg.queued(r, label, err, back)
+	return pg.queued(r, err, back)
 }
 
-// A run that another run of its action holds back is refused in a toast, on the page that back leads to.
-func (pg *resourcePages) queued(r *web.Request, label string, err error, back *web.Response) *web.Response {
+// The page that back leads to follows the run. One that another run of its action holds back is refused there in a toast.
+func (pg *resourcePages) queued(r *web.Request, err error, back *web.Response) *web.Response {
 	switch {
 	case err == nil:
-		NewNotification(pg.panel.trans(r, "actions.queued.started", map[string]string{"label": label})).
-			Body(pg.panel.trans(r, "actions.queued.started_body", nil)).
-			Status(schema.StatusInfo).
-			send(r)
 	case web.StatusOf(err) == http.StatusConflict:
 		NewNotification(web.PublicMessage(r, err)).Status(schema.StatusWarning).send(r)
 	default:
@@ -177,7 +197,7 @@ func (pg *resourcePages) queued(r *web.Request, label string, err error, back *w
 // names the page's path, and runs on no resource.
 func (pg *resourcePages) enqueue(r *web.Request, asked actionRun, kind queuedKind, keys []string, page string) (string, string, error) {
 	action := asked.action
-	input, err := json.Marshal(asked.values)
+	input, err := json.Marshal(keptValues(action.Inputs, asked.values))
 	if err != nil {
 		return "", "", err
 	}
@@ -195,18 +215,23 @@ func (pg *resourcePages) enqueue(r *web.Request, asked actionRun, kind queuedKin
 		Chunk:        chunkOf(action, len(keys)),
 		Queue:        action.Queue,
 		Timeout:      int64(action.Timeout),
+		// The program that asked may not read the records.
+		WithoutTitles: asked.withoutTitles,
+		NamesViewed:   pg.namesViewed,
 	}
 	if kind == queuedRecord {
 		run.Version = asked.version
 	}
 	if kind != queuedPage {
-		run.Origin, run.WithoutTitles = pg.resource.originAt(r, pg.panel), pg.resource.keptOut(r) != nil
+		run.Origin, run.WithoutTitles = pg.resource.originAt(r, pg.panel), run.WithoutTitles || pg.resource.keptOut(r) != nil
 		if parent, _, key, slug := pg.resource.parentRecord(); parent != nil {
 			run.Parent, run.ParentKey, run.Nested = parent.Labels().Slug, key, slug
 		}
 	}
+	// A request that is canceled halfway would leave the run's lock held, or a batch without its last jobs.
+	ctx := context.WithoutCancel(r)
 	if action.WithoutOverlapping {
-		if run.Lock, err = pg.panel.claimRun(r, &run); err != nil {
+		if run.Lock, err = pg.panel.claimRun(ctx, &run); err != nil {
 			return "", "", err
 		}
 	}
@@ -222,15 +247,17 @@ func (pg *resourcePages) enqueue(r *web.Request, asked actionRun, kind queuedKin
 	if run.Queue != "" {
 		pending = pending.OnQueue(run.Queue)
 	}
-	batch, err := pending.Dispatch(r)
+	followed := followedRun{ID: run.ID, Kind: followedAction, Label: run.Label, Records: int64(len(keys)), HasParts: run.chunks() > 1}
+	if err := pg.panel.followRun(ctx, run.Origin, followed); err != nil {
+		return "", "", errors.Join(err, run.release(ctx))
+	}
+	batch, err := pending.Dispatch(ctx)
 	if err != nil {
-		return "", "", errors.Join(err, run.release(r))
+		return "", "", errors.Join(err, pg.panel.unfollowRun(ctx, run.Origin, run.ID), run.release(ctx))
 	}
-	if err := followRun(r, followedRun{Batch: string(batch), Label: run.Label, Records: int64(len(keys))}); err != nil {
-		return "", "", err
-	}
+	pg.panel.followBatch(ctx, run.Origin, run.ID, batch)
 	started := startedRun{Run: run.ID, Owner: run.Origin.Owner, Workplace: run.Origin.workplace(), Action: run.Action}
-	if err := cache.Put(r, startedRunKey(string(batch)), started, queuedRunLifetime); err != nil {
+	if err := cache.Put(ctx, startedRunKey(string(batch)), started, queuedRunLifetime); err != nil {
 		return "", "", err
 	}
 
@@ -352,39 +379,61 @@ func (run *queuedRun) runChunk(ctx context.Context, chunk int, user auth.Authent
 	}
 	gathered, tell := gather(req)
 	defer tell()
-	outcomes, err := pg.runQueued(req.WithContext(gathered), run)
-	// The worker stopped the job at its timeout, so its records fail as out of time, even where the run counted the
-	// cancelled context as a record's failure and went on.
-	_, timedOut := errors.AsType[*queue.TimeoutError](context.Cause(ctx))
+	storing := req.WithContext(context.WithoutCancel(req))
+	// A killed worker leaves what its records came to so far.
+	var kept queuedOutcomes
+	keep := func(ended []schema.RecordOutcome, running string) {
+		kept = queuedOutcomes{Records: slices.Clone(ended), Running: running}
+		if err := cache.Put(storing, run.outcomeKey(chunk), kept, queuedRunLifetime); err != nil {
+			req.Report(err)
+		}
+	}
+	outcomes, err := pg.runQueued(req.WithContext(gathered), run, keep)
 	switch {
-	case timedOut:
-		outcomes, req, err = run.outOfTime(req, pg.panel), req.WithContext(context.WithoutCancel(req)), context.Cause(ctx)
+	case isTimedOut(ctx):
+		if err != nil || !outcomes.settled {
+			outcomes = run.outOfTime(req, pg.panel, kept, outcomes.together)
+		}
+		req, err = storing, context.Cause(ctx)
 	case err != nil:
 		return jobError(err)
 	}
 	if err := cache.Put(req, run.outcomeKey(chunk), outcomes, queuedRunLifetime); err != nil {
 		return err
 	}
-	pg.panel.progressed(req, user, string(queue.AttemptOf(ctx).Batch()))
+	pg.panel.announceRun(req, run.Origin.Owner, run.ID)
 
 	return err
 }
 
-// The job's run holds its chunk's keys alone, which failed, and a toast says that a run on no record or on one
-// didn't finish.
-func (run *queuedRun) outOfTime(ctx context.Context, p *panel) queuedOutcomes {
-	reason := p.trans(ctx, "actions.queued.out_of_time", nil)
-	outcomes := queuedOutcomes{Records: []schema.RecordOutcome{}}
-	for _, key := range run.Keys {
-		outcomes.Records = append(outcomes.Records, schema.RecordOutcome{Key: key, Outcome: schema.OutcomeFailed, Reason: &reason})
+// The job's run holds its chunk's keys alone. Those that ended keep their outcome, and the record that was running
+// failed, or all of them in the transaction of a run that writes them together. A toast says that a run on no record or
+// on one didn't finish.
+func (run *queuedRun) outOfTime(ctx context.Context, p *panel, kept queuedOutcomes, together bool) queuedOutcomes {
+	outcomes := queuedOutcomes{Records: slices.Clip(kept.Records)}
+	for _, key := range run.Keys[min(len(kept.Records), len(run.Keys)):] {
+		outcome := p.outOfTime(ctx, key)
+		if run.Kind == queuedBulk && !together && key != kept.Running {
+			outcome.Outcome = schema.OutcomeNotAttempted
+		}
+		outcomes.Records = append(outcomes.Records, outcome)
+	}
+	if outcomes.Records == nil {
+		outcomes.Records = []schema.RecordOutcome{}
 	}
 	if run.Kind != queuedBulk {
 		outcomes.Toast = &NewNotification(p.trans(ctx, "actions.queued.not_finished", map[string]string{"label": run.Label})).
-			Body(reason).
+			Body(p.trans(ctx, "actions.queued.out_of_time", nil)).
 			Status(schema.StatusDanger).toast
 	}
 
 	return outcomes
+}
+
+func (p *panel) outOfTime(ctx context.Context, key string) schema.RecordOutcome {
+	reason := p.trans(ctx, "actions.queued.out_of_time", nil)
+
+	return schema.RecordOutcome{Key: key, Outcome: schema.OutcomeFailed, Reason: &reason}
 }
 
 func reachRun(ctx context.Context, run *queuedRun, user auth.Authenticatable) (*resourcePages, *web.Request, error) {
@@ -396,7 +445,7 @@ func reachRun(ctx context.Context, run *queuedRun, user auth.Authenticatable) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	req = req.WithContext(log.WithHidden(admitted, queuedMarker, true))
+	req = req.WithContext(log.WithHidden(p.accounts.Confirmed(admitted, user), queuedMarker, true))
 	if run.Kind == queuedPage {
 		return &resourcePages{panel: p}, req, nil
 	}
@@ -418,23 +467,28 @@ func reachRun(ctx context.Context, run *queuedRun, user auth.Authenticatable) (*
 		return nil, nil, web.Errorf(http.StatusNotFound, "Not Found")
 	}
 	if run.Origin.Relation != "" {
-		mp, err := pages.bindManagerNamed(req, run.Origin.Relation, recordEdit)
+		offered := offersRecordAction(run.Action)
+		if run.Kind == queuedBulk {
+			offered = offersBulkAction(run.Action)
+		}
+		mp, err := pages.bindOffering(req, run.Origin.Relation, offered)
 		if err != nil {
 			return nil, nil, err
 		}
 		pages = mp.resourcePages
 	}
+	pages.namesViewed = run.NamesViewed
 
 	return pages, req, nil
 }
 
 // The input is validated again, but the request already counted the run against the throttle.
-func (pg *resourcePages) runQueued(r *web.Request, queued *queuedRun) (queuedOutcomes, error) {
+func (pg *resourcePages) runQueued(r *web.Request, queued *queuedRun, keep func(ended []schema.RecordOutcome, running string)) (queuedOutcomes, error) {
 	values, err := validate.Members(queued.Input)
 	if err != nil {
 		return queuedOutcomes{}, err
 	}
-	run := actionRun{values: values, version: queued.Version, versions: queued.Versions, batch: queued.ID, queued: true}
+	run := actionRun{values: values, version: queued.Version, versions: queued.Versions, batch: queued.ID, queued: true, confirmed: true, keep: keep}
 	var ok bool
 	switch queued.Kind {
 	case queuedRecord:
@@ -464,12 +518,18 @@ func (pg *resourcePages) runQueued(r *web.Request, queued *queuedRun) (queuedOut
 	if run, err = pg.prepare(r, run); err != nil {
 		return queuedOutcomes{}, err
 	}
-	outcomes, result, err := pg.runOnKeys(r, run, queued.Keys)
+	// An atomic run and a collection's write every record or none.
+	together := run.action.Atomic || run.action.HandleCollection != nil
+	ran, err := pg.run(r, run.onKeys(queued.Keys))
 	if err != nil {
-		return queuedOutcomes{}, err
+		return queuedOutcomes{together: together}, err
 	}
 
-	return queuedOutcomes{Records: outcomes, Toast: pg.queuedToast(r, result)}, nil
+	settled := !together || slices.ContainsFunc(ran.outcomes, func(outcome schema.RecordOutcome) bool {
+		return outcome.Outcome == schema.OutcomeSucceeded
+	})
+
+	return queuedOutcomes{Records: ran.outcomes, Toast: pg.queuedToast(r, ran.result), settled: settled, together: together}, nil
 }
 
 func (pg *resourcePages) runQueuedRecord(r *web.Request, run actionRun, key string) (queuedOutcomes, error) {
@@ -484,7 +544,8 @@ func (pg *resourcePages) runQueuedRecord(r *web.Request, run actionRun, key stri
 		if run, err = pg.prepare(r, run); err != nil {
 			return nil, err
 		}
-		return pg.runAction(r, run, key, record)
+		ran, err := pg.run(r, run.onRecord(key, record))
+		return ran.result, err
 	}()
 	outcome := schema.RecordOutcome{Key: key, Outcome: schema.OutcomeSucceeded}
 	toast, reason, err := pg.ranOnce(r, result, err)
@@ -495,7 +556,7 @@ func (pg *resourcePages) runQueuedRecord(r *web.Request, run actionRun, key stri
 		outcome.Outcome, outcome.Reason = schema.OutcomeFailed, reason
 	}
 
-	return queuedOutcomes{Records: []schema.RecordOutcome{outcome}, Toast: toast}, nil
+	return queuedOutcomes{Records: []schema.RecordOutcome{outcome}, Toast: toast, settled: reason == nil}, nil
 }
 
 // runQueuedAlone runs an action on no record of a resource's or a page's header, as the request would have.
@@ -508,11 +569,12 @@ func (pg *resourcePages) runQueuedAlone(r *web.Request, run actionRun, place run
 		if err != nil {
 			return nil, err
 		}
-		return pg.runAlone(r, run, place)
+		ran, err := pg.run(r, run.at(place))
+		return ran.result, err
 	}()
-	toast, _, err := pg.ranOnce(r, result, err)
+	toast, reason, err := pg.ranOnce(r, result, err)
 
-	return queuedOutcomes{Records: []schema.RecordOutcome{}, Toast: toast}, err
+	return queuedOutcomes{Records: []schema.RecordOutcome{}, Toast: toast, settled: reason == nil}, err
 }
 
 // A refusal is the run's outcome, as its toast during the request would say, with its reason.
@@ -553,7 +615,13 @@ func isDenial(err error) bool {
 	return denial != nil
 }
 
-func (run *queuedRun) finish(ctx context.Context, batch string, cancelled bool, user auth.Authenticatable) error {
+func (run *queuedRun) finish(ctx context.Context, cancelled bool, user auth.Authenticatable) error {
+	if err := run.release(ctx); err != nil {
+		return err
+	}
+	if isTold, err := isToldRun(ctx, run.ID); err != nil || isTold {
+		return err
+	}
 	p, req, err := restoreRequest(ctx, run.Origin, user)
 	if err != nil {
 		return jobError(err)
@@ -568,18 +636,14 @@ func (run *queuedRun) finish(ctx context.Context, batch string, cancelled bool, 
 	if err := cache.Put(req, endedRunKey(run.ID), records, queuedRunLifetime); err != nil {
 		return err
 	}
-	if err := p.notifyQueued(req, notification); err != nil {
-		return err
-	}
-	if err := run.release(req); err != nil {
+	if err := p.tellRun(req, run.Origin, run.ID, notification); err != nil {
 		return err
 	}
 	for chunk := range run.chunks() {
 		if err := cache.Forget(req, run.outcomeKey(chunk)); err != nil {
-			return err
+			laravel.Report(req, err)
 		}
 	}
-	p.progressed(req, user, batch)
 
 	return nil
 }
@@ -590,6 +654,7 @@ func (p *panel) finishRun(ctx context.Context, run *queuedRun, cancelled bool) (
 	if cancelled {
 		notRun = p.trans(ctx, "actions.queued.cancelled", nil)
 	}
+	outOfTime := p.trans(ctx, "actions.queued.out_of_time", nil)
 	records := []schema.RecordOutcome{}
 	var toast *schema.Notification
 	missing := false
@@ -598,14 +663,20 @@ func (p *panel) finishRun(ctx context.Context, run *queuedRun, cancelled bool) (
 		if err != nil {
 			return nil, nil, err
 		}
-		if !ok {
-			missing = true
-			for _, key := range run.chunkKeys(chunk) {
-				records = append(records, schema.RecordOutcome{Key: key, Outcome: schema.OutcomeNotAttempted, Reason: &notRun})
-			}
-			continue
+		missing = missing || !ok
+		reason := &notRun
+		if ok && !cancelled {
+			reason = &outOfTime
 		}
 		records = append(records, outcomes.Records...)
+		// The records come in the order of their keys.
+		for _, key := range run.chunkKeys(chunk)[min(len(outcomes.Records), len(run.chunkKeys(chunk))):] {
+			if key == outcomes.Running {
+				records = append(records, p.outOfTime(ctx, key))
+			} else {
+				records = append(records, schema.RecordOutcome{Key: key, Outcome: schema.OutcomeNotAttempted, Reason: reason})
+			}
+		}
 		if toast == nil {
 			toast = outcomes.Toast
 		}
@@ -626,18 +697,39 @@ func (p *panel) finishRun(ctx context.Context, run *queuedRun, cancelled bool) (
 		Status(schema.StatusSuccess), records, nil
 }
 
-func (p *panel) progressed(ctx context.Context, user auth.Authenticatable, id string) {
-	if user != nil {
-		p.announceRun(ctx, user.AuthIdentifier(), id)
+// tellRun tells the user on ctx how their run went, in their notifications and on the run that their pages follow. The run
+// comes first, since a "Try again" in the notifications has it go on.
+func (p *panel) tellRun(ctx context.Context, at origin, id string, notification *Notification) error {
+	user := p.users.Current(ctx)
+	if user == nil {
+		return auth.DenyAsNotFound()
 	}
+	recipient := p.users.Value(user)
+	told := notification.localized(recipientContext(ctx, recipient))
+	p.endRun(ctx, at, id, told)
+	if err := (&Notification{toast: told}).SendToDatabase(ctx, recipient); err != nil {
+		return err
+	}
+	if err := cache.Put(ctx, toldRunKey(id), true, queuedRunLifetime); err != nil {
+		laravel.Report(ctx, err)
+	}
+	p.announceRun(ctx, at.Owner, id)
+
+	return nil
 }
+
+func toldRunKey(id string) string { return "halogen.queued-run.told:" + id }
+
+// isToldRun reports whether the user knows how an export or a queued action went, so that a job which the queue hands
+// out again does nothing.
+func isToldRun(ctx context.Context, id string) (bool, error) { return cache.Has(ctx, toldRunKey(id)) }
 
 // Progress is a hint, as the run's notification tells how it went, so a broadcast that fails is only reported.
 func (p *panel) announceRun(ctx context.Context, key, id string) {
 	if !p.broadcasting.isConnected() || key == "" || id == "" {
 		return
 	}
-	if err := broadcast.Send(ctx, userChannel(key), queuedRunEvent, map[string]string{"id": id}); err != nil {
+	if err := broadcast.Send(ctx, userChannel(ctx, p.users.Type(), key), queuedRunEvent, map[string]string{"id": id}); err != nil {
 		laravel.Report(ctx, err)
 	}
 }
@@ -654,38 +746,93 @@ func (queuedRunBroadcast) BroadcastAs() string {
 	return queuedRunEvent
 }
 
+type followedKind string
+
+const (
+	followedAction followedKind = "action"
+	followedImport followedKind = "import"
+	followedExport followedKind = "export"
+)
+
 type followedRun struct {
-	Batch   string `json:"batch,omitzero"`
-	Import  string `json:"import,omitzero"`
-	Run     string `json:"run,omitzero"`
-	Label   string `json:"label"`
-	Records int64  `json:"records"`
-	// An import's "Try again", under the panel and the tenant it started in.
-	Retry string `json:"retry,omitzero"`
+	ID   string       `json:"id"`
+	Kind followedKind `json:"kind"`
+	// Batch is empty until the run's batch is dispatched, and for an import, whose workflow has the import's ID.
+	Batch     string    `json:"batch,omitzero"`
+	Label     string    `json:"label"`
+	Records   int64     `json:"records"`
+	HasParts  bool      `json:"hasParts,omitzero"`
+	StartedAt time.Time `json:"startedAt"`
+	// Notification is how the run went, and Progress and IsCancelled what it came to by then.
+	Notification *schema.Notification `json:"notification,omitzero"`
+	EndedAt      time.Time            `json:"endedAt,omitzero"`
+	Progress     *int                 `json:"progress,omitzero"`
+	IsCancelled  bool                 `json:"isCancelled,omitzero"`
 }
 
-func (f followedRun) id() string {
-	if f.Import != "" {
-		return f.Import
-	}
-
-	return f.Batch
+func (p *panel) queuedRunsKey(ctx context.Context, tenant, user string) string {
+	return names.CacheKey("halogen.queued-runs", p.id, tenant, registry.From(ctx).UserType(p.users.Type()), user)
 }
 
-func queuedRunsKey(user string) string {
-	return names.CacheKey("halogen.queued-runs", user)
-}
+// followRun has the pages follow run from before its first job, which may end it at once. An import that its user tries
+// again takes its earlier try's place.
+func (p *panel) followRun(ctx context.Context, at origin, run followedRun) error {
+	run.StartedAt = date.Now(ctx)
 
-// An import that its user tries again before a page showed that it stopped is followed already.
-func followRun(ctx context.Context, run followedRun) error {
-	return changeRuns(ctx, queuedRunsKey(auth.ID(ctx)), func(_ context.Context, runs []followedRun) ([]followedRun, error) {
-		return append(slices.DeleteFunc(runs, func(followed followedRun) bool { return followed.id() == run.id() }), run), nil
+	return changeRuns(ctx, p.queuedRunsKey(ctx, at.TenantKey, at.Owner), func(_ context.Context, runs []followedRun) ([]followedRun, error) {
+		return append(slices.DeleteFunc(runs, func(followed followedRun) bool { return followed.ID == run.ID }), run), nil
 	})
 }
 
-// The lock keeps the runs that two tabs start at once.
+func (p *panel) unfollowRun(ctx context.Context, at origin, id string) error {
+	return changeRuns(ctx, p.queuedRunsKey(ctx, at.TenantKey, at.Owner), func(_ context.Context, runs []followedRun) ([]followedRun, error) {
+		return slices.DeleteFunc(runs, func(followed followedRun) bool { return followed.ID == id }), nil
+	})
+}
+
+// followBatch gives the run its batch. The jobs go on whether the pages follow them or not, so an error is only reported.
+func (p *panel) followBatch(ctx context.Context, at origin, id string, batch queue.BatchID) {
+	p.changeRun(ctx, at, id, func(_ context.Context, run *followedRun) error {
+		run.Batch = string(batch)
+		return nil
+	})
+}
+
+func (p *panel) hasBatch(ctx context.Context, at origin, id string) (bool, error) {
+	runs, _, err := cache.Get[[]followedRun](ctx, p.queuedRunsKey(ctx, at.TenantKey, at.Owner))
+
+	return slices.ContainsFunc(runs, func(run followedRun) bool { return run.ID == id && run.Batch != "" }), err
+}
+
+// The notifications tell of the end too, so an error is only reported.
+func (p *panel) endRun(ctx context.Context, at origin, id string, notification schema.Notification) {
+	p.changeRun(ctx, at, id, func(ctx context.Context, run *followedRun) error {
+		state, err := run.state(ctx)
+		if err != nil {
+			return err
+		}
+		notification.IconNodes = icons.Of(notification)
+		run.Notification, run.EndedAt = &notification, date.Now(ctx)
+		run.Progress, run.IsCancelled = state.progress, state.isCancelled
+		return nil
+	})
+}
+
+func (p *panel) changeRun(ctx context.Context, at origin, id string, change func(context.Context, *followedRun) error) {
+	err := changeRuns(ctx, p.queuedRunsKey(ctx, at.TenantKey, at.Owner), func(ctx context.Context, runs []followedRun) ([]followedRun, error) {
+		if i := slices.IndexFunc(runs, func(run followedRun) bool { return run.ID == id }); i >= 0 {
+			return runs, change(ctx, &runs[i])
+		}
+		return runs, nil
+	})
+	if err != nil {
+		laravel.Report(ctx, err)
+	}
+}
+
+// The lock keeps the runs that two tabs start at once, and those that two jobs end.
 func changeRuns(ctx context.Context, key string, change func(context.Context, []followedRun) ([]followedRun, error)) error {
-	locked := cache.Lock(key+":lock", queuedRunsLock).BlockRun(ctx, queuedRunsLock, func(ctx context.Context) error {
+	return turn.Run(ctx, key+":lock", queuedRunsLock, queuedRunsLock, func(ctx context.Context) error {
 		runs, _, err := cache.Get[[]followedRun](ctx, key)
 		if err != nil {
 			return err
@@ -698,102 +845,143 @@ func changeRuns(ctx context.Context, key string, change func(context.Context, []
 		}
 		return cache.Put(ctx, key, runs, queuedRunLifetime)
 	})
-
-	return locked
 }
 
 type runState struct {
-	progress                    int
-	finished, cancelled, failed bool
+	progress    *int
+	isCancelled bool
+	// isOver is whether no job of the run is left, at overAt where a batch or a workflow tells.
+	isOver bool
+	overAt time.Time
 }
 
-func (f followedRun) state(ctx context.Context) (runState, bool, error) {
-	if f.Import == "" {
-		batch, ok, err := queue.FindBatch(ctx, queue.BatchID(f.Batch))
-		if err != nil || !ok {
-			return runState{}, false, err
-		}
-		return runState{progress: batch.Progress(), finished: batch.Finished(), cancelled: batch.Cancelled()}, true, nil
+func (f *followedRun) state(ctx context.Context) (runState, error) {
+	switch {
+	case f.Notification != nil:
+		return runState{progress: f.Progress, isCancelled: f.IsCancelled, isOver: true, overAt: f.EndedAt}, nil
+	case f.Kind == followedImport:
+		return f.importState(ctx)
 	}
-	info, ok, err := workflow.Find(ctx, workflow.RunID(f.Run))
-	if err != nil || !ok {
-		return runState{}, false, err
-	}
-	done, _, err := cache.Get[int64](ctx, importProgressKey(f.Import))
+	batch, found, err := queue.FindBatch(ctx, queue.BatchID(f.Batch))
 	if err != nil {
-		return runState{}, false, err
+		return runState{}, err
 	}
-	state := runState{
-		progress: 100,
-		finished: info.Status == workflow.Completed,
-		// A run that failed stopped as a cancelled one did, which its
-		// notification says.
-		cancelled: info.Status == workflow.Cancelled || info.Status == workflow.Failed,
-		failed:    info.Status == workflow.Failed,
+	if !found {
+		batch = &queue.Batch{TotalJobs: 1, PendingJobs: 1, FinishedAt: &f.StartedAt}
 	}
-	if f.Records > 0 && !state.finished {
-		state.progress = int(min(done*100/f.Records, 100))
+	// An export's batch is cancelled by the job that failed.
+	state := runState{isCancelled: f.Kind == followedAction && batch.Cancelled(), isOver: batch.Finished()}
+	if f.HasParts {
+		state.progress = new(batch.Progress())
+	}
+	if batch.FinishedAt != nil {
+		state.overAt = *batch.FinishedAt
 	}
 
-	return state, true, nil
+	return state, nil
 }
 
-// A run that ended shows once, after which it is no longer followed. It is read under the lock, so that one which its
-// user tries again meanwhile stays.
-func (p *panel) queuedRuns(ctx context.Context, user, base string) ([]schema.QueuedRun, error) {
-	key := queuedRunsKey(user)
+func (f *followedRun) importState(ctx context.Context) (runState, error) {
+	done, _, err := cache.Get[int64](ctx, importProgressKey(f.ID))
+	if err != nil {
+		return runState{}, err
+	}
+	state := runState{progress: new(int(min(done*100/max(f.Records, 1), 100))), isOver: true}
+	run, found, err := findImportRun(ctx, f.ID)
+	if err != nil || !found {
+		return state, err
+	}
+	state.isCancelled, state.isOver, state.overAt = run.status == workflow.Cancelled, run.status.Ended(), run.finishedAt
+
+	return state, nil
+}
+
+func (f *followedRun) canCancel(state runState) bool {
+	return f.Notification == nil && !state.isCancelled && (f.Kind == followedImport || f.Kind == followedAction && f.Batch != "")
+}
+
+func (f *followedRun) hasLeft(now time.Time, state runState) bool {
+	if f.Notification != nil {
+		return now.Sub(f.EndedAt) >= endedRunLifetime
+	}
+	wait := unansweredRunLifetime
+	switch {
+	case f.Kind == followedExport && f.Batch == "":
+		// Its plan waits on the queue.
+		wait = queuedRunLifetime
+	case f.Kind == followedExport:
+		// Its last job writes the whole file after the batch.
+		wait += finishTries * (exportPlanTimeout + finishBackoff)
+	}
+	since := f.StartedAt
+	if state.overAt.After(since) {
+		since = state.overAt
+	}
+
+	return state.isOver && now.Sub(since) >= wait
+}
+
+func (p *panel) queuedRuns(ctx context.Context, tenant, user, base string) ([]schema.QueuedRun, error) {
+	key := p.queuedRunsKey(ctx, tenant, user)
 	shown := []schema.QueuedRun{}
-	if followed, err := cache.Has(ctx, key); err != nil || !followed {
+	runs, _, err := cache.Get[[]followedRun](ctx, key)
+	if err != nil {
 		return shown, err
 	}
-	err := changeRuns(ctx, key, func(ctx context.Context, runs []followedRun) ([]followedRun, error) {
-		var going []followedRun
+	hasLeft := false
+	for _, run := range runs {
+		state, err := run.state(ctx)
+		if err != nil {
+			return shown, err
+		}
+		if run.hasLeft(date.Now(ctx), state) {
+			hasLeft = true
+			continue
+		}
+		shows := schema.QueuedRun{
+			ID:           run.ID,
+			IsCancelled:  state.isCancelled,
+			Label:        run.Label,
+			Notification: run.Notification,
+			Progress:     state.progress,
+			Records:      run.Records,
+		}
+		if run.canCancel(state) {
+			shows.CancelURL = new(urls.To(ctx, base+"/queued-runs/"+url.PathEscape(run.ID)))
+		}
+		shown = append(shown, shows)
+	}
+	if !hasLeft {
+		return shown, nil
+	}
+
+	// Asked again under the lock, since the user may have tried an import again meanwhile.
+	return shown, changeRuns(ctx, key, func(ctx context.Context, runs []followedRun) ([]followedRun, error) {
+		var kept []followedRun
 		for _, run := range runs {
-			state, ok, err := run.state(ctx)
+			state, err := run.state(ctx)
 			if err != nil {
 				return nil, err
 			}
-			if !ok {
-				continue
-			}
-			shown = append(shown, schema.QueuedRun{
-				CancelURL:   urls.To(ctx, base+"/queued-runs/"+url.PathEscape(run.id())),
-				ID:          run.id(),
-				IsCancelled: state.cancelled,
-				IsFinished:  state.finished,
-				Label:       run.Label,
-				Progress:    state.progress,
-				Records:     run.Records,
-				RetryURL:    retryURL(run, state),
-			})
-			if !state.finished && !state.cancelled {
-				going = append(going, run)
+			if !run.hasLeft(date.Now(ctx), state) {
+				kept = append(kept, run)
 			}
 		}
-		return going, nil
+		return kept, nil
 	})
-
-	return shown, err
-}
-
-func retryURL(run followedRun, state runState) *string {
-	if !state.failed || run.Retry == "" {
-		return nil
-	}
-
-	return &run.Retry
 }
 
 // A panel with tenants cancels a run under a tenant, so a page outside them shows none.
-func (p *panel) shareQueuedRuns(props inertia.Props, user, base string) {
-	if base == "" {
-		return
-	}
+func (p *panel) shareQueuedRuns(r *web.Request, props inertia.Props, user auth.Authenticatable, base string) {
 	runs := inertia.Lazy(func(ctx context.Context) ([]schema.QueuedRun, error) {
-		return p.queuedRuns(ctx, user, base)
+		page, err := p.pageOf(ctx, r, user)
+		if err != nil {
+			return nil, err
+		}
+		return p.queuedRuns(ctx, tenantKeyOf(page), user.AuthIdentifier(), base)
 	})
 	if p.broadcasting.isConnected() {
-		runs.LiveOn(userChannel(user), queuedRunBroadcast{})
+		runs.LiveOn(userChannel(r, p.users.Type(), user.AuthIdentifier()), queuedRunBroadcast{})
 	}
 	props["queuedRuns"] = runs
 }
@@ -805,18 +993,22 @@ func (p *panel) queuedRunRoutes(route *routing.Router) {
 
 func (p *panel) cancelQueuedRun(r *web.Request) *web.Response {
 	id := r.PathValue("run")
-	followed, _, err := cache.Get[[]followedRun](r, queuedRunsKey(auth.ID(r)))
+	followed, _, err := cache.Get[[]followedRun](r, p.queuedRunsKey(r, tenantKeyOf(r), auth.ID(r)))
 	if err != nil {
 		return web.Fail(err)
 	}
-	at := slices.IndexFunc(followed, func(run followedRun) bool { return run.id() == id })
-	if at < 0 {
+	i := slices.IndexFunc(followed, func(run followedRun) bool { return run.ID == id && run.Kind != followedExport })
+	if i < 0 {
 		return web.Abort(http.StatusNotFound)
 	}
-	run := followed[at]
-	if run.Import != "" {
-		_, err = workflow.Cancel(r, workflow.RunID(run.Run), "its user cancelled it")
-	} else {
+	switch run := followed[i]; {
+	case run.Notification != nil:
+	case run.Kind == followedImport:
+		var going importRun
+		if going, _, err = findImportRun(r, run.ID); err == nil {
+			_, err = workflow.Cancel(r, going.id, "its user cancelled it")
+		}
+	default:
 		err = queue.CancelBatch(r, queue.BatchID(run.Batch))
 	}
 	if err != nil {
@@ -860,7 +1052,7 @@ func (p *panel) queuedPageProblems() []error {
 func (r *resource) queuedActions() []string {
 	var names []string
 	for place := range places {
-		for _, action := range bind.Actions(r.actions.bound[place]) {
+		for _, action := range bind.Actions(r.resolved.actions.bound[place]) {
 			if isQueued(action) && !slices.Contains(names, action.Schema.Name) {
 				names = append(names, action.Schema.Name)
 			}

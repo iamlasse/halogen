@@ -1,10 +1,10 @@
-//! The test samples of docs/rust/users-and-access/mfa.md.
+//! The test samples of docs/users/multi-factor-authentication.md.
 
 mod test_challenge {
     //#region users-and-access/mfa/6
     use app::admin::resources::OrderResource;
     use app::models::User;
-    use halogen::auth::HasEmailAuthentication;
+    use halogen::accounts::HasEmailAuthentication;
     use halogen::testing::prelude::*;
     use laravel::mail;
     use laravel::testing::prelude::*;

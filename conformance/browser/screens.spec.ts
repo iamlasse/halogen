@@ -6,8 +6,20 @@
 // seed finds a screen of each run.
 import type { Locator } from '@playwright/test';
 
-import { words } from './backend';
-import { ask, audit, closing, expect, navigation, openAssistant, records, signIn, test, toast } from './support';
+import { words } from './forge';
+import {
+    ask,
+    audit,
+    cellsOf,
+    closing,
+    expect,
+    navigation,
+    openAssistant,
+    records,
+    signIn,
+    test,
+    toast,
+} from './support';
 
 const en = words('en');
 const vi = words('vi');
@@ -16,7 +28,7 @@ const QUESTION = 'How did publishing go this quarter?';
 const TITLE = 'Publishing this quarter';
 
 // The first cell with text, past a list's selection checkbox, which a screen's table has none of.
-const titlesOf = (table: Locator) => records(table).getByRole('cell').filter({ hasText: /\S/ }).first().allInnerTexts();
+const titlesOf = (table: Locator) => cellsOf(records(table)).filter({ hasText: /\S/ }).first().allInnerTexts();
 
 // How many lines an element's text takes.
 const linesOf = (element: Locator) =>
@@ -36,7 +48,7 @@ test.describe.serial('a screen for the team', () => {
         const screen = answer.getByRole('region', { name: TITLE, exact: true });
         await expect(screen.getByText('Published', { exact: true })).toBeVisible();
         await expect(screen.getByRole('region', { name: 'Every published post, by section', exact: true })).toBeVisible();
-        await expect(records(screen.getByRole('table')).first()).toBeVisible();
+        await expect(screen.getByRole('list', { name: 'The latest', exact: true }).getByRole('listitem').first()).toBeVisible();
 
         // Saving opens the saved screen. The seed's screen of the same title is the admin's too, so the list's link is
         // found by its address.
@@ -121,17 +133,22 @@ test.describe.serial('a screen for the team', () => {
         await signIn(page, 'admin');
         await page.goto('/admin/forge/screens');
         const link = page.getByRole('link', { name: TITLE, exact: true }).first();
-        expect(await linesOf(link), 'the pins, the share and the time wrap under the title').toBe(1);
+        expect(await linesOf(link.getByText(TITLE, { exact: true })), 'the pins, the share and the time wrap under the title').toBe(1);
         await link.click();
         const chart = page.getByRole('region', { name: 'Every published post, by section', exact: true });
         const latest = page.getByRole('region', { name: 'The latest', exact: true });
         await expect(chart).toBeVisible();
-        const [top, bottom] = [await chart.boundingBox(), await latest.boundingBox()];
-        expect(bottom!.y, 'the table comes under the half-width chart').toBeGreaterThanOrEqual(top!.y + top!.height);
-        expect(top!.width, 'the chart takes the whole width').toBeGreaterThan(PHONE.width * 0.8);
         await expect(
             latest.getByRole('list', { name: 'The latest', exact: true }).getByRole('listitem').first(),
         ).toBeVisible();
+        // The two boxes are read one after the other, and the parts above them may still load between the two.
+        await expect(async () => {
+            const [top, bottom] = [await chart.boundingBox(), await latest.boundingBox()];
+            expect(bottom!.y, 'the table comes under the half-width chart').toBeGreaterThanOrEqual(
+                top!.y + top!.height,
+            );
+            expect(top!.width, 'the chart takes the whole width').toBeGreaterThan(PHONE.width * 0.8);
+        }).toPass({ timeout: 5000 });
         await page.getByRole('button', { name: en['actions.more'], exact: true }).click();
         for (const item of await page.getByRole('menu').getByRole('menuitemcheckbox').all()) {
             expect(await linesOf(item), 'the menu is as wide as its items').toBe(1);

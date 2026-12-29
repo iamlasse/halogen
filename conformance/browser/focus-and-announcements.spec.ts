@@ -1,14 +1,18 @@
 // Focus and announcements (WCAG 2.2 SC 2.4.3 and 4.1.3), in Chromium and WebKit: the skip link; the focus and the
-// announcement after a visit; `aria-sort`; the first invalid field after a failed save; the focus back on a dialog's
-// trigger and on the next row after a delete; the Publish modal, a post's Delete confirmation and the Settings page's
-// Invite staff slide-over, which hold the focus and leave the page behind them inert; a search of the posts, which
-// announces its result summary once; a tab of the Staff form that a failed save marks, named with its error count
-// apart from its label; and on a phone, the focus on the next card after an approval takes a comment out of the queue.
+// announcement after a visit, to the same page too; the list's name after the last filter or the search goes;
+// `aria-sort`; the first invalid field after a failed save; the focus back on a dialog's trigger and on the next row
+// after a delete; the Publish modal, a post's Delete confirmation and the Settings page's Invite staff slide-over,
+// which hold the focus and leave the page behind them inert; a search of the posts, which announces its result summary
+// once; a tab of the Staff form that a failed save marks, named with its error count apart from its label; the
+// assistant, whose shortcut opens it, brings the focus back to its composer and closes it, whose Escape gives the focus
+// back to the page, which reads its answer once, and whose declined proposal leaves the focus on the line in its place;
+// and on a phone, the focus on the next card after an approval takes a comment out of the queue.
 // It creates three categories named for the run and deletes them, and files two pending comments named for the run and
 // approves one; every other modal closes without running, and the Staff form's save fails.
 import type { Locator, Page } from '@playwright/test';
 
-import { audit, expect, navigation, records, staff, test } from './support';
+import { words } from './forge';
+import { answers, audit, cellsOf, closing, expect, filePending, navigation, records, staff, test } from './support';
 
 test.use({ storageState: staff('admin') });
 
@@ -98,6 +102,24 @@ test('the focus follows visits, saves, dialogs and deletes', async ({ page, erro
     await expect(heading, 'going back focuses the heading too').toBeFocused();
     await expect(heading).toHaveText('Posts');
 
+    // The current tab of a sub-navigation draws the same page again, without the tab that had the focus.
+    await page.goto('/admin/forge/posts/1');
+    await page.getByRole('tab', { name: 'View', exact: true }).press('Enter');
+    await expect(heading, 'a visit to the same page focuses the heading').toBeFocused();
+
+    // The list's name takes the focus of the last filter's chip, and of the button that clears a search without a match.
+    const clearing = [
+        { path: 'meetups', control: 'Remove Upcoming', list: 'Meetups' },
+        { path: 'posts?search=zzzz', control: words('en')['table.no_results.clear'], list: 'Posts' },
+    ];
+    for (const { path, control, list } of clearing) {
+        await page.goto(`/admin/forge/${path}`);
+        await page.getByRole('button', { name: control, exact: true }).press('Enter');
+        const name = page.locator('caption', { hasText: list });
+        await expect(name, `${control} leaves the focus on the list`).toBeFocused();
+    }
+    await page.goto('/admin/forge/posts');
+
     // Sortable headers say how they sort.
     const header = page.getByRole('columnheader', { name: 'Title', exact: true });
     await expect(header, 'an unsorted column is aria-sort=none').toHaveAttribute('aria-sort', 'none');
@@ -128,10 +150,10 @@ test('the focus follows visits, saves, dialogs and deletes', async ({ page, erro
     const prefix = `a11y${run}`;
     for (const suffix of ['a', 'b', 'c']) await createCategory(page, `${prefix}${suffix}`);
     await page.goto('/admin/forge/categories');
-    const categories = page.getByRole('table', { name: 'Categories', exact: true });
+    const categories = page.getByRole('treegrid', { name: 'Categories', exact: true });
     await records(categories).first().waitFor();
     const names = async () =>
-        Promise.all((await records(categories).all()).map((row) => row.getByRole('cell').nth(1).innerText()));
+        Promise.all((await records(categories).all()).map((row) => cellsOf(row).nth(1).innerText()));
     const index = (await names()).indexOf(`${prefix}a`);
     const trigger = records(categories).nth(index).getByRole('button', { name: 'Open actions' });
     await trigger.click();
@@ -149,7 +171,7 @@ test('the focus follows visits, saves, dialogs and deletes', async ({ page, erro
     const after = await names();
     const expected = after[index] ?? after[index - 1];
     await expect(
-        records(categories).filter({ has: page.getByRole('cell', { name: expected, exact: true }) }),
+        records(categories).filter({ has: page.getByRole('rowheader', { name: expected, exact: true }) }),
         'a delete focuses the row that took its place',
     ).toBeFocused();
 
@@ -157,15 +179,16 @@ test('the focus follows visits, saves, dialogs and deletes', async ({ page, erro
     // its first paint, so Select page selects the two sections that the search finds.
     await page.goto(`/admin/forge/categories?search=${prefix}`);
     await page.getByRole('checkbox', { name: 'Select page' }).click();
-    await page.getByRole('button', { name: 'Delete selected' }).click();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
     await page.getByText('No categories match').waitFor();
-    await expect(categories.getByRole('caption'), 'a delete that leaves no row focuses the caption').toBeFocused();
+    const found = page.getByRole('table', { name: 'Categories', exact: true });
+    await expect(found.getByRole('caption'), 'a delete that leaves no row focuses the caption').toBeFocused();
 });
 
 test('modals hold the focus and the page behind them is inert', async ({ page }) => {
-
-    // A draft offers Publish in its row, a dialog with a field, which Escape closes back to its trigger.
+    // A draft offers Publish in its row, where the table has the room, a dialog with a field, which Escape closes back to its trigger.
+    await page.setViewportSize({ width: 1920, height: 900 });
     await page.goto('/admin/forge/posts?search=in%20practice');
     const draft = records(page.getByRole('table', { name: 'Posts', exact: true }))
         .filter({ has: page.getByRole('button', { name: 'Publish', exact: true }) })
@@ -244,6 +267,75 @@ test("a search announces the list's result summary once", async ({ page }) => {
         .toContainEqual(expect.stringMatching(/^11 to 12 of 12$/));
 });
 
+test('the assistant takes the focus from its shortcut, closes from it, and reads its answer once', async ({ page }) => {
+    const en = words('en');
+    await page.goto('/admin/forge');
+    // What the page's polite live regions read out: each region's text, once for each change to it.
+    await page.evaluate(() => {
+        const announced: string[] = [];
+        (window as unknown as { announced: string[] }).announced = announced;
+        new MutationObserver((mutations) => {
+            const regions = new Set(
+                mutations.flatMap((mutation) => {
+                    const node = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+                    const region = node?.closest('[aria-live="polite"]');
+                    return region ? [region] : [];
+                }),
+            );
+            for (const region of regions) {
+                const text = region.textContent?.trim();
+                if (text) announced.push(text);
+            }
+        }).observe(document.body, { childList: true, characterData: true, subtree: true });
+    });
+    const announced = () => page.evaluate(() => (window as unknown as { announced: string[] }).announced);
+    const content = page.getByRole('heading', { level: 1, name: 'Dashboard', exact: true });
+    await content.focus();
+
+    await page.keyboard.press('ControlOrMeta+j');
+    const panel = page.getByRole('region', { name: en['assistant.title'], exact: true });
+    await expect(panel.getByRole('heading', { name: en['assistant.title'], exact: true })).toBeFocused();
+    const composer = panel.getByRole('textbox', { name: en['assistant.composer.label'], exact: true });
+    await content.focus();
+    await page.keyboard.press('ControlOrMeta+j');
+    await expect(composer, 'the shortcut brings the focus back to the composer').toBeFocused();
+
+    await page.keyboard.type('What waits for a review?');
+    await page.keyboard.press('Enter');
+    await expect(answers(panel, en)).toHaveCount(1);
+    const answer = en['assistant.answer'].replace(':answer', closing('What waits for a review?', 'en'));
+    await expect.poll(announced, 'the answer is read as it ends').toContain(answer);
+    await expect(composer, 'the focus stays where the user put it').toBeFocused();
+    const said = await announced();
+    expect(
+        said.filter((text) => text === answer),
+        'the answer is read once, never a word at a time',
+    ).toEqual([answer]);
+    // UI SDK reads a message after 100 ms, in which a quick answer takes the place of the run's.
+    expect(said.filter((text) => text === en['assistant.state.working']).length).toBeLessThanOrEqual(1);
+
+    await page.keyboard.press('Escape');
+    await expect(content, 'Escape gives the focus back to the page').toBeFocused();
+    await expect(panel).toBeVisible();
+
+    // A declined proposal leaves the focus on the line that takes its card's place.
+    await composer.fill('Publish the ready ones');
+    await composer.press('Enter');
+    const card = panel.getByRole('region', { name: en['assistant.proposal.heading'], exact: true });
+    await card.getByRole('button', { name: en['assistant.proposal.decline'], exact: true }).focus();
+    await page.keyboard.press('Enter');
+    await expect(card).toHaveCount(0);
+    const declined = new RegExp(`^${en['assistant.proposal.declined'].replace(':proposal', '')}`);
+    const line = () => page.evaluate(() => document.activeElement?.textContent?.trim() ?? '');
+    await expect.poll(line).toMatch(declined);
+    await expect(panel.getByRole('button', { name: en['assistant.stop'], exact: true })).toHaveCount(0);
+    expect(await line(), 'the line keeps the focus as the run goes on').toMatch(declined);
+
+    await page.keyboard.press('ControlOrMeta+j');
+    await expect(panel, 'the shortcut closes it from inside').toHaveCount(0);
+    await expect(content, 'the focus goes back to where it was as it opened').toBeFocused();
+});
+
 test("a tab's name tells its errors apart from its label", async ({ page, errors, run }) => {
     // The rejected save answers 422.
     errors.allow(/status of 422/);
@@ -272,16 +364,7 @@ test.describe('on a phone', () => {
     }) => {
         const [first, second] = [`First reader ${run}`, `Second reader ${run}`];
         for (const reader of [first, second]) {
-            await page.goto('/admin/forge/comments/create');
-            await page.getByRole('combobox', { name: 'Post', exact: true }).fill('React 19 in practice');
-            await page.getByRole('option', { name: 'React 19 in practice', exact: true }).click();
-            await page.getByLabel('Author name', { exact: true }).fill(reader);
-            await page.getByLabel('Author email', { exact: true }).fill(`reader.${run}@example.net`);
-            await page.getByLabel('Body', { exact: true }).fill('Thanks for the write-up.');
-            await page.getByRole('combobox', { name: 'Status', exact: true }).click();
-            await page.getByRole('option', { name: 'Pending', exact: true }).click();
-            await page.getByRole('button', { name: 'Create', exact: true }).click();
-            await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
+            await filePending(page, reader, 'en');
         }
 
         await page.goto(`/admin/forge/comments?tab=pending&search=${encodeURIComponent(run)}`);
@@ -297,4 +380,15 @@ test.describe('on a phone', () => {
             })
             .toBe(true);
     });
+});
+
+test('a page that goes with the focus in a field leaves no warning', async ({ page }) => {
+    const warnings: string[] = [];
+    page.on('console', (message) => message.type() === 'warning' && warnings.push(message.text()));
+    await page.goto('/admin/forge/posts');
+    await navigation(page).getByRole('link', { name: 'New post', exact: true }).click();
+    await page.getByLabel('Title', { exact: true }).focus();
+    await page.goBack();
+    await expect(page.getByRole('heading', { level: 1, name: 'Posts', exact: true })).toBeVisible();
+    expect(warnings).toEqual([]);
 });

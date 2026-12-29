@@ -13,7 +13,7 @@ use crate::hash::content_hash;
 use crate::panel::AnyPanel;
 use crate::schema;
 use crate::table::{TableAccess, TableSpec};
-use crate::{PanelUser, Resource, i18n, tenancy};
+use crate::{PanelUser, Resource, i18n, icon_nodes, tenancy};
 
 /// Tells a form or a table apart from every other that the process builds, for what a request keeps of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,10 +122,12 @@ pub struct TableAnswer {
     /// [`Panel::resources_with`](crate::Panel::resources_with)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added_columns: Vec<schema::Column>,
-    /// What the user may see and change of the options that the export's dialog asks for.
-    pub export_options: FieldAccess,
-    /// What the user may see and change of the options that the import's dialog asks for.
-    pub import_options: FieldAccess,
+    /// What the user may see and change of the options that the export's dialog asks for, for one who may
+    /// export.
+    pub export_options: Option<FieldAccess>,
+    /// What the user may see and change of the options that the import's dialog asks for, for one who may
+    /// import.
+    pub import_options: Option<FieldAccess>,
 }
 
 /// What one request shows of a resource's schema, which [`ResourceSchema::schema_answer`] finds:
@@ -145,6 +147,9 @@ pub struct SchemaAnswer {
     /// The links of the pages above the resource's: its cluster's, its parent's list and record.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub breadcrumbs: Vec<schema::Breadcrumb>,
+    /// Whether the panel or the resource opens the records' reads to AI.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open_to_ai: bool,
     /// The table.
     pub table: TableAnswer,
     /// The modals of the table's actions, or none for a guest, whom the table offers no action.
@@ -190,7 +195,7 @@ impl Revisions {
 /// whose related records a policy withholds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) enum PageForm {
-    Seen(FieldAccess),
+    Seen(Box<FieldAccess>),
     OfRecord(schema::Form),
 }
 
@@ -262,6 +267,13 @@ impl PageAnswer {
     // The list's table, without its actions and the records that its filters offer.
     pub(crate) fn table<U>(&self, resource: &dyn Resource<U>) -> schema::Table {
         table_schema_for(resource, &self.resource.table, self.form.is_none())
+    }
+
+    // The drawings follow from the schema, so its key leaves them out.
+    pub(crate) fn drawn_schema<U>(&self, resource: &dyn Resource<U>) -> schema::Resource {
+        let mut schema = self.schema(resource);
+        schema.icon_nodes = icon_nodes::of(&schema);
+        schema
     }
 
     pub(crate) fn schema<U>(&self, resource: &dyn Resource<U>) -> schema::Resource {

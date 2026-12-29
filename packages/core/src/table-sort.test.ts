@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import translations from '../lang/en.json';
 import { wordsOf } from '../test/words';
-import { defaultLevels, levelParam, MAX_SORT_LEVELS, sortChoices, sortLevels, sortParam } from './table-sort';
+import {
+    defaultLevels,
+    headingsSort,
+    levelParam,
+    MAX_SORT_LEVELS,
+    sortChoices,
+    sortLevels,
+    sortParam,
+} from './table-sort';
 
 const t = wordsOf(translations);
 
@@ -24,6 +32,19 @@ describe('table sort', () => {
             descending: false,
         }));
         expect(sortParam(levels)?.split(',')).toHaveLength(MAX_SORT_LEVELS);
+    });
+
+    it('leaves the order to the headings where they stay in view and give the default back', () => {
+        const [title, hidden] = [
+            { name: 'title', sortable: true },
+            { name: 'views', sortable: true, visibleFrom: 'xl' as const },
+        ];
+        const by = (column: string) => ({ column, descending: true });
+        expect(headingsSort({}, [title])).toBe(true);
+        expect(headingsSort({ defaultSort: by('title') }, [title])).toBe(true);
+        expect(headingsSort({ defaultSort: by('created_at') }, [title])).toBe(false);
+        expect(headingsSort({ defaultSort: by('title'), defaultSortThen: [by('id')] }, [title])).toBe(false);
+        expect(headingsSort({}, [title, hidden])).toBe(false);
     });
 
     it('reads the levels back from what it writes', () => {
@@ -64,7 +85,12 @@ describe('table sort', () => {
             expect(defaults).toEqual([stage, published]);
             const { choices, value } = sortChoices(columns, [stage, published], defaults, t);
             expect(value).toBe('');
-            expect(choices.find((choice) => choice.value === value)?.label).toBe('Default order');
+            // A default order by a column that the list hides is named when the table's columns come along.
+            const label = (options: { choices: { value: string; label: string }[] }) =>
+                options.choices.find((choice) => choice.value === '')?.label;
+            expect(label({ choices })).toBe('Default order');
+            const all = [...columns, { name: 'published_at', label: 'Published at', sortable: true }];
+            expect(label(sortChoices(columns, [], defaults, t, all))).toBe('Default (Stage, then Published at)');
         });
 
         it('shows a sort of one sortable column as that column’s choice', () => {

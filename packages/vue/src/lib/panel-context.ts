@@ -1,36 +1,27 @@
-import { directionOf, placeOf, translator, type Auth, type Panel, type Place, type Translator } from '@halogenhq/core';
+import { localeOf, placeOf, type Auth, type Locale, type Panel, type Place } from '@halogenhq/core';
 import { usePage } from '@inertiajs/vue3';
 import { computed, inject, type App, type ComputedRef, type InjectionKey } from 'vue';
 import { useKept } from '@/lib/use-kept';
 
-export type Locale = {
-    t: Translator;
-    timeZone: string;
-    formattingLocale: string;
-    // The messages' own, in which a country, a currency or a language is named.
-    language: string;
-    direction: 'ltr' | 'rtl';
-};
-
-export type PanelContext = {
+type PanelContext = {
     panel: ComputedRef<Panel>;
     auth: ComputedRef<Auth>;
     locale: ComputedRef<Locale>;
     place: ComputedRef<Place>;
 };
 
-export const PANEL_CONTEXT: InjectionKey<PanelContext> = Symbol('halogen-panel');
+const PANEL_CONTEXT: InjectionKey<PanelContext> = Symbol('halogen-panel');
 
 // What the pages of a panel share and most responses bring unchanged. The app provides it to every component, a page
 // without a layout and a host's component included, and a test provides its own.
-export function panelContext(): PanelContext {
+function panelContext(): PanelContext {
     const page = usePage();
     const panel = useKept(() => page.props.panel);
     const auth = useKept(() => page.props.auth);
     const place = useKept(() => placeOf(page));
     let source: string | undefined;
     const locale = computed((previous?: Locale) => {
-        const { locale: tag, catalogUrl, timezone, formattingLocale } = panel.value ?? {};
+        const { locale: tag, catalogUrl, timezone, formattingLocale } = panel.value ?? ({} as Panel);
         const next = JSON.stringify([tag, catalogUrl, timezone, formattingLocale]);
         if (previous && next === source) return previous;
         source = next;
@@ -41,19 +32,6 @@ export function panelContext(): PanelContext {
 
 export function providePanel(app: App): void {
     app.provide(PANEL_CONTEXT, panelContext());
-}
-
-export function localeOf(
-    panel: Partial<Pick<Panel, 'locale' | 'catalogUrl' | 'timezone' | 'formattingLocale'>>,
-): Locale {
-    const t = translator({ panel: { locale: panel.locale, catalogUrl: panel.catalogUrl } });
-    return {
-        t,
-        timeZone: panel.timezone ?? '',
-        formattingLocale: panel.formattingLocale ?? '',
-        language: (panel.formattingLocale ?? '').split('-')[0],
-        direction: directionOf(t),
-    };
 }
 
 export function usePanel(): ComputedRef<Panel> {

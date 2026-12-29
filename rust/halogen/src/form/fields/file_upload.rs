@@ -9,9 +9,8 @@ use std::sync::Arc;
 use laravel::context;
 use laravel::db::{self, AfterCommitError, TransactionObserver, TransactionOutcome};
 use laravel::http::UploadedFile;
-use laravel::storage::{self, Disk};
+use laravel::storage::{self, DeleteFailed, Disk};
 use laravel::stream::TryStreamExt;
-use laravel::time::ToSpan;
 use laravel::validation::{self, InputValue, InvalidInput, Message, Rule, RuleError, ValidationRule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -21,20 +20,22 @@ use super::repeater_relationship::ItemKeys;
 use super::rich_editor::Content;
 use crate::broadcast::key_text;
 use crate::collaboration::sync::Attachment;
+use crate::file_details::{all_file_details, link_end};
 use crate::form::with_attribute;
-use crate::form::{Field, FieldAccess, FormSpec, FormValue, List, Operation, RuleKind, Wording, field};
+use crate::form::{Field, FieldAccess, FormSpec, FormValue, List, Operation, RuleKind, Wording, field, fields_of_page};
 use crate::model_column::{FileNames, FilePath, ModelColumn};
 use crate::resource::BoxFuture;
-use crate::schema::props::FileUrls;
+use crate::resource::engine::record_files::FileHolders;
+use crate::schema::props::{FileDetailsByPath, FileUrls};
 use crate::schema::{self, AspectRatio, ImageDimensions, PanelLayout};
 
 pub(crate) const TEMPORARY_DIRECTORY: &str = "halogen-tmp";
 
 pub(crate) const UPLOAD_LIFETIME_HOURS: i64 = 24;
 
-const LINK_LIFETIME_MINUTES: i64 = 30;
-
 const AVATAR_SIZE: u32 = 500;
+
+const STORED_NAME_LENGTH: usize = 40;
 
 /// Who may download a stored file: anyone with its URL, or only the holders of a signed URL that
 /// expires.
@@ -68,8 +69,20 @@ impl FileStorage {
         }
     }
 
-    fn disk(&self) -> laravel::Result<Disk> {
+    /// The name of the disk, or none for the application's default.
+    pub(crate) fn named(&self) -> Option<&str> {
+        self.disk.as_deref()
+    }
+
+    pub(crate) fn disk(&self) -> laravel::Result<Disk> {
         disk(self.disk.as_deref())
+    }
+
+    pub(crate) fn disk_name(&self) -> String {
+        match &self.disk {
+            Some(name) => name.clone(),
+            None => laravel::config().filesystems.default.clone(),
+        }
     }
 
     pub(crate) async fn exists(&self, path: &str) -> laravel::Result<bool> {
@@ -81,7 +94,7 @@ impl FileStorage {
         if self.is_public() {
             disk.url(path).await
         } else {
-            disk.temporary_url(path, LINK_LIFETIME_MINUTES.minutes()).await
+            disk.temporary_url(path, link_end()?).await
         }
     }
 
@@ -90,7 +103,7 @@ impl FileStorage {
         if let Some(name) = name {
             download = download.name(name);
         }
-        download.temporary_url(LINK_LIFETIME_MINUTES.minutes()).await
+        download.temporary_url(link_end()?).await
     }
 }
 
@@ -135,7 +148,11 @@ pub(crate) struct Upload {
     pub(super) content: Option<Content>,
     pub(super) names: Option<&'static str>,
     pub(super) downloadable: bool,
+    pub(super) openable: bool,
     pub(super) file_name: Option<FileNameFn>,
+    // Whether the column holds a JSON list of paths.
+    pub(super) list: bool,
+    pub(super) without_deleting_with_record: bool,
 }
 
 impl Upload {
@@ -149,6 +166,18 @@ impl Upload {
 
     pub(crate) fn content(&self) -> Option<&Content> {
         self.content.as_ref()
+    }
+
+    pub(crate) fn storage(&self) -> &FileStorage {
+        &self.storage
+    }
+
+    pub(crate) fn directory(&self) -> &str {
+        &self.directory
+    }
+
+    pub(crate) fn is_list(&self) -> bool {
+        self.list
     }
 
     async fn base(&self) -> laravel::Result<Option<String>> {
@@ -210,16 +239,16 @@ impl Upload {
         let file = match &self.file_name {
             Some(FileNameFn(file_name)) => format!(
                 "{}/{}",
-                laravel::str::random(40),
+                laravel::str::random(STORED_NAME_LENGTH),
                 safe_name(&file_name(&safe_name(name)))
             ),
             None => {
                 let stored = temporary.rsplit('/').next().unwrap_or(temporary);
                 match stored.rsplit_once('.') {
                     Some((_, extension)) if !extension.is_empty() => {
-                        format!("{}.{extension}", laravel::str::random(40))
+                        format!("{}.{extension}", laravel::str::random(STORED_NAME_LENGTH))
                     }
-                    _ => laravel::str::random(40),
+                    _ => laravel::str::random(STORED_NAME_LENGTH),
                 }
             }
         };
@@ -227,6 +256,23 @@ impl Upload {
             "" => file,
             directory => format!("{directory}/{file}"),
         }
+    }
+
+    // The random part of `path`, when `destination` gave it. Any other path, such as a default image's that the host
+    // put there, or one that reached the column past the field, names a file that isn't the field's.
+    pub(crate) fn stored_name<'p>(&self, path: &'p str) -> Option<&'p str> {
+        let file = match self.directory.as_str() {
+            "" => path,
+            directory => path.strip_prefix(directory)?.strip_prefix('/')?,
+        };
+        let (name, rest) = file.split_at(file.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(file.len()));
+        let is_file = match rest.split_at_checked(1) {
+            None => true,
+            Some((".", extension)) => !extension.contains(['/', '\\']),
+            Some(("/", given)) => !given.is_empty() && safe_name(given) == given,
+            Some(_) => false,
+        };
+        (name.len() == STORED_NAME_LENGTH && is_file).then_some(name)
     }
 }
 
@@ -449,7 +495,6 @@ struct Display {
     automatically_resize_to_width: Option<u32>,
     min_files: Option<u32>,
     max_files: Option<u32>,
-    openable: bool,
     without_previews: bool,
     without_deleting: bool,
     without_pasting: bool,
@@ -492,7 +537,7 @@ struct FileUploadSpec {
     field: Field,
     multiple: bool,
     reorderable: bool,
-    reorderable_with_buttons: bool,
+    without_reordering_buttons: bool,
     display: Display,
 }
 
@@ -502,7 +547,7 @@ impl<M, V> std::fmt::Debug for FileUpload<M, V> {
             .debug_struct("FileUpload")
             .field("multiple", &self.spec.multiple)
             .field("reorderable", &self.spec.reorderable)
-            .field("reorderable_with_buttons", &self.spec.reorderable_with_buttons)
+            .field("without_reordering_buttons", &self.spec.without_reordering_buttons)
             .finish_non_exhaustive()
     }
 }
@@ -520,13 +565,16 @@ impl<M, V> FileUpload<M, V> {
         if V::LIST {
             field.set_default(Value::Array(Vec::new()));
         }
-        field.set_upload(Upload::default());
+        field.set_upload(Upload {
+            list: V::LIST,
+            ..Upload::default()
+        });
         Self {
             spec: FileUploadSpec {
                 field,
                 multiple: V::LIST,
                 reorderable: false,
-                reorderable_with_buttons: false,
+                without_reordering_buttons: false,
                 display: Display::default(),
             },
             model: PhantomData,
@@ -666,23 +714,24 @@ impl<M, V> FileUpload<M, V> {
         self
     }
 
-    /// Adds buttons that move each file of a reorderable list up and down, beside its handle.
-    pub fn reorderable_with_buttons(mut self) -> Self
-    where
-        V: List,
-    {
-        self.spec.reorderable_with_buttons = true;
-        self.reorderable()
-    }
-
     /// Lets the user reorder the files of a list, which the column then holds in their order: by
-    /// dragging a file's handle, or from the keyboard, with Space on the handle, the arrow keys and
-    /// Space again.
+    /// dragging a file's handle, from the keyboard, with Space on the handle, the arrow keys and
+    /// Space again, or with the buttons that move it up and down.
     pub fn reorderable(mut self) -> Self
     where
         V: List,
     {
         self.spec.reorderable = true;
+        self
+    }
+
+    /// Leaves out the buttons that move each file of a [`reorderable`](Self::reorderable) list up and
+    /// down, so that its handle alone moves it.
+    pub fn without_reordering_buttons(mut self) -> Self
+    where
+        V: List,
+    {
+        self.spec.without_reordering_buttons = true;
         self
     }
 
@@ -710,10 +759,12 @@ impl<M, V> FileUpload<M, V> {
         self
     }
 
-    /// Offers a link that opens each stored file in a new tab. A private file's link is signed, and
-    /// shows as its download does.
+    /// Offers a button that opens each stored file over the page: an image, a PDF, audio or video, which
+    /// the server tells by the file's first bytes. Any other file downloads. The buttons show for the
+    /// files that a [`downloadable`](Self::downloadable) field's links do, and each shown file costs a
+    /// read of its disk.
     pub fn openable(mut self) -> Self {
-        self.spec.display.openable = true;
+        self.spec.upload_mut().openable = true;
         self
     }
 
@@ -726,6 +777,14 @@ impl<M, V> FileUpload<M, V> {
     /// Keeps the user from removing a file once it is chosen: they replace one, or add others.
     pub fn without_deleting(mut self) -> Self {
         self.spec.display.without_deleting = true;
+        self
+    }
+
+    /// Keeps the files on their disk when their record is deleted for good, such as files that another
+    /// panel, a custom page or a table of the application's own names. Without it they go with the
+    /// record, once its delete commits, unless a file field of the panel's resources still holds them.
+    pub fn without_deleting_files_with_record(mut self) -> Self {
+        self.spec.upload_mut().without_deleting_with_record = true;
         self
     }
 
@@ -792,7 +851,7 @@ impl FileUploadSpec {
             field: self.field.base(),
             multiple: self.multiple,
             reorderable: self.reorderable,
-            reorderable_with_buttons: self.reorderable_with_buttons,
+            without_reordering_buttons: self.without_reordering_buttons,
             image: rules.image,
             avatar: display.avatar,
             accepted_file_types: rules.accepted_file_types,
@@ -808,7 +867,7 @@ impl FileUploadSpec {
             automatically_crop_to: display.automatically_crop_to,
             automatically_resize_to_width: display.automatically_resize_to_width,
             downloadable: upload.is_some_and(|upload| upload.downloadable),
-            openable: display.openable,
+            openable: upload.is_some_and(|upload| upload.openable),
             without_previews: display.without_previews,
             without_deleting: display.without_deleting,
             without_pasting: display.without_pasting,
@@ -836,6 +895,12 @@ struct Token {
 enum Holder {
     Session(String),
     Document(String),
+}
+
+impl Token {
+    fn is_of_document(&self) -> bool {
+        matches!(self.holder, Holder::Document(_))
+    }
 }
 
 pub(crate) fn disk(name: Option<&str>) -> laravel::Result<Disk> {
@@ -946,9 +1011,11 @@ fn now() -> i64 {
 #[derive(Default)]
 #[must_use = "a write settles the files it stored"]
 pub struct StoredFiles {
-    uploads: Vec<(Option<String>, String)>,
+    uploads: Vec<WaitingUpload>,
     stored: Vec<(FileStorage, String)>,
-    replaced: Vec<(FileStorage, String)>,
+    replaced: Vec<RecordFile>,
+    // Where another record may hold a replaced file, which then stays.
+    holders: Option<FileHolders>,
     attached: Vec<Attached>,
     // What a related value wrote outside the save's transaction, such as a media's file, undoes once it rolls back.
     rollbacks: Vec<Rollback>,
@@ -973,11 +1040,21 @@ impl fmt::Debug for StoredFiles {
     }
 }
 
+/// An upload's disk and path, where it waits for a save.
+pub(crate) type WaitingUpload = (Option<String>, String);
+
 #[derive(Debug)]
 struct Attached {
     field: &'static str,
     storage: FileStorage,
-    paths: BTreeMap<String, String>,
+    files: BTreeMap<String, AttachedFile>,
+}
+
+#[derive(Debug)]
+struct AttachedFile {
+    path: String,
+    // The document's own upload, which its draft names until it settles.
+    upload: Option<WaitingUpload>,
 }
 
 impl StoredFiles {
@@ -990,7 +1067,7 @@ impl StoredFiles {
     /// a write that failed outside a transaction.
     ///
     /// A write that succeeded hands the attachments of the collaborative editors, with the URLs that show them, to the
-    /// update that settles them in their drafts.
+    /// update that settles them in their drafts. Their uploads go once the drafts hold the stored paths.
     pub fn settle<T>(self, written: &laravel::Result<T>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         // The host's own transaction may have committed while the work that waited for the commit failed.
         let saved = written
@@ -1042,6 +1119,11 @@ impl StoredFiles {
         }
     }
 
+    /// Keeps the files that the save replaced and that a row of `holders` still holds.
+    pub(crate) fn keep_held(&mut self, holders: FileHolders) {
+        self.holders = Some(holders);
+    }
+
     /// Deletes the files that the save stored, as it wrote nothing. The uploads stay, so that the user
     /// can save again.
     pub(crate) async fn discard(self) {
@@ -1056,19 +1138,12 @@ impl StoredFiles {
     async fn end(self, outcome: TransactionOutcome) {
         match outcome {
             TransactionOutcome::Committed => {
-                for (files, path) in &self.uploads {
-                    let deleted = match disk(files.as_deref()) {
-                        Ok(disk) => disk.delete(path).await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = deleted {
-                        laravel::report(error);
-                    }
-                }
-                delete_all(self.replaced).await;
+                delete_uploads(self.uploads).await;
+                delete_replaced(&self.replaced, self.holders).await;
             }
             TransactionOutcome::RolledBack => {
-                delete_all(self.stored).await;
+                let stored = self.stored.iter();
+                delete_files(stored.map(|(storage, path)| (storage.named(), path.as_str())).collect()).await;
                 for rollback in self.rollbacks {
                     rollback.await;
                 }
@@ -1080,27 +1155,93 @@ impl StoredFiles {
 
 async fn attach(attached: Vec<Attached>) {
     let mut documents = BTreeMap::new();
-    for Attached { field, storage, paths } in attached {
+    for Attached { field, storage, files } in attached {
         let mut attachments = BTreeMap::new();
-        for (token, path) in paths {
+        for (token, AttachedFile { path, upload }) in files {
             // Without its URL, the image shows from the one that the edit page gives its path.
             let url = storage.url(&path).await.map_err(laravel::report).ok();
-            attachments.insert(token, Attachment { path, url });
+            attachments.insert(token, Attachment { path, url, upload });
         }
         documents.insert(field.to_owned(), attachments);
     }
     crate::collaboration::sync::attached(documents);
 }
 
-async fn delete_all(files: Vec<(FileStorage, String)>) {
-    for (storage, path) in files {
-        let deleted = match storage.disk() {
-            Ok(disk) => disk.delete(&path).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = deleted {
-            laravel::report(error);
+pub(crate) async fn delete_uploads(uploads: Vec<WaitingUpload>) {
+    delete_files(
+        uploads
+            .iter()
+            .map(|(files, path)| (files.as_deref(), path.as_str()))
+            .collect(),
+    )
+    .await;
+}
+
+/// Deletes the files, each named by its disk and its path, and reports and returns those that it can't delete.
+async fn delete_files<'f>(files: Vec<(Option<&'f str>, &'f str)>) -> BTreeSet<(Option<&'f str>, String)> {
+    let mut disks: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
+    for (name, path) in files {
+        disks.entry(name).or_default().push(path);
+    }
+    let mut kept = BTreeSet::new();
+    for (name, paths) in disks {
+        match disk(name) {
+            Ok(disk) => {
+                for (path, error) in delete_paths(&disk, &paths).await {
+                    laravel::report(error);
+                    kept.insert((name, path));
+                }
+            }
+            Err(error) => {
+                laravel::report(error);
+                kept.extend(paths.into_iter().map(|path| (name, path.to_owned())));
+            }
         }
+    }
+    kept
+}
+
+/// Deletes the files of `disk` at `paths`, and returns those that are left, each as `paths` names it.
+pub(crate) async fn delete_paths(disk: &Disk, paths: &[&str]) -> Vec<(String, laravel::Error)> {
+    let Err(error) = disk.delete_many(paths).await else {
+        return Vec::new();
+    };
+    let mut left = Vec::new();
+    if let Some(failed) = error.downcast_ref::<DeleteFailed>() {
+        let given: BTreeMap<String, &str> = paths.iter().map(|path| (normalized(path), *path)).collect();
+        for (path, error) in failed.failures() {
+            let path = given.get(path).copied().unwrap_or(path);
+            left.push((path.to_owned(), error.clone()));
+        }
+    } else {
+        // The disk refuses every path when one is invalid.
+        for path in paths {
+            if let Err(error) = disk.delete(path).await {
+                left.push(((*path).to_owned(), error));
+            }
+        }
+    }
+    left
+}
+
+/// `path` as a disk's errors name it.
+fn normalized(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !matches!(*segment, "" | "."))
+        .collect();
+    segments.join("/")
+}
+
+async fn delete_replaced(replaced: &[RecordFile], holders: Option<FileHolders>) {
+    let unheld = match holders {
+        Some(holders) => holders.unheld(replaced).await,
+        None => Ok(replaced.iter().collect()),
+    };
+    match unheld {
+        Ok(unheld) => _ = delete_record_files(unheld).await,
+        // Without an answer from the database, another record may hold them.
+        Err(error) => laravel::report(error),
     }
 }
 
@@ -1116,7 +1257,7 @@ struct Settling<'a> {
     document: Option<String>,
     errors: InvalidInput,
     pending: Vec<Pending>,
-    replaced: Vec<(FileStorage, String)>,
+    replaced: Vec<RecordFile>,
     attached: Vec<Attached>,
 }
 
@@ -1179,6 +1320,7 @@ impl Settling<'_> {
                 invalid(&mut self.errors, None);
                 break;
             }
+            let upload_of_document = token.is_of_document().then(|| (token.disk.clone(), token.path.clone()));
             let shared = self
                 .pending
                 .iter()
@@ -1201,7 +1343,13 @@ impl Settling<'_> {
                 }
             };
             if collaborative {
-                attached.insert(item.clone(), destination.clone());
+                attached.insert(
+                    item.clone(),
+                    AttachedFile {
+                        path: destination.clone(),
+                        upload: upload_of_document,
+                    },
+                );
             }
             settled.insert(item, destination);
         }
@@ -1209,7 +1357,7 @@ impl Settling<'_> {
             self.attached.push(Attached {
                 field: field.name(),
                 storage: upload.storage.clone(),
-                paths: attached,
+                files: attached,
             });
         }
         // Rich content holds its public files by their URLs, as Filament stores them.
@@ -1279,14 +1427,23 @@ pub(crate) async fn store_files(
         replaced: Vec::new(),
         attached: Vec::new(),
     };
-    for field in form.fields() {
+    let operation = if record.is_some() {
+        Operation::Edit
+    } else {
+        Operation::Create
+    };
+    let fields = fields_of_page(form.fields(), operation);
+    for &field in &fields {
         let Some(upload) = field.upload() else {
             continue;
         };
         if let Some(column) = upload.names {
             // The names come from what the record held and from the uploads, never from the input.
-            let held = record.map_or(Value::Null, |record| record[column].clone());
-            values.insert(column.to_owned(), held);
+            values.remove(column);
+            if values.contains_key(field.name()) {
+                let held = record.map_or(Value::Null, |record| record[column].clone());
+                values.insert(column.to_owned(), held);
+            }
         }
         if values.contains_key(field.name()) {
             let base = upload.base().await?;
@@ -1297,11 +1454,11 @@ pub(crate) async fn store_files(
             settling
                 .field(field, field.name(), field.name(), values, &stored, &mut kept)
                 .await?;
-            replace(&mut settling, upload, stored, &kept);
+            replace(&mut settling, upload, field.name(), stored, &kept);
         }
     }
-    let lists: Vec<&Field> = form
-        .fields()
+    let lists: Vec<&Field> = fields
+        .into_iter()
         .filter(|field| field.items().is_some() && values.contains_key(field.name()))
         .collect();
     let mut kept = BTreeMap::new();
@@ -1315,7 +1472,7 @@ pub(crate) async fn store_files(
     settle_items(&mut settling, lists, values, "", "", &held, &mut kept).await?;
     for (path, held) in held {
         let kept = kept.remove(&path).unwrap_or_default();
-        replace(&mut settling, held.upload, held.paths, &kept);
+        replace(&mut settling, held.upload, &path, held.paths, &kept);
     }
     if !settling.errors.is_empty() {
         return Err(settling.errors.into());
@@ -1340,19 +1497,28 @@ pub(crate) async fn store_files(
             files.discard().await;
             return Err(error);
         }
-        files.uploads.push((token.disk, token.path));
+        // The draft names a document's upload until it settles.
+        if !token.is_of_document() {
+            files.uploads.push((token.disk, token.path));
+        }
         files.stored.push((storage, destination));
     }
     Ok(files)
 }
 
-fn replace(settling: &mut Settling<'_>, upload: &Upload, stored: BTreeSet<String>, kept: &BTreeSet<String>) {
-    settling.replaced.extend(
-        stored
-            .into_iter()
-            .filter(|path| !kept.contains(path))
-            .map(|path| (upload.storage.clone(), path)),
-    );
+fn replace(
+    settling: &mut Settling<'_>,
+    upload: &Upload,
+    field: &str,
+    stored: BTreeSet<String>,
+    kept: &BTreeSet<String>,
+) {
+    let replaced = stored.into_iter().filter(|path| !kept.contains(path)).map(|path| {
+        // The path of a file that no save stored names it.
+        let name = upload.stored_name(&path).unwrap_or(&path).to_owned();
+        record_file(upload, field, path, name)
+    });
+    settling.replaced.extend(replaced);
 }
 
 struct HeldFiles<'a> {
@@ -1516,11 +1682,94 @@ fn settle_items<'a>(
     })
 }
 
+/// Empties the file fields of `form` in `values`, and those of its lists' items, and takes the attached images out of
+/// its content.
+pub(crate) async fn detach_files(form: &FormSpec, values: &mut Map<String, Value>) -> laravel::Result<()> {
+    detach_fields(form.fields().collect(), values).await
+}
+
+fn detach_fields<'a>(fields: Vec<&'a Field>, values: &'a mut Map<String, Value>) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        for field in fields {
+            let Some(value) = values.get_mut(field.name()) else {
+                continue;
+            };
+            if let Some(upload) = field.upload() {
+                match (&upload.content, &mut *value) {
+                    (Some(content), value) => content.detach(value, upload.base().await?.as_deref()),
+                    (None, Value::Array(paths)) => paths.clear(),
+                    (None, value) => *value = Value::Null,
+                }
+            } else if let Some(items) = field.items() {
+                for entry in items.entries_mut(value) {
+                    if let Some((kind, item)) = items.kind_of_mut(entry) {
+                        detach_fields(kind.form.fields().collect(), item).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A file that a save of a form stored, which a record holds.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordFile {
+    pub(crate) storage: FileStorage,
+    pub(crate) directory: String,
+    pub(crate) path: String,
+    // The random part of the path, which names the file alone.
+    pub(crate) name: String,
+    // The field of the form that holds it, itself or in its items.
+    pub(crate) field: String,
+    pub(crate) stays: bool,
+}
+
+/// Deletes the files, and reports and returns those that it can't delete.
+pub(crate) async fn delete_record_files(files: Vec<&RecordFile>) -> Vec<&RecordFile> {
+    let kept = delete_files(
+        files
+            .iter()
+            .map(|file| (file.storage.named(), file.path.as_str()))
+            .collect(),
+    )
+    .await;
+    files
+        .into_iter()
+        .filter(|file| kept.contains(&(file.storage.named(), file.path.clone())))
+        .collect()
+}
+
+/// The files that a save of `form` stored, which `record` holds in its file fields, in the items of its lists and as
+/// the attachments of its content.
+pub(crate) async fn record_files(form: &FormSpec, record: &Value) -> laravel::Result<Vec<RecordFile>> {
+    let mut files = Vec::new();
+    for (field, HeldFiles { upload, paths, .. }) in held_files(form.fields(), record, true).await? {
+        for path in paths {
+            if let Some(name) = upload.stored_name(&path).map(str::to_owned) {
+                files.push(record_file(upload, &field, path, name));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn record_file(upload: &Upload, field: &str, path: String, name: String) -> RecordFile {
+    RecordFile {
+        storage: upload.storage.clone(),
+        directory: upload.directory.clone(),
+        path,
+        name,
+        field: field.split('.').next().unwrap_or(field).to_owned(),
+        stays: upload.without_deleting_with_record,
+    }
+}
+
 pub(crate) fn has_uploads(form: &FormSpec) -> bool {
     form.fields().any(uploads)
 }
 
-pub(super) fn uploads(field: &Field) -> bool {
+pub(crate) fn uploads(field: &Field) -> bool {
     field.upload().is_some()
         || field
             .items()
@@ -1533,15 +1782,16 @@ pub(crate) fn upload_rules(
     path: &str,
     operation: Operation,
 ) -> laravel::Result<FileRules> {
-    let (field, locked) = located(fields.iter().copied(), access, path)
-        .filter(|(field, _)| field.upload().is_some() || field.related_uploads().is_some())
-        .ok_or_else(|| laravel::abort(404))?;
-    let name = path.split('.').next().unwrap_or(path);
-    let owner = fields.iter().copied().find(|field| field.name() == name);
-    let writable = |field: &Field| field.is_writable_on(operation);
-    if locked || !owner.is_some_and(writable) || !writable(field) {
-        return Err(laravel::abort(403));
+    let takes_files = |field: &Field| field.upload().is_some() || field.related_uploads().is_some();
+    if located(fields.iter().copied(), access, path, operation, &takes_files).is_none() {
+        return Err(laravel::abort(404));
     }
+    let writable = fields.iter().copied().filter(|field| field.is_writable_on(operation));
+    let (field, _) = located(writable, access, path, operation, &|field| {
+        takes_files(field) && field.is_writable_on(operation)
+    })
+    .filter(|(_, locked)| !locked)
+    .ok_or_else(|| laravel::abort(403))?;
     let mut rules = field
         .upload()
         .map(Upload::rules)
@@ -1560,7 +1810,7 @@ impl FormSpec {
         operation: Operation,
     ) -> laravel::Result<FileRules> {
         let fields: Vec<_> = self.fields().collect();
-        upload_rules(&fields, &self.access(user).await?, path, operation)
+        upload_rules(&fields, &self.field_access(user).await?, path, operation)
     }
 }
 
@@ -1633,6 +1883,37 @@ pub(crate) async fn download_urls<'a>(
     Ok(urls)
 }
 
+pub(crate) fn opens_files(field: &Field) -> bool {
+    field.upload().is_some_and(|upload| upload.openable)
+        || field
+            .items()
+            .is_some_and(|items| items.kinds().iter().any(|kind| kind.form.fields().any(opens_files)))
+}
+
+/// What the browser may open of the files that the `openable` fields of `record` hold, as [`file_urls`] gives the URLs,
+/// or none without such a field.
+pub(crate) async fn file_details<'a>(
+    fields: impl IntoIterator<Item = &'a Field>,
+    record: &'a Value,
+    can_view: bool,
+) -> laravel::Result<Option<FileDetailsByPath>> {
+    let fields: Vec<&Field> = fields.into_iter().collect();
+    if !fields.iter().copied().any(opens_files) {
+        return Ok(None);
+    }
+    let mut details = FileDetailsByPath::default();
+    for (field, files) in held_files(fields, record, can_view).await? {
+        if !files.upload.openable {
+            continue;
+        }
+        let name = |path: &String| files.names.get(path).and_then(Value::as_str);
+        let named = files.paths.iter().map(|path| (path.as_str(), name(path)));
+        let read = all_file_details(&files.upload.storage, named).await?;
+        details.0.insert(field, files.paths.iter().cloned().zip(read).collect());
+    }
+    Ok(Some(details))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1648,9 +1929,69 @@ mod tests {
     use crate::action::InputField;
     use crate::form::{Form, FormComponentSpec, Operation, Repeater, TextInput};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
 
     fn schema<V: 'static>(field: FileUpload<Post, V>) -> Value {
         serde_json::to_value(field.spec.to_schema()).unwrap()
+    }
+
+    fn application() -> laravel::Application {
+        laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create()
+    }
+
+    #[laravel::test(app = application)]
+    async fn a_file_that_the_disk_keeps_leaves_the_others_to_go(_app: laravel::Application) -> laravel::Result<()> {
+        let covers = storage::fake("local")?;
+        // The disk deletes no directory as a file.
+        covers.put("covers/stuck.png/in-the-way", "").await?;
+        let left = async |kept: &str| -> laravel::Result<Vec<String>> {
+            covers.put("covers/gone.png", "png").await?;
+            let left = delete_paths(&storage::disk("local")?, &[kept, "covers/gone.png"]).await;
+            covers.assert_missing("covers/gone.png").await;
+            Ok(left.into_iter().map(|(path, _)| path).collect())
+        };
+
+        assert_eq!(left("covers//stuck.png").await?, ["covers//stuck.png"]);
+        assert_eq!(left("../secret.png").await?, ["../secret.png"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_is_the_fields_own_when_a_save_could_have_given_it() {
+        let name = "a".repeat(STORED_NAME_LENGTH);
+        let mut upload = Upload {
+            directory: "covers".into(),
+            ..Upload::default()
+        };
+        for path in [
+            upload.destination("Cover.PNG", "halogen-tmp/1/x.png"),
+            upload.destination("cover", "halogen-tmp/1/x"),
+        ] {
+            assert!(upload.stored_name(&path).is_some(), "{path}");
+        }
+        for path in [
+            "covers/default.png".to_owned(),
+            format!("{name}.png"),
+            format!("avatars/{name}.png"),
+            format!("covers/2027/{name}.png"),
+            format!("covers/../covers/{name}.png"),
+            format!("covers/{name}x.png"),
+            format!("covers/{name}/"),
+            format!("covers/{name}/.."),
+            format!("covers/{name}/../../secret.txt"),
+            format!("covers/{name}.png/../../secret.txt"),
+        ] {
+            assert_eq!(upload.stored_name(&path), None, "{path}");
+        }
+
+        upload.file_name = Some(FileNameFn(Arc::new(|name: &str| name.to_lowercase())));
+        let path = upload.destination("Ảnh bìa.PNG", "halogen-tmp/1/x.png");
+        assert!(upload.stored_name(&path).is_some(), "{path}");
+        upload.directory = String::new();
+        assert_eq!(upload.stored_name(&format!("{name}.png")), Some(name.as_str()));
+        assert_eq!(upload.stored_name(&format!("covers/{name}.png")), None);
     }
 
     #[test]
@@ -1733,10 +2074,10 @@ mod tests {
             .spec
             .field
             .field_rules()
-            .rules(false, None)
+            .rules(false, None, None)
             .len();
         let limited = FileUpload::new(Post::TAGS).min_files(1).max_files(10).spec.field;
-        assert_eq!(limited.field_rules().rules(false, None).len(), plain + 2);
+        assert_eq!(limited.field_rules().rules(false, None, None).len(), plain + 2);
     }
 
     #[test]
@@ -1907,6 +2248,22 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_takes_the_rules_of_its_pages_field() {
+        let form = Form::<Post>::new().components((
+            FileUpload::new(Post::BODY).hidden_on(Operation::Edit),
+            FileUpload::new(Post::BODY).image().hidden_on(Operation::Create),
+        ));
+        let fields: Vec<&Field> = form.fields().collect();
+        let is_image = |operation| {
+            upload_rules(&fields, &FieldAccess::default(), "body", operation)
+                .unwrap()
+                .image
+        };
+        assert!(!is_image(Operation::Create));
+        assert!(is_image(Operation::Edit));
+    }
+
+    #[test]
     fn a_repeater_items_file_field_uploads_by_its_path() {
         let form = Form::<Post>::new().components((
             FileUpload::new(Post::BODY),
@@ -1940,19 +2297,31 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_leaves_the_files_out_of_the_fields_and_the_items() {
+        let form = Form::<Post>::new().components((
+            TextInput::new(Post::TITLE),
+            FileUpload::new(Post::BODY),
+            Repeater::new(Gallery).schema(|photo| {
+                photo.components((TextInput::new(Photo::CAPTION), FileUpload::new(Photo::IMAGE).image()))
+            }),
+        ));
+        let mut values = json!({
+            "title": "Notes",
+            "body": "posts/a.pdf",
+            "gallery": [{ "caption": "Lan", "image": "photos/lan.png" }],
+        });
+        ready(detach_files(&form.spec, values.as_object_mut().unwrap())).unwrap();
+        assert_eq!(
+            values,
+            json!({ "title": "Notes", "body": null, "gallery": [{ "caption": "Lan", "image": null }] })
+        );
+    }
+
+    #[test]
     fn a_file_column_holds_one_path_or_a_list() {
         assert_eq!(paths(&json!("a.png")), BTreeSet::from(["a.png"]));
         assert_eq!(paths(&json!(["a.png", "b.png"])), BTreeSet::from(["a.png", "b.png"]));
         assert!(paths(&Value::Null).is_empty());
-    }
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = std::pin::pin!(future);
-        let waker = std::task::Waker::noop();
-        match future.as_mut().poll(&mut std::task::Context::from_waker(waker)) {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future waited"),
-        }
     }
 
     #[test]

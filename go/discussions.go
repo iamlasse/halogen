@@ -3,6 +3,7 @@ package halogen
 import (
 	"context"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"reflect"
@@ -11,12 +12,19 @@ import (
 
 	"go.laravel.com/auth"
 	"go.laravel.com/broadcast"
+	"go.laravel.com/config"
+	"go.laravel.com/lang"
 	"go.laravel.com/mail"
 	"go.laravel.com/queue"
 
 	"halogenhq.dev/halogen/databasenotifications"
 	"halogenhq.dev/halogen/discussions"
+	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/discussion"
+	"halogenhq.dev/halogen/internal/doctor"
+	"halogenhq.dev/halogen/internal/localize"
+	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/schema"
 )
@@ -28,6 +36,10 @@ import (
 // laravel.Package, as that one is, registers with the panel that takes it. An
 // application that implements its own registers discussions.NewChannel once,
 // which delivers the messages' notifications.
+//
+// An application may implement one of its own. Halogen adds no method to it:
+// what a later release asks of a store is an interface of its own, which a
+// store may implement too.
 type DiscussionStore[U auth.Authenticatable] interface {
 	// Post writes message and returns its ID, a ULID.
 	Post(ctx context.Context, message discussions.Message) (string, error)
@@ -43,12 +55,28 @@ type DiscussionStore[U auth.Authenticatable] interface {
 	// Delete marks the message deleted, which keeps its row, so that its
 	// replies keep their thread.
 	Delete(ctx context.Context, id string) error
+	// ForgetMessage deletes the message's row, that of an answer that never
+	// came.
+	ForgetMessage(ctx context.Context, id string) error
+	// StartAnswer writes an answer of the assistant's that runs, without a
+	// body, and returns its ID, a ULID.
+	StartAnswer(ctx context.Context, answer discussions.Answer) (string, error)
+	// CompleteAnswer writes the Markdown and what the model read of the
+	// running answer whose ID is id, and reports false where it no longer
+	// runs.
+	CompleteAnswer(ctx context.Context, id, body string, read schema.DiscussionAnswerRead) (bool, error)
+	// FailAnswer marks the running answer whose ID is id failed, and reports
+	// false where it no longer runs.
+	FailAnswer(ctx context.Context, id string) (bool, error)
+	// IsAnswering reports whether an answer runs in the context.
+	IsAnswering(ctx context.Context, context discussions.ContextRef) (bool, error)
 	// Latest returns the ID of the context's newest message that isn't
-	// deleted, or "".
+	// deleted, or "". An answer counts once it completed.
 	Latest(ctx context.Context, context discussions.ContextRef) (string, error)
 	// Unread returns how many of the context's messages that reader didn't
 	// write, and that aren't deleted, came after the message seen, or all of
-	// them when seen is empty.
+	// them when seen is empty. An answer counts once it completed, for the
+	// user who asked too.
 	Unread(ctx context.Context, context discussions.ContextRef, reader *U, seen string) (int64, error)
 	// Participants returns the authors of the thread of the message thread,
 	// its own and its replies', whose accounts still exist.
@@ -146,7 +174,14 @@ func (p *panel) discussionProblems(booted map[*resource]bool) []error {
 		problems = append(problems, fmt.Errorf("halogen: the %s panel: %w", p.id, p.discussions.mailProblem))
 	}
 	for _, resource := range p.resources {
-		if !booted[resource] || !resource.hasDiscussions() {
+		if !booted[resource] {
+			continue
+		}
+		asks := resource.exposure(p, bind.InterfaceAI).DiscussionFields != nil
+		if !resource.hasDiscussions() {
+			if asks {
+				problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource lets people ask the assistant in a discussion that no record has: add Discussions to the resource, or drop DiscussionFields", p.id, resource.Labels().Slug))
+			}
 			continue
 		}
 		switch {
@@ -154,6 +189,8 @@ func (p *panel) discussionProblems(booted map[*resource]bool) []error {
 			problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource has discussions, which the panel keeps nowhere: add Discussions to the panel", p.id, resource.Labels().Slug))
 		case resource.isNested():
 			problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource is nested, and a discussion is a top-level resource's: move Discussions to its parent", p.id, resource.Labels().Slug))
+		case asks && p.ai.assistant == nil:
+			problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource lets people ask the assistant in a discussion, an assistant that the panel lacks: add Assistant to the panel, or drop DiscussionFields", p.id, resource.Labels().Slug))
 		}
 	}
 	for _, page := range p.pages {
@@ -165,10 +202,14 @@ func (p *panel) discussionProblems(booted map[*resource]bool) []error {
 	return problems
 }
 
-func (p *panel) discussionFindings(ctx context.Context) []string {
-	var findings []string
+func (p *panel) discussionFindings(ctx context.Context) []doctor.Finding {
+	var findings []doctor.Finding
 	if store := p.discussions.store; store != nil {
-		findings = append(findings, tableFinding(ctx, store.HasTable, "discussion messages", "the discussions keep")...)
+		missing := tableFinding(ctx, store.HasTable, "discussion messages", "the discussions keep")
+		if len(missing) == 0 {
+			missing = p.answerColumnFinding(ctx)
+		}
+		findings = append(findings, missing...)
 	}
 	if drafts := p.collaboration.drafts; drafts != nil {
 		findings = append(findings, tableFinding(ctx, drafts.HasTable, "collaborative drafts", "the collaborative editors sync")...)
@@ -177,13 +218,31 @@ func (p *panel) discussionFindings(ctx context.Context) []string {
 	return findings
 }
 
-func tableFinding(ctx context.Context, hasTable func(context.Context) (bool, error), rows, use string) []string {
-	exists, err := hasTable(ctx)
+func (p *panel) answerColumnFinding(ctx context.Context) []doctor.Finding {
+	store, ok := p.discussions.given.(interface {
+		HasAnswerColumns(ctx context.Context) (bool, error)
+	})
+	if !ok {
+		return nil
+	}
+	exists, err := store.HasAnswerColumns(ctx)
 	if err != nil {
-		return []string{failedFinding(ctx, "The table of "+rows+" can't be read", err)}
+		return []doctor.Finding{failedFinding(ctx, "The table of discussion messages can't be read", err)}
 	}
 	if !exists {
-		return []string{"The database has no table of " + rows + ", which " + use + ": run its migration."}
+		return []doctor.Finding{doctor.Blocker("The table of discussion messages has no columns for the assistant's answers: add `table.ULID(\"answers_id\").Nullable()`, `table.String(\"answer_status\").Length(16).Nullable()` and `table.JSON(\"answer_read\").Nullable()` in a migration.")}
+	}
+
+	return nil
+}
+
+func tableFinding(ctx context.Context, hasTable func(context.Context) (bool, error), rows, use string) []doctor.Finding {
+	exists, err := hasTable(ctx)
+	if err != nil {
+		return []doctor.Finding{failedFinding(ctx, "The table of "+rows+" can't be read", err)}
+	}
+	if !exists {
+		return []doctor.Finding{doctor.Blocker("The database has no table of " + rows + ", which " + use + ": run its migration.")}
 	}
 
 	return nil
@@ -201,7 +260,7 @@ func (p *panel) pruneDiscussions(ctx context.Context) error {
 			continue
 		}
 		slug := resource.Labels().Slug
-		keys, err := store.Keys(ctx, p.path, slug)
+		keys, err := store.Keys(ctx, p.rowsPath(), slug)
 		if err != nil {
 			return err
 		}
@@ -214,7 +273,7 @@ func (p *panel) pruneDiscussions(ctx context.Context) error {
 			if len(gone) == 0 {
 				continue
 			}
-			if _, err := store.Forget(ctx, p.path, slug, gone); err != nil {
+			if _, err := store.Forget(ctx, p.rowsPath(), slug, gone); err != nil {
 				return err
 			}
 		}
@@ -253,12 +312,14 @@ func deliverDiscussion(ctx context.Context, user string, d discussion.Delivery) 
 }
 
 func (p *panel) deliverDiscussion(ctx context.Context, user string, d discussion.Delivery) error {
-	recipient, toast, err := p.reached(ctx, user, d)
+	_, recipient, toast, err := p.reached(ctx, user, d)
 	if err != nil || recipient == nil {
 		return err
 	}
-	if err := p.notifications.store.Store(ctx, user, databasenotifications.Message(toast)); err != nil {
-		return err
+	if p.notifications.isOn() {
+		if err := p.notifications.store.Store(ctx, user, databasenotifications.Message(toast)); err != nil {
+			return err
+		}
 	}
 	if !p.discussions.isMailed(DiscussionReason(d.Reason)) {
 		return nil
@@ -268,30 +329,34 @@ func (p *panel) deliverDiscussion(ctx context.Context, user string, d discussion
 	return err
 }
 
-func (p *panel) reached(ctx context.Context, key string, d discussion.Delivery) (auth.Authenticatable, schema.Notification, error) {
+// The context is in the user's preferred language, or else the panel's, never the author's.
+func (p *panel) reached(ctx context.Context, key string, d discussion.Delivery) (context.Context, auth.Authenticatable, schema.Notification, error) {
 	if p.discussions.store == nil || p.notifications.store == nil {
-		return nil, schema.Notification{}, fmt.Errorf("halogen: the %s panel has no discussions to deliver: add Discussions and DatabaseNotifications to the panel", p.id)
+		return nil, nil, schema.Notification{}, fmt.Errorf("halogen: the %s panel has no discussions to deliver: add Discussions and DatabaseNotifications to the panel", p.id)
 	}
 	users, err := p.discussions.store.users(ctx, []string{key})
 	if err != nil || len(users) == 0 {
-		return nil, schema.Notification{}, err
+		return nil, nil, schema.Notification{}, err
 	}
 	recipient := users[0]
 	_, req, err := restoreRequest(ctx, origin{Panel: p.id}, recipient)
 	if err != nil {
-		return nil, schema.Notification{}, err
+		return nil, nil, schema.Notification{}, err
 	}
-	reached, err := p.reach(req, recipient, d.ContextType, d.ContextKey, optional.Value(d.Tenant))
+	reading := recipientContext(lang.WithLocale(req, p.languages.panelLocale), recipient)
+	reached, err := p.reach(reading, recipient, d.ContextType, d.ContextKey, optional.Value(d.Tenant))
 	if err != nil || reached == nil {
-		return nil, schema.Notification{}, err
+		return nil, nil, schema.Notification{}, err
 	}
 	toast := d.Notification
+	toast.Title = p.discussionTitle(reading, DiscussionReason(d.Reason), d.Author, reached.title)
 	toast.Actions = slices.Clone(toast.Actions)
 	for i := range toast.Actions {
+		toast.Actions[i].Label = p.trans(reading, "discussions.notifications.open", nil)
 		toast.Actions[i].URL = &reached.link
 	}
 
-	return recipient, toast, nil
+	return reading, recipient, toast, nil
 }
 
 // SendDiscussionEmail is the job that mails a discussion's notification to
@@ -302,9 +367,29 @@ func (p *panel) reached(ctx context.Context, key string, d discussion.Delivery) 
 // discussion through then.
 type SendDiscussionEmail[U auth.Authenticatable] struct {
 	// User is the user's key.
-	User string `json:"user"`
-	// Delivery is the notification that the email repeats.
+	User     string
+	delivery discussion.Delivery
+}
+
+type queuedDiscussionEmail struct {
+	User     string              `json:"user"`
 	Delivery discussion.Delivery `json:"delivery"`
+}
+
+// MarshalJSON writes the job as the queue keeps it.
+func (j SendDiscussionEmail[U]) MarshalJSON() ([]byte, error) {
+	return json.Marshal(queuedDiscussionEmail{User: j.User, Delivery: j.delivery})
+}
+
+// UnmarshalJSON reads the job as the queue kept it.
+func (j *SendDiscussionEmail[U]) UnmarshalJSON(data []byte) error {
+	var queued queuedDiscussionEmail
+	if err := json.Unmarshal(data, &queued); err != nil {
+		return err
+	}
+	j.User, j.delivery = queued.User, queued.Delivery
+
+	return nil
 }
 
 // JobName names the job by the panel's user type.
@@ -320,14 +405,14 @@ func (SendDiscussionEmail[U]) JobOptions() queue.Options {
 
 // Handle sends the email to a user who may still read the discussion.
 func (j SendDiscussionEmail[U]) Handle(ctx context.Context) error {
-	p, err := panelFor(ctx, j.Delivery.Panel, reflect.TypeFor[U]())
+	p, err := panelFor(ctx, j.delivery.Panel, reflect.TypeFor[U]())
 	if err != nil {
 		return err
 	}
-	if !p.discussions.isMailed(DiscussionReason(j.Delivery.Reason)) {
+	if !p.discussions.isMailed(DiscussionReason(j.delivery.Reason)) {
 		return nil
 	}
-	recipient, toast, err := p.reached(ctx, j.User, j.Delivery)
+	reading, recipient, toast, err := p.reached(ctx, j.User, j.delivery)
 	if err != nil || recipient == nil {
 		return err
 	}
@@ -336,13 +421,13 @@ func (j SendDiscussionEmail[U]) Handle(ctx context.Context) error {
 		return errors.New("halogen: the discussions' email goes to a mail.Recipient: give the panel's user type a MailAddress method")
 	}
 
-	return mail.To(to).Send(ctx, discussionEmail(p.viewNamespace(), toast))
+	return mail.To(to).Locale(i18n.Locale(reading)).Send(reading, discussionEmail(p.viewNamespace(), toast))
 }
 
 // DiscussionEmail is a discussion's notification by email, which a panel
 // with DiscussionMail sends from a SendDiscussionEmail: who mentioned the
 // user or replied, and where, the start of the message, and the link to the
-// page they reach the discussion on.
+// page they reach the discussion on, in the user's language.
 type DiscussionEmail struct {
 	// Title is the notification's title, the email's subject.
 	Title string
@@ -356,8 +441,15 @@ type DiscussionEmail struct {
 }
 
 // Build returns the email.
-func (e DiscussionEmail) Build() mail.Message {
-	return mail.Message{Subject: e.Title, View: e.view, Data: e}
+func (e DiscussionEmail) Build(ctx context.Context) mail.Message {
+	return mail.Message{Subject: e.Title, View: e.view, Data: struct {
+		DiscussionEmail
+		Reason, LinkHint string
+	}{
+		DiscussionEmail: e,
+		Reason:          localize.Replace(messages.Message(ctx, "mail.discussion.reason"), map[string]string{"app": config.From(ctx).App.Name}),
+		LinkHint:        messages.Message(ctx, "mail.link"),
+	}}
 }
 
 func discussionEmail(namespace string, toast schema.Notification) DiscussionEmail {

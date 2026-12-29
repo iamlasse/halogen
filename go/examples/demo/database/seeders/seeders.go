@@ -1,7 +1,7 @@
 // Package seeders is The Forge's seed: fixed rows from the tables beside it,
 // with no fake data, and dates at fixed offsets from the run's date but for
 // the readers of The Forge's launch year, so that every run gives the same
-// records, keys and order as The Forge's Rust edition, and the HTTP cases and
+// records, keys and order as the Rust Forge, and the HTTP cases and
 // the browser scenarios need nothing else.
 package seeders
 
@@ -24,7 +24,7 @@ var All = []laravel.Seeder{
 }
 
 func database(ctx context.Context) error {
-	for _, seed := range []func(context.Context) error{staff, publications, roles, newsroom, events, audience, health, operations} {
+	for _, seed := range []func(context.Context) error{staff, publications, roles, newsroom, events, audience, health, operations, activity} {
 		if err := seed(ctx); err != nil {
 			return err
 		}

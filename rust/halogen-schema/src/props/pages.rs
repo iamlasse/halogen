@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{FileUrls, OptionLabels, ResourceRecord, SharedProps, WidgetData};
+use super::{FileDetailsByPath, FileUrls, OptionLabels, ResourceRecord, SharedProps, WidgetData};
+use crate::components::is_false;
 use crate::{
     Breadcrumb, Dashboard, NavigationBadge, Page, RecordActionState, SubNavigationItem, TableWidgetData, Widget,
 };
 
-/// The props of a dashboard's page, `Halogen/Dashboard`: the panel's home page without a dashboard
-/// sends the shared ones alone.
+/// The props of a dashboard's page, `Halogen/Dashboard`. The panel's home page without a dashboard
+/// sends no `dashboard`, and `guide` or `hidden_resources` where they apply.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,9 +63,47 @@ pub struct DashboardProps {
     /// The badges of the cluster's sub-navigation, by item URL, which the page loads after it shows:
     /// none when no member of the cluster has a badge.
     pub sub_navigation_badges: Option<BTreeMap<String, NavigationBadge>>,
+    /// The first steps in a panel that registers no resource and no page, beside the profile and a
+    /// tenant's own. Absent once it registers one, whoever reads the page, and on the page of a
+    /// dashboard.
+    pub guide: Option<HomeGuide>,
+    /// The resources that the menu leaves out because the user may not list their records, only while the
+    /// application runs in its framework's debug mode. Absent when it leaves out none, when the host
+    /// builds the menu itself, and on the page of a dashboard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_resources: Vec<HiddenResource>,
     /// The data of each widget, under its prop; a prop of any other name is refused.
     #[serde(flatten)]
     pub widgets: WidgetData,
+}
+
+/// The first steps in an empty panel, in the words of the backend's language.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeGuide {
+    /// The command that writes a resource.
+    pub resource_command: String,
+    /// The command that writes a home dashboard.
+    pub dashboard_command: String,
+    /// The file that holds the rule of who may use the panel, from the application's root.
+    pub access_file: String,
+    /// Whether the application runs in its local environment. Absent anywhere else.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_local: bool,
+    /// The page of the docs that starts from an empty panel.
+    pub docs_url: String,
+}
+
+/// A resource whose records the user may not list.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HiddenResource {
+    /// Its label in the menu, such as `Products`.
+    pub label: String,
+    /// The policy's method to check, as the language writes it, such as `ProductPolicy::view_any`. A rule of the panel
+    /// may have refused before it. Absent when the policy has no such method, which lets nobody in.
+    pub policy_method: Option<String>,
 }
 
 /// The props of the page of a visit that failed, `Halogen/Error`.
@@ -74,9 +113,33 @@ pub struct ErrorProps {
     /// The props that every page shares.
     #[serde(flatten)]
     pub shared: SharedProps,
+    /// What a refused page of a resource asked, for the developer: only on a `403`, and only while the application
+    /// runs in its framework's debug mode. Absent everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial: Option<ErrorDenial>,
+    /// What the page says in place of its status's words, which the panel writes for the user. Absent where those say
+    /// enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The failure.
     #[serde(default)]
     pub error: PageError,
+    /// The ID of the request, which each line that it wrote to the server's log has and its `X-Request-Id` header
+    /// holds. Only where the server failed, with a status from `500` on.
+    #[serde(default, rename = "requestId", skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// What a refused page of a resource asked of the policy.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ErrorDenial {
+    /// What the user may not open, such as `Products`. Absent unless the page is the resource's list, and so all of it.
+    pub label: Option<String>,
+    /// The policy's method to check, as the language writes it, such as `ProductPolicy::view_any`. A rule of the panel
+    /// may have refused before it. Absent when the policy has no such method, which lets nobody in.
+    pub policy_method: Option<String>,
 }
 
 /// Why a visit failed, as the error page tells it.
@@ -85,7 +148,7 @@ pub struct ErrorProps {
 pub struct PageError {
     /// The response's status, such as `404`.
     pub status: u16,
-    /// The error's message, which a `403` and a `410` show, since the policy or the panel writes it for
+    /// The error's message, which a `402`, a `403` and a `410` show, since the policy or the panel writes it for
     /// the user.
     pub message: String,
 }
@@ -123,6 +186,10 @@ pub struct PagesShowProps {
     /// original names where the field keeps them.
     #[serde(default)]
     pub download_urls: FileUrls,
+    /// The files of the mounted data's `openable` fields that the user may open, for the renderer to show
+    /// over the page. Absent where no field is `openable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_details: Option<FileDetailsByPath>,
     /// The URLs that the entries link to, by name.
     #[serde(default)]
     pub entry_urls: BTreeMap<String, String>,
@@ -140,6 +207,21 @@ pub struct PagesShowProps {
         with = "serde_with::rust::double_option"
     )]
     pub multi_factor_authentication: Option<Option<super::MultiFactorAuthenticationState>>,
+    /// The profile's section of the devices that the user is logged in on. Absent on another page, for a
+    /// user who acts as another, and when the panel leaves it out.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub devices: Option<Option<super::DevicesState>>,
+    /// The profile's section that deletes the user's account, when the panel has it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub account_deletion: Option<Option<super::AccountDeletionState>>,
     /// The user's AI access, which the form's `AiAccess` component shows, when it places one.
     #[serde(
         default,
@@ -162,6 +244,10 @@ pub struct PagesShowProps {
         with = "serde_with::rust::double_option"
     )]
     pub table: Option<Option<TableWidgetData>>,
+    /// Whether the panel takes no password at its login, so the profile leaves out the form that changes
+    /// the user's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub without_password_login: bool,
     /// The widgets above the page's content that the user may see.
     #[serde(default)]
     pub header_widgets: Vec<Widget>,

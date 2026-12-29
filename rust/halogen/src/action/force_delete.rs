@@ -1,6 +1,6 @@
 use laravel::auth::Access;
 
-use super::{Action, ActionDefinition, ActionName, ActionResult, BulkAction};
+use super::{ActionDefinition, ActionName, ActionOf, ActionResult, BulkActionOf};
 use crate::resource::{RecordAbility, SoftDeletes};
 use crate::schema::BuiltinActionName;
 use crate::{Color, Icon, PanelUser};
@@ -25,7 +25,9 @@ impl ActionName for ForceDeleteBulkAction {
     const NAME: &'static str = BuiltinActionName::ForceDelete.as_str();
 }
 
-impl<R: SoftDeletes<User: PanelUser>> Action<R> for ForceDeleteAction {
+impl<R: SoftDeletes<User: PanelUser>> ActionOf<R> for ForceDeleteAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -46,13 +48,13 @@ impl<R: SoftDeletes<User: PanelUser>> Action<R> for ForceDeleteAction {
 
     async fn handle(record: &mut R::Model, user: &R::User, _input: ()) -> laravel::Result<ActionResult> {
         R::force_delete(user, record).await?;
-        let panel = crate::panel::current::<R::User>().await?;
-        Ok(ActionResult::success(panel.trans("resources.force_deleted", &[]))
-            .redirect(R::page_url(crate::ResourcePage::Index)?))
+        Ok(ActionResult::none().redirect(R::page_url(crate::ResourcePage::Index)?))
     }
 }
 
-impl<R: SoftDeletes> BulkAction<R> for ForceDeleteBulkAction {
+impl<R: SoftDeletes> BulkActionOf<R> for ForceDeleteBulkAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {

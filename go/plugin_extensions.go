@@ -15,6 +15,7 @@ import (
 
 	"halogenhq.dev/halogen/internal/assets"
 	"halogenhq.dev/halogen/internal/bundle"
+	"halogenhq.dev/halogen/internal/callsite"
 )
 
 // PluginBooter is a plugin with work to do once the panel passes its
@@ -101,13 +102,13 @@ func (p *panel) extensionProblems() []error {
 	for _, plugin := range p.checks.plugins {
 		if settings, ok := plugin.value.(PluginSettings); ok {
 			if err := settings.CheckSettings(); err != nil {
-				problems = append(problems, fmt.Errorf("halogen: the %s panel's %s plugin settings: %w", p.id, plugin.id, err))
+				problems = append(problems, callsite.Within(fmt.Sprintf("halogen: the %s panel's %s plugin settings", p.id, plugin.id), err))
 			}
 		}
 		// A Boot of another signature compiles, and the panel would never call it.
 		if _, ok := plugin.value.(PluginBooter); !ok {
 			if _, named := reflect.TypeOf(plugin.value).MethodByName("Boot"); named {
-				problems = append(problems, fmt.Errorf("halogen: the %s panel's %s plugin has a Boot method that the panel can't call: give it the signature Boot(app *laravel.Registrar, panel halogen.PanelInfo) error, as https://halogenhq.dev/go/docs/main/upgrade/0-4#plugin-boot shows", p.id, plugin.id))
+				problems = append(problems, fmt.Errorf("halogen: the %s panel's %s plugin has a Boot method that the panel can't call: give it the signature Boot(app *laravel.Registrar, panel halogen.PanelInfo) error", p.id, plugin.id))
 			}
 		}
 	}

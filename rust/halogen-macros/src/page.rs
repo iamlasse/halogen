@@ -184,28 +184,28 @@ pub(crate) fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenS
     );
     let hooks = if record { "RecordPage" } else { "Page" };
     let args = Args::parse(args, record)?;
-    let (page, user_parameter) = generic_self_type(&block, "#[halogen::page]", hooks, "SettingsPage")?;
+    let (page, parameters) = generic_self_type(&block, "#[halogen::page]", hooks, "SettingsPage", false)?;
     let page = page.clone();
     if !record {
         panel_page_items_stay_out(&block)?;
     }
-    let user = match (&user_parameter, &args.user) {
-        (Some(parameter), Some(user)) => {
+    let user = match (&parameters, &args.user) {
+        (Some(parameters), Some(user)) => {
             return Err(syn::Error::new_spanned(
                 user,
                 format!(
                     "a page generic over the host's user takes its user from its parameter `{}`: remove `user`",
-                    parameter.declared
+                    parameters.declared_user()
                 ),
             ));
         }
-        (Some(parameter), None) => parameter.declared.clone().into(),
+        (Some(parameters), None) => parameters.declared_user().clone().into(),
         (None, Some(user)) => user.clone(),
         (None, None) => syn::parse_quote!(crate::models::User),
     };
     let added = added_items(&args, &block, &page, record)?;
     block.items.extend(added);
-    let declared = unit_struct(&page, user_parameter.as_ref());
+    let declared = unit_struct(&page, parameters.as_ref());
     if record {
         return Ok(quote!(#declared #block));
     }
@@ -743,7 +743,7 @@ mod tests {
         let tokens = expand(
             quote!(
                 policy = SettingsPolicy::view,
-                title = Forge::SiteSettings,
+                title = "Site settings",
                 navigation_label = "Site",
                 navigation_icon = Icon::Settings,
                 navigation_group = Desk::Administration,
@@ -762,7 +762,7 @@ mod tests {
         .to_string();
         let (panel_page, page) = tokens.split_once("impl halogen :: Page for SettingsPage").unwrap();
         for expected in [
-            ":: core :: convert :: Into :: into (Forge :: SiteSettings)",
+            ":: core :: convert :: Into :: into (\"Site settings\")",
             "fn navigation_label () -> :: halogen :: i18n :: Label",
             "const NAVIGATION_ICON : :: core :: option :: Option < :: halogen :: Icon > = :: core :: option :: \
              Option :: Some (Icon :: Settings)",

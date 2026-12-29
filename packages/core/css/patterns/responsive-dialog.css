@@ -4,6 +4,13 @@
  * scrolls on its own.
  */
 
+/* The page stays readable behind, since a confirmation often asks about what it shows. */
+[data-slot='dialog-backdrop'],
+[data-slot='alert-dialog-backdrop'] {
+    @apply bg-black/30 dark:bg-black/60;
+    backdrop-filter: none;
+}
+
 @utility responsive-dialog {
     &[data-presentation='dialog'] {
         @apply flex flex-col overflow-y-auto;
@@ -11,8 +18,7 @@
     }
 
     &[data-presentation='popover'] {
-        @apply overflow-y-auto;
-        max-height: var(--available-height);
+        @apply max-h-(--available-height) overflow-y-auto;
     }
 
     &[data-presentation='sheet'] {
@@ -21,22 +27,20 @@
         translate: revert-layer;
         transform: revert-layer;
         animation: revert-layer;
-        @apply flex w-full max-w-none flex-col overflow-y-auto;
+        @apply flex w-full max-w-none flex-col overflow-y-auto rounded-t-2xl rounded-b-none;
         max-height: 88dvh;
-        border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
         padding-bottom: calc(--spacing(4) + env(safe-area-inset-bottom));
-    }
-}
 
-/* A scrolling body keeps a divider above its actions. A nested dialog owns its own footer. */
-@utility modal {
-    & > :is([data-slot='dialog-footer'], [data-slot='alert-dialog-footer']),
-    & > form > [data-slot='dialog-footer'] {
-        @apply bg-transparent;
-    }
+        & > [data-slot='combobox-header'] {
+            @apply shrink-0 p-2 pb-1;
 
-    &:not([data-body-scrolls]) > :is([data-slot='dialog-footer'], [data-slot='alert-dialog-footer']),
-    &:not([data-body-scrolls]) > form > [data-slot='dialog-footer'] {
-        @apply m-0 rounded-none border-t-0 p-0;
+            & > input {
+                @apply h-8 rounded-lg border border-input bg-transparent px-2.5;
+
+                &:focus-visible {
+                    @apply border-ring ring-3 ring-ring/50;
+                }
+            }
+        }
     }
 }

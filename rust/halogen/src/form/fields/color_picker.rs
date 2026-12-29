@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use laravel::validation::{self, Message, Rule, RuleError, ValidationRule};
 
 use crate::form::word;
-use crate::form::{Field, FormValue, field};
+use crate::form::{DefaultWith, Field, FormValue, field};
 use crate::model_column::{ModelColumn, Text};
 use crate::schema::{self, ColorFormat};
 
@@ -75,7 +75,7 @@ impl<M> ColorPicker<M> {
 
     /// Offers `colors` to choose at once, such as a brand's palette, each as CSS text.
     pub fn swatches<T: Into<String>>(mut self, colors: impl IntoIterator<Item = T>) -> Self {
-        self.spec.swatches = colors.into_iter().map(Into::into).collect();
+        self.spec.swatches.extend(colors.into_iter().map(Into::into));
         self
     }
 
@@ -87,11 +87,15 @@ impl<M> ColorPicker<M> {
     }
 
     /// Sets the value the create page starts with for the user who opens it, which `default` gives,
-    /// as in `default_with(|user: &User| user.accent.clone())`. A create also writes it when the input leaves
-    /// the field out, as with [`default`](Self::default).
+    /// as in `default_with(async |user: &User| Ok(user.accent.clone()))`. A create also writes it
+    /// when the input leaves the field out, as with [`default`](Self::default).
     ///
-    /// A value that isn't one the column takes is a server error when the page opens.
-    pub fn default_with<U, S>(mut self, default: impl Fn(&U) -> S + Send + Sync + 'static) -> Self
+    /// A value that isn't one the column takes is a server error when the page opens. An error of
+    /// `default` answers the page.
+    pub fn default_with<U, S>(
+        mut self,
+        default: impl for<'a> DefaultWith<'a, U, Value = S> + Send + Sync + 'static,
+    ) -> Self
     where
         U: Send + Sync + 'static,
         S: Into<String>,
@@ -145,23 +149,13 @@ impl ValidationRule for Notation {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use laravel::validation::ValidationError;
     use serde_json::{Map, Value, json};
 
     use super::*;
     use crate::form::{Form, FormComponentSpec, Operation};
     use crate::model_column::fixtures::Post;
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
-    }
+    use crate::ready::ready;
 
     fn errors(picker: ColorPicker<Post>, value: Value) -> Vec<String> {
         let form = Form::<Post>::new().components((picker,));

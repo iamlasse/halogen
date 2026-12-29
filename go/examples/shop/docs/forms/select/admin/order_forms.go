@@ -12,21 +12,6 @@ import (
 	"shop/models"
 )
 
-//#region forms/select/3
-
-// StatusStepsForm names each open status by what happens to the order next.
-func StatusStepsForm(o *models.Order) *form.Form {
-	return form.New(
-		form.NewSelect(&o.Status).Options(
-			form.Option(string(models.OrderStatusPending), "Waiting for payment"),
-			form.Option(string(models.OrderStatusProcessing), "Being packed"),
-			form.Option(string(models.OrderStatusShipped), "With the carrier"),
-		),
-	)
-}
-
-//#endregion forms/select/3
-
 //#region forms/select/4
 
 // StatusForm offers every status, by its label.
@@ -63,7 +48,7 @@ func StatusForUserForm(o *models.Order) *form.Form {
 func CustomerLookupForm(o *models.Order) *form.Form {
 	return form.New(
 		form.NewSelect(&o.CustomerID).
-			Relationship(&o.Customer, "name").
+			Relationship(&o.Customer, &o.Customer.Name).
 			SearchDebounce(500 * time.Millisecond),
 	)
 }
@@ -72,19 +57,9 @@ func CustomerLookupForm(o *models.Order) *form.Form {
 
 //#region forms/select/17
 
-// statusIcons are the icons of the order's statuses, by their values.
-func statusIcons() map[string]schema.Icon {
-	icons := make(map[string]schema.Icon, len(models.OrderStatuses))
-	for _, status := range models.OrderStatuses {
-		icons[string(status)] = status.Icon()
-	}
-
-	return icons
-}
-
 // StatusIconsForm shows each status's icon before its label.
 func StatusIconsForm(o *models.Order) *form.Form {
-	return form.New(form.NewSelect(&o.Status).EnumOptions(models.OrderStatuses...).Icons(statusIcons()))
+	return form.New(form.NewSelect(&o.Status).EnumOptions(models.OrderStatuses...).EnumIcons(models.OrderStatuses...))
 }
 
 //#endregion forms/select/17
@@ -97,7 +72,7 @@ func CarrierDeliversForm(o *models.Order) *form.Form {
 	return form.New(
 		form.NewSelect(&o.Status).
 			EnumOptions(models.OrderStatuses...).
-			DisabledOptionsFunc(func(value string) bool {
+			DisabledOptionsFunc(func(_ context.Context, value string) bool {
 				return value == string(models.OrderStatusDelivered)
 			}),
 	)
@@ -112,8 +87,8 @@ func CarrierDeliversForm(o *models.Order) *form.Form {
 func CustomerNotFoundForm(o *models.Order) *form.Form {
 	return form.New(
 		form.NewSelect(&o.CustomerID).
-			Relationship(&o.Customer, "name").
-			NoSearchResultsMessage("No customer by that name. Add them from Customers first."),
+			Relationship(&o.Customer, &o.Customer.Name).
+			EmptyMessage("No customer by that name. Add them from Customers first."),
 	)
 }
 
@@ -127,12 +102,3 @@ func TruckBeforeStatusForm(o *models.Order) *form.Form {
 }
 
 //#endregion forms/select/23
-
-//#region forms/select/24
-
-// TruckAfterStatusForm draws a truck after the status.
-func TruckAfterStatusForm(o *models.Order) *form.Form {
-	return form.New(form.NewSelect(&o.Status).EnumOptions(models.OrderStatuses...).SuffixIcon(schema.IconTruck))
-}
-
-//#endregion forms/select/24

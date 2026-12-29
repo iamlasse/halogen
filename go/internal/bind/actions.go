@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"fmt"
+	"iter"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/db"
@@ -15,8 +18,8 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/names"
-	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/schema"
 )
@@ -62,6 +65,10 @@ type ActionItem struct {
 type ActionGroup struct {
 	Schema schema.ActionGroup
 	Items  []ActionItem
+	// LabelFunc and TooltipFunc, when set, word the trigger's label and
+	// tooltip in the language of the request on ctx.
+	LabelFunc   func(ctx context.Context) string
+	TooltipFunc func(ctx context.Context) string
 }
 
 // Actions returns every action of items, through their groups.
@@ -128,8 +135,6 @@ func NewBuiltinAction(builtin Builtin, kind ActionKind) *Action {
 		Builtin:  builtin,
 		LabelKey: "actions." + string(builtin),
 		Schema:   schema.Action{Name: string(builtin)},
-		// A built-in's modal asks nothing.
-		Prepare: func(context.Context, map[string]jsontext.Value) (any, error) { return nil, nil },
 	}
 	switch builtin {
 	case BuiltinEdit:
@@ -150,9 +155,6 @@ func NewBuiltinAction(builtin Builtin, kind ActionKind) *Action {
 	case BuiltinCreate:
 		action.Schema.Icon = schema.IconPlus
 	case BuiltinReplicate:
-		// The naming rule's label, as an action of the host's has, which
-		// the catalog has no key for.
-		action.LabelKey, action.Schema.Label = "", "Replicate"
 		action.Schema.Icon, action.Schema.RequiresConfirmation = schema.IconCopy, true
 	case BuiltinAttach, BuiltinAssociate:
 		action.Schema.Icon = schema.IconLink
@@ -174,6 +176,8 @@ func NewBuiltinAction(builtin Builtin, kind ActionKind) *Action {
 // Action is an action bound to its resource: its schema, and what the panel
 // runs of it. A record is a pointer to the resource's model, as an any.
 type Action struct {
+	// Site is where the host declares the action.
+	Site   callsite.Site
 	Schema schema.Action
 	// Type is the action's own type, which an entry's suffix action names,
 	// nil for a built-in.
@@ -186,12 +190,11 @@ type Action struct {
 	LabelKey string
 	// LabelReplace is the values of the label's :placeholders.
 	LabelReplace map[string]string
-	// LabelFunc, when set, returns the label that an application's catalog
-	// gives, in the locale of ctx.
+	// LabelFunc, when set, returns the label in the language of ctx.
 	LabelFunc func(ctx context.Context) string
-	// Texts return, by their schema's key, the action's words that an
-	// application's catalog gives, in the locale of ctx: tooltip,
-	// modalHeading, modalDescription, modalSubmitActionLabel,
+	// Texts return, by their schema's key, the action's words
+	// in the language of ctx: tooltip,
+	// pastLabel, modalHeading, modalDescription, modalSubmitActionLabel,
 	// deniedMessage, successTitle and failureTitle.
 	Texts   map[string]func(ctx context.Context) string
 	Builtin Builtin
@@ -240,16 +243,18 @@ type Action struct {
 	// the panel adds to every resource needs, which the panel checks before
 	// its Authorize, "" for a resource's own action.
 	Ability string
-	// Inputs are the fields of the action's modal, which Prepare validates
+	// Inputs are the fields of the action's modal, which the panel validates
 	// and whose files a run stores.
 	Inputs []Input
 	// StepHooks are the AfterValidation of the modal's wizard's steps.
 	StepHooks []StepHook
-	// Prepare validates values, the input of the action's modal by field, as
-	// JSON, and returns it for Handle.
-	Prepare func(ctx context.Context, values map[string]jsontext.Value) (any, error)
+	// NewInput returns a pointer to a new value of the type of the modal's
+	// input, whose probe Inputs bind, for the panel to fill with the values
+	// that pass their rules. It is nil for an action that takes no input,
+	// such as a built-in.
+	NewInput func() any
 	// Handle runs the action on record, nil for an action that runs on none,
-	// with the input that Prepare returned.
+	// with the input that NewInput's value holds, nil without one.
 	Handle func(ctx context.Context, record any, input any) (*Result, error)
 	// Modal, when set, returns what the action's modal shows of record for
 	// the user on ctx, which the modal reads as it opens.
@@ -268,7 +273,7 @@ type Action struct {
 	FooterModal func(ctx context.Context, record any, parent any) (schema.ActionModal, error)
 	// RateLimit is how often one user may run the action, nil for always.
 	RateLimit *RateLimit
-	// Downloads is a record action whose run answers with a file, which a
+	// Downloads is an action whose run answers with a file, which a
 	// one-time link runs once the request has checked the input.
 	Downloads bool
 	// Denied is what the action shows of a denial.
@@ -291,12 +296,16 @@ type Action struct {
 	// Delete is the built-in Delete's write in place of the model's delete,
 	// nil for the delete.
 	Delete func(ctx context.Context, record any) error
-	// Excluded are the columns that the built-in Replicate leaves out of the
-	// copy, ExcludedRelatedValues the fields of the related values that the
-	// copy goes without, and Mutate what changes the values of copied, the
-	// copy of record, nil for nothing.
+	// The host's function value behind Delete: two that are equal delete alike.
+	DeleteWrite unsafe.Pointer
+	// Excluded are the columns and the belongs-to-many relationships that the
+	// built-in Replicate leaves out of the copy, ExcludedRelatedValues the
+	// fields of the related values that the copy goes without, CopiedItems
+	// the relationships whose repeaters' items the copy takes too, and Mutate
+	// what changes the values of copied, the copy of record, nil for nothing.
 	Excluded              []string
 	ExcludedRelatedValues []string
+	CopiedItems           []string
 	Mutate                func(copied any, values *FormValues, record any)
 	// Create is a relation manager's Create's write in place of the insert,
 	// nil for the insert.
@@ -306,20 +315,32 @@ type Action struct {
 	Picker *Picker
 }
 
+// Replicates reports whether the built-in Replicate copies the value that
+// input holds. The related records and the join rows that a repeater edits
+// stay the record's own unless CopiedItems names them, and a plugin's value
+// copies itself through its Replicate, if it has one.
+func (a *Action) Replicates(input Input) bool {
+	switch column := input.Field.Column; {
+	case input.JoinRows != nil || input.Children != nil:
+		return slices.Contains(a.CopiedItems, column)
+	case input.RelatedValue != nil || input.JoinRow || input.Field.Extra || input.Password:
+		return false
+	default:
+		return input.Writes(schema.OperationCreate) && !slices.Contains(a.Excluded, column)
+	}
+}
+
 // Picker is what the modal of a relation manager's Attach or Associate
 // offers: the related records that the owner has none of yet, unless it
-// allows duplicates, as Narrow narrows them, searched by SearchColumns or
+// allows duplicates, as Narrowed keeps them, searched by Search's columns or
 // else the manager's title column.
 type Picker struct {
 	Preload         bool
 	TableSelect     bool
-	SearchColumns   []string
+	Search          RelatedColumns
 	AllowDuplicates bool
-	// Related and User are the model and the user that Narrow takes, nil
-	// without it.
-	Related, User reflect.Type
-	// Narrow narrows a query of Related's for the user on ctx.
-	Narrow func(ctx context.Context, query rows.Rows) rows.Rows
+	// Narrowed is what the picker keeps of the related records.
+	Narrowed Narrowed
 }
 
 // Denied is what an action that the policy denies shows on a record.
@@ -426,11 +447,14 @@ type FormAction struct {
 	// Denied is how the page shows the action to a user whom its Authorize
 	// denies.
 	Denied Denied
+	// DeniedMessage returns what a tooltip or a toast of a denial shows for a
+	// policy that denies without a message, in the locale of ctx, or "".
+	DeniedMessage func(ctx context.Context) string
 	// Section is the built-in that the action is in a section's footer, the
 	// one that saves the section alone.
 	Section schema.SectionAction
-	// Words, when set, words the texts of the action's schema that a catalog
-	// gives, in the locale of ctx.
+	// Words, when set, words the texts of the action's schema in
+	// the language of ctx.
 	Words func(ctx context.Context, action *schema.Action)
 }
 
@@ -468,7 +492,7 @@ func StateProblems(form Form, owner string) []error {
 	}
 	for path, input := range FieldsOf(form.Inputs, "") {
 		if input.StateUpdated != nil {
-			problems = append(problems, fmt.Errorf("%s can't run the AfterStateUpdated of %s: only the forms of a resource, of a relation manager and of a schema page that submits, and an action's modal, send their state", owner, path))
+			problems = append(problems, input.Site.At(fmt.Errorf("%s can't run the AfterStateUpdated of %s: only the forms of a resource, of a relation manager and of a schema page that submits, and an action's modal, send their state", owner, path)))
 		}
 	}
 
@@ -481,20 +505,43 @@ func UniqueProblems(inputs []Input) []error {
 	var problems []error
 	for _, input := range inputs {
 		if input.Unique {
-			problems = append(problems, fmt.Errorf("its form can't have the unique rule of %s, which needs a table: name the column that it checks, as in UniqueIn(func(p *models.Product) *string { return &p.SKU }), or with UniqueInWhere in place of UniqueWhere", input.Field.Column))
+			problems = append(problems, input.Site.At(fmt.Errorf("its form can't have the unique rule of %s, which needs a table: name the column that it checks, as in UniqueIn(func(p *models.Product) *string { return &p.SKU }), or with UniqueInWhere in place of UniqueWhere", input.Field.Column)))
 		}
 	}
 
 	return problems
 }
 
-// ModalProblems says which relationship selects among inputs, those of owner,
-// open a modal, which only a form's own fields do.
+// ModalProblems says which relationship selects among inputs, those of owner
+// and of its lists' items, open a modal, which only the forms of a resource
+// and of a relation manager and their actions' modals do.
 func ModalProblems(inputs []Input, owner string) []error {
+	return selectProblems(FieldsOf(inputs, ""), SelectModals.Any, func(path string) error {
+		return fmt.Errorf("%s can't open a modal from the %s select, which only the form of a resource or of a relation manager does: drop CreateOptionForm, CreateOptionFormWith, EditOptionForm and TableSelect", owner, path)
+	})
+}
+
+// OptionFormProblems says which relationship selects among inputs, those of
+// owner, the modal of an action outside a resource, open an option form.
+func OptionFormProblems(inputs []Input, owner string) []error {
+	return selectProblems(FieldsOf(inputs, ""), SelectModals.optionForm, func(path string) error {
+		return fmt.Errorf("%s can't open an option form from the %s select, which only the actions of a resource and of a relation manager do: drop CreateOptionForm, CreateOptionFormWith and EditOptionForm", owner, path)
+	})
+}
+
+// TableSelectProblems says which relationship selects among inputs, those of
+// owner, choose from a table, which only a form's own fields do.
+func TableSelectProblems(inputs []Input, owner string) []error {
+	return selectProblems(FieldsOf(inputs, ""), func(modals SelectModals) bool { return modals.TableSelect }, func(path string) error {
+		return fmt.Errorf("%s can't open a table from the %s select, which only a form's own fields do: drop TableSelect", owner, path)
+	})
+}
+
+func selectProblems(fields iter.Seq2[string, Input], refused func(SelectModals) bool, problem func(path string) error) []error {
 	var problems []error
-	for _, input := range inputs {
-		if input.Modals.Any() {
-			problems = append(problems, fmt.Errorf("%s can't open a modal from the %s select, which only a resource's form does: drop CreateOptionForm, CreateOptionFormWith, EditOptionForm and TableSelect", owner, input.Field.Column))
+	for path, input := range fields {
+		if slices.ContainsFunc(input.Selects(), func(of Input) bool { return refused(of.Modals) }) {
+			problems = append(problems, input.Site.At(problem(path)))
 		}
 	}
 
@@ -521,12 +568,13 @@ func (p *Probe) TakeFormActions() []FormAction {
 type RateLimit struct {
 	Limit rate.Limit
 	// Notification, when set, returns the toast of a run over the limit,
-	// from how long the user waits, in place of the panel's.
-	Notification func(wait time.Duration) schema.Notification
+	// from the request on ctx and how long the user waits, in place of the
+	// panel's.
+	Notification func(ctx context.Context, wait time.Duration) schema.Notification
 }
 
-// Text returns the action's words of key in the locale of ctx, or words when
-// no catalog gives them.
+// Text returns the action's words of key in the language of ctx, or words
+// when it has none.
 func (a *Action) Text(ctx context.Context, key, words string) string {
 	if text, ok := a.Texts[key]; ok {
 		return text(ctx)
@@ -535,9 +583,9 @@ func (a *Action) Text(ctx context.Context, key, words string) string {
 	return words
 }
 
-// Wording returns what words the texts of the action's schema that a
-// catalog gives, in the locale of ctx: its label, tooltip and modal's. It is
-// nil when no catalog gives any.
+// Wording returns what words the texts of the action's schema in
+// the language of ctx: its label, tooltip and modal's. It is nil when it has
+// none.
 func (a *Action) Wording() func(ctx context.Context, action *schema.Action) {
 	label, texts := a.LabelFunc, maps.Clone(a.Texts)
 	if label == nil && len(texts) == 0 {
@@ -550,6 +598,7 @@ func (a *Action) Wording() func(ctx context.Context, action *schema.Action) {
 		}
 		for key, field := range map[string]**string{
 			"tooltip":                &action.Tooltip,
+			"pastLabel":              &action.PastLabel,
 			"modalHeading":           &action.ModalHeading,
 			"modalDescription":       &action.ModalDescription,
 			"modalSubmitActionLabel": &action.ModalSubmitActionLabel,

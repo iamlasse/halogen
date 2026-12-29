@@ -89,8 +89,16 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
     ]
     .map(|(method, takes_record)| required(method, takes_record));
     let [export, import, share_views] = ["export", "import", "share_views"].map(|method| optional(method, false));
-    let [view, view_activity, discuss, moderate_discussion, revoke_ai_access] = [
+    let [
+        view,
+        replicate,
+        view_activity,
+        discuss,
+        moderate_discussion,
+        revoke_ai_access,
+    ] = [
         "view",
+        "replicate",
         "view_activity",
         "discuss",
         "moderate_discussion",
@@ -116,6 +124,7 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
         ("export", false),
         ("import", false),
         ("share_views", false),
+        ("replicate", true),
         ("view_activity", true),
         ("discuss", true),
         ("moderate_discussion", true),
@@ -140,7 +149,8 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
     } = nesting(args, context);
     let narrow_items = narrow_items(args, user, narrow);
     let configured_urls = configured_urls(args, context);
-    let delegated = super::resource_impl::delegated(&quote!(#resource), user, &quote!(&self.0), true);
+    let marker = context.marker;
+    let delegated = super::resource_impl::delegated(&quote!(#resource), user, &quote!(&self.0), Some(marker));
     let items = quote! {
         #delegated
 
@@ -158,6 +168,14 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
 
             async fn check_create(user: &#user) -> ::laravel::Result<::laravel::auth::Access> {
                 #policy_call.create(user).await
+            }
+
+            async fn check_replicate(
+                user: &#user,
+                record: &ResourceModel,
+            ) -> ::laravel::Result<::laravel::auth::Access> {
+                let record = ::halogen::ErasedRecord::new(::core::stringify!(#resource), record);
+                #policy_call.replicate(user, &record).await
             }
 
             async fn check_export(user: &#user) -> ::laravel::Result<::laravel::auth::Access> {
@@ -263,6 +281,7 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
                 ::halogen::macro_support::RecordMethod::Delete => #delete,
                 ::halogen::macro_support::RecordMethod::Restore => #restore,
                 ::halogen::macro_support::RecordMethod::ForceDelete => #force_delete,
+                ::halogen::macro_support::RecordMethod::Replicate => #replicate,
                 ::halogen::macro_support::RecordMethod::ViewActivity => #view_activity,
                 ::halogen::macro_support::RecordMethod::Discuss => #discuss,
                 ::halogen::macro_support::RecordMethod::ModerateDiscussion => #moderate_discussion,
@@ -332,7 +351,7 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
             record: &::halogen::ErasedRecord<'_>,
             infolist: &::halogen::macro_support::InfolistSpec,
         ) -> ::laravel::Result<::halogen::entries::InfolistAccess> {
-            let version = current_version(resource, record.downcast_ref()?)?;
+            let version = current_version(resource, record.downcast_ref()?).await?;
             infolist
                 .access_on(user, record, &[&resource.record_actions, &resource.view_actions], version.as_ref())
                 .await
@@ -356,9 +375,10 @@ pub(super) fn resource_kind(args: &Args, context: &Context, narrow: &TokenStream
                 sub_navigation,
                 ai,
                 api,
+                program,
             },
             policy: quote!(::core::option::Option::Some(#policy_call)),
-            construct: quote!(Self(::halogen::macro_support::DeclaredResource::new(parts, #typed_value))),
+            construct: quote!(Self(::halogen::macro_support::DeclaredResource::new(parts, #typed_value) #marker)),
             boot_checks,
         },
         typed: TypedCode {

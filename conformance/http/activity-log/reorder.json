@@ -1,0 +1,49 @@
+{
+    "$schema": "../case.schema.json",
+    "description": "An editor moves one of The Forge's sections to the top of the website's menu. The log has one entry, which says that the section was reordered, and none for the sections that made room for it. The position is no field of the form, so the entry tells no value of it. A reader finds it by its event.",
+    "persona": "editor",
+    "steps": [
+        {
+            "request": {
+                "method": "POST",
+                "path": "/admin/forge/categories/reorderings",
+                "from": "/admin/forge/categories",
+                "json": { "key": "opinion", "parent": null, "before": "news" }
+            },
+            "response": { "status": 302, "redirect": "/admin/forge/categories" }
+        },
+        {
+            "request": {
+                "method": "GET",
+                "persona": "admin",
+                "path": "/admin/forge/activity",
+                "query": { "filter[event][]": "reorder" }
+            },
+            "response": {
+                "status": 200,
+                "component": "Halogen/Activity/Index",
+                "props": {
+                    "records": {
+                        "data": [
+                            {
+                                "event": "reorder",
+                                "label": "Reordered",
+                                "record_kind": "Category",
+                                "entry": {
+                                    "kind": "action",
+                                    "event": "reorder",
+                                    "batchSize": "$absent",
+                                    "changes": [],
+                                    "$etc": true
+                                },
+                                "$etc": true
+                            }
+                        ],
+                        "$etc": true
+                    },
+                    "$etc": true
+                }
+            }
+        }
+    ]
+}

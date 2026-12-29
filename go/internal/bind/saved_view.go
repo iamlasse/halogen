@@ -20,14 +20,15 @@ const (
 // ViewQuery returns what a saved view keeps of raw, a list's query string,
 // as table reads it: the search, the column searches, the sort, the group,
 // the page size, the tab, the content locale among locales, the panel's, of
-// a table with translatable columns, and the filters that the query string
+// a table with translatable columns, the layout with its calendar's view, and
+// the filters that the query string
 // sets and the table offers, without its page. An empty group= and an empty
 // filter[] stay, since they open the list past its default group and
 // filters.
 func ViewQuery(raw string, table *Table, locales []string) string {
 	query := ParseQuery(raw, table)
 	var sorts, tab, locale string
-	setsSort, setsGroup, setsPerPage, setsFilters := false, false, false, false
+	setsSort, setsGroup, setsFilters := false, false, false
 	for pair := range strings.SplitSeq(raw, "&") {
 		escapedKey, escapedValue, _ := strings.Cut(pair, "=")
 		key, err := url.QueryUnescape(escapedKey)
@@ -41,8 +42,6 @@ func ViewQuery(raw string, table *Table, locales []string) string {
 			sorts, setsSort = value, true
 		case key == "group":
 			setsGroup = true
-		case key == "per_page" && value != "":
-			setsPerPage = true
 		case key == "tab" && value != "":
 			tab = value
 		case key == "locale" && value != "":
@@ -68,7 +67,13 @@ func ViewQuery(raw string, table *Table, locales []string) string {
 	case setsGroup && !groupNamed(raw):
 		add("group", "")
 	}
-	if setsPerPage {
+	if query.Layout != "" {
+		add("layout", string(query.Layout))
+	}
+	if query.Calendar != "" && query.Calendar != table.Calendar.View {
+		add("calendar", string(query.Calendar))
+	}
+	if query.PerPage != nil {
 		add("per_page", strconv.FormatInt(*query.PerPage, 10))
 	}
 	if slices.ContainsFunc(table.Tabs, func(t Tab) bool { return t.Name == tab }) {

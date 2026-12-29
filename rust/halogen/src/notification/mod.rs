@@ -1,8 +1,10 @@
 mod action;
 
+use laravel::auth::Authenticatable;
 use laravel::broadcast;
 use laravel::notification::{self, Receives};
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::str::Str;
+use laravel::time::ExactDuration;
 use laravel::{context, inertia};
 use pulldown_cmark::{Options, Parser};
 
@@ -12,7 +14,7 @@ use crate::form::sanitize_html;
 use crate::i18n::{self, Label};
 use crate::icon_nodes;
 use crate::schema::{self, NotificationDuration, Status};
-use crate::url::is_safe_url;
+use crate::url::{is_safe_url, is_web_url};
 use crate::{Color, Icon, PanelUser};
 
 const TOASTS: &str = "halogen.toasts";
@@ -21,7 +23,7 @@ const TOASTS: &str = "halogen.toasts";
 /// that redirects, or a notification that they keep in their notifications:
 ///
 /// ```ignore
-/// Notification::new("Saved.").status(Status::Success).send()?;
+/// Notification::new("Saved").status(Status::Success).send()?;
 /// Ok(Redirect::back())
 /// ```
 ///
@@ -35,7 +37,7 @@ const TOASTS: &str = "halogen.toasts";
 #[derive(Debug, Clone)]
 pub struct Notification {
     toast: schema::Notification,
-    // The words, which a label of a catalog's keeps until the notification is sent, in the locale that it is sent in.
+    // The words, which wait until the notification is sent, for the locale that it is sent in.
     title: Label,
     body: Option<Label>,
     actions: Vec<WordedAction>,
@@ -44,8 +46,8 @@ pub struct Notification {
 type WordedAction = (schema::Action, Option<Label>, Option<Label>);
 
 impl Notification {
-    /// A notification with the `Info` status until [`status`](Self::status) sets another, titled by words or by a
-    /// catalog's key, which reads in the locale that the notification is sent in.
+    /// A notification with the `Info` status until [`status`](Self::status) sets another, whose title reads in
+    /// the locale that the notification is sent in.
     pub fn new(title: impl Into<Label>) -> Self {
         Self {
             toast: schema::Notification {
@@ -59,6 +61,7 @@ impl Notification {
                 duration: None,
                 actions: Vec::new(),
                 icon_nodes: schema::IconNodes::new(),
+                request_id: None,
             },
             title: title.into(),
             body: None,
@@ -66,7 +69,16 @@ impl Notification {
         }
     }
 
-    /// Text shown below the title, as it is written: words, or a catalog's key, which reads in the locale that the
+    // The toast of what a write did to a record: `message`, which starts a sentence, over the record's title.
+    pub(crate) fn about(message: String, title: Option<String>) -> Self {
+        let toast = Self::new(message.upper_first()).status(Status::Success);
+        match title.filter(|title| !title.is_empty()) {
+            Some(title) => toast.body(title),
+            None => toast,
+        }
+    }
+
+    /// Text shown below the title, as it is written, and reads in the locale that the
     /// notification is sent in.
     pub fn body(mut self, body: impl Into<Label>) -> Self {
         self.body = Some(body.into());
@@ -112,8 +124,8 @@ impl Notification {
     }
 
     /// How long the toast shows before it closes on its own.
-    pub fn duration(mut self, duration: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let duration = crate::time::exact(duration);
+    pub fn duration(mut self, duration: impl Into<ExactDuration>) -> Self {
+        let duration = *duration.into();
         let milliseconds = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         self.toast.duration = Some(NotificationDuration::Milliseconds(milliseconds));
         self
@@ -128,6 +140,11 @@ impl Notification {
     /// The actions under the body: links, and runs of record actions.
     pub fn actions(mut self, actions: impl IntoIterator<Item = NotificationAction>) -> Self {
         self.actions = actions.into_iter().map(NotificationAction::into_parts).collect();
+        self
+    }
+
+    pub(crate) fn request_id(mut self, id: Option<String>) -> Self {
+        self.toast.request_id = id;
         self
     }
 
@@ -148,7 +165,7 @@ impl Notification {
 
     // The notification with its labels' words in `locale`, which any locale then reads.
     fn worded_in(self, locale: &str) -> Self {
-        let words = |label: Label| Label::from(label.text_in(locale));
+        let words = |label: Label| label.translated_in(locale);
         Self {
             title: words(self.title),
             body: self.body.map(words),
@@ -162,7 +179,7 @@ impl Notification {
     }
 
     /// Shows the notification as a toast on the next page, in the request's locale, beside the toasts that the
-    /// request sent before it, such as a hook's toast beside the save's "Created.". The request's toasts are flashed
+    /// request sent before it, such as a hook's toast beside the save's "Created". The request's toasts are flashed
     /// together as `toasts`, in the order they were sent.
     ///
     /// Outside a request that leads to a page, such as in an import's job, which runs the resource's
@@ -190,7 +207,8 @@ impl Notification {
 
     /// Stores the notification in the user's notifications at once, through the panel's
     /// [`Database`] channel, in the user's locale: the one that the current panel's
-    /// [`preferred_locale_with`](crate::Panel::preferred_locale_with) gives them, or else the current request's.
+    /// [`preferred_locale_with`](crate::Panel::preferred_locale_with) gives them, or else the one that their
+    /// [`Receives::preferred_locale`] does, or else the current request's.
     /// [`queue_to_database`](Self::queue_to_database) stores it from the queue instead.
     ///
     /// # Errors
@@ -198,7 +216,7 @@ impl Notification {
     /// Fails, and stores nothing, when an action's URL has a scheme other than `http`, `https`,
     /// `mailto` or `tel`, or when the store fails.
     pub async fn send_to_database<N: Receives<Database> + PanelUser + Sync>(self, user: &N) -> laravel::Result<()> {
-        let locale = recipient_locale(user).await;
+        let locale = recipient_locale(user, user.preferred_locale()).await;
         notification::to::<N>(user).send(self.worded_in(&locale)).await
     }
 
@@ -212,7 +230,7 @@ impl Notification {
     pub async fn queue_to_database<N: Receives<Database> + PanelUser + Sync>(self, users: &[N]) -> laravel::Result<()> {
         check(&self.in_locale(&i18n::locale()))?;
         for user in users {
-            let locale = recipient_locale(user).await;
+            let locale = recipient_locale(user, user.preferred_locale()).await;
             notification::to::<N>(user)
                 .queue(self.clone().worded_in(&locale))
                 .await?;
@@ -222,9 +240,11 @@ impl Notification {
 
     /// Shows the notification as a toast in each page of a panel that `user` has open, in every
     /// panel that [broadcasts](crate::Panel::broadcasting), and refreshes the count of their unread
-    /// notifications, as Filament's `broadcast`, in the user's locale, as
-    /// [`send_to_database`](Self::send_to_database) picks it. It goes on the user's private channel,
-    /// `halogen-user.{key}`, through the application's default broadcast connection and its queue,
+    /// notifications, as Filament's `broadcast`, in the locale that the current panel's
+    /// [`preferred_locale_with`](crate::Panel::preferred_locale_with) gives them, or else the current
+    /// request's. It goes on the user's private channel, `halogen-user.{key}`, or
+    /// `halogen-user.{type}.{key}` when the application's panels have two user types, through the
+    /// application's default broadcast connection and its queue,
     /// so a page that is closed misses it: [`send_to_database`](Self::send_to_database) keeps it for
     /// them too.
     ///
@@ -239,29 +259,26 @@ impl Notification {
     /// Fails, and broadcasts nothing, when an action's URL has a scheme other than `http`, `https`,
     /// `mailto` or `tel`, or when the broadcast connection isn't configured or the queue fails.
     pub async fn broadcast<N: PanelUser>(self, user: &N) -> laravel::Result<()> {
-        let mut toast = self.in_locale(&recipient_locale(user).await);
+        let mut toast = self.in_locale(&recipient_locale(user, None).await);
         check(&toast)?;
         toast.icon_nodes = icon_nodes::of(&toast);
-        let channel = crate::broadcast::user_channel(&serde_json::to_value(user.auth_id())?);
+        let channel = crate::broadcast::user_channel::<N>(&serde_json::to_value(user.auth_id())?).await;
         broadcast::private(channel)
             .send(crate::broadcast::NOTIFICATION_EVENT, toast)
             .await
     }
 }
 
-// What the panel that the request or the job is in gives `user`, as PHP's `HasLocalePreference` does, or else the
-// current locale.
-async fn recipient_locale<N: PanelUser>(user: &N) -> String {
-    let preferred = match crate::panel::current::<N>().await {
-        Ok(panel) => panel
-            .localization
-            .preferred_locale_resolver
-            .as_ref()
-            .and_then(|resolve| resolve(user))
-            .and_then(|locale| panel.localization.translator.negotiate(&locale).map(str::to_owned)),
-        Err(_) => None,
+// What the panel that the request or the job is in gives `user`, as PHP's `HasLocalePreference` does, or else
+// `preferred`, the user's own, or else the current locale.
+pub(crate) async fn recipient_locale<N: Authenticatable>(user: &N, preferred: Option<String>) -> String {
+    let Ok(panel) = crate::panel::current::<N>().await else {
+        return preferred.unwrap_or_else(i18n::locale);
     };
-    preferred.unwrap_or_else(i18n::locale)
+    panel
+        .localization
+        .preferred_locale(user, preferred)
+        .unwrap_or_else(i18n::locale)
 }
 
 fn worded((action, label, tooltip): &WordedAction, locale: &str) -> schema::Action {
@@ -293,7 +310,7 @@ impl From<String> for Notification {
     }
 }
 
-/// A notification titled by a catalog's label, as `ActionResult::success(Label::count(..))` takes it.
+/// A notification titled by a label, as `ActionResult::success(Label::count(..))` takes it.
 impl From<Label> for Notification {
     fn from(title: Label) -> Self {
         Self::new(title)
@@ -309,21 +326,23 @@ impl From<Notification> for schema::Notification {
 
 // A URL such as `javascript:alert(1)` could run script in the panel.
 pub(crate) fn check(notification: &schema::Notification) -> laravel::Result<()> {
-    let unsafe_url = notification.actions.iter().find_map(|action| {
-        action
-            .url
-            .as_deref()
-            .filter(|url| !is_safe_url(url))
-            .map(|url| (action, url))
-    });
-    match unsafe_url {
-        Some((action, url)) => Err(laravel::Error::msg(format!(
-            "the `{}` action of the notification `{}` opens `{url}`: a notification's action opens a relative \
-             URL, or one whose scheme is `http`, `https`, `mailto` or `tel`",
-            action.name, notification.title,
-        ))),
-        None => Ok(()),
+    for action in &notification.actions {
+        if let Some(url) = action.url.as_deref().filter(|url| !is_safe_url(url)) {
+            return Err(laravel::Error::msg(format!(
+                "the `{}` action of the notification `{}` opens `{url}`: a notification's action opens a relative \
+                 URL, or one whose scheme is `http`, `https`, `mailto` or `tel`",
+                action.name, notification.title,
+            )));
+        }
+        if let Some(url) = action.run_url.as_deref().filter(|url| !is_web_url(url)) {
+            return Err(laravel::Error::msg(format!(
+                "the `{}` action of the notification `{}` runs at `{url}`: a notification's action runs at a relative \
+                 URL, or one whose scheme is `http` or `https`",
+                action.name, notification.title,
+            )));
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -333,17 +352,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::i18n::TestCatalog as Forge;
+    use crate::i18n::tests::localized;
 
     #[test]
     fn builds_the_toast_of_the_next_page() {
-        let notification = Notification::new("Deleted 0.")
+        let notification = Notification::new("Deleted 0")
             .body("Nothing matched.")
             .status(Status::Danger)
             .color(Color::Danger);
         assert_eq!(
             serde_json::to_value(schema::Notification::from(notification)).unwrap(),
-            json!({ "title": "Deleted 0.", "body": "Nothing matched.", "status": "danger", "color": "danger" })
+            json!({ "title": "Deleted 0", "body": "Nothing matched.", "status": "danger", "color": "danger" })
         );
         assert_eq!(Notification::new("Hi").toast.status, Status::Info);
     }
@@ -389,13 +408,19 @@ mod tests {
         assert_eq!(notification.body("Plain").toast.body_html, None);
     }
 
-    #[test]
-    fn a_catalogs_words_read_in_the_locale_that_the_notification_is_sent_in() {
-        let notification = Notification::new(Forge::Calendar)
-            .body(Label::count(Forge::MeetupsHeld, 2, &[("venue", &"Hanoi")]))
-            .actions([NotificationAction::new("Open")
-                .label(Forge::Calendar)
-                .url("/admin/calendar")]);
+    #[laravel::test(app = localized)]
+    fn a_notification_reads_in_the_locale_that_it_is_sent_in(_app: laravel::Application) {
+        let notification = Notification::new("Calendar")
+            .body(Label::count(
+                2,
+                ":count meetup at :venue",
+                ":count meetups at :venue",
+                &[("venue", &"Hanoi")],
+            ))
+            .actions([
+                NotificationAction::new("Open").label("Calendar").url("/admin/calendar"),
+                NotificationAction::new("Calendar").url("/admin/calendar"),
+            ]);
         let english = notification.in_locale("en");
         assert_eq!(
             (
@@ -405,10 +430,21 @@ mod tests {
             ),
             ("Calendar", Some("2 meetups at Hanoi"), "Calendar")
         );
+        // An action is named by its English words.
+        let vietnamese = notification.in_locale("vi");
+        assert_eq!(vietnamese.actions[1].name, "calendar");
+        assert_eq!(vietnamese.actions[1].label, vietnamese.title);
         let worded = notification.clone().worded_in("vi");
         assert_eq!(worded.in_locale("en"), worded.in_locale("vi"));
         assert_eq!(worded.in_locale("en"), notification.in_locale("vi"));
         assert_ne!(notification.in_locale("vi").title, "Calendar");
+    }
+
+    #[laravel::test(app = localized)]
+    async fn a_user_reads_a_notification_in_the_locale_that_they_prefer(_app: laravel::Application) {
+        let user = crate::testing::FixtureUser::new(1, "Lan");
+        assert_eq!(recipient_locale(&user, Some("vi".to_owned())).await, "vi");
+        assert_eq!(recipient_locale(&user, None).await, "en");
     }
 
     #[test]
@@ -424,6 +460,27 @@ mod tests {
             let error = check(&notification.in_locale("en")).unwrap_err().to_string();
             assert!(
                 error.contains(&format!("`open` action of the notification `Ready` opens `{url}`")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_action_that_runs_at_another_scheme_than_http_fails_the_send() {
+        let running = |url: &str| {
+            let mut notification = Notification::new("Ready")
+                .actions([NotificationAction::new("Undo")])
+                .in_locale("en");
+            notification.actions[0].run_url = Some(url.to_owned());
+            check(&notification)
+        };
+        for url in ["/admin/posts/actions/undo", "https://example.com/undo"] {
+            assert!(running(url).is_ok(), "{url}");
+        }
+        for url in ["mailto:ann@example.com", "javascript:x"] {
+            let error = running(url).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("`undo` action of the notification `Ready` runs at `{url}`")),
                 "{error}"
             );
         }

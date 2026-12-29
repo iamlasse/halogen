@@ -29,6 +29,7 @@
 //! | [`DiscussionStore`] | `DiscussionStore`, `#[discussion(user = User, search = [User::name])]` | `discussions::<S>()` |
 //! | [`CollaborationDraftStore`] | `CollaborationDraftStore` | `collaboration_drafts::<S>()` |
 //! | [`SavedViewStore`] | `SavedViewStore`, `#[saved_view(user = User)]` | `saved_views::<S>()` |
+//! | [`DashboardLayoutStore`] | `DashboardLayoutStore`, `#[dashboard_layout(user = User)]` | `dashboard_layouts::<S>()` |
 //! | [`AccessTokenStore`] | `AccessTokenStore`, `#[access_token(user = User)]` | `access_tokens::<S>()` |
 //! | [`ConversationStore`] | `ConversationStore`, `#[conversation(user = User, messages = ConversationMessage)]` | `conversations::<S>()` |
 //! | [`ScreenStore`] | `ScreenStore`, `#[screen(user = User)]` | `screens::<S>()` |
@@ -36,33 +37,40 @@
 //!
 //! Each `has_table`, which `halogen:doctor` asks, defaults to the model's table on the model's
 //! connection.
+//!
+//! A host may implement any of them itself, over tables of its own or another service. The derives and such a
+//! store follow one rule: a method that a trait gains after its first release has a default body, which leaves
+//! out what the store can't answer, so that a store written before it still compiles.
 
+pub(crate) mod declaration;
+mod engine;
 pub(crate) mod hooks;
 mod query;
-pub(crate) mod resource;
+mod typed;
 
 use std::future::Future;
 
 pub use query::{Stored, record_key};
 
 pub use crate::activity_log::store::ActivityLogStore;
-pub use crate::ai::oauth::enterprise::EnterpriseIdentityStore;
-pub use crate::ai::oauth::store::OauthStore;
+pub use crate::ai::oauth::store::{EnterpriseIdentityStore, OauthStore};
 pub use crate::ai::tokens::AccessTokenStore;
 pub use crate::assistant::{
     ConversationCursor, ConversationRow, ConversationStore, MessageRow, NewConversation, NewMessage,
 };
 pub use crate::collaboration::drafts::CollaborationDraftStore;
+pub use crate::dashboard_layouts::store::DashboardLayoutStore;
 pub use crate::database_notifications::store::DatabaseNotificationStore;
 pub use crate::discussions::store::DiscussionStore;
 pub use crate::saved_views::store::SavedViewStore;
-pub use crate::screens::{NewScreen, ScreenChanges, ScreenStore, StoredScreen};
+pub use crate::screens::{NewScreen, PinnedScreen, ScreenChanges, ScreenStore, StoredScreen};
 
 use crate::form::FormData;
 use crate::table::{Row, SourceOffer, TableSource, TableSpec};
 
 /// What a [`RecordStore`] can do besides listing its records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Capability {
     /// It finds a record by its key, which the View and edit pages and every record action read.
     Find,
@@ -102,6 +110,12 @@ impl Capability {
 ///
 /// Every method receives the user, so a store reaches only what the user may see, and a key outside
 /// that is a record it doesn't [`find`](Self::find).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a record store for a `{U}`",
+    label = "no `impl halogen::store::RecordStore<{U}>` for this type",
+    note = "implement `halogen::store::RecordStore<{U}>` for `{Self}`, beside the `TableSource<{U}>` that lists its \
+            records"
+)]
 pub trait RecordStore<U>: TableSource<U> {
     /// What the store can do besides listing its records.
     const CAPABILITIES: &'static [Capability] = &[];
@@ -270,10 +284,7 @@ mod tests {
         const SORTABLE: &'static [&'static str] = &["path", "size"];
 
         async fn records(&self, _query: &SourceQuery, _user: &()) -> laravel::Result<SourcePage<Image>> {
-            Ok(SourcePage {
-                rows: Vec::new(),
-                total: Some(0),
-            })
+            Ok(SourcePage::new(Vec::new()).total(0))
         }
     }
 
@@ -294,10 +305,7 @@ mod tests {
         type Row = Image;
 
         async fn records(&self, _query: &SourceQuery, _user: &()) -> laravel::Result<SourcePage<Image>> {
-            Ok(SourcePage {
-                rows: Vec::new(),
-                total: None,
-            })
+            Ok(SourcePage::new(Vec::new()))
         }
     }
 

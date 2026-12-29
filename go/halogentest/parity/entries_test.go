@@ -24,7 +24,11 @@ func init() {
 		"v1/text-entry.json":               textEntry,
 		"v1/icon-entry.json":               iconEntry,
 		"v1/image-entry.json":              imageEntry,
+		"v1/file-entry.json":               fileEntry,
+		"v1/openable-images.json":          openableImages,
 		"v1/key-value-entry.json":          keyValueEntry,
+		"v1/progress-entry.json":           progressEntry,
+		"v1/sparkline-entry.json":          sparklineEntry,
 		"v1/repeatable-entry.json":         repeatableEntry,
 		"v1/infolist-layouts.json":         infolistLayouts,
 		"v1/entry-presentation.json":       entryPresentation,
@@ -53,7 +57,9 @@ type article struct {
 	Keywords     *string                    `json:"keywords"`
 	Cover        *string                    `json:"cover"`
 	Gallery      db.JSON[[]string]          `json:"gallery"`
+	Photos       []schema.NamedImage        `json:"photos" db:"-"`
 	Sources      db.JSON[map[string]string] `json:"sources"`
+	Links        db.JSON[[][2]string]       `json:"links"`
 	Credits      db.JSON[[]credit]          `json:"credits"`
 	AccentColor  *string                    `json:"accent_color"`
 	SchemaMarkup db.JSON[map[string]any]    `json:"schema_markup"`
@@ -143,11 +149,12 @@ func textEntry(t testing.TB) []conformance.Parts {
 		return entries.New(
 			entries.NewTextEntry(&s.Title).
 				Copyable().
-				URLFunc(func(s *article) string { return "/blog/" + s.Slug }).
+				URLFunc(func(_ context.Context, s *article) (string, error) { return "/blog/" + s.Slug, nil }).
 				OpenURLInNewTab(),
 			entries.NewTextEntry(&s.Status).
 				Badge().
 				Colors(table.ValueColor("draft", schema.ColorGray), table.ValueColor("published", schema.ColorSuccess)).
+				Icons(table.ValueIcon("published", "check")).
 				Labels(table.ValueLabel("published", "Live")),
 			entries.NewTextEntry(&s.Excerpt).
 				Limit(80).
@@ -181,7 +188,7 @@ func textEntry(t testing.TB) []conformance.Parts {
 		}))},
 		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
 			return entries.New(
-				entries.NewRelationshipTextEntry(&s.Author, "name").Label("Author"),
+				entries.NewTextEntry(&s.Author.Name).Label("Author").Avatar(),
 				entries.NewComputedTextEntry("words", func(_ context.Context, s *article) any { return 1200 }).Numeric(0),
 			)
 		}))},
@@ -206,12 +213,64 @@ func iconEntry(t testing.TB) []conformance.Parts {
 	}
 }
 
+func progressEntry(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Infolist: new(infolistOf(t, func(p *post) *entries.Infolist {
+			return entries.New(
+				entries.NewProgressEntry(&p.Position).Label("Checklist").Max(&p.ReadingTime),
+				entries.NewProgressEntry(&p.ReadingTime).MaxValue(20).Color(schema.ColorInfo).Thresholds(table.ProgressThreshold(100, schema.ColorGray)),
+				entries.NewProgressEntry(&p.Fee).MaxFunc(func(*post) float64 { return 2000 }),
+			)
+		}))},
+	}
+}
+
+func sparklineEntry(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Infolist: new(infolistOf(t, func(p *post) *entries.Infolist {
+			return entries.New(
+				entries.NewSparklineEntry(&p.Comments, func(c *comment) *time.Time { return &c.CreatedAt }).Per(schema.IntervalWeek).Last(4).Label("Comments per week"),
+				entries.NewLoadedSparklineEntry("views", func(p *post) int64 { return p.ID }, dailyViews).
+					Color(schema.ColorInfo).Placeholder("Not measured"),
+			)
+		}))},
+	}
+}
+
 func imageEntry(t testing.TB) []conformance.Parts {
 	return []conformance.Parts{
 		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
 			return entries.New(
 				entries.NewImageEntry(&s.Cover).Alt("The post's cover").Size(160),
 				entries.NewImageEntry(&s.Gallery).Decorative().Circular().Stacked().Limit(2),
+			)
+		}))},
+		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
+			return entries.New(entries.NewRelatedImageEntry(&s.Photos).Size(40).Square().Wrap())
+		}))},
+	}
+}
+
+func fileEntry(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
+			return entries.New(
+				entries.NewFileEntry(&s.Gallery).Disk("local").Label("Slides"),
+				entries.NewFileEntry(&s.Cover).Disk("local").Label("Poster").Placeholder("No poster"),
+			)
+		}))},
+	}
+}
+
+func openableImages(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
+			return entries.New(entries.NewImageEntry(&s.Gallery).Disk("local").Alt("The meetup").Openable().Label("Photos"))
+		}))},
+		{Resource: new(tableOf(t, func(p *article) *table.Table {
+			return table.New(
+				table.NewTextColumn(&p.Title),
+				table.NewImageColumn(&p.Cover).Disk("local").Alt("The post's cover").Openable(),
 			)
 		}))},
 	}
@@ -221,6 +280,9 @@ func keyValueEntry(t testing.TB) []conformance.Parts {
 	return []conformance.Parts{
 		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
 			return entries.New(entries.NewKeyValueEntry(&s.Sources).KeyLabel("Outlet").ValueLabel("Link"))
+		}))},
+		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
+			return entries.New(entries.NewKeyValueEntry(&s.Links))
 		}))},
 	}
 }
@@ -253,6 +315,18 @@ func infolistLayouts(t testing.TB) []conformance.Parts {
 				form.NewGrid().Columns(2).Schema(entries.NewTextEntry(&s.Slug), entries.NewTextEntry(&s.Status)),
 				form.NewGroup().Schema(entries.NewTextEntry(&s.Keywords)),
 				form.NewTabs().Tab(form.NewTab("Search").Schema(entries.NewTextEntry(&s.Excerpt))),
+			)
+		}))},
+		{Infolist: new(infolistOf(t, func(s *article) *entries.Infolist {
+			return entries.New(
+				form.NewSection("Publishing").Columns(3).Schema(
+					entries.NewTextEntry(&s.Slug),
+					entries.NewTextEntry(&s.Status),
+					entries.NewTextEntry(&s.Keywords),
+				),
+				form.NewTabs().Tab(form.NewTab("Search").
+					Columns(2).
+					Schema(entries.NewTextEntry(&s.Title), entries.NewTextEntry(&s.Excerpt))),
 			)
 		}))},
 	}

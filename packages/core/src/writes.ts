@@ -6,7 +6,9 @@ import {
     type Page,
     type PendingVisit,
     type ReloadOptions,
+    type RequestPayload,
     type VisitOptions,
+    type PageProps,
 } from '@inertiajs/core';
 import type { ErrorResponse, Flash, ResourceRecord, ValidationErrorResponse } from './contract.gen';
 import { keepIconNodes } from './icon-nodes';
@@ -25,6 +27,7 @@ interface Counts {
 
 let counts: Counts = { writes: 0, visits: 0 };
 const listeners = new Set<() => void>();
+let returning = false;
 
 // A visit that started before `trackVisits` stopped and started again can't take the new count below zero.
 function track(of: Counts, change: Counts) {
@@ -43,6 +46,7 @@ function trackVisit(of: Counts, { method, async }: PendingVisit, change: 1 | -1)
 // is async, and an idle page's session ends on time. The server saves it for a whole page without the header, which
 // would keep a click from the page that Inertia prefetched for it. The browser sends the header again with the page that
 // a write redirects to.
+/** @internal */
 export function visitOptions(_href: string, options: VisitOptions): VisitOptions {
     const { method = 'get', async, only, except, reset, headers } = options;
     const isPartial = [only, except, reset].some((props) => props?.length);
@@ -57,6 +61,7 @@ const stoppedVisits = new WeakSet<object>();
 // events count the visits. The renderer starts counting before its app, and a second call returns the first one's stop.
 // The stop clears what is in flight, and Inertia hands a visit's `start` and `finish` the same object, so a visit that
 // the stop cut off doesn't count once it finishes.
+/** @internal */
 export function trackVisits(): () => void {
     if (stopTracking) return stopTracking;
     const session = counts;
@@ -70,6 +75,7 @@ export function trackVisits(): () => void {
             visits.delete(visit);
             if (!stoppedVisits.delete(visit)) trackVisit(session, visit, -1);
         }),
+        followReturns(),
     ];
     const stop = () => {
         if (stopTracking !== stop) return;
@@ -81,6 +87,37 @@ export function trackVisits(): () => void {
     };
     stopTracking = stop;
     return stop;
+}
+
+// A link to a place on this page brings no state, and leaves the page as it is. Inertia restores the scroll in the frame
+// after it draws the page that the user came back to.
+function followReturns(): () => void {
+    if (typeof window === 'undefined') return () => {};
+    let frame = 0;
+    const onPopState = (event: PopStateEvent) => {
+        cancelAnimationFrame(frame);
+        returning = event.state !== null;
+    };
+    window.addEventListener('popstate', onPopState);
+    const stop = router.on('navigate', ({ detail: { page } }) => {
+        // The page of an earlier step back may land after the user went on to another.
+        const { pathname, search } = new URL(page.url, window.location.href);
+        if (!returning || pathname !== window.location.pathname || search !== window.location.search) return;
+        frame = requestAnimationFrame(() => (returning = false));
+    });
+    return () => {
+        cancelAnimationFrame(frame);
+        returning = false;
+        window.removeEventListener('popstate', onPopState);
+        stop();
+    };
+}
+
+// Whether the page that draws is one that the user came back to, whose scroll Inertia is about to restore: what the page
+// draws later than that comes too late for it.
+/** @internal */
+export function isReturning(): boolean {
+    return returning;
 }
 
 export function isWriting(): boolean {
@@ -166,6 +203,11 @@ export function isUnauthenticated(failure: unknown): boolean {
     return failure instanceof HttpResponseError && failure.response.status === 401;
 }
 
+// Whether the `403` is for a missing or stale CSRF token, which refuses nobody.
+export function isTokenMismatch(failure: unknown): boolean {
+    return failure instanceof HttpResponseError && failure.response.headers['x-csrf-error'] === 'token-mismatch';
+}
+
 // Whether the request waits for the user to confirm it's them, on the panel's confirm page, which returns to the page
 // that sent it. The session's lock answers 423 too, with `Retry-After`.
 export function isConfirmationRequired(failure: unknown): boolean {
@@ -176,8 +218,27 @@ export function isConfirmationRequired(failure: unknown): boolean {
     );
 }
 
+let confirming = false;
+
+// Asks for what `requestJson` was refused with `isConfirmationRequired` as a visit, which the server leads to the
+// confirm page: the page knows no address of it.
+export function visitConfirmation(url: string, data: RequestPayload): void {
+    confirming = true;
+    try {
+        router.post(url, data);
+    } finally {
+        confirming = false;
+    }
+}
+
+// Whether the visit that is about to start leaves the page for the confirm page, though it writes.
+/** @internal */
+export function isVisitingConfirmation(): boolean {
+    return confirming;
+}
+
 // The JSON body of an error answer: a failed request's text, or the body that Precognition parsed already.
-function errorBody(failure: unknown): unknown {
+export function errorBody(failure: unknown): unknown {
     const data = failure instanceof HttpResponseError ? failure.response.data : failure;
     if (typeof data !== 'string') return data instanceof Error ? undefined : data;
     try {
@@ -233,6 +294,7 @@ export function withRecordsPatch<R extends { data: ResourceRecord[] }>(
 }
 
 // A record that `keys` leaves out goes after the ones it names.
+/** @internal */
 export function withRecordOrder<R extends { data: ResourceRecord[] }>(records: R, keyName: string, keys: string[]): R {
     const place = new Map(keys.map((key, index) => [key, index]));
     const at = (record: ResourceRecord) => place.get(String(record[keyName])) ?? keys.length;
@@ -241,6 +303,19 @@ export function withRecordOrder<R extends { data: ResourceRecord[] }>(records: R
 
 // A write that lands back on the page failed when a danger toast tells so: an action halted, the session expired, the
 // record is gone or the server failed. The page keeps what the user entered.
+/** @internal */
 export function failed(page: Page): boolean {
     return (page.flash as Flash | undefined)?.toasts?.some((toast) => toast.status === 'danger') ?? false;
 }
+
+/** @internal */
+export type RecordWrite = {
+    method: 'patch' | 'post';
+    url: string;
+    // Read as the write starts, once the visits before it end.
+    data: () => Record<string, string | string[] | number | null>;
+    // The page's props with the write made, which go back when the server refuses it.
+    optimistic: (props: PageProps) => Partial<PageProps>;
+    // Takes the page that the server answers with before it shows, with its toasts.
+    onAnswer?: (page: Page) => void;
+};

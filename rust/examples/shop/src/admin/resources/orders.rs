@@ -11,11 +11,11 @@ use halogen::form::{
 };
 use halogen::relation_manager::RelationManagers;
 use halogen::table::{
-    BooleanConstraint, Count, DateConstraint, DateFilter, Group, QueryBuilder,
-    RelationshipConstraint, SelectConstraint, SortDirection, Tab, Table, TextColumn,
-    TextConstraint,
+    Average, BooleanConstraint, Count, DateConstraint, DateFilter, Group,
+    NumberConstraint, QueryBuilder, RelationshipConstraint, SelectConstraint,
+    SortDirection, Sum, Tab, Table, TextColumn, TextConstraint,
 };
-use halogen::{Color, HasColor, HasIcon, HasOptions, Icon};
+use halogen::{Color, HasOptions, Icon};
 use laravel::time::{ToSpan, civil};
 
 use crate::admin::Department;
@@ -35,7 +35,7 @@ use crate::models::{Customer, Order, OrderPolicy, OrderStatus, ShippingMethod, U
 impl halogen::ResourceHooks for OrderResource {
     /// The order beside an aside that keeps where it is on its way in view.
     fn form(form: Form<Order>) -> Form<Order> {
-        form.components((Flex::new().from(ContainerSize::Xl3).schema((
+        form.components([Flex::new().from(ContainerSize::Xl3).schema((
             Section::new("Order").columns(2).schema((
                 TextInput::new(Order::number)
                     .prefix("#")
@@ -74,14 +74,14 @@ impl halogen::ResourceHooks for OrderResource {
             )),
             Section::new("Status").without_grow().schema((
                 ToggleButtons::new(Order::status)
-                    .options(OrderStatus::options())
-                    .colors(OrderStatus::colors())
-                    .icons(OrderStatus::icons())
+                    .enum_options()
+                    .enum_colors()
+                    .enum_icons()
                     .default(OrderStatus::Pending)
                     .columns(1),
                 DateTimePicker::new(Order::shipped_at),
             )),
-        )),))
+        ))])
     }
 
     /// The team works through the orders by status, from the tabs, and finds one by its
@@ -102,9 +102,9 @@ impl halogen::ResourceHooks for OrderResource {
                     .searchable(),
                 TextColumn::new(Order::status)
                     .badge()
-                    .labels(OrderStatus::options())
-                    .colors(OrderStatus::colors())
-                    .icon_with(|order: &Order| Some(order.status.icon()))
+                    .enum_labels()
+                    .enum_colors()
+                    .enum_icons()
                     // An open order placed more than two days ago turns red.
                     .color_with(|order: &Order| {
                         let overdue = (laravel::now() - 48.hours()).timestamp();
@@ -113,7 +113,10 @@ impl halogen::ResourceHooks for OrderResource {
                     })
                     .sortable(),
                 TextColumn::count(Order::items).label("Items"),
-                TextColumn::new(Order::total).money("USD").sortable(),
+                TextColumn::new(Order::total)
+                    .money("USD")
+                    .sortable()
+                    .summarize((Sum::new(), Average::new())),
                 TextColumn::new(Order::placed_at)
                     .label("Placed")
                     .date_time()
@@ -154,6 +157,7 @@ impl halogen::ResourceHooks for OrderResource {
                 QueryBuilder::new().label("Segment").constraints((
                     TextConstraint::new(Order::shipping_country).label("Ships to"),
                     SelectConstraint::new(Order::status).options(OrderStatus::options()),
+                    NumberConstraint::new(Order::total),
                     DateConstraint::new(Order::placed_at).label("Placed"),
                     DateConstraint::new(Order::shipped_at).label("Shipped"),
                     BooleanConstraint::new(Order::gift_wrap),
@@ -173,7 +177,7 @@ impl halogen::ResourceHooks for OrderResource {
     /// The View page reads the order as the form lays it out, beside where it is on its
     /// way, with what the customer ordered under it.
     fn infolist(infolist: Infolist<Order>) -> Infolist<Order> {
-        infolist.components((Flex::new().from(ContainerSize::Xl3).schema((
+        infolist.components([Flex::new().from(ContainerSize::Xl3).schema((
             Section::new("Order").columns(2).schema((
                 TextEntry::new(Order::number).prefix("#"),
                 TextEntry::relationship(Order::customer, Customer::name)
@@ -188,21 +192,21 @@ impl halogen::ResourceHooks for OrderResource {
             Section::new("Status").without_grow().schema((
                 TextEntry::new(Order::status)
                     .badge()
-                    .labels(OrderStatus::options())
-                    .colors(OrderStatus::colors()),
+                    .enum_labels()
+                    .enum_colors(),
                 TextEntry::new(Order::shipped_at)
                     .label("Shipped")
                     .since()
                     .placeholder("Not shipped"),
             )),
-        )),))
+        ))])
     }
 
     fn relation_managers(managers: RelationManagers<Self>) -> RelationManagers<Self> {
         managers.add::<ItemsRelationManager>()
     }
 
-    //#region tutorial/view-page/2
+    //#region getting-started/tutorial-actions/3
     fn record_actions(actions: Actions<Self>) -> Actions<Self> {
         actions.add::<MarkAsShipped>().group(
             ActionGroup::new()
@@ -211,19 +215,18 @@ impl halogen::ResourceHooks for OrderResource {
                 .add::<DeleteAction>(),
         )
     }
-    //#endregion tutorial/view-page/2
+    //#endregion getting-started/tutorial-actions/3
 
-    //#region tutorial/actions/5
+    //#region getting-started/tutorial-actions/5
     fn toolbar_actions(actions: BulkActions<Self>) -> BulkActions<Self> {
         actions
             .add::<MarkSelectedAsShipped>()
             .add::<DeleteBulkAction>()
     }
-    //#endregion tutorial/actions/5
+    //#endregion getting-started/tutorial-actions/5
 
     /// AI clients read the orders without their notes, ship them, and delete one once the
     /// user confirms it.
-    //#region integrations/resource-access/orders
     fn ai() -> AiAccess<Self> {
         AiAccess::read()
             .description("Orders awaiting shipment or already with the carrier.")
@@ -232,5 +235,4 @@ impl halogen::ResourceHooks for OrderResource {
             .bulk_action::<MarkSelectedAsShipped>()
             .without_fields([Order::notes])
     }
-    //#endregion integrations/resource-access/orders
 }

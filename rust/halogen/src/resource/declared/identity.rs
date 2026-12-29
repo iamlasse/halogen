@@ -38,11 +38,19 @@ impl<U: PanelUser> ResourceIdentity<U> for DeclaredResource<'_, U> {
     }
 
     fn model(&self) -> TypeId {
-        self.parts.model.model
+        self.parts.record.record
+    }
+
+    fn morph_name(&self) -> Option<&'static str> {
+        self.parts.record.morph
     }
 
     fn record_route_key_name(&self) -> &'static str {
-        self.parts.model.route_key
+        self.parts.record.route_key
+    }
+
+    fn record_key_name(&self) -> &'static str {
+        self.parts.record.key
     }
 
     fn record_title_attribute(&self) -> Option<&'static str> {
@@ -59,9 +67,17 @@ impl<U: PanelUser> ResourceIdentity<U> for DeclaredResource<'_, U> {
         if let Some(title) = self.typed.own_title(record)? {
             return Ok(title);
         }
-        let model = self.parts.model;
-        let title = model.attribute(record, self.parts.facts.title_attribute.unwrap_or(model.route_key))?;
+        let facts = &self.parts.record;
+        let title = facts.attribute(record, self.parts.facts.title_attribute.unwrap_or(facts.route_key))?;
         Ok(option_text(&title).unwrap_or_default())
+    }
+
+    fn has_own_title(&self) -> bool {
+        self.typed.has_own_title()
+    }
+
+    fn narrows_query(&self) -> bool {
+        self.typed.narrows_query()
     }
 
     fn record_key(&self, record: &ErasedRecord<'_>) -> laravel::Result<Value> {
@@ -71,7 +87,7 @@ impl<U: PanelUser> ResourceIdentity<U> for DeclaredResource<'_, U> {
                 record.resource()
             )));
         }
-        self.parts.model.key_of(record)
+        self.parts.record.key_of(record)
     }
 
     fn parent_model(&self) -> Option<TypeId> {
@@ -84,6 +100,10 @@ impl<U: PanelUser> ResourceIdentity<U> for DeclaredResource<'_, U> {
 
     fn is_simple(&self) -> bool {
         self.parts.facts.is_simple
+    }
+
+    fn has_pages(&self) -> bool {
+        self.parts.facts.has_pages
     }
 
     fn default_registration_slug(&self) -> Option<String> {
@@ -136,6 +156,10 @@ impl<U: PanelUser> ResourceNavigation<U> for DeclaredResource<'_, U> {
         self.parts.facts.navigation.active_icon
     }
 
+    fn has_record_navigation(&self) -> bool {
+        self.related_resource().is_none() && self.parts.model.is_some() && !self.parts.facts.without_record_navigation
+    }
+
     fn lenses(&self) -> &[LensSpec] {
         &self.parts.lenses
     }
@@ -174,6 +198,10 @@ impl<U: PanelUser> ResourceTenancy for DeclaredResource<'_, U> {
         self.parts.facts.tenant_ownership
     }
 
+    fn tenant_condition(&self) -> Option<laravel::db::Condition> {
+        self.parts.facts.tenant_condition.map(|condition| condition())
+    }
+
     fn requires_tenant_subscription(&self) -> Option<bool> {
         self.parts.facts.requires_tenant_subscription
     }
@@ -182,7 +210,7 @@ impl<U: PanelUser> ResourceTenancy for DeclaredResource<'_, U> {
 #[cfg(feature = "dev-mcp")]
 impl<U: PanelUser> ResourceDevelopment<U> for DeclaredResource<'_, U> {
     fn model_name(&self) -> &'static str {
-        self.parts.model.name
+        self.parts.record.name
     }
 
     fn policy(&self) -> Vec<(&'static str, String)> {

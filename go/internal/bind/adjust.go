@@ -17,8 +17,8 @@ import (
 
 // Adjustment is what one component of a bound form changes for each
 // request: whether the user sees it at all, as a layout's VisibleFor
-// decides, and the props that the request gives it, such as a label from a
-// catalog in the request's locale or a picker's seconds by the panel's
+// decides, and the props that the request gives it, such as a label in
+// the request's language or a picker's seconds by the panel's
 // FormDefaults. Path is the component's place in the form: its index among
 // the form's components, then among its parent's children, and so on down.
 type Adjustment struct {
@@ -30,12 +30,18 @@ type Adjustment struct {
 	// the record that the View page shows, which leaves it out with
 	// everything in it otherwise.
 	VisibleOn func(record any) bool
+	// ReadsRecord is whether VisibleOn holds a VisibleWhen or a HiddenWhen of
+	// the component, which only the View page's infolist asks.
+	ReadsRecord bool
 	// Props, when set, returns the props that the component takes for the
 	// request on ctx, or none.
 	Props func(ctx context.Context) (map[string]any, error)
 	// Header is the record actions that an infolist's section shows in its
 	// header, which the View page gives its headerActions on each record.
 	Header []HeaderAction
+	// Select, when set, is the relationship select that the component draws,
+	// whose modals the page opens as its related resource allows them.
+	Select *Input
 }
 
 // HeaderAction is a record action that an infolist's section shows in its
@@ -84,10 +90,7 @@ func ResolveAdjustments(ctx context.Context, adjustments []Adjustment) (Adjusted
 				continue
 			}
 		}
-		if adjustment.Props == nil {
-			continue
-		}
-		set, err := adjustment.Props(ctx)
+		set, err := adjustment.set(ctx)
 		if err != nil {
 			return Adjusted{}, err
 		}
@@ -107,6 +110,37 @@ func ResolveAdjustments(ctx context.Context, adjustments []Adjustment) (Adjusted
 	}
 
 	return resolved, nil
+}
+
+type modalGrantsKey struct{}
+
+// GrantingModals returns ctx for a page that opens the modals of its
+// relationship selects, those that grants allows the user on ctx, by the
+// type of a polymorphic relationship or under "".
+func GrantingModals(ctx context.Context, grants func(ctx context.Context, input Input) (map[string]SelectModals, error)) context.Context {
+	return context.WithValue(ctx, modalGrantsKey{}, grants)
+}
+
+func (a Adjustment) set(ctx context.Context) (map[string]any, error) {
+	set := map[string]any{}
+	if a.Props != nil {
+		props, err := a.Props(ctx)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(set, props)
+	}
+	grants, ok := ctx.Value(modalGrantsKey{}).(func(context.Context, Input) (map[string]SelectModals, error))
+	if a.Select == nil || !ok {
+		return set, nil
+	}
+	granted, err := grants(ctx, *a.Select)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(set, modalProps(granted))
+
+	return set, nil
 }
 
 // Form returns form with what the request made of its components: without
@@ -157,11 +191,13 @@ const (
 	// TableFiltersForm is a section of the filters form, whose text is its
 	// description.
 	TableFiltersForm
+	// TableBoard is the table's board, whose options are its columns.
+	TableBoard
 )
 
 // TableAdjustment is what one of a table's columns, filters, tabs or groups, the
 // one at Index among the table's of its Part, changes for each request: its
-// label from a catalog in the request's locale, and a filter's form's
+// label in the request's language, and a filter's form's
 // adjustments, as a resource's form takes its own.
 type TableAdjustment struct {
 	Part  TablePart
@@ -169,29 +205,34 @@ type TableAdjustment struct {
 	// Label, when set, returns the label for the request on ctx.
 	Label func(ctx context.Context) string
 	// Texts, when set, return the column's, the filter's or the table's
-	// words by their prop, such as a placeholder from a catalog, for the
+	// words by their prop, such as a placeholder, for the
 	// request on ctx.
 	Texts map[string]func(ctx context.Context) string
-	// Summaries are the column's that a catalog labels.
+	// Summaries are the column's summaries with a label.
 	Summaries []Summary
-	// Constraints, when set, return the labels that a catalog gives the
+	// Constraints, when set, return the labels of the
 	// constraints of a query builder, by their name.
 	Constraints map[string]func(ctx context.Context) string
-	// ConstraintOptions, when set, return the labels that a catalog gives the
+	// ConstraintOptions, when set, return the labels of the
 	// options of a query builder's select constraints, by the constraint's
 	// name and the option's value.
 	ConstraintOptions map[string]map[string]func(ctx context.Context) string
-	// Options, when set, return the labels that a catalog gives a select
+	// Options, when set, return the labels of a select
 	// column's or a select filter's options, by their value.
 	Options map[string]func(ctx context.Context) string
-	// Labels, when set, return the labels that a catalog gives a column's
+	// DisabledOptions, when set, returns the options of a select column that
+	// the user on ctx may not choose.
+	DisabledOptions func(ctx context.Context) []string
+	// Labels, when set, return the labels of a column's
 	// values, by the value's JSON.
 	Labels map[string]func(ctx context.Context) string
 	// HostProps, when set, returns a custom column's or filter's own props
-	// for the request on ctx, whose catalog's labels read in its locale.
+	// for the request on ctx, whose labels read in its language.
 	HostProps func(ctx context.Context) (jsontext.Value, error)
 	// Form are what the components of the filter's form change.
 	Form []Adjustment
+	// Fields are those of the filter's form, whose abilities each request asks.
+	Fields []Input
 }
 
 // AdjustedTable is what a request makes of a table's adjustments, as data,
@@ -199,7 +240,7 @@ type TableAdjustment struct {
 type AdjustedTable []AdjustedPart
 
 // AdjustedPart is what a request makes of one [TableAdjustment]: its words,
-// and what it makes of a filter's form.
+// and what it makes of a filter's form, whose fields its user may not all see.
 type AdjustedPart struct {
 	Part              TablePart                     `json:"part"`
 	Index             int                           `json:"index"`
@@ -209,9 +250,11 @@ type AdjustedPart struct {
 	Constraints       map[string]string             `json:"constraints,omitempty"`
 	ConstraintOptions map[string]map[string]string  `json:"constraintOptions,omitempty"`
 	Options           map[string]string             `json:"options,omitempty"`
+	DisabledOptions   []string                      `json:"disabledOptions,omitempty"`
 	Labels            map[string]string             `json:"labels,omitempty"`
 	HostProps         jsontext.Value                `json:"hostProps,omitzero"`
 	Form              *Adjusted                     `json:"form,omitzero"`
+	Access            Access                        `json:"access,omitzero"`
 }
 
 // ResolveTable returns what adjustments make of their table for the request
@@ -233,6 +276,9 @@ func ResolveTable(ctx context.Context, adjustments []TableAdjustment) (AdjustedT
 		if adjustment.Label != nil {
 			part.Label = new(adjustment.Label(ctx))
 		}
+		if adjustment.DisabledOptions != nil {
+			part.DisabledOptions = adjustment.DisabledOptions(ctx)
+		}
 		if adjustment.HostProps != nil {
 			props, err := adjustment.HostProps(ctx)
 			if err != nil {
@@ -252,6 +298,15 @@ func ResolveTable(ctx context.Context, adjustments []TableAdjustment) (AdjustedT
 				return nil, err
 			}
 			part.Form = &form
+		}
+		if len(adjustment.Fields) > 0 {
+			access, err := ResolveAccess(ctx, adjustment.Fields)
+			if err != nil {
+				return nil, err
+			}
+			if access.isRestricted() {
+				part.Access = access
+			}
 		}
 		resolved = append(resolved, part)
 	}
@@ -282,6 +337,7 @@ func (a AdjustedTable) Table(table schema.Table) (schema.Table, error) {
 	table.Filters = slices.Clone(table.Filters)
 	table.Tabs = slices.Clone(table.Tabs)
 	table.Groups = slices.Clone(table.Groups)
+	table.ColumnGroups = slices.Clone(table.ColumnGroups)
 	table.FiltersFormSchema = slices.Clone(table.FiltersFormSchema)
 	for _, part := range a {
 		switch part.Part {
@@ -312,6 +368,15 @@ func (a AdjustedTable) Table(table schema.Table) (schema.Table, error) {
 			if heading, ok := part.Texts["heading"]; ok {
 				table.FiltersFormSchema[part.Index].Heading = &heading
 			}
+		case TableBoard:
+			board := *table.Board
+			board.Columns = slices.Clone(board.Columns)
+			for i, column := range board.Columns {
+				if label, ok := part.Options[column.Value]; ok {
+					board.Columns[i].Label = label
+				}
+			}
+			table.Board = &board
 		case TableSelf:
 			for prop, words := range part.Texts {
 				switch prop {
@@ -353,6 +418,14 @@ func (p AdjustedPart) column(column *schema.Column) error {
 		}); err != nil {
 			return err
 		}
+	}
+	if len(p.DisabledOptions) > 0 {
+		encoded, err := json.Marshal(p.DisabledOptions)
+		if err != nil {
+			return err
+		}
+		column.Props = maps.Clone(column.Props)
+		column.Props["disabledOptions"] = encoded
 	}
 	if len(p.Labels) > 0 {
 		if column.Props, err = listProp(column.Props, "labels", func(labels []schema.ValueLabel) []schema.ValueLabel {
@@ -406,17 +479,19 @@ func (p AdjustedPart) filter(filter *schema.Filter) error {
 			return err
 		}
 	}
-	if p.Form == nil {
+	if p.Form == nil && !p.Access.isRestricted() {
 		return nil
 	}
 	var form schema.Form
 	if err := json.Unmarshal(filter.Props["form"], &form); err != nil {
 		return fmt.Errorf("the %s filter's form: %w", filter.Name, err)
 	}
-	if form, err = p.Form.Form(form); err != nil {
-		return err
+	if p.Form != nil {
+		if form, err = p.Form.Form(form); err != nil {
+			return err
+		}
 	}
-	encoded, err := json.Marshal(form)
+	encoded, err := json.Marshal(p.Access.Form(form))
 	if err != nil {
 		return err
 	}
@@ -573,8 +648,8 @@ func (a Access) LockAll(inputs []Input) Access {
 }
 
 // AttributeIn returns what the validation messages of the request on ctx
-// name the field by: its AttributeFunc's, for a field labelled from a
-// catalog, or else its Attribute.
+// name the field by: its AttributeFunc's, or else its
+// Attribute.
 func (i Input) AttributeIn(ctx context.Context) string {
 	if i.AttributeFunc != nil {
 		return i.AttributeFunc(ctx)

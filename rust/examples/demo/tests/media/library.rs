@@ -15,7 +15,7 @@ use halogen::testing::{AssertableHalogenPage, assert_write_event};
 use halogen::{RecordAbility, Status};
 use laravel::model::update;
 use laravel::testing::prelude::*;
-use laravel::{event, task};
+use laravel::{event, storage, task};
 use serde_json::{Value, json};
 
 use crate::store::{ROOM, STAGE, fill_the_folder};
@@ -47,6 +47,45 @@ async fn opened_version(app: &Application, editor: &User, image: &str) -> serde_
 }
 
 #[laravel::test]
+async fn the_photo_desk_weighs_the_files_that_its_search_finds(app: Application) -> laravel::Result<()> {
+    let local = storage::fake("local")?;
+    let editor = staff(Role::Editor).await?;
+    let slides = async |range: std::ops::Range<usize>| -> laravel::Result<()> {
+        for i in range {
+            local.put(&format!("posts/slide-{i:02}.PNG"), "slide").await?;
+        }
+        Ok(())
+    };
+    let list = async || {
+        app.get("/admin/forge/media?search=SLIDE&per_page=25")
+            .acting_as_past_challenge(&editor)
+            .await
+            .assert_ok()
+            .assert_halogen()
+    };
+
+    // One page holds the three slides, which the footer weighs once.
+    slides(0..3).await?;
+    let whole = list().await;
+    whole.equals("pageSummaries", Value::Null);
+    whole
+        .reload_only(&["allSummaries"])
+        .await
+        .equals("allSummaries", json!({ "size": { "sum": 15 } }));
+
+    // The store pages 27 slides, so the footer weighs the first page's 25 alone, and none of the rest, which the
+    // store sums up nowhere.
+    slides(3..27).await?;
+    let paged = list().await;
+    paged.equals("pageSummaries", json!({ "size": { "sum": 125 } }));
+    paged
+        .reload_only(&["allSummaries"])
+        .await
+        .equals("allSummaries", Value::Null);
+    Ok(())
+}
+
+#[laravel::test]
 async fn editors_browse_the_images_by_name_size_and_date(app: Application) -> laravel::Result<()> {
     fill_the_folder().await?;
     let editor = staff(Role::Editor).await?;
@@ -60,7 +99,7 @@ async fn editors_browse_the_images_by_name_size_and_date(app: Application) -> la
     by_name
         .component("Halogen/Resources/Index")
         .equals("records.total", 3)
-        .equals("resource.table.columns.1.numeric.divideBy", 1000);
+        .equals("resource.table.columns.2.numeric.divideBy", 1000);
     assert_eq!(
         names(&by_name),
         ["hanoi-room-copy.jpg", "hanoi-room.jpg", "saigon-stage.jpg"],
@@ -140,6 +179,32 @@ async fn an_editor_renames_an_image_from_its_edit_page(app: Application) -> lara
         .await
         .assert_invalid(&["name"]);
     local.assert_contents("posts/saigon-stage.jpg", STAGE).await;
+    Ok(())
+}
+
+/// Two editors give two images one name at once: one of them learns that it's taken, and both images stay.
+#[laravel::test]
+async fn two_renames_to_one_name_keep_both_images(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let local = fill_the_folder().await?;
+    let editor = staff(Role::Editor).await?;
+    let rename = |image: &'static str| {
+        app.halogen()
+            .tenant(&forge)
+            .update::<MediaResource>(image, FormData::new().set(MediaFile::name, "cover.jpg".to_owned()))
+            .acting_as_past_challenge(&editor)
+            .into_future()
+    };
+
+    let (room, stage) = task::join!(rename("hanoi-room.jpg"), rename("saigon-stage.jpg"));
+    let (kept, content, refused) = if room.status().is_redirection() {
+        ("posts/saigon-stage.jpg", (ROOM, STAGE), stage)
+    } else {
+        ("posts/hanoi-room.jpg", (STAGE, ROOM), room)
+    };
+    refused.assert_invalid(&["name"]);
+    local.assert_contents("posts/cover.jpg", content.0).await;
+    local.assert_contents(kept, content.1).await;
     Ok(())
 }
 
@@ -407,7 +472,7 @@ async fn writers_and_moderators_get_a_403(app: Application) -> laravel::Result<(
             .follow_redirects()
             .await
             .assert_halogen()
-            .assert_notified(Status::Danger, "The editors keep the articles' images.");
+            .assert_notified(Status::Danger, "The editors keep the articles' images");
         app.halogen()
             .tenant(&forge)
             .call_action::<MediaResource, DeleteAction>("hanoi-room.jpg", ())

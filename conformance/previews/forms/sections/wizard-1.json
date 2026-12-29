@@ -1,0 +1,73 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Wizard",
+                "children": [
+                    {
+                        "component": "Step",
+                        "children": [
+                            {
+                                "component": "Select",
+                                "name": "customer_id",
+                                "label": "Customer",
+                                "required": true,
+                                "relationship": {
+                                    "titleAttribute": "name"
+                                }
+                            },
+                            {
+                                "component": "TextInput",
+                                "name": "shipping_country",
+                                "label": "Shipping country",
+                                "required": true
+                            }
+                        ],
+                        "key": "customer",
+                        "label": "Customer",
+                        "description": "Who the order is for, and where it ships.",
+                        "icon": "user"
+                    },
+                    {
+                        "component": "Step",
+                        "children": [
+                            {
+                                "component": "TextInput",
+                                "name": "number",
+                                "label": "Number",
+                                "required": true,
+                                "prefix": "#"
+                            },
+                            {
+                                "component": "TextInput",
+                                "name": "total",
+                                "label": "Total",
+                                "required": true,
+                                "prefix": "$",
+                                "inputMode": "decimal"
+                            }
+                        ],
+                        "key": "review",
+                        "label": "Review",
+                        "icon": "receipt",
+                        "columns": {
+                            "default": 1,
+                            "md": 2
+                        }
+                    }
+                ],
+                "submitLabel": "Place order"
+            }
+        ]
+    },
+    "operation": "create",
+    "record": null,
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

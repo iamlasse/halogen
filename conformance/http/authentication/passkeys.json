@@ -1,6 +1,6 @@
 {
     "$schema": "../case.schema.json",
-    "description": "A writer adds a passkey on their profile once they confirm it's them with their password: before that, its ceremony, its answer and a removal are locked. The ceremony's options ask their device to verify them and name the account by its address, and no cache keeps them. A passkey needs a name and a credential, a credential that doesn't answer the ceremony is refused, and a passkey that the writer doesn't have is missing.",
+    "description": "A writer adds a passkey on their profile once they confirm it's them with their password: before that, its ceremony, its answer and a removal are locked. The ceremony's options ask their device to verify them and to keep the passkey, which signs them in from the login page too, and name the account by its address, and no cache keeps them. A passkey needs a name and a credential, a credential that doesn't answer the ceremony is refused, and a passkey that the writer doesn't have is missing.",
     "persona": "author",
     "steps": [
         {
@@ -9,7 +9,7 @@
                 "path": "/admin/multi-factor-authentication/passkeys/create",
                 "headers": { "Accept": "application/json" }
             },
-            "response": { "status": 423, "json": { "message": "Confirm your password before you go on." } }
+            "response": { "status": 423, "json": { "message": "Confirm your password to continue" } }
         },
         {
             "request": {
@@ -29,7 +29,7 @@
         },
         {
             "request": { "method": "POST", "path": "/admin/confirm-password", "json": { "password": "password" } },
-            "response": { "status": 302, "redirect": "/admin" }
+            "response": { "status": 201 }
         },
         {
             "request": {
@@ -46,7 +46,12 @@
                         "user": { "id": "$any", "name": "author@example.com", "displayName": "author@example.com" },
                         "challenge": "$any",
                         "attestation": "none",
-                        "authenticatorSelection": { "requireResidentKey": false, "userVerification": "required", "$etc": true },
+                        "authenticatorSelection": {
+                            "residentKey": "required",
+                            "requireResidentKey": true,
+                            "userVerification": "required",
+                            "$etc": true
+                        },
                         "$etc": true
                     }
                 }
@@ -60,7 +65,7 @@
             "request": { "method": "POST", "path": "/admin/multi-factor-authentication/passkeys", "json": { "name": "Work laptop", "credential": "{}" } },
             "response": {
                 "status": 422,
-                "json": { "message": "$any", "errors": { "credential": ["This passkey couldn't be checked. Try again."] } }
+                "json": { "message": "$any", "errors": { "credential": ["Couldn't check this passkey. Try again."] } }
             }
         },
         {

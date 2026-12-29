@@ -16,11 +16,12 @@ impl FormAction<User> for RegenerateApiToken {
     fn definition(definition: ActionDefinition<(), ()>) -> ActionDefinition<(), ()> {
         definition
             .label("Regenerate")
+            .past_label("Regenerated the API token")
             .icon(Icon::RefreshCw)
             .icon_button()
             .requires_confirmation()
             .modal_heading("Regenerate the API token")
-            .modal_description("Apps that use the current token stop working once you save.")
+            .modal_description("Apps that use the current token stop working once you save")
     }
 
     async fn authorize(user: &User, _member: Option<&User>) -> laravel::Result<Access> {

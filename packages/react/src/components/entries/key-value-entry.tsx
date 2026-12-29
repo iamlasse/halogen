@@ -1,12 +1,10 @@
-import { isObject, type KeyValueEntry } from '@halogenhq/core';
-import { isBlank } from '@/components/columns/placeholder';
-import { valueText } from '@/components/columns/text-column';
+import { isBlankText, keyValuePairs, type KeyValueEntry } from '@halogenhq/core';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useTranslator } from '@/lib/i18n';
 
 export function KeyValueEntryContent({ component, value }: { component: KeyValueEntry; value: unknown }) {
     const t = useTranslator();
-    const rows = isObject(value) ? Object.entries(value) : [];
+    const rows = keyValuePairs(value);
     if (!rows.length) return <p className="text-sm text-muted-foreground">{component.placeholder ?? '—'}</p>;
     return (
         <div className="overflow-hidden rounded-md border">
@@ -18,11 +16,13 @@ export function KeyValueEntryContent({ component, value }: { component: KeyValue
                     </TableRow>
                 </TableHeader>
                 <TableBody>
-                    {rows.map(([key, item]) => (
-                        <TableRow key={key}>
-                            <TableCell className="font-medium whitespace-normal">{key}</TableCell>
-                            <TableCell className="whitespace-normal text-muted-foreground">
-                                {isBlank(item) ? '—' : valueText(item)}
+                    {rows.map(([key, text], index) => (
+                        <TableRow key={`${index}:${key}`}>
+                            <TableCell className="font-medium wrap-anywhere whitespace-normal">
+                                <bdi>{key}</bdi>
+                            </TableCell>
+                            <TableCell className="wrap-anywhere whitespace-normal text-muted-foreground">
+                                <bdi>{isBlankText(text) ? '—' : text}</bdi>
                             </TableCell>
                         </TableRow>
                     ))}

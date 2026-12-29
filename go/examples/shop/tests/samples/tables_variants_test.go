@@ -13,16 +13,16 @@ import (
 
 	"shop/admin"
 	"shop/database/factories"
-	checkbox "shop/docs/tables/checkbox-column/admin"
-	local "shop/docs/tables/client-side/admin"
-	filters "shop/docs/tables/filter-layout/admin"
+	local "shop/docs/tables/custom-data/client-side/admin"
+	checkbox "shop/docs/tables/editable-cells/checkbox-column/admin"
+	filterbasics "shop/docs/tables/filters/admin"
+	filters "shop/docs/tables/filters/filter-layout/admin"
+	rules "shop/docs/tables/filters/query-builder/admin"
 	groups "shop/docs/tables/grouping/admin"
-	rules "shop/docs/tables/query-builder/admin"
+	summaries "shop/docs/tables/grouping/summaries/admin"
 	reordering "shop/docs/tables/reordering/admin"
 	views "shop/docs/tables/saved-views/admin"
-	summaries "shop/docs/tables/summaries/admin"
 	text "shop/docs/tables/text-column/admin"
-	toggle "shop/docs/tables/toggle-column/admin"
 	"shop/models"
 	"shop/policies"
 	"shop/tests"
@@ -38,30 +38,23 @@ func TestListDeclarations(t *testing.T) {
 		"text-column/ShippedTo":      admin.Orders().Table(text.ShippedTo),
 		"text-column/DeliveryNote":   admin.Orders().Table(text.DeliveryNote),
 		"text-column/LowStock":       admin.Products().Table(text.LowStock),
-		"text-column/StageIcon":      admin.Orders().Table(text.StageIcon),
+		"text-column/StatusIcon":     admin.Orders().Table(text.StatusIcon),
+		"text-column/NoteIcon":       admin.Orders().Table(text.NoteIcon),
 		"text-column/Ship":           admin.Orders().Table(text.Ship),
 		"text-column/SelectableCode": admin.Products().Table(text.SelectableCode),
 		"grouping/category":          admin.Products().Table(groups.ProductsTable),
+		"grouping/destination":       admin.Orders().Table(groups.ByDestination),
 		"client-side":                reordering.Categories().Table(local.CategoriesTable),
-		"summaries/quantity":         admin.OrderItems().Table(summaries.ItemsTable),
 		"summaries/shipped":          admin.Orders().Table(summaries.OrdersTable),
-		"summaries/units":            admin.OrderItems().Table(func(i *models.OrderItem) *table.Table { return table.New(summaries.Units(i)) }),
+		"summaries/countries":        admin.Orders().Table(summaries.CountriesTable),
 		"query-builder/stock": admin.Products().Table(func(p *models.Product) *table.Table {
 			return table.New(table.NewTextColumn(&p.Name)).Filters(rules.StockRules(p), table.NewQueryBuilder().Name("home").Constraints(rules.Featured(p)))
 		}),
-		"query-builder/email": admin.Customers().Table(func(c *models.Customer) *table.Table {
-			return table.New(table.NewTextColumn(&c.Email)).Filters(table.NewQueryBuilder().Constraints(rules.Email(c)))
-		}),
-		"filter-layout/popover":     admin.Products().Table(filters.ProductsTable),
-		"filter-layout/sections":    admin.Products().Table(filters.Inventory),
-		"filter-layout/aside":       admin.Orders().Table(filters.OrdersTable),
-		"filter-layout/deferred":    admin.Orders().Table(filters.Deferred),
-		"filter-layout/columns":     admin.Orders().Table(filters.Responsive),
-		"filter-layout/modal":       admin.Orders().Table(filters.Modal),
-		"toggle-column/confirmed":   toggle.Products().Table(func(p *models.Product) *table.Table { return table.New(toggle.Confirmed(p)) }),
-		"toggle-column/archived":    toggle.Products().Table(func(p *models.Product) *table.Table { return table.New(toggle.Current(p)) }),
-		"checkbox-column/confirmed": checkbox.Products().Table(func(p *models.Product) *table.Table { return table.New(checkbox.Confirmed(p)) }),
-		"checkbox-column/draft":     checkbox.Products().Table(func(p *models.Product) *table.Table { return table.New(checkbox.Published(p)) }),
+		"filter-layout/twice":    admin.Orders().Table(filterbasics.ShippedTwice),
+		"filter-layout/aside":    admin.Orders().Table(filters.OrdersTable),
+		"filter-layout/deferred": admin.Orders().Table(filters.Deferred),
+		"filter-layout/three":    admin.Orders().Table(filters.ThreeColumns),
+		"filter-layout/columns":  admin.Orders().Table(filters.Responsive),
 	} {
 		t.Run(name, func(t *testing.T) {
 			halogentest.AssertResourceBoots(t, r)

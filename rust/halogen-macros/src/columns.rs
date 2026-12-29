@@ -45,6 +45,9 @@ pub(crate) enum RelationValue {
     Exists,
     Sum(RelatedColumn),
     Avg(RelatedColumn),
+    Max(RelatedColumn),
+    Min(RelatedColumn),
+    Trend(RelatedColumn),
 }
 
 pub(crate) struct RelatedColumn {
@@ -61,6 +64,9 @@ impl RelationValue {
             Self::Exists => format!("{relation}_exists"),
             Self::Sum(related) => format!("{relation}_sum_{}", related.column.unraw()),
             Self::Avg(related) => format!("{relation}_avg_{}", related.column.unraw()),
+            Self::Max(related) => format!("{relation}_max_{}", related.column.unraw()),
+            Self::Min(related) => format!("{relation}_min_{}", related.column.unraw()),
+            Self::Trend(related) => format!("{relation}_trend_{}", related.column.unraw()),
         }
     }
 }
@@ -127,11 +133,7 @@ pub(crate) fn entry_columns(model: &Path, infolist: &syn::ImplItemFn) -> Vec<Ide
 
     impl<'ast> Visit<'ast> for Entries<'_> {
         fn visit_expr_call(&mut self, call: &'ast ExprCall) {
-            let is_new = matches!(
-                &*call.func,
-                Expr::Path(function) if function.path.segments.last().is_some_and(|name| name.ident == "new")
-            );
-            if is_new
+            if is_new(call)
                 && is_entry(call)
                 && let Some(column) = self.finder.column(call.args.first())
                 && !self.found.contains(column)
@@ -188,6 +190,9 @@ impl EntryRelations<'_> {
             "exists" => Some(RelationValue::Exists),
             "sum" => Some(RelationValue::Sum(related()?)),
             "avg" => Some(RelationValue::Avg(related()?)),
+            "max" => Some(RelationValue::Max(related()?)),
+            "min" => Some(RelationValue::Min(related()?)),
+            "trend" => Some(RelationValue::Trend(related()?)),
             _ => return None,
         };
         let relation = self.finder.column(call.args.first())?.clone();
@@ -233,6 +238,9 @@ impl<'a> Finder<'a> {
             "count" => RelationValue::Count,
             "exists" => RelationValue::Exists,
             "sum" => RelationValue::Sum(related()?),
+            "max" => RelationValue::Max(related()?),
+            "min" => RelationValue::Min(related()?),
+            "trend" => RelationValue::Trend(related()?),
             _ => RelationValue::Avg(related()?),
         };
         Some(RelationColumn { relation, value })
@@ -248,7 +256,7 @@ fn relation_constructor(call: &ExprCall) -> Option<String> {
         [.., component, constructor]
             if component.ident.to_string().ends_with("Column")
                 && component.ident != "SelectColumn"
-                && ["relationship", "count", "exists", "sum", "avg"]
+                && ["relationship", "count", "exists", "sum", "avg", "max", "min", "trend"]
                     .contains(&constructor.ident.to_string().as_str()) =>
         {
             Some(constructor.ident.to_string())
@@ -308,7 +316,14 @@ fn is_entry(call: &ExprCall) -> bool {
     )
 }
 
-fn constructs(call: &ExprCall, components: &[&str]) -> bool {
+fn is_new(call: &ExprCall) -> bool {
+    matches!(
+        &*call.func,
+        Expr::Path(function) if function.path.segments.last().is_some_and(|name| name.ident == "new")
+    )
+}
+
+pub(crate) fn constructs(call: &ExprCall, components: &[&str]) -> bool {
     let Expr::Path(function) = &*call.func else {
         return false;
     };
@@ -400,12 +415,15 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 });
             }
         }
-        // A date range writes its end to the column of its second argument, and a polymorphic relation's select its key.
-        if constructs(call, &["DateRangePicker", "MorphToSelect"])
-            && let Some(end) = self.column(call.args.iter().nth(1))
-            && !self.found.columns.contains(end)
-        {
-            self.found.columns.push(end.clone());
+        // A component may write several columns, as a date range writes its end and a plugin's map its longitude.
+        if is_new(call) {
+            for argument in call.args.iter().skip(1) {
+                if let Some(column) = self.column(Some(argument))
+                    && !self.found.columns.contains(column)
+                {
+                    self.found.columns.push(column.clone());
+                }
+            }
         }
         visit::visit_expr_call(self, call);
     }
@@ -500,6 +518,16 @@ impl<'ast> Visit<'ast> for Shown<'_> {
             }
             self.push_relations(relations.found);
         }
+        // A board and a calendar read the columns that lay their records out, whether a column shows them or not.
+        if (call.method == "board" || call.method == "calendar")
+            && let Some(layout) = call.args.first()
+        {
+            for column in layout_columns(&Finder::new(self.model), layout) {
+                if !self.shown.columns.contains(&column) {
+                    self.shown.columns.push(column);
+                }
+            }
+        }
         // A related record's column that the search looks in, as `(Post::user, User::email)` in
         // `searchable((Post::slug, (Post::user, User::email)))`, is searched as a relationship
         // column is.
@@ -539,6 +567,27 @@ impl<'ast> Visit<'ast> for Shown<'_> {
     }
 
     fn visit_item_fn(&mut self, _: &'ast ItemFn) {}
+}
+
+// Such as the two columns of `Calendar::new(Meetup::starts_at).end(Meetup::ends_at)`.
+fn layout_columns(finder: &Finder<'_>, layout: &Expr) -> Vec<Ident> {
+    let mut columns = Vec::new();
+    let mut layout = layout;
+    loop {
+        match layout {
+            Expr::MethodCall(call) => {
+                if call.method == "end" || call.method == "title" {
+                    columns.extend(finder.column(call.args.first()).cloned());
+                }
+                layout = &call.receiver;
+            }
+            Expr::Call(call) => {
+                columns.extend(finder.column(call.args.first()).cloned());
+                return columns;
+            }
+            _ => return columns,
+        }
+    }
 }
 
 impl Shown<'_> {
@@ -628,6 +677,26 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_reads_the_columns_that_place_its_records() {
+        let model: Path = syn::parse_quote!(Meetup);
+        let table: syn::ImplItemFn = syn::parse_quote!(
+            fn table(table: Table<Meetup>) -> Table<Meetup> {
+                table
+                    .columns((TextColumn::new(Meetup::title),))
+                    .board(Board::relationship(Meetup::venue_id, Venue::name).can_move_with(can_move))
+                    .calendar(
+                        Calendar::new(Meetup::starts_at)
+                            .end(Meetup::ends_at)
+                            .title(Meetup::topic)
+                            .without_moves(),
+                    )
+            }
+        );
+        let shown = shown_columns(&model, &table);
+        assert_eq!(shown.columns, ["topic", "ends_at", "starts_at", "venue_id", "title"]);
+    }
+
+    #[test]
     fn a_relationship_select_column_shows_its_foreign_key_rather_than_a_relation() {
         let model: Path = syn::parse_quote!(Post);
         let table: syn::ImplItemFn = syn::parse_quote!(
@@ -684,5 +753,18 @@ mod tests {
         let bound = bound_columns(&model, &form);
         assert_eq!(bound.columns, ["commentable_type", "commentable_id"]);
         assert!(bound.relationships.is_empty());
+    }
+
+    #[test]
+    fn a_plugins_component_binds_every_column_that_it_is_made_of() {
+        let model: Path = syn::parse_quote!(Venue);
+        let form: syn::ImplItemFn = syn::parse_quote!(
+            fn form(form: Form<Venue>) -> Form<Venue> {
+                form.components([Coordinates::new(Venue::latitude, Venue::longitude)
+                    .center(21.0, 105.8)
+                    .picker()])
+            }
+        );
+        assert_eq!(bound_columns(&model, &form).columns, ["latitude", "longitude"]);
     }
 }

@@ -4,10 +4,9 @@ use halogen::form::{FileUpload, Hidden};
 use halogen::{Action, ActionDefinition, ActionResult, Input};
 use laravel::auth::Access;
 use laravel::db::Json;
+use laravel::lang;
 use serde::{Deserialize, Serialize};
 
-use crate::admin::newsroom::Newsroom;
-use crate::admin::resources::MeetupResource;
 use crate::models::{Meetup, MeetupPolicy, User};
 
 /// The decks that the speakers send after the meetup, with the names they had on their computers.
@@ -23,13 +22,15 @@ pub struct UploadSlidesInput {
 #[derive(Action)]
 pub struct UploadSlides;
 
-impl Action<MeetupResource> for UploadSlides {
+impl Action for UploadSlides {
+    type Model = Meetup;
+    type User = User;
     type Input = UploadSlidesInput;
 
     fn definition(
         definition: ActionDefinition<Meetup, UploadSlidesInput>,
     ) -> ActionDefinition<Meetup, UploadSlidesInput> {
-        definition.label(Newsroom::MeetupsUploadSlides).schema((
+        definition.label("Upload slides").past_label("Uploaded slides").schema((
             FileUpload::new(UploadSlidesInput::slides)
                 .disk("public")
                 .directory("slides")
@@ -52,6 +53,6 @@ impl Action<MeetupResource> for UploadSlides {
         let mut names = meetup.slide_names.0.clone();
         names.extend(input.slide_names.0);
         meetup.update().slides(slides).slide_names(names).await?;
-        Ok(ActionResult::success("Slides uploaded."))
+        Ok(ActionResult::success(lang::get!("Slides uploaded")))
     }
 }

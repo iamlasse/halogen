@@ -1,8 +1,8 @@
 use laravel::auth::Access;
 
-use super::{Action, ActionDefinition, ActionName, ActionResult};
+use super::{ActionDefinition, ActionName, ActionOf, ActionResult};
 use crate::Icon;
-use crate::auth::{HasImpersonation, user_param};
+use crate::accounts::{HasImpersonation, user_param};
 use crate::resource::ModelResource;
 
 /// Acts as the record's user, as Filament's impersonation plugins do: the panel then shows what that
@@ -29,11 +29,13 @@ impl ActionName for ImpersonateAction {
     const OWNER: &'static str = "ImpersonateAction";
 }
 
-impl<R, U> Action<R> for ImpersonateAction
+impl<R, U> ActionOf<R> for ImpersonateAction
 where
     R: ModelResource<Model = U, User = U>,
     U: HasImpersonation,
 {
+    type Model = U;
+    type User = U;
     type Input = ();
 
     fn definition(definition: ActionDefinition<U>) -> ActionDefinition<U> {
@@ -55,12 +57,12 @@ where
         Ok(Access::allow())
     }
 
-    async fn handle(record: &mut U, _user: &U, _input: ()) -> laravel::Result<ActionResult> {
+    async fn handle(record: &mut U, user: &U, _input: ()) -> laravel::Result<ActionResult> {
         let panel = crate::panel::current::<U>().await?;
         let routes = panel
             .auth
             .impersonation
             .ok_or_else(|| laravel::Error::msg("`ImpersonateAction` needs the panel's `impersonation()`"))?;
-        Ok(ActionResult::none().redirect_external((routes.link)(user_param(record)?)?))
+        Ok(ActionResult::none().redirect_external((routes.link)(user_param(record)?, user_param(user)?)?))
     }
 }

@@ -1,5 +1,4 @@
-// Package softtheme is the theme module of the Go edition's page "Load a
-// custom theme" (docs/go/extending/themes.md).
+// Package softtheme contains the examples for docs/customization/themes.md.
 package softtheme
 
 //#region extending/themes/7
@@ -19,7 +18,7 @@ func New() *halogen.Theme {
 	// fs.Sub fails only on a path that isn't valid, which this one is.
 	files, _ := fs.Sub(dist, "dist")
 
-	return halogen.NewTheme("acme-halogen-soft-theme", 1, files).
+	return halogen.NewTheme("acme-halogen-soft-theme", 3, files).
 		Density(schema.DensityCompact).
 		Colors(halogen.NewColors().Primary("#7c3aed"))
 }

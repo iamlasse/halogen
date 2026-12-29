@@ -7,31 +7,41 @@
 //! the generated code lives in the application's crate, and they change with the macros, outside the
 //! stability promise of the rest of the crate.
 
+pub use crate::accounts::app_authentication::remaining_recovery_codes;
 pub use crate::action::actions::ActionsSpec;
 pub use crate::action::bulk::{BulkActionsSpec, BulkOutcome};
+pub use crate::action::followed::{FollowedRun, RETRY_AFTER, end_run};
 pub use crate::action::form_action::{FormActionEntry, form_actions_problem};
 pub use crate::action::input::{InputOf, Normalize, input_json_schema, normalize_input};
 pub use crate::action::queued::{RUN_TIMEOUT as QUEUED_RUN_TIMEOUT, finish_run, queued_actions, run_chunk};
+pub use crate::action::run::RunInput;
 pub use crate::action::undo::keep_version as keep_undo_version;
+pub use crate::activity_log::links::{Links, tell_links};
 pub use crate::activity_log::page::ActivityReach;
+pub use crate::activity_log::runs::{REORDER, dispatch_as, dispatch_unlogged};
 pub use crate::activity_log::store::key_text;
 pub use crate::activity_log::timeline::opened_pages;
-pub use crate::auth::app_authentication::remaining_recovery_codes;
 pub use crate::console::default_order::default_order;
 pub use crate::console::doctor::{DatabaseColumn, DatabaseIndex, Inspection, relation_keys};
+pub use crate::dashboard_layouts::store::placed_widgets;
 #[cfg(feature = "dev-mcp")]
-pub use crate::dev_mcp::{ModelUsers, OtherUsers, ResourceDeclaration, Users, policy_methods, resource_declaration};
+pub use crate::dev_mcp::{ModelUsers, OtherUsers, ResourceDeclaration, Users, policy_methods};
 pub use crate::discussions::context::{DiscussionKey, RecordDiscussion};
+pub use crate::discussions::store::{lost_answers_until, stored_answer, ulid_after};
 pub use crate::entries::infolist::InfolistSpec;
-pub use crate::export::queued::PLAN_TIMEOUT;
+pub use crate::export::queued::{CHUNK_TIMEOUT, PLAN_TIMEOUT};
 pub use crate::export::spec::{Export, ExportRequest, ExportSpec};
 pub use crate::form::fields::relation::RelatedKeys;
 pub use crate::form::input::{FormInput, to_wire};
 pub use crate::form::json_schema::of as member_json_schema;
+pub use crate::form::passwords::Passwords;
 pub use crate::form::spec::FormSpec;
 pub use crate::import::workflow::{ImportedRow, LIST_ATTRIBUTE};
 pub use crate::model_column::{HasExistsRule, HasKey, HasQuery, HasUniqueInRule, HasUniqueRule, KeyOf, StoredRecords};
-pub use crate::model_database::{connection, is_null, lost_race, tokens_table, transaction};
+#[cfg(feature = "passkeys")]
+pub use crate::model_database::holds_passkey;
+pub use crate::model_database::{connection, is_null, lost_race, positions, tokens_table, transaction};
+pub use crate::model_type::ModelType;
 pub use crate::page::nested_problems;
 pub use crate::panel::AbilityList;
 pub use crate::records::search::FoundRecord;
@@ -42,7 +52,7 @@ pub use crate::resource::attributes::{attribute_of, attributes_of};
 pub use crate::resource::decisions::{Decisions, ReadRecord, decided, reading};
 pub use crate::resource::engine::actions::{ActionRun, Selected, run_action, run_bulk, run_related_action};
 pub use crate::resource::engine::aggregates::{Aggregated, Aggregation, Split};
-pub use crate::resource::engine::boot::table_problems;
+pub use crate::resource::engine::boot::{global_search_problems, table_problems};
 pub use crate::resource::engine::children::{ChildFact, tenant_create};
 pub use crate::resource::engine::columns::{
     ColumnFact, ColumnKind, ColumnType, DateColumn, Decoded, DescribedColumn, GroupedColumn, Named, NullableColumn,
@@ -53,60 +63,61 @@ pub use crate::resource::engine::deletes::{
     DeleteWrite, Deleting, RecordDelete, Trash, delete, deleted_twice, force_delete, restorable, restore, restore_key,
 };
 pub use crate::resource::engine::export::{export, export_chunk, plan_export};
+pub use crate::resource::engine::facts::{RecordFacts, facts_of};
 pub use crate::resource::engine::finders::{
-    find_key, first_record, key_value, record_json, required_columns, route_key, route_key_by_key, route_key_of,
-    tree_node,
+    first_record, key_value, no_record, record_json, required_columns, route_key, route_key_of,
 };
-pub use crate::resource::engine::global_search::global_searched;
+pub use crate::resource::engine::global_search::{all_results, global_searched, order_found};
 pub use crate::resource::engine::imports::{has_imported_rows_table, import_row, imported_lines, prune_imported_rows};
 pub use crate::resource::engine::join_rows::{JOIN_ROW, JoinRowValue, LoadJoinRow, SaveJoinRow};
-pub use crate::resource::engine::links::LinkFact;
-pub use crate::resource::engine::list::{expansion, index, matching_keys, summaries, tab_counts};
+pub use crate::resource::engine::links::{JoinRowValues, LinkFact};
+pub use crate::resource::engine::list::Listed;
+pub use crate::resource::engine::list::{expansion, index};
 pub use crate::resource::engine::managers::{
-    BoundRelation, LINKED, ManagesRelation, add_join_rows, exchange_actions, join_row_problems, link_problems,
-    needs_update, option_form_problems, page_keys, related_resource, validate_join_row,
+    BoundRelation, LINKED, ManagesRelation, RelatedResource, add_join_rows, join_row_problems, join_row_schema,
+    link_actions, link_problems, needs_update, page_keys, related_resource, validate_join_row,
 };
 pub use crate::resource::engine::model::ModelFacts;
-pub use crate::resource::engine::options::{
-    can_choose, link_options, linkable, offer_related, record_options, record_options_for,
-};
+pub use crate::resource::engine::options::{link_options, linkable, record_options};
+pub use crate::resource::engine::order::ShownRelated;
 pub use crate::resource::engine::records::Records;
 pub use crate::resource::engine::related::related_problems;
 pub use crate::resource::engine::relations::{
-    ReadsRelatedTitle, ReadsTitleAlone, RelatedTitle, RelatesOne, RelatesSeveral, RelationColumn, RelationFact,
-    related_links,
+    ReadsRelatedTitle, ReadsTitleAlone, RelatedPeek, RelatedTitle, RelatesOne, RelatesSeveral, RelationColumn,
+    RelationFact, related_links, related_peeks,
 };
+pub use crate::resource::engine::source::{ModelSource, RecordSource};
 pub use crate::resource::engine::viewer::Viewer;
 pub use crate::resource::engine::writer::{ChildAccess, Writer, Writing};
 pub use crate::resource::engine::writes::{
-    CreatedTranslations, EditForm, Mask, PlainColumn, RecordSave, SavedPage, SecretColumn, WriteFacts, changes, store,
-    update,
+    CreatedTranslations, EditForm, Mask, PlainColumn, RecordSave, RecordVersions, Saved, SavedPage, SecretColumn,
+    WriteFacts, changes, store, update,
 };
 pub use crate::resource::engine::{ResourceEngine, RowAnswers, VersionedActions};
 pub use crate::resource::writes::database_transactions;
 pub use crate::resource::{
     Abilities, BoxFuture, Declared, DeclaredResource, Exposure, FormRecord, IndexRecords, Labels, LensSpec, Missing,
-    Narrowing, NavigationFacts, OptionalMethod, OptionalMethods, PageHeader, PageHeaders, PanelFilters, ParentRecord,
-    Policy, Preview, RecordLessPage, RecordMethod, RecordOptions, Related, Reordering, ResourceActions,
-    ResourceActivityLog, ResourceAuthorization, ResourceCapabilities, ResourceDiscussions, ResourceExports,
-    ResourceFacts, ResourceGlobalSearch, ResourceImports, ResourceNavigation, ResourceParts, ResourcePolicy,
-    ResourceReads, ResourceSchema, ResourceTenancy, ResourceWrites, Revisions, SavedRecord, SchemaAnswer, TableActions,
-    TableActionsAccess, TableAnswer, TableQuery, TypedResource, Update, UserMethod, bound_slug, build_lenses,
-    configured_labels, decode_key, edit_attributes, nested_parent, parse_key, registration_slug,
+    Narrowing, NavigationFacts, OptionalMethod, OptionalMethods, PageHeader, PageHeaders, PageReader, PanelFilters,
+    ParentRecord, Policy, Preview, ProgramReader, Reader, RecordLessPage, RecordMethod, RecordOptions, RecordPages,
+    Related, Reordering, ResourceActions, ResourceActivityLog, ResourceAuthorization, ResourceCapabilities,
+    ResourceDiscussions, ResourceExports, ResourceFacts, ResourceGlobalSearch, ResourceImports, ResourceNavigation,
+    ResourceParts, ResourcePolicy, ResourceReads, ResourceSchema, ResourceTenancy, ResourceWrites, Revisions,
+    SavedRecord, SchemaAnswer, Seen, TableActions, TableActionsAccess, TableAnswer, TableQuery, TypedResource, Update,
+    UserMethod, bound_slug, build_lenses, configured_labels, decode_key, edit_attributes, nested_parent, parse_key,
+    registration_slug,
 };
 pub use crate::resource_url::current_url;
+pub use crate::store::declaration::{
+    StoreDeclaration, StorePages, StoreParts, StoreResource, StoreRules, delete_record as delete_store_record,
+    page_url as store_page_url, row_labels, url as store_url, url_at,
+};
 pub use crate::store::hooks::{
     DataHook, NotificationHook, PageHeadingHook, RecordDataHook, RecordHeadingHook, RecordHook, RedirectHook,
     StoreAdditions, StoreRegistration, UserHook, WrittenHooks,
 };
-pub use crate::store::resource::{
-    StoreDeclaration, StorePages, StoreParts, StoreResource, StoreRules, delete_record as delete_store_record,
-    page_url as store_page_url, row_labels, url as store_url, url_at,
-};
 pub use crate::table::filters::select_filter::option_text;
-pub use crate::table::reorder::check_reorder_keys;
 pub use crate::table::spec::TableSpec;
-pub use crate::tenancy::ownership::{ModelOwner, TenantType, owner_of, register_owner, tenant_problems};
+pub use crate::tenancy::ownership::{ModelOwner, TenantType, owner_of, register_owner, tenant_owning, tenant_problems};
 pub use crate::trace::Trace;
 
 use std::pin::Pin;
@@ -116,15 +127,26 @@ use laravel::auth::Authenticatable;
 use laravel::config::queue::ConnectionConfig;
 use serde_json::{Map, Value};
 
-use crate::events::{Origin, PANEL};
-use crate::form::{Field, FieldAccess, FormData, FormValue, Operation, SelectModals};
+use crate::events::{ActionRan, FieldChange, Origin, PANEL, RecordUpdated};
+use crate::form::options::grant_select_modals;
+use crate::form::{Field, FieldAccess, FormData, FormValue, Operation};
 use crate::http::memo;
-use crate::http::precognition::Precognition;
 use crate::model_column::ModelColumn;
-use crate::resource::engine::related::Withheld;
 use crate::resource::{Asker, ErasedRecord, UserTable};
 use crate::schema;
+use crate::tenancy::TenantOwnership;
 use crate::{PanelUser, Resource};
+
+/// A model, as `#[halogen::resource(model = ..)]` and a relation manager's owner name one, which says
+/// so in the first error of a struct that isn't one.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a model",
+    label = "not a `#[model]` struct",
+    note = "write `#[model]` on `{Self}`, or name a model of the application"
+)]
+pub trait IsModel {}
+
+impl<T: laravel::model::Model> IsModel for T {}
 
 /// The future that `make` returns, built in a call of its own and kept on the heap, since an
 /// unoptimized build keeps room in each poll for every future that it builds.
@@ -230,6 +252,47 @@ pub fn written_by<U: Authenticatable>(user: &U) -> laravel::Result<(String, Valu
     Ok((panel, serde_json::to_value(user.auth_id())?, Origin::current()))
 }
 
+/// The event of an update that [`written_by`] tells of, on the record of `resource` whose key is `key`.
+pub fn record_updated(
+    (panel, actor, origin): (String, Value, Origin),
+    resource: &str,
+    key: Value,
+    title: Option<String>,
+    changes: Vec<FieldChange>,
+) -> RecordUpdated {
+    RecordUpdated {
+        panel,
+        resource: resource.to_owned(),
+        key,
+        title,
+        actor,
+        origin,
+        changes,
+    }
+}
+
+/// The event of a run of `action` that [`written_by`] tells of, on the record of `resource` whose key is `key`.
+pub fn action_ran(
+    (panel, actor, origin): (String, Value, Origin),
+    resource: &str,
+    key: Value,
+    title: Option<String>,
+    action: &str,
+    changes: Vec<FieldChange>,
+) -> ActionRan {
+    ActionRan {
+        panel,
+        resource: resource.to_owned(),
+        key,
+        title,
+        actor,
+        origin,
+        action: action.to_owned(),
+        changes,
+        action_changes: Vec::new(),
+    }
+}
+
 /// What `user` may do of `ability`, a method that the panel names: what the request's panel's
 /// [`authorize_with`](crate::Panel::authorize_with) hooks answer, or `check` when they all pass. A guest
 /// and an ability without a name, a closure's, skip the hooks.
@@ -252,25 +315,49 @@ pub fn hooked<'a, U: Send + Sync + 'static>(
 /// that model soft-deletes them, which a relationship's aggregates over its records filter by: the
 /// panel that serves the request, or whose request dispatched the current job. None when the panel
 /// has no resource of `model`, or its resource doesn't soft-delete its records.
-pub(crate) async fn untrashed_condition<U: PanelUser>(
+pub(crate) fn untrashed_condition<U: PanelUser>(
     model: std::any::TypeId,
-) -> laravel::Result<Option<laravel::db::Condition>> {
-    let panel = crate::panel::current::<U>().await?;
-    Ok(panel
-        .resource_of(model)
-        .and_then(|resource| resource.writes())
-        .and_then(|writes| writes.untrashed()))
+) -> BoxFuture<'static, Option<laravel::db::Condition>> {
+    Box::pin(async move {
+        let panel = crate::panel::current::<U>().await?;
+        Ok(panel
+            .resource_of(model)
+            .and_then(|resource| resource.writes())
+            .and_then(|writes| writes.untrashed()))
+    })
 }
 
-/// Whether the current request is a Precognition request (D29), which validates and writes nothing.
-pub fn is_precognitive() -> bool {
-    Precognition::current().is_some()
+/// The condition that keeps the current tenant's records of `model`, in a list of records that the tenants own as `listed`
+/// tells. None when one tenant alone reaches each record, which relates no other's.
+pub(crate) fn tenant_condition<U: PanelUser>(
+    model: std::any::TypeId,
+    listed: TenantOwnership,
+) -> BoxFuture<'static, Option<laravel::db::Condition>> {
+    Box::pin(async move {
+        let panel = crate::panel::current::<U>().await?;
+        Ok(panel
+            .resource_of(model)
+            .and_then(|resource| resource.tenancy())
+            .and_then(|tenancy| tenancy.tenant_condition())
+            .filter(|_| crate::tenancy::spans_tenants_in(&panel, listed)))
+    })
 }
 
-/// Stops a Precognition request before its write, with the `204` that its endpoint answers. Any
-/// other request goes on.
-pub fn stop_precognition() -> laravel::Result<()> {
-    Precognition::stop(Precognition::current().as_ref())
+/// The condition that a total over the records of `model` filters by, in a list of records that the tenants own as
+/// `listed` tells: out of the trash, as [`untrashed_condition`] tells, and the current tenant's, as
+/// [`tenant_condition`] tells.
+pub(crate) fn counted_condition<U: PanelUser>(
+    model: std::any::TypeId,
+    listed: TenantOwnership,
+) -> BoxFuture<'static, Option<laravel::db::Condition>> {
+    Box::pin(async move {
+        let untrashed = untrashed_condition::<U>(model).await?;
+        let tenant = tenant_condition::<U>(model, listed).await?;
+        Ok(match (untrashed, tenant) {
+            (Some(untrashed), Some(tenant)) => Some(untrashed & tenant),
+            (untrashed, tenant) => untrashed.or(tenant),
+        })
+    })
 }
 
 /// The edit page's form as `user` may see it when the record's form is locked: by the resource's
@@ -286,7 +373,7 @@ pub async fn locked_form<U: Send + Sync + 'static>(
     if reason.is_none() && !form.is_disabled_for(record) {
         return Ok(None);
     }
-    let access = form.access(user).await?;
+    let access = form.field_access(user).await?;
     Ok(Some(locked_by(form, access, reason)))
 }
 
@@ -321,21 +408,21 @@ pub async fn record_form<U: PanelUser>(
 ) -> laravel::Result<Option<(schema::Form, FieldAccess)>> {
     let form = edit.form;
     let is_locked = operation == Operation::Edit && (reason.is_some() || form.is_disabled_for(attributes));
-    let withheld = withheld(resource, edit, user, Some(record)).await?;
-    if !is_locked && withheld.is_empty() {
+    let related = related_access(resource, edit, user, Some(record)).await?;
+    if !is_locked && related == FieldAccess::default() {
         return Ok(None);
     }
     if is_locked {
-        let mut access = form.access(user).await?;
-        access.withhold(&withheld);
+        let mut access = form.field_access(user).await?;
+        access.narrow(&related);
         return Ok(Some(locked_by(form, access, reason)));
     }
-    let mut access = FieldAccess::clone(&*form_access(resource, form, user).await?);
-    access.withhold(&withheld);
+    let mut access = FieldAccess::clone(&*field_access(form, user).await?);
+    access.narrow(&related);
     Ok(Some((form.to_schema_for(&access), access)))
 }
 
-/// [`form_access`] on `record`, without the layouts of the related records that the policies of their
+/// [`field_access`] on `record`, without the layouts of the related records that the policies of their
 /// resources keep from `user` there.
 pub(crate) async fn record_form_access<U: PanelUser>(
     resource: &dyn Resource<U>,
@@ -343,23 +430,23 @@ pub(crate) async fn record_form_access<U: PanelUser>(
     user: &U,
     record: &ErasedRecord<'_>,
 ) -> laravel::Result<FieldAccess> {
-    let mut access = FieldAccess::clone(&*form_access(resource, edit.form, user).await?);
-    access.withhold(&withheld(resource, edit, user, Some(record)).await?);
+    let mut access = FieldAccess::clone(&*field_access(edit.form, user).await?);
+    access.narrow(&related_access(resource, edit, user, Some(record)).await?);
     Ok(access)
 }
 
-async fn withheld<U: PanelUser>(
+async fn related_access<U: PanelUser>(
     resource: &dyn Resource<U>,
     edit: &EditForm<'_>,
     user: &U,
     record: Option<&ErasedRecord<'_>>,
-) -> laravel::Result<Vec<(&'static str, Withheld)>> {
+) -> laravel::Result<FieldAccess> {
     if !edit.form.fields().any(Field::edits_related_record) {
-        return Ok(Vec::new());
+        return Ok(FieldAccess::default());
     }
     let panel = crate::panel::current::<U>().await?;
     let related = panel.related_resources(resource);
-    edit.withheld(&Writing::new(user, &related), record).await
+    edit.related_access(&Writing::new(user, &related), record).await
 }
 
 /// `access`, what `user` may do with the fields of a create by `resource`, without the layouts of the
@@ -374,7 +461,7 @@ pub async fn create_access<U: PanelUser>(
     user: &U,
     mut access: FieldAccess,
 ) -> laravel::Result<FieldAccess> {
-    access.withhold(&withheld(resource, edit, user, None).await?);
+    access.narrow(&related_access(resource, edit, user, None).await?);
     Ok(access)
 }
 
@@ -387,8 +474,8 @@ pub fn read_model(table: &mut TableSpec, model: &ModelFacts) {
 }
 
 /// The milliseconds of a resource's `autosave` delay, as its schema carries them.
-pub fn milliseconds(delay: impl Into<laravel::time::ZonedDateTimeArithmetic>) -> u32 {
-    u32::try_from(crate::time::exact(delay).as_millis()).unwrap_or(u32::MAX)
+pub fn milliseconds(delay: impl Into<laravel::time::ExactDuration>) -> u32 {
+    u32::try_from(delay.into().as_millis()).unwrap_or(u32::MAX)
 }
 
 /// The schema of a resource's `table`, whose records' title is the column `title`, which heads each
@@ -408,31 +495,121 @@ pub fn form_values<M>(data: FormData<M>) -> Map<String, Value> {
     data.into_values()
 }
 
+/// Checks `values`, the whole input of a resource without pages, by each of `rules`, the input's own and the
+/// resource's, as a request's input is checked before it decodes, and then decodes them as the input `I`. Every
+/// failed rule is in the one `422`.
+///
+/// # Errors
+///
+/// The `422` of the failed rules or of a value that doesn't decode, a `400` for values that don't fit `I`, and the
+/// error of a rule that can't run.
+pub async fn check_input<I: crate::Input>(
+    values: &Map<String, Value>,
+    rules: [laravel::validation::Rules; 2],
+) -> laravel::Result<()> {
+    let mut errors = laravel::validation::InvalidInput::new();
+    for rules in rules {
+        match rules.validate(values).await {
+            Ok(()) => {}
+            Err(laravel::validation::ValidationError::Invalid(invalid)) => {
+                for (field, messages) in invalid.errors() {
+                    for message in messages {
+                        errors.add(field, message);
+                    }
+                }
+            }
+            Err(laravel::validation::ValidationError::Failed(error)) => return Err(error),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.into());
+    }
+    I::decode(values.clone()).map(drop)
+}
+
+/// `record`, a record of a resource without pages over the model `M`, as its representation `T` reads it.
+///
+/// # Errors
+///
+/// When `record` isn't an `M`, or `T` doesn't serialize.
+pub fn represent<M, T>(record: &ErasedRecord<'_>) -> laravel::Result<Value>
+where
+    M: Send + Sync + 'static,
+    T: serde::Serialize + for<'a> From<&'a M>,
+{
+    Ok(serde_json::to_value(T::from(record.downcast_ref::<M>()?))?)
+}
+
+/// What the application's own code reaches of a resource: everything it has.
+pub const fn program_exposure() -> Exposure {
+    Exposure::whole()
+}
+
+/// `exposure`, which reads the records of a resource without pages as `T` unless it replaces it.
+pub fn represented<M, T>(mut exposure: Exposure) -> Exposure
+where
+    M: Send + Sync + 'static,
+    T: serde::Serialize + schemars::JsonSchema + for<'a> From<&'a M>,
+{
+    exposure
+        .representation
+        .get_or_insert_with(crate::resource::Representation::of::<M, T>);
+    exposure
+}
+
+/// `exposure`, which writes a record of a resource without pages from the values of its input `I`.
+pub fn taking<I: crate::Input>(mut exposure: Exposure) -> Exposure {
+    exposure.input = Some(crate::resource::InputMapping::whole::<I>());
+    exposure
+}
+
+/// What `ai` and `api` open that the resource without pages `resource` can't write: a create or an update without its
+/// `input`, or through an input of the access, which fills a form.
+pub fn pageless_write_problems(resource: &str, ai: &Exposure, api: &Exposure, has_input: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (hook, exposure) in [("ai", ai), ("api", api)] {
+        if exposure.input.is_some() {
+            problems.push(format!(
+                "{resource}'s `{hook}` takes an input that fills a form, which a resource without pages has none of: its \
+                 own `input = ..` takes the write"
+            ));
+        } else if !has_input && (exposure.creates || exposure.updates) {
+            problems.push(format!(
+                "{resource}'s `{hook}` opens creating or updating a record, which a resource without pages writes from \
+                 its `input = ..` alone: name the input, or open neither"
+            ));
+        }
+    }
+    problems
+}
+
 /// The form of `resource` as `user` may see it, with the modals of its relationship selects that the
 /// related models' resources let them open.
-pub async fn form_for<U: PanelUser>(
-    resource: &dyn Resource<U>,
-    form: &FormSpec,
-    user: &U,
-) -> laravel::Result<(schema::Form, FieldAccess)> {
-    let access = form_access(resource, form, user).await?;
+pub async fn form_for<U: PanelUser>(form: &FormSpec, user: &U) -> laravel::Result<(schema::Form, FieldAccess)> {
+    let access = form_access(form, user).await?;
     Ok((form.to_schema_for(&access), FieldAccess::clone(&access)))
 }
 
 /// What `user` may do with the fields of `form`, the form of `resource`, with the modals of its
 /// relationship selects that the related models' resources let them open. The policies answer once
 /// per request.
-pub async fn form_access<U: PanelUser>(
-    resource: &dyn Resource<U>,
-    form: &FormSpec,
-    user: &U,
-) -> laravel::Result<Arc<FieldAccess>> {
+pub async fn form_access<U: PanelUser>(form: &FormSpec, user: &U) -> laravel::Result<Arc<FieldAccess>> {
     let access = async {
-        let mut access = form.access(user).await?;
-        grant_select_modals(resource, form, user, &mut access).await?;
+        let mut access = FieldAccess::clone(&*field_access(form, user).await?);
+        form.start_for(user, &mut access).await?;
         Ok::<_, laravel::Error>(Arc::new(access))
     };
     memo::once_borrowed((form.id, Asker::of(Some(user))?), access).await
+}
+
+/// [`form_access`] without the values that the create page starts with.
+pub async fn field_access<U: PanelUser>(form: &FormSpec, user: &U) -> laravel::Result<Arc<FieldAccess>> {
+    let access = async {
+        let mut access = form.field_access(user).await?;
+        grant_select_modals(form, user, &mut access).await?;
+        Ok::<_, laravel::Error>(Arc::new(access))
+    };
+    memo::once_borrowed(("fields", form.id, Asker::of(Some(user))?), access).await
 }
 
 /// `table` as `user`, or a guest when `user` is `None`, sees it. The policies answer once per request,
@@ -448,13 +625,12 @@ pub async fn table_for<U: PanelUser>(table: &TableSpec, user: Option<&U>) -> lar
 /// each value that `decode` reads as its column's, for a field that a create writes and that the user
 /// may see and change. Any other value is left out.
 pub async fn fill_access<U: PanelUser>(
-    resource: &dyn Resource<U>,
     form: &FormSpec,
     user: &U,
     fill: Map<String, Value>,
     decode: fn(&str, Value) -> Option<Value>,
 ) -> laravel::Result<FieldAccess> {
-    let shown = form_access(resource, form, user).await?;
+    let shown = form_access(form, user).await?;
     let mut access = FieldAccess::clone(&shown);
     for (name, value) in fill {
         let mut fields = form.fields().filter(|field| field.name() == name).peekable();
@@ -472,40 +648,6 @@ pub async fn fill_access<U: PanelUser>(
         }
     }
     Ok(access)
-}
-
-/// Grants `user` the modals of the relationship selects of `form` that they may change, as the panel's
-/// resource of each related model allows: creating a record under its `create`, editing the chosen
-/// one, which its `update` decides per record, and choosing from its table. A user whom the related
-/// resource doesn't allow to `view_any` gets none, as the select offers them no record.
-async fn grant_select_modals<U: PanelUser>(
-    resource: &dyn Resource<U>,
-    form: &FormSpec,
-    user: &U,
-    access: &mut FieldAccess,
-) -> laravel::Result<()> {
-    let fields: Vec<_> = form
-        .fields()
-        .filter(|field| !access.is_locked(field.name()))
-        .filter_map(|field| Some((field.name(), field.relationship()?)))
-        .filter(|(_, options)| options.opens_modals())
-        .collect();
-    if fields.is_empty() {
-        return Ok(());
-    }
-    let panel = crate::panel::current::<U>().await?;
-    for (field, options) in fields {
-        let Some(related) = panel.related(user, resource, field).await? else {
-            continue;
-        };
-        let modals = SelectModals {
-            create_option_form: options.has_create_option_form() && related.authorization().can_create(user).await?,
-            edit_option_form: options.has_edit_option_form(),
-            table_select: options.has_table_select(),
-        };
-        access.grant_select_modals(field, modals);
-    }
-    Ok(())
 }
 
 /// `value`, as a query string sends it, as the JSON of a value of the column, when it is one.
@@ -551,6 +693,12 @@ pub fn action_url(url: String, action: &str, key: &(impl laravel::url::RoutePara
     format!("{url}?{query}")
 }
 
+/// The URL of a record's relation page: `view`, the URL of its View page, then the slug of the relation
+/// named `relationship`.
+pub fn relation_url(view: &str, relationship: &str) -> String {
+    format!("{view}/{}", crate::page::relation_slug(relationship))
+}
+
 /// A JSON value as a query string's text.
 fn query_text(value: Value) -> String {
     match value {
@@ -562,8 +710,12 @@ fn query_text(value: Value) -> String {
 
 /// `query` with the custom filters' values that their forms' rules accept, which every read of the
 /// list validates before it filters by them.
-pub(crate) async fn validate_filters(table: &TableSpec, mut query: TableQuery) -> laravel::Result<TableQuery> {
-    query.filters = table.validate_filters(query.filters).await?;
+pub(crate) async fn validate_filters(
+    table: &TableSpec,
+    mut query: TableQuery,
+    viewer: &dyn Viewer,
+) -> laravel::Result<TableQuery> {
+    query.filters = table.validate_filters(query.filters, viewer).await?;
     Ok(query)
 }
 

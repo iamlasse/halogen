@@ -1,4 +1,5 @@
-// The records that a form's layouts edit, each the one record of a `#[belongs_to]` or a `#[has_one]` relation.
+// The record that a form's layout edits, the one record of a `#[belongs_to]` or a `#[has_one]` relation: what the writer
+// may do with it, whether a save's values name another, and the unique fields of its form.
 
 use std::any::type_name;
 
@@ -8,103 +9,93 @@ use serde_json::Value;
 use super::children::ChildFact;
 use super::model::ModelFacts;
 use super::writer::Writer;
-use super::writes::EditForm;
+use super::writes::{EditForm, WriteFacts};
 use crate::RecordAbility;
 use crate::form::input::FormInput;
 use crate::form::{Field, FieldAccess, FormSpec, HasMany, ItemKeys, RuleKind, SchemaError};
-use crate::http::precognition::Precognition;
 use crate::resource::ErasedRecord;
 use crate::table::option_text;
 
-/// What keeps a user from writing the record that a layout edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Withheld {
-    /// They may view the record and not update it.
-    ReadOnly,
-    /// They may not view the record, or there is none and they may not create one.
-    Hidden,
-}
+impl ChildFact {
+    /// The layout of `form` over the relation's one record, if the fact is one and the form has it.
+    pub(super) fn layout<'a>(&self, form: &'a FormSpec) -> Option<&'a HasMany> {
+        if self.is_one() {
+            form.has_many(self.name())
+        } else {
+            None
+        }
+    }
 
-fn layouts<'a>(edit: &EditForm<'a>) -> impl Iterator<Item = (&'static ChildFact, &'a HasMany)> {
-    let form = edit.form;
-    edit.writes
-        .children
-        .iter()
-        .filter(|fact| fact.is_one())
-        .filter_map(move |fact| Some((fact, form.has_many(fact.name())?)))
-}
-
-impl EditForm<'_> {
-    /// The layouts whose related record of `record`, or of a create without one, the policy of its
-    /// model's resource keeps the writer from writing. A create is refused where the record can't do
-    /// without a related record that the user may not create.
-    pub(crate) async fn withheld(
+    /// Narrows `access` by what the policy of its model's resource lets the writer do with the related record of
+    /// `record`, or of a create without one: the layout is read-only where they may view the record and not update it,
+    /// and hidden where they may not view it, where it is in the trash, whose place a save would give to another, or
+    /// where there is none and they may not create one. A create is refused where the record can't do without a related record that the user may not create.
+    pub(super) async fn layout_access(
         &self,
+        edit: &EditForm<'_>,
+        field: &HasMany,
         writer: &dyn Writer,
         record: Option<&ErasedRecord<'_>>,
-    ) -> laravel::Result<Vec<(&'static str, Withheld)>> {
-        let mut withheld = Vec::new();
-        for (fact, field) in layouts(self) {
-            let held = match record {
-                Some(record) => fact.load_one(record, field, false).await?,
-                None => None,
-            };
-            let mut policy = writer.child_policy(fact.path())?;
-            let Some((held, _)) = held else {
-                if policy.can_create().await? {
-                    continue;
-                }
-                if record.is_none() && !self.writes.creates_itself && fact.is_required_by(self.model) {
-                    return Err(laravel::abort(403));
-                }
-                withheld.push((fact.name(), Withheld::Hidden));
-                continue;
-            };
-            if policy.allows(&held, RecordAbility::Update).await? {
-                continue;
-            }
-            let seen = policy.allows(&held, RecordAbility::View).await?;
-            withheld.push((fact.name(), if seen { Withheld::ReadOnly } else { Withheld::Hidden }));
-        }
-        Ok(withheld)
-    }
-}
-
-impl FieldAccess {
-    pub(crate) fn withhold(&mut self, withheld: &[(&'static str, Withheld)]) {
-        for (field, how) in withheld {
-            match how {
-                Withheld::ReadOnly => self.lock(field),
-                Withheld::Hidden => self.hide(field),
-            }
-        }
-    }
-}
-
-// Whether `input` holds the values of another related record than the one that `stored`, the record's JSON with its
-// items, has: another save gave the record that one since the user opened it.
-pub(crate) fn names_another(edit: &EditForm<'_>, form: &FormInput, keys: &ItemKeys, stored: &Value) -> bool {
-    layouts(edit).any(|(fact, field)| {
-        let carried = keys.list(fact.name()).first().and_then(ItemKeys::key);
-        form.writes(fact.name())
-            && carried.is_some()
-            && carried != stored[fact.name()].get(field.key()).and_then(option_text).as_deref()
-    })
-}
-
-// Checks the unique fields of the related records that `input` writes against their own tables, each without the one
-// that `record` has.
-pub(crate) async fn check_unique(
-    edit: &EditForm<'_>,
-    input: &FormInput,
-    record: Option<&ErasedRecord<'_>>,
-) -> laravel::Result<()> {
-    let mut errors = InvalidInput::new();
-    for (fact, field) in layouts(edit) {
-        let Some(Value::Object(values)) = input.value(fact.name()) else {
-            continue;
+        access: &mut FieldAccess,
+    ) -> laravel::Result<()> {
+        let held = match record {
+            Some(record) => self.load_one(record, field, edit.untrashed, false).await?,
+            None => None,
         };
-        let layout = edit.form.fields().find(|layout| layout.name() == fact.name());
+        let mut policy = writer.child_policy(self.path())?;
+        let Some((held, _)) = held else {
+            if let Some(record) = record
+                && self.is_in_trash(record, field, edit.untrashed).await?
+            {
+                access.hide(self.name());
+                return Ok(());
+            }
+            if policy.can_create().await? {
+                return Ok(());
+            }
+            if record.is_none()
+                && !edit.writes.creates_itself
+                && edit.model.is_some_and(|model| self.is_required_by(model))
+            {
+                return Err(laravel::abort(403));
+            }
+            access.hide(self.name());
+            return Ok(());
+        };
+        if policy.allows(&held, RecordAbility::Update).await? {
+            return Ok(());
+        }
+        if policy.allows(&held, RecordAbility::View).await? {
+            access.lock(self.name());
+        } else {
+            access.hide(self.name());
+        }
+        Ok(())
+    }
+
+    /// Whether `form` holds the values of another related record than the one that `stored`, the record's JSON with its
+    /// items, has: another save gave the record that one since the user opened it.
+    pub(super) fn names_another(&self, field: &HasMany, form: &FormInput, keys: &ItemKeys, stored: &Value) -> bool {
+        let carried = keys.list(self.name()).first().and_then(ItemKeys::key);
+        form.writes(self.name())
+            && carried.is_some()
+            && carried != stored[self.name()].get(field.key()).and_then(option_text).as_deref()
+    }
+
+    /// Checks the unique fields of the related record that `input` writes through the layout of `form` against their
+    /// own table, without the one that `record` has.
+    pub(super) async fn check_unique(
+        &self,
+        form: &FormSpec,
+        field: &HasMany,
+        writer: &dyn Writer,
+        input: &FormInput,
+        record: Option<&ErasedRecord<'_>>,
+    ) -> laravel::Result<()> {
+        let Some(Value::Object(values)) = input.value(self.name()) else {
+            return Ok(());
+        };
+        let layout = form.fields().find(|layout| layout.name() == self.name());
         let kinds = layout
             .and_then(Field::items)
             .map(|items| items.kinds())
@@ -114,9 +105,12 @@ pub(crate) async fn check_unique(
             .flat_map(|kind| kind.form.fields())
             .filter(|unique| unique.is_unique() && values.contains_key(unique.name()));
         let checked: Vec<&Field> = checked.collect();
+        if checked.is_empty() {
+            return Ok(());
+        }
         let held = match record {
-            Some(record) if !checked.is_empty() => fact.load_one(record, field, false).await?,
-            _ => None,
+            Some(record) => self.load_one(record, field, writer.untrashed(), false).await?,
+            None => None,
         };
         let held = held.as_ref().map(|(held, _)| held);
         let mut rules = Rules::new();
@@ -126,7 +120,7 @@ pub(crate) async fn check_unique(
             let (rule, key): (Rule, _) = match unique.unique_in_rule(held.map(ErasedRecord::as_any)) {
                 Some(rule) => (rule, crate::form::key_of(RuleKind::Unique)),
                 None => {
-                    let rule = fact
+                    let rule = self
                         .unique_rule(unique.name(), held)?
                         .message(wording.message("validation.unique"));
                     (unique.modify_unique(rule).into(), None)
@@ -144,33 +138,37 @@ pub(crate) async fn check_unique(
             }
         }
         match rules.validate(values).await {
-            Ok(()) => {}
+            Ok(()) => Ok(()),
             Err(ValidationError::Invalid(invalid)) => {
+                let mut errors = InvalidInput::new();
                 for (key, messages) in invalid.errors() {
                     for message in messages {
-                        errors.add(format!("{}.{key}", fact.name()), message);
+                        errors.add(format!("{}.{key}", self.name()), message);
                     }
                 }
+                Err(errors.into())
             }
-            Err(ValidationError::Failed(error)) => return Err(error),
+            Err(ValidationError::Failed(error)) => Err(error),
         }
     }
-    Precognition::asked(
-        input.check(),
-        if errors.is_empty() { Ok(()) } else { Err(errors.into()) },
-    )
 }
 
-/// Why the layouts of `form` can't edit their related records, for `owner`'s boot check.
+/// Why the layouts of `form` can't edit their related records, and its belongs-to-many fields can't write their join
+/// rows, for `owner`'s boot check.
 pub fn related_problems(
     owner: &str,
     form: &FormSpec,
     model: &ModelFacts,
-    children: &[ChildFact],
+    writes: &WriteFacts,
     required: &[&str],
     is_simple: bool,
 ) -> Vec<String> {
-    let mut problems = Vec::new();
+    let children = &writes.children;
+    let mut problems: Vec<String> = writes
+        .links
+        .iter()
+        .filter_map(|link| link.pivot_problem(owner, form))
+        .collect();
     for field in form.fields() {
         if field.related_uploads().is_some() && field.related_value().is_none() {
             problems.push(format!(
@@ -279,7 +277,11 @@ mod tests {
 
     fn problems(form: Form<Article>, is_simple: bool) -> Vec<String> {
         let required = ["author_id", "votes"];
-        related_problems("Articles", &form.into(), &articles(), &[author()], &required, is_simple)
+        let writes = WriteFacts {
+            children: vec![author()],
+            ..WriteFacts::default()
+        };
+        related_problems("Articles", &form.into(), &articles(), &writes, &required, is_simple)
     }
 
     #[test]

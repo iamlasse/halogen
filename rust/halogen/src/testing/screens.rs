@@ -9,6 +9,7 @@ use crate::screens::{UNAVAILABLE, resolve, view};
 
 /// A fault of a screen, at the path of what it names, such as `parts[1].date`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScreenFault {
     /// The path.
     pub path: String,
@@ -19,6 +20,7 @@ pub struct ScreenFault {
 /// A screen as its viewer sees it, or each fault that keeps it from them, as
 /// [`TestPanel::resolve_screen`] resolves it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ScreenResolution {
     /// The screen as the viewer sees it. A part's `data_url` is its path, since no route answers
     /// a screen without a conversation.
@@ -67,7 +69,10 @@ impl<U: PanelUser, T> TestPanel<'_, U, T> {
     ///     .tenant(&forge)
     ///     .resolve_screen(&contributor, json!({ "title": "Fees", "parts": [..] }))
     ///     .await
-    ///     .assert_fault("parts[0].stats[0].column", "These records have no column `fee` that you may read.");
+    ///     .assert_fault(
+    ///         "parts[0].stats[0].column",
+    ///         "These records have no column `fee` that you may read. The columns are `title`, `views`.",
+    ///     );
     /// ```
     ///
     /// # Panics

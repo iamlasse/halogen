@@ -61,6 +61,9 @@ func createIssuesTable(ctx context.Context) error {
 		table.String("status").Default("draft")
 		table.Timestamp("send_at").Nullable()
 		table.Timestamp("sent_at").Nullable()
+		// How many readers a sent issue goes to, and how many of them its emails have reached so far.
+		table.Integer("readers").Nullable()
+		table.Integer("reached").Nullable()
 		table.Timestamps()
 
 		// Each title numbers its own newsletter's issues.
@@ -68,5 +71,17 @@ func createIssuesTable(ctx context.Context) error {
 		// A title's issues in the order of the Issues list's sorts.
 		table.Index("publication_id", "send_at")
 		table.Index("publication_id", "sent_at")
+	})
+}
+
+func createDeliveriesTable(ctx context.Context) error {
+	return schema.Create(ctx, "deliveries", func(table *schema.Blueprint) {
+		table.ID()
+		// The newsletter's provider reports each issue once, and again as its readers open it.
+		table.ForeignID("issue_id").Unique().Constrained().CascadeOnDelete()
+		table.Integer("delivered")
+		table.Integer("opened")
+		table.Integer("bounced")
+		table.Timestamps()
 	})
 }

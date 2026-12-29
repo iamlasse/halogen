@@ -1,12 +1,12 @@
 import { colorClass, isBlankText, type Color, type TextInputColumn } from '@halogenhq/core';
 import { readNumber } from '@halogenhq/core/number-input';
+import { isComposing } from '@ui-sdk/core';
 import { useState, type KeyboardEvent } from 'react';
 import { CellControl, useCellWrite } from '@/components/columns/cell-write';
 import type { ColumnCellProps } from '@/components/columns/column-cell';
 import { Icon } from '@/components/icon';
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from '@/components/ui/input-group';
 import { cn } from '@/lib/cn';
-import { fieldSurface } from '@/components/fields/control-state';
 
 function textOf(value: unknown) {
     return value === null || value === undefined ? '' : String(value);
@@ -30,14 +30,15 @@ export function TextInputColumnCell({ column, value, write }: ColumnCellProps<Te
         save(next);
     };
     const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+        if (isComposing(event)) return;
         if (event.key === 'Enter') commit();
         if (event.key === 'Escape') setDraft(shown);
     };
     const color = (icon: Color | null | undefined) => icon && colorClass(icon, 'solidText');
 
     return (
-        <CellControl error={error}>
-            <InputGroup aria-disabled={disabled || undefined} className={cn('h-control-sm min-w-32', fieldSurface)}>
+        <CellControl error={error} fills>
+            <InputGroup aria-disabled={disabled || undefined} className="h-7 min-w-32">
                 <InputGroupInput
                     type={column.type ?? 'text'}
                     inputMode={column.inputMode ?? undefined}
@@ -53,7 +54,11 @@ export function TextInputColumnCell({ column, value, write }: ColumnCellProps<Te
                 />
                 {(column.prefix || column.prefixIcon) && (
                     <InputGroupAddon align="inline-start">
-                        {column.prefix && <InputGroupText>{column.prefix}</InputGroupText>}
+                        {column.prefix && (
+                            <InputGroupText>
+                                <bdi>{column.prefix}</bdi>
+                            </InputGroupText>
+                        )}
                         {column.prefixIcon && (
                             <Icon
                                 name={column.prefixIcon}
@@ -72,7 +77,11 @@ export function TextInputColumnCell({ column, value, write }: ColumnCellProps<Te
                                 className={cn(color(column.suffixIconColor))}
                             />
                         )}
-                        {column.suffix && <InputGroupText>{column.suffix}</InputGroupText>}
+                        {column.suffix && (
+                            <InputGroupText>
+                                <bdi>{column.suffix}</bdi>
+                            </InputGroupText>
+                        )}
                     </InputGroupAddon>
                 )}
             </InputGroup>

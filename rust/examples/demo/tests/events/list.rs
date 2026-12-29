@@ -131,7 +131,9 @@ async fn the_list_shows_upcoming_meetups_by_start(app: Application) -> laravel::
 }
 
 #[laravel::test]
-async fn a_streamed_meetups_where_cell_opens_its_stream(app: Application) -> laravel::Result<()> {
+async fn a_streamed_meetups_where_cell_opens_its_stream_and_its_footer_counts_them(
+    app: Application,
+) -> laravel::Result<()> {
     let forge = forge().await?;
     let viewer = staff(Role::Viewer).await?;
     create!(Meetup::factory() {
@@ -168,11 +170,17 @@ async fn a_streamed_meetups_where_cell_opens_its_stream(app: Application) -> lar
         .and_then(|columns| columns.iter().find(|column| column["name"] == "online"))
         .expect("the Where column");
     assert_eq!(place["openUrlInNewTab"], json!(true));
+    // The column's footer counts the meetups that stream and those in the room alone.
+    assert_eq!(place["summarizers"], json!([{ "kind": "count", "icons": true }]));
+    index.reload_only(&["allSummaries"]).await.equals(
+        "allSummaries.online",
+        json!({ "count": 2, "icons": [{ "value": true, "count": 1 }, { "value": false, "count": 1 }] }),
+    );
     Ok(())
 }
 
 #[laravel::test]
-async fn the_list_colors_a_meetups_capacity_as_the_sponsors_take_its_seats(app: Application) -> laravel::Result<()> {
+async fn the_list_fills_a_bar_as_the_sponsors_take_a_meetups_seats(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let viewer = staff(Role::Viewer).await?;
     let soon = laravel::now().plus(1.day()).timestamp();
@@ -193,15 +201,16 @@ async fn the_list_colors_a_meetups_capacity_as_the_sponsors_take_its_seats(app: 
         .acting_as_past_challenge(&viewer)
         .await
         .assert_halogen()
+        .equals("records.data.0.reserved_seats", 20)
+        .equals("records.data.0.$maxValues", json!({ "reserved_seats": 20 }))
+        .missing("records.data.0.$cells.reserved_seats")
+        .equals("records.data.1.reserved_seats", 10)
+        .equals("records.data.2.$maxValues", json!({ "reserved_seats": 20 }))
+        // A meetup without a limit fills nothing, and says so.
+        .missing("records.data.3.$maxValues")
         .equals(
-            "records.data.0.$cells.capacity",
-            json!({ "color": "danger", "description": "20 for sponsors" }),
-        )
-        .equals(
-            "records.data.1.$cells.capacity",
-            json!({ "color": "warning", "description": "10 for sponsors" }),
-        )
-        .missing("records.data.2.$cells.capacity")
-        .missing("records.data.3.$cells.capacity");
+            "records.data.3.$cells.reserved_seats",
+            json!({ "description": "Unlimited" }),
+        );
     Ok(())
 }

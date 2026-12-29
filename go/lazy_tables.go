@@ -3,6 +3,7 @@ package halogen
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -49,8 +50,8 @@ func (r *resource) lazyStates(req *web.Request, query schema.TableQuery, keys []
 		records = listing.Rows
 	} else {
 		query = table.sorted(query)
-		filtered := r.aggregateQueries(req, list.Aggregates)
-		listing, err := bind.List(req, r.listScope(req, query).WhereIn(r.routeKey, keys), list, query, r.keyColumn, filtered)
+		totals := r.totals(req, list.Aggregates)
+		listing, err := bind.List(req, r.listScope(req, query).WhereIn(r.resolved.routeKey, keys), list, query, r.resolved.keyColumn, totals)
 		if err != nil {
 			return nil, err
 		}
@@ -58,7 +59,10 @@ func (r *resource) lazyStates(req *web.Request, query schema.TableQuery, keys []
 		if err != nil {
 			return nil, err
 		}
-		if err := r.loadAggregates(req, found, list.Aggregates, filtered); err != nil {
+		if err := r.loadAggregates(req, found, list.Aggregates, totals.Values); err != nil {
+			return nil, err
+		}
+		if err := r.keepShown(req, found, list.Relations(query)); err != nil {
 			return nil, err
 		}
 		records = found
@@ -77,6 +81,23 @@ func (r *resource) lazyStates(req *web.Request, query schema.TableQuery, keys []
 	}
 
 	return states, nil
+}
+
+// fillLazyColumns gives the rows of listing the values that a list's page asks for later.
+func (r *resource) fillLazyColumns(req *web.Request, listing recordList) error {
+	table, err := r.tableFor(req)
+	if err != nil {
+		return err
+	}
+	states, err := table.list.LazyStates(req, listing.Rows)
+	if err != nil {
+		return err
+	}
+	for at, row := range recordRows(listing.Records) {
+		maps.Copy(row, states[at])
+	}
+
+	return nil
 }
 
 // Each answer adds its rows' values to those that the page holds.
@@ -130,7 +151,7 @@ var errLazyManager = errors.New("its table can't load its records after its tab:
 
 // A relation manager's tab loads its table as it opens, so its table can't load later still.
 func (r *resource) managedLazyProblem() error {
-	if optional.Value(r.list.Schema.LazyLoaded) {
+	if optional.Value(r.resolved.list.Schema.LazyLoaded) {
 		return errLazyManager
 	}
 

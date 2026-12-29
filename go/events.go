@@ -78,6 +78,11 @@ type FieldChange struct {
 	Label string `json:",omitzero"`
 	Old   jsontext.Value
 	New   jsontext.Value
+	// Labels are the titles of the records that the values name, by the path
+	// of the field that names each, such as items.product_id, which the
+	// activity log keeps for a record that somebody deletes later. An event's
+	// changes have none.
+	Labels map[string][]schema.SelectOption `json:",omitzero"`
 }
 
 // ActionChange is what an action's run changed of its record beyond the
@@ -100,6 +105,9 @@ type RecordCreated struct {
 	Resource string
 	// Key is the record's ID.
 	Key any
+	// Title is the record's title, or "" when its resource gives none, or one
+	// that the record's JSON leaves out.
+	Title string
 	// Actor is the ID of the user who wrote it, as auth.ID gives it.
 	Actor string
 	// Origin is where the write comes from.
@@ -114,6 +122,7 @@ type RecordUpdated struct {
 	Panel    string
 	Resource string
 	Key      any
+	Title    string
 	Actor    string
 	Origin   Origin
 	// Changes is the form's fields whose values the save changed.
@@ -126,6 +135,23 @@ type RecordDeleted struct {
 	Panel    string
 	Resource string
 	Key      any
+	Title    string
+	Actor    string
+	Origin   Origin
+}
+
+// FilesNotDeleted is files of a record that a panel deleted which stay on
+// their disk, since the disk refused to delete them or the database couldn't
+// tell whether another record holds them. The panel dispatches it once the
+// delete commits, and reports each error.
+type FilesNotDeleted struct {
+	// Changes holds the paths of each field, in the items of a list as the
+	// record held them.
+	Changes  []FieldChange
+	Panel    string
+	Resource string
+	Key      any
+	Title    string
 	Actor    string
 	Origin   Origin
 }
@@ -170,19 +196,71 @@ func changeOf(changes []FieldChange, field string) (FieldChange, bool) {
 	return FieldChange{}, false
 }
 
-// LoginFailed is a login to the panel whose password or login didn't match.
+// LoginFailure is why the panel refused a login. The login page never says
+// which, so that it tells no one who has an account.
+type LoginFailure string
+
+// The values of LoginFailure.
+const (
+	// LoginFailureCredentials is a wrong password, or a login, a social
+	// account or a passkey that no user has.
+	LoginFailureCredentials LoginFailure = "credentials"
+	// LoginFailurePanelAccess is a user who proved who they are, and whom
+	// the panel's access ability denies.
+	LoginFailurePanelAccess LoginFailure = "panel_access"
+	// LoginFailureLoginPage is the refusal of the login page's own check,
+	// which runs before the password's.
+	LoginFailureLoginPage LoginFailure = "login_page"
+)
+
+// LoginFailed is a login that the panel refused.
 type LoginFailed struct {
 	Panel string
-	// Login is the login as the form sent it.
-	Login string
-	IP    string
+	// Login is the login as the form sent it, a social account's such as
+	// github:1234, or passkey for a login with a passkey, which names none.
+	Login  string
+	Reason LoginFailure
+	IP     string
 }
 
 // Lockout is a login to the panel that its throttle refused.
 type Lockout struct {
 	Panel string
+	// Login is the login, as [LoginFailed] names it.
 	Login string
 	IP    string
+}
+
+// SecondFactorChanged is a user who turned one of their second factors on or
+// off, or who added or removed a passkey.
+type SecondFactorChanged struct {
+	Panel string
+	Actor string
+	// Factor is app, email or passkey.
+	Factor string
+	// Enabled is whether the user turned it on, or added the passkey.
+	Enabled bool
+	IP      string
+}
+
+// RecoveryCodesRegenerated is a user who replaced the recovery codes of their
+// authenticator app, which it never holds. The old codes stopped working.
+type RecoveryCodesRegenerated struct {
+	Panel string
+	Actor string
+	IP    string
+}
+
+// SecondFactorFailed is an answer to the login's second step that the panel
+// refused.
+type SecondFactorFailed struct {
+	Panel string
+	// Actor is the key of the user whose login asked for it.
+	Actor string
+	// Factor is the ID of the factor, such as app, email or passkey, or
+	// recovery_code. It is empty for one that the user hasn't turned on.
+	Factor string
+	IP     string
 }
 
 // LoggedIn is a user who logged in to the panel, or who came back to it with
@@ -273,6 +351,7 @@ type writeEvent interface{ from(origin Origin) any }
 func (e RecordCreated) from(origin Origin) any     { e.Origin = origin; return e }
 func (e RecordUpdated) from(origin Origin) any     { e.Origin = origin; return e }
 func (e RecordDeleted) from(origin Origin) any     { e.Origin = origin; return e }
+func (e FilesNotDeleted) from(origin Origin) any   { e.Origin = origin; return e }
 func (e PageSaved) from(origin Origin) any         { e.Origin = origin; return e }
 func (e ActionRan) from(origin Origin) any         { e.Origin = origin; return e }
 func (e BulkActionRan) from(origin Origin) any     { e.Origin = origin; return e }
@@ -297,7 +376,19 @@ type securityEvent interface {
 }
 
 func (e LoginFailed) log(ctx context.Context) {
-	slog.WarnContext(ctx, "Panel login failed", "panel", e.Panel, "login", e.Login, "ip", e.IP)
+	slog.WarnContext(ctx, "Panel login failed", "panel", e.Panel, "login", e.Login, "reason", e.Reason, "ip", e.IP)
+}
+
+func (e SecondFactorChanged) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel second factor changed", "panel", e.Panel, "actor", e.Actor, "factor", e.Factor, "enabled", e.Enabled, "ip", e.IP)
+}
+
+func (e RecoveryCodesRegenerated) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel recovery codes regenerated", "panel", e.Panel, "actor", e.Actor, "ip", e.IP)
+}
+
+func (e SecondFactorFailed) log(ctx context.Context) {
+	slog.WarnContext(ctx, "Panel second factor failed", "panel", e.Panel, "actor", e.Actor, "factor", e.Factor, "ip", e.IP)
 }
 
 func (e Lockout) log(ctx context.Context) {
@@ -318,6 +409,18 @@ func (e PasswordResetRequested) log(ctx context.Context) {
 
 func (e PasswordReset) log(ctx context.Context) {
 	slog.InfoContext(ctx, "Panel password reset", "panel", e.Panel, "actor", e.Actor, "ip", e.IP)
+}
+
+func (e PasswordChanged) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel password changed", "panel", e.Panel, "actor", e.Actor, "ip", e.IP)
+}
+
+func (e LoggedOutForInactivity) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel logout for inactivity", "panel", e.Panel, "actor", e.Actor, "ip", e.IP)
+}
+
+func (e OtherDevicesLoggedOut) log(ctx context.Context) {
+	slog.InfoContext(ctx, "Panel other devices logged out", "panel", e.Panel, "actor", e.Actor, "ip", e.IP)
 }
 
 func (e AuthorizationDenied) log(ctx context.Context) {

@@ -2,9 +2,11 @@ package form_test
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -12,11 +14,13 @@ import (
 
 	"go.laravel.com/auth"
 	"go.laravel.com/model"
+	"go.laravel.com/numeric"
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -30,16 +34,16 @@ func (f fieldRules) FieldSpec() (any, []validation.Rule, string, string) {
 	return f.field, f.rules, f.label, ""
 }
 
-func errorsOf(t *testing.T, build func(s *story) *form.Form, body string) map[string][]string {
+func errorsOf[M any](t *testing.T, build func(m *M) *form.Form, body string) map[string][]string {
 	t.Helper()
 	bound, err := bindForm(t, build)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scratch := reflect.ValueOf(new(story))
+	scratch := reflect.ValueOf(new(M))
 	var rules []validation.FieldRules
 	for _, input := range bound.Inputs {
-		rules = append(rules, fieldRules{field: input.Field.In(scratch), rules: input.RulesOn(schema.OperationCreate, false), label: input.Attribute})
+		rules = append(rules, fieldRules{field: input.Field.In(scratch), rules: validate.WithMessages(input.RulesOn(schema.OperationCreate, false), input.MessagesIn(t.Context())), label: input.Attribute})
 	}
 	request := httptest.NewRequest("POST", "/stories", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
@@ -85,6 +89,82 @@ func TestLaravelsRulesOverAnotherFieldNameItByItsAttribute(t *testing.T) {
 	}, `{"title":"Rust","status":"Go"}`)
 	if !slices.Equal(same["title"], []string{"The headline field must match status."}) {
 		t.Errorf("a title unlike the status answers %v", same)
+	}
+}
+
+type comparison struct {
+	Text         *string          `json:"text"`
+	Number       *float64         `json:"number"`
+	Decimal      *numeric.Decimal `json:"decimal"`
+	OtherText    *string          `json:"other_text"`
+	OtherNumber  *float64         `json:"other_number"`
+	OtherDecimal *numeric.Decimal `json:"other_decimal"`
+}
+
+func comparing[V, O form.Scalar](ruleName string, field *V, other *O) *form.Form {
+	input := form.NewTextInput(field)
+	if ruleName == "same" {
+		input.Same(other)
+	} else {
+		input.Different(other)
+	}
+
+	return form.New(input, form.NewTextInput(other))
+}
+
+func comparingWith[V form.Scalar](ruleName string, field *V, otherKind string, m *comparison) *form.Form {
+	switch otherKind {
+	case "number":
+		return comparing(ruleName, field, &m.OtherNumber)
+	case "decimal":
+		return comparing(ruleName, field, &m.OtherDecimal)
+	}
+
+	return comparing(ruleName, field, &m.OtherText)
+}
+
+func TestARuleOverAnotherFieldAnswersTheSharedCases(t *testing.T) {
+	type compared struct {
+		Kind  string         `json:"kind"`
+		Value jsontext.Value `json:"value"`
+	}
+	var vectors struct {
+		Cases []struct {
+			Name   string   `json:"name"`
+			Rule   string   `json:"rule"`
+			Field  compared `json:"field"`
+			Other  compared `json:"other"`
+			Passes bool     `json:"passes"`
+		} `json:"cases"`
+	}
+	file, err := os.ReadFile("../../conformance/vectors/rule-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(file, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range vectors.Cases {
+		sent := map[string]jsontext.Value{c.Field.Kind: c.Field.Value}
+		if c.Other.Value != nil {
+			sent["other_"+c.Other.Kind] = c.Other.Value
+		}
+		body, err := json.Marshal(sent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := errorsOf(t, func(m *comparison) *form.Form {
+			switch c.Field.Kind {
+			case "number":
+				return comparingWith(c.Rule, &m.Number, c.Other.Kind, m)
+			case "decimal":
+				return comparingWith(c.Rule, &m.Decimal, c.Other.Kind, m)
+			}
+			return comparingWith(c.Rule, &m.Text, c.Other.Kind, m)
+		}, string(body))
+		if (len(got) == 0) != c.Passes {
+			t.Errorf("%s: %s: %s answers %v", c.Rule, c.Name, body, got)
+		}
 	}
 }
 
@@ -268,6 +348,66 @@ func TestANumberComparesWithAnotherFieldAndStepsByItsMultiple(t *testing.T) {
 	}
 }
 
+func TestTheBoundsOfAnAmountInMinorUnitsReadAsAmounts(t *testing.T) {
+	build := func(s *story) *form.Form {
+		return form.New(
+			form.NewTextInput(&s.Words).MinorUnits().MinValue(1000).MaxValue(500000).MultipleOf(5).GT(&s.AuthorID).Money("USD").
+				ValidationMessage(form.RuleKindMaxValue, "At most :max."),
+			form.NewTextInput(&s.AuthorID),
+		)
+	}
+	for body, want := range map[string]map[string][]string{
+		`{"words": 1999, "author_id": 5}`: {"words": {"The words field must be a multiple of 0.05 USD."}},
+		`{"words": 995, "author_id": 1999}`: {
+			"words": {"The words field must be at least 10.00 USD.", "The words field must be greater than 19.99 USD."},
+		},
+		`{"words": 500005, "author_id": 5}`: {"words": {"At most 5000.00 USD."}},
+	} {
+		if got := errorsOf(t, build, body); !equalErrors(got, want) {
+			t.Errorf("%s answers %v, not %v", body, got, want)
+		}
+	}
+	bound, err := bindForm(t, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bound.Inputs[0].Describes; got != "An amount in the smallest unit of USD: 1999 is 19.99 USD." {
+		t.Errorf("a program reads %q", got)
+	}
+}
+
+func TestAMessageReplacesTheOneOfItsKindOfTextRule(t *testing.T) {
+	for kind, test := range map[form.RuleKind]struct {
+		rule func(input *form.TextInput) *form.TextInput
+		fail string
+	}{
+		form.RuleKindAlpha:           {(*form.TextInput).Alpha, "Pho 24"},
+		form.RuleKindAlphaNum:        {(*form.TextInput).AlphaNum, "Rust-2026"},
+		form.RuleKindAlphaDash:       {(*form.TextInput).AlphaDash, "rust lang"},
+		form.RuleKindASCII:           {(*form.TextInput).ASCII, "Phở"},
+		form.RuleKindNotRegex:        {func(i *form.TextInput) *form.TextInput { return i.NotRegex(`\d`) }, "Rust 2"},
+		form.RuleKindStartsWith:      {func(i *form.TextInput) *form.TextInput { return i.StartsWith("https://") }, "http://live"},
+		form.RuleKindEndsWith:        {func(i *form.TextInput) *form.TextInput { return i.EndsWith(".vn") }, "forge.com"},
+		form.RuleKindDoesntStartWith: {func(i *form.TextInput) *form.TextInput { return i.DoesntStartWith("admin") }, "admin-rust"},
+		form.RuleKindDoesntEndWith:   {func(i *form.TextInput) *form.TextInput { return i.DoesntEndWith(".exe") }, "setup.exe"},
+		form.RuleKindUUID:            {(*form.TextInput).UUID, "7c9e"},
+		form.RuleKindULID:            {(*form.TextInput).ULID, "01ARZ3"},
+		form.RuleKindMACAddress:      {(*form.TextInput).MACAddress, "00:1A"},
+		form.RuleKindIP:              {(*form.TextInput).IP, "10.0.0"},
+		form.RuleKindIPv4:            {(*form.TextInput).IPv4, "::1"},
+		form.RuleKindIPv6:            {(*form.TextInput).IPv6, "10.0.0.1"},
+		form.RuleKindJSON:            {(*form.TextInput).JSON, "{a"},
+		form.RuleKindHexColor:        {(*form.TextInput).HexColor, "f59e0b"},
+	} {
+		got := errorsOf(t, func(s *story) *form.Form {
+			return form.New(test.rule(form.NewTextInput(&s.Title)).ValidationMessage(kind, "Not this."))
+		}, `{"title":"`+test.fail+`"}`)
+		if !slices.Equal(got["title"], []string{"Not this."}) {
+			t.Errorf("%s answers %q with %v", kind, test.fail, got["title"])
+		}
+	}
+}
+
 func TestExistsInWhereResolvesTheRelatedProbeColumn(t *testing.T) {
 	_, err := bindForm(t, func(s *story) *form.Form {
 		return form.New(form.NewTextInput(&s.AuthorID).ExistsInWhere(
@@ -287,6 +427,7 @@ func TestARuleThatItsColumnCantTakeKeepsThePanelFromBooting(t *testing.T) {
 			form.NewTextInput(&s.Words).LT(&s.Status),
 			form.NewTextInput(&s.Status).CurrentPassword(),
 			form.NewTextInput(&s.AuthorID).ExistsIn(func(*author) *string { return new(string) }),
+			form.NewTextInput(&s.AuthorID).MinorUnits(),
 		)
 	})
 	for _, want := range []string{
@@ -294,6 +435,7 @@ func TestARuleThatItsColumnCantTakeKeepsThePanelFromBooting(t *testing.T) {
 		"LT compares it with the status column, which isn't a number",
 		"the status field takes the current password without masking it: call Password",
 		"a field of type string isn't a column of author",
+		"the author_id field has MinorUnits without a currency, whose digits the amount needs: call Money too",
 	} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("the panel boots with %v, not %q", err, want)

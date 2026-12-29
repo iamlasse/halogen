@@ -1,4 +1,4 @@
-import { colorClass, type AspectRatio, type FileUpload } from '@halogenhq/core';
+import { type AspectRatio, type FileUpload } from '@halogenhq/core';
 import {
     ImageCropper,
     ImageCropperFlip,
@@ -13,11 +13,11 @@ import {
 } from '@ui-sdk/react/image-cropper';
 import { FlipHorizontal2Icon, FlipVertical2Icon, RotateCwIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { controlSurface } from '@/components/fields/control-state';
 import { DialogContent } from '@/components/patterns/dialog';
-import { Button } from '@/components/ui/button';
+import { Segment, Segmented } from '@/components/patterns/segmented';
+import { Button } from '@/components/patterns/button';
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { body } from '@/lib/body';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
@@ -57,8 +57,8 @@ export function ImageEditor({ file, component, onDone }: Props) {
     const key = (aspect: AspectRatio) => `${aspect.width}:${aspect.height}`;
 
     return (
-        <Dialog open onOpenChange={(open) => !open && onDone(null)}>
-            <DialogContent className="responsive-dialog modal sm:max-w-2xl">
+        <Dialog open onOpenChange={(open) => !open && onDone(null)} container={body}>
+            <DialogContent className="responsive-dialog sm:max-w-2xl">
                 <DialogHeader className="pe-8">
                     <DialogTitle>{t('forms.fields.file_upload.editor.title', { label: file.name })}</DialogTitle>
                     <DialogDescription>
@@ -70,22 +70,18 @@ export function ImageEditor({ file, component, onDone }: Props) {
                     </DialogDescription>
                 </DialogHeader>
                 {ratios.length > 1 && (
-                    <ToggleGroup
-                        value={ratio ? [key(ratio)] : []}
-                        onValueChange={(next: string[]) => {
-                            const chosen = ratios.find((candidate) => next.includes(key(candidate)));
-                            if (chosen) setRatio(chosen);
-                        }}
-                        variant="outline"
-                        size="sm"
+                    <Segmented
                         aria-label={t('forms.fields.file_upload.editor.ratios')}
+                        size="sm"
+                        value={ratio ? key(ratio) : ''}
+                        onValueChange={(next) => setRatio(ratios.find((candidate) => key(candidate) === next))}
                     >
                         {ratios.map((candidate) => (
-                            <ToggleGroupItem key={key(candidate)} value={key(candidate)}>
+                            <Segment key={key(candidate)} value={key(candidate)} className="h-7">
                                 {key(candidate)}
-                            </ToggleGroupItem>
+                            </Segment>
                         ))}
-                    </ToggleGroup>
+                    </Segmented>
                 )}
                 {src && (
                     <ImageCropper
@@ -105,14 +101,16 @@ export function ImageEditor({ file, component, onDone }: Props) {
                             <>
                                 <ImageCropperViewport
                                     className={cn(
-                                        'mx-auto max-h-cropper w-full touch-none overflow-hidden rounded-md bg-muted',
-                                        frame ? 'aspect-square max-w-sm' : 'aspect-(--image-cropper-aspect-ratio)',
+                                        'mx-auto max-h-[55dvh] w-full touch-none overflow-hidden rounded-md bg-muted',
+                                        frame
+                                            ? 'aspect-square max-w-sm'
+                                            : 'aspect-(--image-cropper-aspect-ratio) p-3 pointer-coarse:p-4',
                                     )}
                                 >
                                     <ImageCropperImage alt="" className="select-none" />
                                     <ImageCropperSelection
                                         aria-label={t('forms.fields.file_upload.editor.selection')}
-                                        className="shadow-scrim outline-2 outline-background focus-visible:outline-ring data-[shape=circle]:rounded-full"
+                                        className="shadow-[0_0_0_9999px_rgb(0_0_0/0.5)] outline-2 outline-background focus-visible:outline-ring data-[shape=circle]:rounded-full"
                                     />
                                     {!frame &&
                                         HANDLES.map(([position, label]) => (
@@ -141,42 +139,17 @@ export function ImageEditor({ file, component, onDone }: Props) {
                                             className="me-auto w-40 accent-primary"
                                         />
                                     )}
-                                    <ImageCropperRotate
-                                        render={
-                                            <Button
-                                                type="button"
-                                                variant="outline"
-                                                size="sm"
-                                                className={cn('h-control-sm', controlSurface)}
-                                            />
-                                        }
-                                    >
+                                    <ImageCropperRotate render={<Button type="button" variant="outline" size="sm" />}>
                                         <RotateCwIcon aria-hidden="true" />
                                         {t('forms.fields.file_upload.editor.rotate')}
                                     </ImageCropperRotate>
-                                    <ImageCropperFlip
-                                        render={
-                                            <Button
-                                                type="button"
-                                                variant="outline"
-                                                size="sm"
-                                                className={cn('h-control-sm', controlSurface)}
-                                            />
-                                        }
-                                    >
+                                    <ImageCropperFlip render={<Button type="button" variant="outline" size="sm" />}>
                                         <FlipHorizontal2Icon aria-hidden="true" />
                                         {t('forms.fields.file_upload.editor.flip')}
                                     </ImageCropperFlip>
                                     <ImageCropperFlip
                                         direction="vertical"
-                                        render={
-                                            <Button
-                                                type="button"
-                                                variant="outline"
-                                                size="sm"
-                                                className={cn('h-control-sm', controlSurface)}
-                                            />
-                                        }
+                                        render={<Button type="button" variant="outline" size="sm" />}
                                     >
                                         <FlipVertical2Icon aria-hidden="true" />
                                         {t('forms.fields.file_upload.editor.flip_vertical')}
@@ -187,20 +160,10 @@ export function ImageEditor({ file, component, onDone }: Props) {
                     </ImageCropper>
                 )}
                 <DialogFooter>
-                    <Button
-                        type="button"
-                        variant="outline"
-                        className={cn('h-control', controlSurface)}
-                        onClick={() => onDone(null)}
-                    >
+                    <Button type="button" variant="outline" onClick={() => onDone(null)}>
                         {t('forms.fields.file_upload.editor.cancel')}
                     </Button>
-                    <Button
-                        type="button"
-                        className={cn('h-control', colorClass('primary', 'solid'))}
-                        disabled={!crop}
-                        onClick={() => crop && onDone(crop)}
-                    >
+                    <Button type="button" disabled={!crop} onClick={() => crop && onDone(crop)}>
                         {t('forms.fields.file_upload.editor.save')}
                     </Button>
                 </DialogFooter>

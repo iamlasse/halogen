@@ -7,17 +7,41 @@ import {
     hintId,
     showsRequiredMark,
 } from '@halogenhq/core';
+import { hasHelperText } from '@halogenhq/core/form-control';
+import { ENTRY_LABEL } from '@halogenhq/core/value-look';
 import type { FormDataConvertible } from '@inertiajs/core';
-import { ENTRY_LABEL } from '@/components/entries/entry-label';
-import { controlSurface } from '@/components/fields/control-state';
+import { createContext, use } from 'react';
 import { HintActions, useIsViewPage } from '@/components/fields/form-actions';
 import { Icon } from '@/components/icon';
 import { PresenceAvatars, useLiveFields } from '@/components/presence-avatars';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { FieldDescription, FieldLabel, FieldLegend } from '@/components/ui/field';
+import { InputGroupAddon } from '@/components/ui/input-group';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
+
+// A row of filters names each control inside its box, in place of the line above it.
+export const LabelsInside = createContext(false);
+
+// Whether a control draws its own label, which it does for a label alone: a mark, a hint or a slot beside it needs the
+// line of `FieldHeading`.
+export function useLabelInside(component: FieldBase): boolean {
+    const { hint, hintHtml, hintIcon, hiddenLabel, hintActions, afterLabel } = component;
+    const isBare = !hint && !hintHtml && !hintIcon && !hiddenLabel && !hintActions?.length && !afterLabel?.length;
+    return use(LabelsInside) && isBare && !showsRequiredMark(component);
+}
+
+// The label at the start of an input group, tied to its input.
+export function InsideLabel({ label, id }: { label: string; id: string }) {
+    return (
+        <InputGroupAddon align="inline-start">
+            <FieldLabel htmlFor={id} className="text-foreground" data-field-control={id}>
+                {label}
+            </FieldLabel>
+        </InputGroupAddon>
+    );
+}
 
 type Props = {
     component: FieldBase;
@@ -31,6 +55,10 @@ type Props = {
 // The mark sits outside the label, so the control's name stays the label's words. The row is one label line high, so
 // that the controls of a row of fields start at one height, and a hint that doesn't fit beside the label wraps under
 // it, from its start, rather than over the control.
+// Puts what follows a fieldset's legend on the legend's line. A float takes the legend out of the fieldset's edge and
+// into its content.
+export const LEGEND_ROW = 'flex-row flex-wrap items-center gap-x-4 gap-y-2 [&>legend]:float-left [&>legend]:mb-0';
+
 export function FieldHeading({ component, id, legendId, className }: Props) {
     const { label, hint, hintHtml, hintIcon, hintIconTooltip, hintColor, hiddenLabel, hintActions, afterLabel } =
         component;
@@ -45,12 +73,12 @@ export function FieldHeading({ component, id, legendId, className }: Props) {
         </span>
     );
     const icon = hintIcon && <Icon name={hintIcon} aria-hidden="true" className="size-3.5" />;
-    // An inline label's subgrid places the hint in the control's last column, at its end.
     const note = (hint || hintHtml || hintIcon || !!hintActions?.length) && (
-        <span className="flex min-h-5 flex-wrap items-center gap-x-2 gap-y-1 justify-self-end">
+        <span className="flex min-h-5 flex-wrap items-center gap-x-2 gap-y-1">
             {(hint || hintHtml || hintIcon) && (
                 <span
                     id={hintId(id)}
+                    data-field-note=""
                     className={cn(
                         'flex items-center gap-1 text-sm',
                         hintColor ? colorClass(hintColor, 'text') : 'text-muted-foreground',
@@ -80,11 +108,7 @@ export function FieldHeading({ component, id, legendId, className }: Props) {
                     variant="label"
                     // A fieldset colours nothing when it's invalid, where a field colours its label. The legend is
                     // no flex item, so its margin alone sets it as far over the control as a label's gap.
-                    className={cn(
-                        'mb-2 [[data-invalid=true]>&]:text-destructive',
-                        viewing && 'data-[variant=label]:text-xs',
-                        labelClass,
-                    )}
+                    className={cn('mb-2 [[data-invalid=true]>&]:text-destructive', labelClass)}
                     data-field-control={id}
                 >
                     {label}
@@ -138,7 +162,7 @@ function useLiveIndicators(id: string, label: string) {
         <>
             <PresenceAvatars members={focused} size="sm" label={t('realtime.in_field', { label })} />
             {conflict && (
-                <Button type="button" variant="outline" size="xs" className={controlSurface} onClick={live.review}>
+                <Button type="button" variant="outline" size="xs" onClick={live.review}>
                     {t('realtime.saved_value', { name })}
                 </Button>
             )}
@@ -150,7 +174,7 @@ const ROW = 'flex min-h-5 flex-wrap items-center justify-between gap-x-2 gap-y-1
 
 const ASTERISK = '*';
 
-const MARK = 'text-sm leading-none font-medium text-danger-text';
+const MARK = 'text-sm leading-none font-medium text-destructive';
 
 // Assistive technology skips the asterisk and reads "required".
 export function RequiredMark() {
@@ -165,7 +189,7 @@ export function RequiredMark() {
     );
 }
 
-// Under the id that `descriptionId` gives, so that the control is described by it.
+// Under the id that `descriptionId` gives, so that the control is described by it. The character count ends its row.
 export function FieldHelperText({
     component,
     id,
@@ -175,17 +199,27 @@ export function FieldHelperText({
     id: string;
     value?: FormDataConvertible;
 }) {
-    const { helperText, helperTextHtml, belowContent } = component;
+    const { helperText, helperTextHtml, belowContent = [] } = component;
+    const helper = hasHelperText(component) && (
+        <FieldDescription id={descriptionId(id)} data-field-note="" className="min-w-0 flex-1">
+            {helperTextHtml ? <Html html={helperTextHtml} /> : helperText}
+        </FieldDescription>
+    );
+    const counts = belowContent?.some((slot) => slot.type === 'characterCount');
+    const below = helper ? belowContent?.filter((slot) => slot.type !== 'characterCount') : belowContent;
     return (
         <>
-            {(helperText || helperTextHtml) && (
-                <FieldDescription id={descriptionId(id)}>
-                    {helperTextHtml ? <Html html={helperTextHtml} /> : helperText}
-                </FieldDescription>
+            {helper && counts ? (
+                <div className="flex items-baseline gap-3 text-sm text-muted-foreground">
+                    {helper}
+                    <CharacterCount value={value} max={component.maxLength} />
+                </div>
+            ) : (
+                helper
             )}
-            {!!belowContent?.length && (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                    {belowContent.map((slot, index) =>
+            {!!below?.length && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                    {below.map((slot, index) =>
                         slot.type === 'characterCount' ? (
                             <CharacterCount key={index} value={value} max={component.maxLength} />
                         ) : (
@@ -196,14 +230,6 @@ export function FieldHelperText({
             )}
         </>
     );
-}
-
-export function hasHelperText(component: FieldBase) {
-    return !!(component.helperText || component.helperTextHtml);
-}
-
-export function hasHint(component: FieldBase) {
-    return !!(component.hint || component.hintHtml || component.hintIcon);
 }
 
 function Slot({ slot }: { slot: Exclude<FieldSlot, { type: 'characterCount' }> }) {
@@ -225,7 +251,10 @@ function CharacterCount({ value, max }: { value?: FormDataConvertible; max?: num
     const t = useTranslator();
     const count = characterCount(value);
     return (
-        <span className={cn('ms-auto tabular-nums', max != null && count > max && 'text-danger-text')}>
+        <span
+            dir={max == null ? undefined : 'ltr'}
+            className={cn('ms-auto shrink-0 tabular-nums', max != null && count > max && 'text-destructive')}
+        >
             {max == null
                 ? t('forms.fields.character_count', { count })
                 : t('forms.fields.character_count_max', { count, max })}

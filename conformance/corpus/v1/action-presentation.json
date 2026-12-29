@@ -126,12 +126,15 @@
             "click": {
                 "role": "button",
                 "name": {
-                    "message": "table.actions.open"
+                    "message": "table.actions.open_for",
+                    "replace": {
+                        "title": "Rust in production"
+                    }
                 }
             }
         },
         {
-            "name": "a menu with a labelled section, placed above its trigger, narrow and short",
+            "name": "a menu with a labelled section, placed above its trigger, short",
             "resource": {
                 "v": 1,
                 "slug": "posts",
@@ -180,7 +183,6 @@
                                 }
                             ],
                             "dropdownPlacement": "top-start",
-                            "dropdownWidth": "sm",
                             "maxHeight": 240
                         }
                     ],
@@ -242,7 +244,10 @@
             "click": {
                 "role": "button",
                 "name": {
-                    "message": "table.actions.open"
+                    "message": "table.actions.open_for",
+                    "replace": {
+                        "title": "Rust in production"
+                    }
                 }
             }
         },

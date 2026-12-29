@@ -21,6 +21,7 @@ import (
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/messages"
@@ -40,16 +41,18 @@ import (
 //
 //	panels.NewDashboard[AudienceFilters]("audience").Title("Audience")
 type Dashboard[U auth.Authenticatable, F any] struct {
+	pageMember
 	engine *dashboard
 }
 
 type dashboard struct {
+	site            callsite.Site
 	user            reflect.Type
 	in              *Cluster
 	slug            string
 	title           string
 	navigationLabel string
-	// The catalog's labels of the title and the navigation label.
+	// The labels of the title and the navigation label.
 	titleKey, navigationLabelKey *i18n.Label
 	navigationIcon               schema.Icon
 	navigationGroup              i18n.Label
@@ -67,6 +70,8 @@ type dashboard struct {
 	widgets     []WidgetItem
 	actions     []action.Item
 	without     []string
+	// Every user sees the dashboard as declared, in a panel that keeps layouts too.
+	withoutLayouts bool
 
 	booted       bool
 	bootErr      error
@@ -78,14 +83,17 @@ type dashboard struct {
 // NewDashboard returns the dashboard at slug, "" for the panel's home, of
 // two columns from the md container size.
 func (Typed[U]) NewDashboard[F any](slug string) *Dashboard[U, F] {
-	return &Dashboard[U, F]{&dashboard{
+	engine := &dashboard{
+		site: callsite.Here(),
 		user: reflect.TypeFor[U](), slug: slug, columns: grid.Columns(2),
 		filtersType: reflect.TypeFor[F](), newFilters: func() any { return new(F) },
-	}}
+	}
+
+	return &Dashboard[U, F]{pageMemberOf(engine), engine}
 }
 
-// Title sets the dashboard's title, which its page and its sidebar item
-// show: words, or a catalog's label, which reads in the request's locale.
+// Title sets the dashboard's title, which its page, its sidebar item and the
+// command palette show.
 // The home dashboard's defaults to the catalog's Dashboard.
 func (d *Dashboard[U, F]) Title[T i18n.Words](title T) *Dashboard[U, F] {
 	d.engine.title, d.engine.titleKey = messages.WordsOf(title)
@@ -93,8 +101,8 @@ func (d *Dashboard[U, F]) Title[T i18n.Words](title T) *Dashboard[U, F] {
 	return d
 }
 
-// NavigationLabel sets the text of the dashboard's sidebar item, its title
-// unless set: words, or a catalog's label.
+// NavigationLabel sets the text of the dashboard's sidebar item and of its
+// entry in the command palette, its title unless set.
 func (d *Dashboard[U, F]) NavigationLabel[T i18n.Words](label T) *Dashboard[U, F] {
 	d.engine.navigationLabel, d.engine.navigationLabelKey = messages.WordsOf(label)
 
@@ -109,7 +117,7 @@ func (d *Dashboard[U, F]) NavigationIcon(icon schema.Icon) *Dashboard[U, F] {
 }
 
 // NavigationGroup places the dashboard's sidebar item in the group labeled
-// group: words, or a catalog's label.
+// group.
 func (d *Dashboard[U, F]) NavigationGroup[T i18n.Words](group T) *Dashboard[U, F] {
 	d.engine.navigationGroup = i18n.LabelOf(group)
 
@@ -173,10 +181,7 @@ func (d *Dashboard[U, F]) ResponsiveColumns(columns schema.Responsive[int]) *Das
 // the users whom ability allows; any other gets a 403.
 func (d *Dashboard[U, F]) VisibleFor[A ~func() auth.Ability[U]](ability A) *Dashboard[U, F] {
 	engine := d.engine
-	if engine.visibleFor = users.NamedOf(ability); engine.visibleFor == nil {
-		engine.visible = nil
-		return d
-	}
+	engine.visibleFor = users.NamedOf(ability)
 	engine.visible = func(ctx context.Context) error {
 		return decidedOnce(ctx, engine, users.Held(auth.User[U](ctx)), "authorize", func() error { return engine.visibleFor.Check(ctx) })
 	}
@@ -191,7 +196,7 @@ func (d *Dashboard[U, F]) Filters[S FormSchema](build func(f *F) S) *Dashboard[U
 	d.engine.filters = func() (bind.Form, error) {
 		probe, f := bind.NewProbe[F]()
 
-		return build(f).BindForm(probe)
+		return bind.Declared(func() (bind.Form, error) { return build(f).BindForm(probe) })
 	}
 
 	return d
@@ -214,8 +219,10 @@ func (d *Dashboard[U, F]) HeaderActions(items ...action.Item) *Dashboard[U, F] {
 
 // DashboardPage is a dashboard of a panel of users U, a *Dashboard[U, F].
 type DashboardPage[U auth.Authenticatable] interface {
-	hostDeclared
+	declared() any
 	panelDashboard(*Panel[U]) *dashboard
+	pageItemBinder
+	parentItemBinder
 }
 
 // Dashboards adds dashboards to the panel: the one at the empty slug is its
@@ -275,7 +282,7 @@ func (d *dashboard) boot() error {
 		return d.bootErr
 	}
 	d.booted = true
-	var problems []error
+	problems := []error{d.visibleFor.Problem("its VisibleFor")}
 	if !d.isHome() && strings.TrimSpace(d.title) == "" {
 		problems = append(problems, fmt.Errorf("it is at %s and has no title, which its page and sidebar item show: give it one with Title", d.slug))
 	}
@@ -296,17 +303,17 @@ func (d *dashboard) boot() error {
 	if d.filters != nil {
 		form, err := d.filters()
 		if err != nil {
-			problems = append(problems, fmt.Errorf("its filters: %w", err))
+			problems = append(problems, callsite.Within("its filters", err))
 		}
 		d.form = form
 		for _, input := range form.Inputs {
 			switch {
 			case input.Unique:
-				problems = append(problems, fmt.Errorf("its filters can't have the unique rule of %s, which needs a table", input.Field.Column))
+				problems = append(problems, input.Site.At(fmt.Errorf("its filters can't have the unique rule of %s, which needs a table", input.Field.Column)))
 			case input.StateUpdated != nil:
-				problems = append(problems, fmt.Errorf("its filters can't run the AfterStateUpdated of %s: only the forms of a resource, of a relation manager and of a schema page that submits, and an action's modal, send their state", input.Field.Column))
+				problems = append(problems, input.Site.At(fmt.Errorf("its filters can't run the AfterStateUpdated of %s: only the forms of a resource, of a relation manager and of a schema page that submits, and an action's modal, send their state", input.Field.Column)))
 			case upload.TakesUploads(input):
-				problems = append(problems, fmt.Errorf("its filters can't upload files, as %s does", input.Field.Column))
+				problems = append(problems, input.Site.At(fmt.Errorf("its filters can't upload files, as %s does", input.Field.Column)))
 			}
 		}
 		problems = append(problems, narrowingProblems(form.Inputs, d.user)...)
@@ -320,14 +327,14 @@ func (d *dashboard) boot() error {
 	problems = append(problems, more...)
 	for _, widget := range widgets {
 		if len(widget.Pages) > 0 {
-			problems = append(problems, fmt.Errorf("its widget %s is placed on a resource's page with On, but a dashboard shows each of its widgets: leave On to a resource's header and footer widgets", widget.Name))
+			problems = append(problems, widget.Site.At(fmt.Errorf("its widget %s is placed on a resource's page with On, but a dashboard shows each of its widgets: leave On to a resource's header and footer widgets", widget.Name)))
 		}
 	}
 	d.boundWidgets = widgets
 	actions, actionProblems := bindHeaderActions(d.actions, d.user)
 	d.boundActions = actions
 	problems = append(problems, actionProblems...)
-	d.bootErr = errors.Join(problems...)
+	d.bootErr = d.site.At(errors.Join(problems...))
 
 	return d.bootErr
 }
@@ -357,11 +364,22 @@ func (d *dashboard) routes(route *routing.Router, panel *panel) {
 		name = "dashboards." + d.slug + "."
 		route.Get(d.path(), func(r *web.Request) *web.Response { return d.show(r, panel) }).Name("dashboards." + d.slug)
 	}
+	if d.keepsLayouts(panel) {
+		route.Put(d.path()+"/layout", func(r *web.Request) *web.Response { return d.updateLayout(r, panel) }).Name(name + "layout.update")
+		route.Delete(d.path()+"/layout", func(r *web.Request) *web.Response { return d.destroyLayout(r, panel) }).Name(name + "layout.destroy")
+	}
 	reading(route).Get(d.path()+"/fields/{field}/options", func(r *web.Request) *web.Response { return d.options(r, panel) }).Name(name + "fields.options")
 	run := func(r *web.Request) *web.Response { return d.runAction(r, panel) }
 	precognitive(route).Post(d.path()+"/actions/{action}", run).Name(name + "actions")
 	reading(route).Post(d.path()+"/actions/{action}/form-state", modalState(run)).Name(name + "actions.form-state")
 	reading(route).Get(d.path()+"/actions/{action}/fields/{field}/options", modalOptions(run)).Name(name + "actions.fields.options")
+	route.Get(d.path()+"/actions/downloads/{token}", func(r *web.Request) *web.Response {
+		if err := d.authorize(r); err != nil {
+			return web.Fail(err)
+		}
+		find := func(name string) (*bind.Action, bool) { return findAction(d.boundActions, name) }
+		return (&resourcePages{panel: panel}).downloadAlone(r, find, d.actionPlace)
+	}).Name(name + "actions.downloads")
 }
 
 func (d *dashboard) authorize(ctx context.Context) error {
@@ -408,11 +426,11 @@ type homeURL struct {
 }
 
 // Absent without a home URL, and null where the user has no home: outside a tenant, or a guest of HomeURLFunc.
-func (p *panel) homeURLFor(r *web.Request, user auth.Authenticatable) (schema.Nullable[string], error) {
+func (p *panel) homeURLFor(r *web.Request, user auth.Authenticatable, inside bool) (schema.Nullable[string], error) {
 	switch {
 	case p.home == nil:
 		return schema.Nullable[string]{}, nil
-	case p.tenancy != nil && r.PathValue("tenant") == "":
+	case !inside:
 		return schema.Null[string](), nil
 	case p.home.build == nil:
 		return schema.NewNullable(p.home.url), nil
@@ -433,7 +451,7 @@ func (p *panel) dashboard(r *web.Request) *web.Response {
 			return dashboard.show(r, p)
 		}
 	}
-	home, err := p.homeURLFor(r, p.users.Current(r))
+	home, err := p.homeURLFor(r, p.users.Current(r), !p.isOutsideTenant(r))
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -441,7 +459,12 @@ func (p *panel) dashboard(r *web.Request) *web.Response {
 		return web.Redirect(url)
 	}
 
-	return inertia.RenderPage(pages.Dashboard{})
+	page, err := p.defaultHome(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return inertia.RenderPage(page)
 }
 
 func (d *dashboard) show(r *web.Request, panel *panel) *web.Response {
@@ -452,6 +475,11 @@ func (d *dashboard) show(r *web.Request, panel *panel) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	layout, err := d.userLayout(r, panel)
+	if err != nil {
+		return web.Fail(err)
+	}
+	panel.enterPage(r, schema.PageComponentDashboard)
 	widgets := d.boundWidgets
 	data := inertia.Props{}
 	shown, err := panel.widgetProps(r, widgets, bind.WidgetRun{Filters: filters}, data)
@@ -469,21 +497,29 @@ func (d *dashboard) show(r *web.Request, panel *panel) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	declared.URL = panel.base(r) + d.path()
+	declared.URL = cmp.Or(panel.base(r)+d.path(), "/")
 	if declared.Title == "" {
 		declared.Title = panel.trans(r, "pages.dashboard.title", nil)
 	}
+	if layout != nil {
+		offered := shown
+		shown, declared.Layout = layout.arrange(d.declaredLayout(panel), offered, panel.base(r)+d.path()+"/layout")
+		// The page has no data of a widget that it doesn't show.
+		for _, widget := range declared.Layout.Hidden {
+			delete(data, widgetProp(widget.Name))
+		}
+	}
 	declared.Widgets = shown
-	pg := &resourcePages{panel: panel}
-	states := map[string]schema.RecordActionState{}
-	for _, action := range bind.Actions(d.boundActions) {
-		state, err := pg.actionState(r, action, nil)
-		if err != nil {
-			return web.Fail(err)
-		}
-		if state != nil {
-			states[action.Schema.Name] = *state
-		}
+	states, err := headerActionStates(panel, r, d.boundActions)
+	if err != nil {
+		return web.Fail(err)
+	}
+	header, err := headerSchema(r, d.boundActions, states)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if len(header) > 0 {
+		declared.HeaderActions = header
 	}
 	page := pages.Dashboard{
 		Dashboard:    schema.NewNullable(declared),
@@ -585,7 +621,7 @@ func (d *dashboard) filtersFor(ctx context.Context, values map[string]jsontext.V
 	}
 	shown := maps.Clone(values)
 	access.Hide(shown)
-	labels, err := formLabels(ctx, d.form.Inputs, shown)
+	labels, err := formLabels(ctx, d.form.Inputs, schema.OperationCreate, shown)
 
 	return form, labels, err
 }
@@ -619,6 +655,10 @@ func (d *dashboard) actionPlace(action *bind.Action, sent string) runPlace {
 	return place
 }
 
+func (d *dashboard) label(ctx context.Context) string {
+	return cmp.Or(message(ctx, d.navigationLabel, d.navigationLabelKey), message(ctx, d.title, d.titleKey))
+}
+
 func (d *dashboard) navigationEntry(ctx context.Context, base string) (navigationEntry, bool, error) {
 	if d.isHome() || d.withoutNavigation {
 		return navigationEntry{}, false, nil
@@ -628,10 +668,9 @@ func (d *dashboard) navigationEntry(ctx context.Context, base string) (navigatio
 		return navigationEntry{}, false, err
 	}
 	url := base + d.path()
-	label := cmp.Or(message(ctx, d.navigationLabel, d.navigationLabelKey), message(ctx, d.title, d.titleKey))
 
 	return navigationEntry{group: d.navigationGroup, item: schema.NavigationItem{
-		Label:         label,
+		Label:         d.label(ctx),
 		URL:           url,
 		ActivePattern: url + "*",
 		Icon:          d.navigationIcon,
@@ -648,14 +687,14 @@ func (p *panel) dashboardProblems() []error {
 	homes := 0
 	for _, dashboard := range p.dashboards {
 		if err := dashboard.boot(); err != nil {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel's dashboard at %q: %w", p.id, dashboard.path(), err))
+			problems = append(problems, callsite.Within(fmt.Sprintf("halogen: the %s panel's dashboard at %q", p.id, dashboard.path()), err))
 		}
 		if dashboard.isHome() {
 			homes++
 			continue
 		}
 		if slugs[dashboard.path()] {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel has a resource or another dashboard at %s: give the dashboard another slug", p.id, dashboard.path()))
+			problems = append(problems, dashboard.site.At(fmt.Errorf("halogen: the %s panel has a resource or another dashboard at %s: give the dashboard another slug", p.id, dashboard.path())))
 		}
 		slugs[dashboard.path()] = true
 	}
@@ -667,15 +706,15 @@ func (p *panel) dashboardProblems() []error {
 	}
 	bound, more := bindWidgets(p.widgets, bind.WidgetTarget{User: p.users.Type(), Filters: reflect.TypeFor[struct{}]()}, "widget")
 	for _, err := range more {
-		problems = append(problems, fmt.Errorf("halogen: the %s panel: %w", p.id, err))
+		problems = append(problems, callsite.Within("halogen: the "+p.id+" panel", err))
 	}
 	p.boundWidgets = bound
 
-	return append(problems, p.leftOutProblems()...)
+	return append(append(problems, p.leftOutProblems()...), p.dashboardLayoutProblems()...)
 }
 
 func (p *panel) base(r *web.Request) string {
-	return p.path + p.tenantPath(r)
+	return p.basePath() + p.tenantPath(r)
 }
 
 func (d *dashboard) sidebarPlace() (name string, group i18n.Label) {
@@ -695,6 +734,17 @@ func (p *panel) dashboardRoutes(route *routing.Router) {
 	for _, dashboard := range p.dashboards {
 		dashboard.routes(route, p)
 	}
+}
+
+// homeLabel is what the sidebar calls the home dashboard, or "" for one that the catalog names.
+func (p *panel) homeLabel(ctx context.Context) string {
+	for _, dashboard := range p.dashboards {
+		if dashboard.isHome() {
+			return dashboard.label(ctx)
+		}
+	}
+
+	return ""
 }
 
 // The home dashboard's title is the catalog's Dashboard unless set.

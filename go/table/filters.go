@@ -17,6 +17,7 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/rows"
@@ -33,9 +34,11 @@ type Filter interface {
 	adjustment() bind.TableAdjustment
 	// "" for the default.
 	key() string
+	declaredAt() callsite.Site
 }
 
 type filter struct {
+	site     callsite.Site
 	ptr      any
 	name     string
 	label    string
@@ -45,7 +48,14 @@ type filter struct {
 	attribute string
 	texts     texts
 	alwaysOn  bool
+	promoted  bool
 }
+
+func newFilter(name string) filter { return filter{site: callsite.Here(), name: name} }
+
+func newFieldFilter(ptr any) filter { return filter{site: callsite.Here(), ptr: ptr} }
+
+func (f *filter) declaredAt() callsite.Site { return f.site }
 
 func (f *filter) key() string { return f.name }
 
@@ -75,6 +85,9 @@ func (f *filter) base(name, label string) schema.FilterBase {
 	if f.alwaysOn {
 		base.AlwaysOn = new(true)
 	}
+	if f.promoted {
+		base.Promoted = new(true)
+	}
 
 	return base
 }
@@ -94,8 +107,7 @@ type TernaryFilter struct {
 	filter
 
 	shown schema.TernaryFilter
-	query *bind.Callback
-	scope func(ctx context.Context, query rows.Rows, value bool) rows.Rows
+	query *bind.ValuedNarrowing[bool]
 }
 
 // NewTernaryFilter returns a filter of the column of field, a pointer to a
@@ -105,7 +117,7 @@ type TernaryFilter struct {
 //
 //	table.NewTernaryFilter(&p.Featured)
 func NewTernaryFilter[V any](field *V) *TernaryFilter {
-	return &TernaryFilter{filter: filter{ptr: field}}
+	return &TernaryFilter{filter: newFieldFilter(field)}
 }
 
 // NewQueryTernaryFilter returns a filter named name, its key in
@@ -114,19 +126,17 @@ func NewTernaryFilter[V any](field *V) *TernaryFilter {
 //
 //	table.NewQueryTernaryFilter("has_comments").QueryFunc(hasComments)
 func NewQueryTernaryFilter(name string) *TernaryFilter {
-	return &TernaryFilter{filter: filter{name: name}}
+	return &TernaryFilter{filter: newFilter(name)}
 }
 
 // QueryFunc sets the query of a filter that NewQueryTernaryFilter returns:
 // what narrow returns from the list's query for the user and the choice,
 // true for yes and false for no.
 //
-// The resource checks M and U against its own when the panel registers.
-func (f *TernaryFilter) QueryFunc[M any, U any](narrow func(ctx context.Context, query *model.Builder[M], user *U, value bool) *model.Builder[M]) *TernaryFilter {
-	f.query = &bind.Callback{Model: reflect.TypeFor[M](), User: reflect.TypeFor[U]()}
-	f.scope = func(ctx context.Context, query rows.Rows, value bool) rows.Rows {
-		return rows.Of(narrow(ctx, rows.Builder[M](query), auth.User[U](ctx), value))
-	}
+// Either choice keeps no record for a guest. The resource checks M and U
+// against its own when the panel registers.
+func (f *TernaryFilter) QueryFunc[M any, U any](narrow func(ctx context.Context, query *model.Builder[M], user *U, value bool) (*model.Builder[M], error)) *TernaryFilter {
+	f.query = bind.ValuedQueryOf(narrow)
 
 	return f
 }
@@ -148,16 +158,23 @@ func (f *TernaryFilter) AlwaysVisible() *TernaryFilter {
 	return f
 }
 
-// Label sets the filter's label in place of the one its column's name
-// gives: words, or a catalog's label, which reads in the request's locale.
+// Promoted shows the filter as a button of its own beside the list's search,
+// which applies as it changes. A table promotes at most three of its filters,
+// whose layout opens the others behind the Filters button.
+func (f *TernaryFilter) Promoted() *TernaryFilter {
+	f.promoted = true
+
+	return f
+}
+
+// Label sets the filter's label in place of the one its column's name gives.
 func (f *TernaryFilter) Label[T i18n.Words](label T) *TernaryFilter {
 	f.label, f.labelKey = messages.WordsOf(label)
 
 	return f
 }
 
-// Placeholder sets the label of the choice that keeps every record: words,
-// or a catalog's label, which reads in the request's locale.
+// Placeholder sets the label of the choice that keeps every record.
 func (f *TernaryFilter) Placeholder[T i18n.Words](placeholder T) *TernaryFilter {
 	words, key := messages.WordsOf(placeholder)
 	f.shown.Placeholder = &words
@@ -166,8 +183,7 @@ func (f *TernaryFilter) Placeholder[T i18n.Words](placeholder T) *TernaryFilter 
 	return f
 }
 
-// TrueLabel sets the label of the choice that keeps the true records:
-// words, or a catalog's label.
+// TrueLabel sets the label of the choice that keeps the true records.
 func (f *TernaryFilter) TrueLabel[T i18n.Words](label T) *TernaryFilter {
 	words, key := messages.WordsOf(label)
 	f.shown.TrueLabel = &words
@@ -176,8 +192,7 @@ func (f *TernaryFilter) TrueLabel[T i18n.Words](label T) *TernaryFilter {
 	return f
 }
 
-// FalseLabel sets the label of the choice that keeps the false records:
-// words, or a catalog's label.
+// FalseLabel sets the label of the choice that keeps the false records.
 func (f *TernaryFilter) FalseLabel[T i18n.Words](label T) *TernaryFilter {
 	words, key := messages.WordsOf(label)
 	f.shown.FalseLabel = &words
@@ -224,7 +239,7 @@ func (f *TernaryFilter) bind(probe *bind.Probe) (schema.Filter, bind.Filter, err
 	if f.ptr == nil {
 		return f.bindQuery()
 	}
-	if f.scope != nil {
+	if f.query != nil {
 		return schema.Filter{}, bind.Filter{}, errors.New("a ternary filter of a column keeps its values: drop QueryFunc, or name a filter of a query with NewQueryTernaryFilter")
 	}
 	field, err := probe.Resolve(f.ptr)
@@ -265,19 +280,19 @@ func (f *TernaryFilter) bind(probe *bind.Probe) (schema.Filter, bind.Filter, err
 func (f *TernaryFilter) bindQuery() (schema.Filter, bind.Filter, error) {
 	label := cmp.Or(f.label, bind.Field{Column: f.name}.Label())
 	filter, err := f.schema(f.name, label)
-	scope := f.scope
+	narrow := f.query
 	bound := bind.Filter{
 		Name:         f.name,
 		Default:      defaultOf(f.shown.Default),
-		Query:        f.query,
-		WithoutQuery: scope == nil,
+		Callbacks:    narrow.Callbacks(),
+		WithoutQuery: narrow == nil,
 		Constrain: func(_ context.Context, value schema.FilterValue) ([]bind.Constraint, error) {
 			keep, ok := choice(value)
 			if !ok {
 				return nil, nil
 			}
 			return []bind.Constraint{{Op: bind.ConstraintScope, Scope: func(ctx context.Context, query rows.Rows) rows.Rows {
-				return scope(ctx, query, keep)
+				return narrow.Apply(ctx, query, keep)
 			}}}, nil
 		},
 	}
@@ -298,8 +313,7 @@ type SelectFilter struct {
 	loadOptions  func(ctx context.Context) ([]schema.SelectOption, error)
 	optionsUser  reflect.Type
 	relationship func(probe *bind.Probe) (relationshipFilter, error)
-	narrow       func(ctx context.Context, query rows.Rows) rows.Rows
-	narrowed     reflect.Type
+	narrowed     bind.Narrowed
 	optionLabel  func(ctx context.Context, record any) string
 	labelled     reflect.Type
 }
@@ -318,17 +332,21 @@ type relationshipFilter struct {
 //
 //	table.NewSelectFilter(&p.Status).Options(form.Option("draft", "Draft"))
 func NewSelectFilter[V any](field *V) *SelectFilter {
-	return &SelectFilter{filter: filter{ptr: field}}
+	return &SelectFilter{filter: newFieldFilter(field)}
 }
 
 // NewRelationshipSelectFilter returns a filter of the records whose
 // belongs-to relationship, a pointer to the probe's field of it, relates the
-// chosen record, which it shows by its titleColumn:
+// chosen record, which it shows by title, a pointer to a column of it:
 //
-//	table.NewRelationshipSelectFilter(&p.Author, "name").Searchable()
-func NewRelationshipSelectFilter[R any](relation **R, titleColumn string) *SelectFilter {
-	f := &SelectFilter{}
+//	table.NewRelationshipSelectFilter(&p.Author, &p.Author.Name).Searchable()
+func NewRelationshipSelectFilter[R, V any](relation **R, title *V) *SelectFilter {
+	titleColumn, problem := bind.ColumnIn(*relation, title)
+	f := &SelectFilter{filter: newFieldFilter(nil)}
 	f.relationship = func(probe *bind.Probe) (relationshipFilter, error) {
+		if problem != nil {
+			return relationshipFilter{}, problem
+		}
 		found, err := probe.Relation(relation)
 		if err != nil {
 			return relationshipFilter{}, err
@@ -336,9 +354,12 @@ func NewRelationshipSelectFilter[R any](relation **R, titleColumn string) *Selec
 		if found.Kind != "belongs_to" {
 			return relationshipFilter{}, fmt.Errorf("the %s relationship's kind is %s, which a select filter can't keep yet: it keeps a belongs_to", found.Name, found.Kind)
 		}
-		choices := bind.Choices{Model: rows.ModelOf[R](), Title: titleColumn, Label: f.optionLabel, Narrow: f.narrow}
-		if f.narrow != nil && f.narrowed != found.Related {
-			return relationshipFilter{}, fmt.Errorf("the filter's QueryFunc narrows a query of %s, but the %s relationship's records are %s", f.narrowed, found.Name, found.Related)
+		choices := bind.Choices{Model: rows.ModelOf[R](), Title: titleColumn, Label: f.optionLabel}
+		if err := f.narrowed.CheckRelated("the filter's", "the "+found.Name+" relationship's", found.Related); err != nil {
+			return relationshipFilter{}, err
+		}
+		if f.narrowed.IsSet() {
+			choices.Narrow = f.narrowed.Apply
 		}
 		if f.optionLabel != nil && f.labelled != found.Related {
 			return relationshipFilter{}, fmt.Errorf("the filter's OptionLabelFunc labels records of %s, but the %s relationship's records are %s", f.labelled, found.Name, found.Related)
@@ -348,9 +369,9 @@ func NewRelationshipSelectFilter[R any](relation **R, titleColumn string) *Selec
 			return relationshipFilter{}, err
 		}
 		filter := relationshipFilter{name: found.Name, foreignKey: found.ForeignKey, title: titleColumn, related: found.Related, records: records}
-		if f.narrow != nil {
+		if f.narrowed.IsSet() {
 			filter.offered = func(ctx context.Context) *db.Query {
-				return f.narrow(ctx, choices.Model.Query()).Select(found.OwnerKey)
+				return f.narrowed.Apply(ctx, choices.Model.Query()).Select(found.OwnerKey)
 			}
 		}
 
@@ -360,27 +381,22 @@ func NewRelationshipSelectFilter[R any](relation **R, titleColumn string) *Selec
 	return f
 }
 
-// QueryFunc narrows the related records that a relationship's filter
-// offers, for the user, such as the writers among the staff. The filter
-// keeps the records related to a chosen record among those alone, and a
-// guest, who is offered none, no record:
+// Scope keeps the related records that a relationship's filter offers to
+// those that scope keeps, such as the writers among the staff. The filter
+// keeps the records related to a chosen record among those alone:
 //
-//	table.NewRelationshipSelectFilter(&p.Author, "name").
-//		QueryFunc(func(ctx context.Context, query *model.Builder[models.User], _ *models.User) *model.Builder[models.User] {
-//			return query.WhereIn("role", []models.Role{models.RoleAuthor, models.RoleContributor})
-//		})
-func (f *SelectFilter) QueryFunc[R, U any](narrow func(ctx context.Context, query *model.Builder[R], user *U) *model.Builder[R]) *SelectFilter {
-	f.narrowed = reflect.TypeFor[R]()
-	f.narrow = nil
-	if narrowed := bind.NarrowedFor(narrow); narrowed != nil {
-		f.narrow = func(ctx context.Context, query rows.Rows) rows.Rows {
-			if auth.User[U](ctx) == nil {
-				return query.WhereRaw("1 = 0")
-			}
+//	table.NewRelationshipSelectFilter(&p.Author, &p.Author.Name).Scope(models.Writers)
+func (f *SelectFilter) Scope[R any](scope func(query *model.Builder[R]) *model.Builder[R]) *SelectFilter {
+	f.narrowed.Scope = bind.ScopeOf(scope)
 
-			return narrowed(ctx, query)
-		}
-	}
+	return f
+}
+
+// QueryFunc narrows the related records as Scope does, for the request on
+// ctx and its user. A guest is offered none, and the filter keeps no record
+// for one.
+func (f *SelectFilter) QueryFunc[R, U any](narrow func(ctx context.Context, query *model.Builder[R], user *U) (*model.Builder[R], error)) *SelectFilter {
+	f.narrowed.Query = bind.QueryOf(narrow)
 
 	return f
 }
@@ -411,8 +427,16 @@ func (f *SelectFilter) AlwaysVisible() *SelectFilter {
 	return f
 }
 
-// Label sets the filter's label in place of the one its column's name
-// gives: words, or a catalog's label, which reads in the request's locale.
+// Promoted shows the filter as a button of its own beside the list's search,
+// which applies as it changes. A table promotes at most three of its filters,
+// whose layout opens the others behind the Filters button.
+func (f *SelectFilter) Promoted() *SelectFilter {
+	f.promoted = true
+
+	return f
+}
+
+// Label sets the filter's label in place of the one its column's name gives.
 func (f *SelectFilter) Label[T i18n.Words](label T) *SelectFilter {
 	f.label, f.labelKey = messages.WordsOf(label)
 
@@ -423,11 +447,11 @@ func (f *SelectFilter) Label[T i18n.Words](label T) *SelectFilter {
 // labelled by their Label method, as form.Select's EnumOptions does:
 //
 //	table.NewSelectFilter(&p.Stage).EnumOptions(models.StageDraft, models.StagePublished)
-func (f *SelectFilter) EnumOptions[E form.Labeled[T], T i18n.Words](values ...E) *SelectFilter {
+func (f *SelectFilter) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *SelectFilter {
 	return f.Options(enumOptions[E, T](values)...)
 }
 
-func enumOptions[E form.Labeled[T], T i18n.Words](values []E) []form.SelectOption {
+func enumOptions[E i18n.Labeled[T], T i18n.Words](values []E) []form.SelectOption {
 	options := make([]form.SelectOption, len(values))
 	for i, value := range values {
 		options[i] = form.Option(fmt.Sprint(value), value.Label())
@@ -436,8 +460,8 @@ func enumOptions[E form.Labeled[T], T i18n.Words](values []E) []form.SelectOptio
 	return options
 }
 
-// shownOptions returns options as they read at boot, with the catalog's
-// labels among them for each request to read in its locale.
+// shownOptions returns options as they read at boot, with
+// their labels for each request to read in its language.
 func shownOptions(options []form.SelectOption) ([]schema.SelectOption, messages.Labels) {
 	var keys messages.Labels
 	shown := make([]schema.SelectOption, len(options))
@@ -526,8 +550,7 @@ func (f *SelectFilter) EmptyOption() *SelectFilter {
 	return f
 }
 
-// EmptyOptionLabel sets the label of the choice that EmptyOption adds:
-// words, or a catalog's label.
+// EmptyOptionLabel sets the label of the choice that EmptyOption adds.
 func (f *SelectFilter) EmptyOptionLabel[T i18n.Words](label T) *SelectFilter {
 	words, key := messages.WordsOf(label)
 	f.shown.EmptyOptionLabel = &words

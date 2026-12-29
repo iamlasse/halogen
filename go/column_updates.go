@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"go.laravel.com/db"
-	"go.laravel.com/str"
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
@@ -30,6 +29,18 @@ func (r *resource) editableColumn(ctx context.Context, name string) (bind.Editab
 		return bind.Editable{}, false, err
 	}
 	column, ok := table.list.Editable[name]
+	// A card's move writes the board's column whether or not a cell shows it.
+	if board := table.list.Board; !ok && board != nil && board.Column == name {
+		column, ok = board.Editable, true
+	}
+	if calendar := table.list.Calendar; calendar != nil {
+		if moved, moves := calendar.Editable[name]; moves && !ok {
+			column, ok = moved, true
+		}
+		if ok && name == calendar.Start {
+			column.End = calendar.End
+		}
+	}
 	column.InfiniteScroll = optional.Value(table.settings.InfiniteScroll)
 
 	return column, ok, nil
@@ -37,11 +48,26 @@ func (r *resource) editableColumn(ctx context.Context, name string) (bind.Editab
 
 func (r *resource) editableProblems() []error {
 	var problems []error
-	for _, name := range slices.Sorted(maps.Keys(r.list.Editable)) {
-		if !slices.ContainsFunc(r.inputs, func(input bind.Input) bool {
-			return input.Field.Column == name && input.Writes(schema.OperationEdit) && writesChoice(r.list.Editable[name], input)
+	for _, name := range slices.Sorted(maps.Keys(r.resolved.list.Editable)) {
+		if !slices.ContainsFunc(r.resolved.inputs, func(input bind.Input) bool {
+			return input.Field.Column == name && input.Writes(schema.OperationEdit) && writesChoice(r.resolved.list.Editable[name], input)
 		}) {
 			problems = append(problems, fmt.Errorf("its table's %s column writes through the form's field of the same column, which the form must have and its edit page write: add the field, or show the column with a column that doesn't edit", name))
+		}
+	}
+
+	if board := r.resolved.list.Board; board != nil && !slices.ContainsFunc(r.resolved.inputs, func(input bind.Input) bool {
+		return input.Field.Column == board.Column && input.Writes(schema.OperationEdit) && writesChoice(board.Editable, input)
+	}) {
+		problems = append(problems, fmt.Errorf("its table's Board writes %s through the form's field of the same column, which the form must have and its edit page write: add the field, or remove the Board", board.Column))
+	}
+	if calendar := r.resolved.list.Calendar; calendar != nil {
+		for _, name := range slices.Sorted(maps.Keys(calendar.Editable)) {
+			if !slices.ContainsFunc(r.resolved.inputs, func(input bind.Input) bool {
+				return input.Field.Column == name && input.Writes(schema.OperationEdit)
+			}) {
+				problems = append(problems, fmt.Errorf("its table's Calendar writes %s through the form's field of the same column, which the form must have and its edit page write: add the field, or keep the records at their time with WithoutMoves", name))
+			}
 		}
 	}
 
@@ -92,7 +118,7 @@ func (pg *resourcePages) updateColumn(r *web.Request) *web.Response {
 	if len(value) == 0 {
 		value = jsontext.Value("null")
 	}
-	if column.Choice && !isChoice(column, value) {
+	if column.Choice && !isChoice(r, column, value) {
 		var invalid validation.Errors
 		invalid.Add(name, messages.Attribute(messages.Message(r, "validation.in"), strings.ToLower(column.LabelIn(r))))
 		return web.Fail(&web.InputError{Fields: invalid})
@@ -102,6 +128,13 @@ func (pg *resourcePages) updateColumn(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	sent := write{kind: writeCell, values: map[string]jsontext.Value{name: value}, version: version}
+	// A record that moves on the calendar takes its end along.
+	if end, ok := cell["end"]; ok && column.End != "" {
+		if access.IsLocked(column.End) {
+			return web.Abort(http.StatusForbidden)
+		}
+		sent.values[column.End] = end
+	}
 	// The record stays locked from the cell's check to its save, so that a
 	// save that came first and disabled the cell stops this one.
 	save := func(r *web.Request) error {
@@ -112,14 +145,21 @@ func (pg *resourcePages) updateColumn(r *web.Request) *web.Response {
 		if column.Disabled != nil && column.Disabled(current) {
 			return web.Errorf(http.StatusForbidden, "Forbidden")
 		}
+		if board := pg.resource.resolved.list.Board; board != nil && board.Column == name && board.CanMove != nil {
+			if err := board.CanMove(r, current, value); err != nil {
+				return err
+			}
+		}
+		if err := pg.resource.checkSpan(r, current, sent.values); err != nil {
+			return err
+		}
 		return writes.update(r, current, sent)
 	}
-	err = trace.write(r, func(r *web.Request) error {
-		if writes.isStored() {
-			return pg.transaction(r, save)
-		}
-		return db.Transaction(r, func(ctx context.Context) error { return save(r.WithContext(ctx)) })
-	})
+	if writes.isStored() {
+		err = pg.transaction(r, save)
+	} else {
+		err = db.Transaction(r, func(ctx context.Context) error { return save(r.WithContext(ctx)) })
+	}
 	labels := pg.resource.Labels().In(r)
 	var toast *Notification
 	_, conflict := errors.AsType[*conflictError](err)
@@ -131,13 +171,8 @@ func (pg *resourcePages) updateColumn(r *web.Request) *web.Response {
 	case err != nil:
 		return pg.failed(r, err)
 	default:
-		toast = NewNotification(str.UpperFirst(pg.panel.trans(r, "resources.notifications.saved", map[string]string{"label": labels.ModelLabel}))).Status(schema.StatusSuccess)
-		title, err := pg.resource.recordTitle(r, record)
-		if err != nil {
+		if toast, err = pg.recordToast(r, "resources.notifications.saved", record); err != nil {
 			return web.Fail(err)
-		}
-		if title != "" {
-			toast.Body(title)
 		}
 	}
 	if err := toast.Send(r); err != nil {
@@ -147,7 +182,11 @@ func (pg *resourcePages) updateColumn(r *web.Request) *web.Response {
 	return columnRedirect(r, column)
 }
 
-func isChoice(column bind.Editable, encoded jsontext.Value) bool {
+func isChoice(ctx context.Context, column bind.Editable, encoded jsontext.Value) bool {
+	offers := func(value string) bool {
+		return column.Relationship != nil || slices.Contains(column.Options, value) &&
+			(column.DisabledOptions == nil || !slices.Contains(column.DisabledOptions(ctx), value))
+	}
 	var value any
 	if json.Unmarshal(encoded, &value) != nil {
 		return false
@@ -156,9 +195,9 @@ func isChoice(column bind.Editable, encoded jsontext.Value) bool {
 	case nil:
 		return column.Clears
 	case string:
-		return column.Relationship != nil || slices.Contains(column.Options, value)
+		return offers(value)
 	case float64:
-		return column.Relationship != nil || slices.Contains(column.Options, strconv.FormatFloat(value, 'f', -1, 64))
+		return offers(strconv.FormatFloat(value, 'f', -1, 64))
 	}
 
 	return false

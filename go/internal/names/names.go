@@ -12,11 +12,8 @@ import (
 	"strings"
 	"unicode"
 
-	pluralize "github.com/gertd/go-pluralize"
+	"go.laravel.com/str"
 )
-
-// gertd/go-pluralize ports the npm package pluralize's English rules, as pluralizer 0.6 does for Rust.
-var plurals = pluralize.NewClient()
 
 // Words returns the words of a declared name: each run of letters and
 // digits, split before a capital that follows a lowercase letter or a digit,
@@ -77,7 +74,7 @@ func Plural(text string) string {
 		return text
 	}
 
-	return stem + plurals.Plural(word)
+	return stem + str.Plural(word)
 }
 
 // Title returns text with the first letter of each word as a capital and the
@@ -143,14 +140,14 @@ func LabelsOf(name string) Labels {
 	return Labels{Slug: Plural(Kebab(name)), Model: model, Plural: plural, Navigation: Title(plural)}
 }
 
-// The first segments of the paths that every panel takes, the same as the Rust edition's, beside the account pages'
+// The first segments of the paths that every panel takes, the same as the Rust implementation's, beside the account pages'
 // paths and the Activity page's, which the panel's settings decide. The assistant's two routes come in a patch, which
 // can't take a slug that a resource may have.
 var reserved = []string{
 	"api", "logout", "auth", "email-change", "impersonation", "uploads", "verify-email", "password",
-	"confirm-password", "database-notifications", "multi-factor-authentication", "queued-runs",
-	"global-search", "mcp", "oauth", "access-tokens", "ai-clients", "locale", "lang",
-	"broadcasting", "user-menu", "tenant-menu", "csp-reports", "ready", "assistant", "screens",
+	"confirm-password", "database-notifications", "devices", "idle", "multi-factor-authentication", "queued-runs",
+	"global-search", "mcp", "oauth", "access-tokens", "ai-clients", "locale", "lang", "layout",
+	"broadcasting", "user-menu", "tenant-menu", "csp-reports", "ready", "assistant", "screens", "saved-views",
 }
 
 // What a panel with tenants takes at its root beside them, where a tenant's slug would stand: the page that registers
@@ -172,18 +169,12 @@ func IsReservedTenantSlug(slug string) bool {
 
 // The second segments of a record's own paths, which a nested resource or a record page would answer in their place.
 var recordSegments = []string{
-	"create", "edit", "action-modal", "expansion", "record-view", "columns", "fields", "actions", "action-downloads",
-	"relations", "discussion", "access-tokens", "ai-clients",
+	"create", "edit", "action-modal", "expansion", "record-view", "peek", "columns", "fields", "actions", "action-downloads",
+	"relations", "discussion", "activity", "access-tokens", "ai-clients",
 }
 
 // IsRecordSegment reports whether segment is the second segment of one of a
 // record's own paths.
 func IsRecordSegment(segment string) bool {
 	return slices.Contains(recordSegments, segment)
-}
-
-// RegisteredSlug returns the slug that a nested resource registers, from the
-// path of one of its writes, which names the parent's key too.
-func RegisteredSlug(path string) string {
-	return path[strings.LastIndexByte(path, '/')+1:]
 }

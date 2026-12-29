@@ -1,6 +1,6 @@
 import type { VariantProps } from 'class-variance-authority';
 import type { InjectionKey } from 'vue';
-import type { toggleVariants } from '@/components/ui/toggle.vue';
+import type { toggleVariants } from '@/components/ui/toggle';
 
 export type ToggleGroupContext = VariantProps<typeof toggleVariants> & {
     spacing?: number;

@@ -20,8 +20,8 @@ import (
 	"halogenhq.dev/halogen/schema"
 )
 
-type editable[C any] struct {
-	self              C
+type editable[Self any] struct {
+	self              Self
 	disabledModel     reflect.Type
 	disabled          func(record any) bool
 	withoutOptimistic bool
@@ -35,7 +35,7 @@ type editable[C any] struct {
 //
 // It runs on the server, over each row that the list reads and over the
 // record that a write reaches.
-func (e *editable[C]) DisabledFunc[M any](disabled func(record *M) bool) C {
+func (e *editable[Self]) DisabledFunc[M any](disabled func(record *M) bool) Self {
 	e.disabledModel = reflect.TypeFor[M]()
 	e.disabled = func(record any) bool { return disabled(rows.As[M](record)) }
 
@@ -44,13 +44,13 @@ func (e *editable[C]) DisabledFunc[M any](disabled func(record *M) bool) C {
 
 // WithoutOptimistic shows the new value only once the server saved it,
 // rather than at once.
-func (e *editable[C]) WithoutOptimistic() C {
+func (e *editable[Self]) WithoutOptimistic() Self {
 	e.withoutOptimistic = true
 
 	return e.self
 }
 
-func (e *editable[C]) bindEditable(probe *bind.Probe, column string, editable bind.Editable) (bind.Editable, func(ctx context.Context, record any) *schema.CellState, *bool, error) {
+func (e *editable[Self]) bindEditable(probe *bind.Probe, column string, editable bind.Editable) (bind.Editable, cellState, *bool, error) {
 	var optimistic *bool
 	if e.withoutOptimistic {
 		optimistic = new(true)
@@ -63,11 +63,11 @@ func (e *editable[C]) bindEditable(probe *bind.Probe, column string, editable bi
 	}
 	disabled := e.disabled
 	editable.Disabled = disabled
-	cell := func(_ context.Context, record any) *schema.CellState {
+	cell := func(_ context.Context, record any) (*schema.CellState, error) {
 		if !disabled(record) {
-			return nil
+			return nil, nil
 		}
-		return &schema.CellState{Disabled: new(true)}
+		return &schema.CellState{Disabled: new(true)}, nil
 	}
 
 	return editable, cell, optimistic, nil
@@ -181,10 +181,11 @@ type SelectColumn struct {
 	relationship                 func(*bind.Probe, bind.Field) (*bind.CellRelationship, error)
 	choices                      []schema.SelectOption
 	choiceKeys                   messages.Labels
-	disabledOptions              func(value string) bool
+	disabledOptions              func(ctx context.Context, value string) bool
 	searchableOptions            bool
 	placeholder                  string
 	withoutSelectablePlaceholder bool
+	swatch                       cells
 }
 
 // NewSelectColumn returns a select that writes field's column, text or a
@@ -208,16 +209,17 @@ func (c *SelectColumn) Options(options ...form.SelectOption) *SelectColumn {
 	return c
 }
 
-// EnumOptions offers values, such as each constant of an enum type,
-// labelled by their Label method: words, or a catalog's label, which reads
-// in the request's locale.
-func (c *SelectColumn) EnumOptions[E form.Labeled[T], T i18n.Words](values ...E) *SelectColumn {
+// EnumOptions offers values, such as each constant of an enum type, labelled
+// by their Label method.
+func (c *SelectColumn) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *SelectColumn {
 	return c.Options(enumOptions[E, T](values)...)
 }
 
 // DisabledOptionsFunc shows each option whose value disabled reports
-// without letting the user choose it, which a write refuses too.
-func (c *SelectColumn) DisabledOptionsFunc(disabled func(value string) bool) *SelectColumn {
+// without letting the user choose it, which a write refuses too. The panel
+// asks it on each request, with the request's ctx, which carries its user
+// and locale.
+func (c *SelectColumn) DisabledOptionsFunc(disabled func(ctx context.Context, value string) bool) *SelectColumn {
 	c.disabledOptions = disabled
 
 	return c
@@ -230,12 +232,24 @@ func (c *SelectColumn) SearchableOptions() *SelectColumn {
 	return c
 }
 
-// Placeholder sets the text shown while nothing is chosen: words, or a
-// catalog's label, which reads in the request's locale.
+// Placeholder sets the text shown while nothing is chosen.
 func (c *SelectColumn) Placeholder[T i18n.Words](placeholder T) *SelectColumn {
 	var key *i18n.Label
 	c.placeholder, key = messages.WordsOf(placeholder)
 	c.texts.set("placeholder", key)
+
+	return c
+}
+
+// ColorFunc shows a swatch of the color that color returns for each record
+// before its choice, and none where it returns "". The list calls it on
+// the server for each row, so it reads only what the resource's Query loads:
+//
+//	table.NewSelectColumn(&p.CategoryID).Relationship(&p.Category, &p.Category.Name).
+//		ColorFunc(func(p *models.Post) schema.Color { return p.Category.Swatch() })
+func (c *SelectColumn) ColorFunc[M any](color func(record *M) schema.Color) *SelectColumn {
+	c.swatch.over(reflect.TypeFor[M](), "ColorFunc")
+	c.swatch.color = func(record any) schema.Color { return color(record.(*M)) }
 
 	return c
 }
@@ -273,9 +287,6 @@ func (c *SelectColumn) bind(probe *bind.Probe) (bound, error) {
 			problems = append(problems, fmt.Errorf("the %s select column has two options with the value %q: keep one", name, option.Value))
 		}
 		values = append(values, option.Value)
-		if c.disabledOptions != nil && c.disabledOptions(option.Value) {
-			selectColumn.DisabledOptions = append(selectColumn.DisabledOptions, option.Value)
-		}
 	}
 	clears := nullable && !c.withoutSelectablePlaceholder
 	if nullable {
@@ -290,9 +301,17 @@ func (c *SelectColumn) bind(probe *bind.Probe) (bound, error) {
 	if c.withoutSelectablePlaceholder {
 		selectColumn.WithoutSelectablePlaceholder = new(true)
 	}
-	writable := slices.DeleteFunc(values, func(value string) bool { return slices.Contains(selectColumn.DisabledOptions, value) })
-	editable, cell, optimistic, err := c.bindEditable(probe, name, bind.Editable{Options: writable, Clears: clears, Choice: true})
+	written := bind.Editable{Options: values, Clears: clears, Choice: true}
+	if disabled := c.disabledOptions; disabled != nil {
+		written.DisabledOptions = func(ctx context.Context) []string {
+			return slices.DeleteFunc(slices.Clone(values), func(value string) bool { return !disabled(ctx, value) })
+		}
+	}
+	editable, cell, optimistic, err := c.bindEditable(probe, name, written)
 	problems = append(problems, err)
+	swatch, err := c.swatch.state(probe, name)
+	problems = append(problems, err)
+	cell = withSwatch(cell, swatch)
 	selectColumn.WithoutOptimistic = optimistic
 	if c.relationship != nil {
 		if len(c.choices) > 0 || c.disabledOptions != nil {
@@ -306,6 +325,36 @@ func (c *SelectColumn) bind(probe *bind.Probe) (bound, error) {
 	}
 
 	return bound{base: &selectColumn.ColumnBase, label: c.shownLabel(), source: shown, cell: cell, editable: &editable, builtin: schema.BuiltinColumn{SelectColumn: selectColumn}, options: c.choiceKeys}, errors.Join(problems...)
+}
+
+type cellState = func(ctx context.Context, record any) (*schema.CellState, error)
+
+func withSwatch(cell, swatch cellState) cellState {
+	if swatch == nil {
+		return cell
+	}
+	if cell == nil {
+		return swatch
+	}
+
+	return func(ctx context.Context, record any) (*schema.CellState, error) {
+		state, err := cell(ctx, record)
+		if err != nil {
+			return nil, err
+		}
+		color, err := swatch(ctx, record)
+		if err != nil {
+			return nil, err
+		}
+		if state != nil && color != nil {
+			state.Color = color.Color
+		}
+		if state == nil {
+			return color, nil
+		}
+
+		return state, nil
+	}
 }
 
 // TextInputColumn is a single-line input in each row that writes the
@@ -358,8 +407,7 @@ func (c *TextInputColumn) Step(step float64) *TextInputColumn {
 	return c
 }
 
-// Placeholder sets the text shown while the input is empty: words, or a
-// catalog's label.
+// Placeholder sets the text shown while the input is empty.
 func (c *TextInputColumn) Placeholder[T i18n.Words](placeholder T) *TextInputColumn {
 	var key *i18n.Label
 	c.placeholder, key = messages.WordsOf(placeholder)
@@ -368,8 +416,7 @@ func (c *TextInputColumn) Placeholder[T i18n.Words](placeholder T) *TextInputCol
 	return c
 }
 
-// Prefix shows text before the input, such as a currency's sign: words, or
-// a catalog's label.
+// Prefix shows text before the input, such as a currency's sign.
 func (c *TextInputColumn) Prefix[T i18n.Words](prefix T) *TextInputColumn {
 	var key *i18n.Label
 	c.prefix, key = messages.WordsOf(prefix)
@@ -378,8 +425,7 @@ func (c *TextInputColumn) Prefix[T i18n.Words](prefix T) *TextInputColumn {
 	return c
 }
 
-// Suffix shows text after the input, such as a unit: words, or a catalog's
-// label.
+// Suffix shows text after the input, such as a unit.
 func (c *TextInputColumn) Suffix[T i18n.Words](suffix T) *TextInputColumn {
 	var key *i18n.Label
 	c.suffix, key = messages.WordsOf(suffix)
@@ -480,7 +526,7 @@ func (c *TextInputColumn) bind(probe *bind.Probe) (bound, error) {
 	return bound{base: &input.ColumnBase, label: c.shownLabel(), source: shown, cell: cell, editable: &editable, builtin: schema.BuiltinColumn{TextInputColumn: input}}, errors.Join(problems...)
 }
 
-func (c *column[C]) resolveEditable(probe *bind.Probe) (source, schema.ColumnBase, error) {
+func (c *column[Self]) resolveEditable(probe *bind.Probe) (source, schema.ColumnBase, error) {
 	if c.kind != kindField {
 		return source{}, schema.ColumnBase{}, errors.New("an editable column writes a column of the record: give it a field of the probe")
 	}

@@ -1,23 +1,21 @@
 <script setup lang="ts">
-import { Fragment, h, Suspense as SuspenseBoundary, type Slot } from 'vue';
 import Loading from '@/components/loading.vue';
+import PartBoundary from '@/components/part-boundary.vue';
 
-// Every boundary of the renderer is this one, whose fallback counts as loading, so that the page knows when everything
-// it draws has loaded (`whenLoaded`).
-
-// The boundary takes a single root from each of its slots: given two, it draws a comment in their place and warns. So
-// what the consumer shows while its content loads and the marker that counts as loading are one fragment.
-const Fallback = (_props: object, { slots }: { slots: { default?: Slot } }) =>
-    h(Fragment, null, [...(slots.default?.() ?? []), h(Loading)]);
+// Every boundary of the renderer is this one, imported as `PartSuspense`, since a template reads `Suspense` as Vue's.
+// Its fallback counts as loading (`whenLoaded`). `failed` shows in place of the notice of a part whose code didn't
+// load, where a notice has no room.
+defineSlots<{ default?: () => unknown; fallback?: () => unknown; failed?: () => unknown }>();
 </script>
 
 <template>
-    <SuspenseBoundary>
-        <slot />
-        <template #fallback>
-            <Fallback>
-                <slot name="fallback" />
-            </Fallback>
-        </template>
-    </SuspenseBoundary>
+    <PartBoundary>
+        <template v-if="$slots.failed" #failed><slot name="failed" /></template>
+        <Suspense>
+            <slot />
+            <template #fallback>
+                <Loading><slot name="fallback" /></Loading>
+            </template>
+        </Suspense>
+    </PartBoundary>
 </template>

@@ -1,6 +1,7 @@
 package halogen
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"strings"
@@ -32,7 +33,7 @@ func (b *toolbox) proposeCreate(r *web.Request, arguments jsontext.Value) (schem
 		return schema.Proposal{}, refusesWhole("values", err)
 	}
 
-	return b.proposal(r, e, "actions.create", nil, "", changes, values)
+	return b.proposal(r, e, "actions.create", nil, changes, values)
 }
 
 // proposeUpdate checks an update-record call as the save would, the version included, and returns what the user is
@@ -61,7 +62,7 @@ func (b *toolbox) proposeUpdate(r *web.Request, arguments jsontext.Value) (schem
 	if !e.resource.withoutVersionCheck {
 		sent, ok := keyIn(asked.Version)
 		if !ok || sent == "" {
-			return schema.Proposal{}, invalidAt("version", "This write requires the record's `version`, as get-record gave it.")
+			return schema.Proposal{}, refusedInput("version", "This write requires the record's `version`, as get-record gave it.")
 		}
 		current, err := e.resource.formVersion(r, record)
 		if err != nil {
@@ -80,7 +81,7 @@ func (b *toolbox) proposeUpdate(r *web.Request, arguments jsontext.Value) (schem
 		return schema.Proposal{}, refusesWhole("values", err)
 	}
 
-	return b.proposal(r, e, "actions.save", record, string(asked.Key), changes, values)
+	return b.proposal(r, e, "actions.save", record, changes, values)
 }
 
 // previewValues are the values of a call among the fields that the write takes from the user.
@@ -100,7 +101,7 @@ func (e exposed) previewValues(r *web.Request, operation schema.Operation, value
 // proposal is a write's proposal in the panel's own words: the label, the record by its title, with its page when the
 // user may open it, and the changes as the activity log shows them to the reader, with the value that the model writes
 // into a secret field and never the one that it replaces.
-func (b *toolbox) proposal(r *web.Request, e exposed, label string, record any, key string, changes []FieldChange, values map[string]jsontext.Value) (schema.Proposal, error) {
+func (b *toolbox) proposal(r *web.Request, e exposed, label string, record any, changes []FieldChange, values map[string]jsontext.Value) (schema.Proposal, error) {
 	proposed := schema.Proposal{Label: b.panel.trans(r, label, nil), Records: []schema.ProposalRecord{}}
 	// A proposal without its record is a create's.
 	proposed.Summary = b.panel.trans(r, "assistant.proposal.summary.create", map[string]string{"action": proposed.Label, "label": e.resource.Labels().In(r).ModelLabel})
@@ -112,7 +113,11 @@ func (b *toolbox) proposal(r *web.Request, e exposed, label string, record any, 
 		shown := schema.ProposalRecord{Title: title}
 		within := e.within(r)
 		if e.authorizeView(within, record) == nil {
-			if page, err := pageURL(within, e.resource, "show", key); err == nil {
+			page, err := e.resource.openURL(within, record)
+			if err != nil {
+				return schema.Proposal{}, err
+			}
+			if page != "" {
 				shown.URL = &page
 			}
 		}
@@ -123,7 +128,10 @@ func (b *toolbox) proposal(r *web.Request, e exposed, label string, record any, 
 	if err != nil {
 		return schema.Proposal{}, err
 	}
-	proposed.Changes = projection.changes(changes, nil)
+	proposed.Changes = projection.changes(changes, openPages{})
+	if err := projection.name(e.within(r), shownChanges(Activity{Changes: changes}, proposed.Changes)); err != nil {
+		return schema.Proposal{}, err
+	}
 	for i, change := range proposed.Changes {
 		if change.Masked == nil {
 			continue
@@ -132,8 +140,34 @@ func (b *toolbox) proposal(r *web.Request, e exposed, label string, record any, 
 			proposed.Changes[i].New = written
 		}
 	}
+	if proposed.Input, err = e.extraInput(e.within(r), values); err != nil {
+		return schema.Proposal{}, err
+	}
 
 	return proposed, nil
+}
+
+// extraInput is what a card shows of values among the form's extra inputs, which no column of the record takes.
+func (e exposed) extraInput(ctx context.Context, values map[string]jsontext.Value) ([]schema.ProposalInput, error) {
+	sent := map[string]jsontext.Value{}
+	for _, input := range e.resource.resolved.inputs {
+		if value, ok := values[input.Field.Column]; ok && input.Field.Extra {
+			sent[input.Field.Column] = value
+		}
+	}
+	if len(sent) == 0 {
+		return nil, nil
+	}
+	shown, err := e.resource.declaredFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	access, err := e.resource.fieldAccess(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return sentInput(shown.Form.Components, access, sent), nil
 }
 
 // writtenValue is the value that a call writes into field, which a related record's field names after its

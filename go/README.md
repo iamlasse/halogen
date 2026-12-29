@@ -1,22 +1,24 @@
 # halogenhq.dev/halogen
 
-[![Version](https://img.shields.io/badge/version-untagged-lightgrey)](https://github.com/halogenhq/halogen/tree/main/go) [![Go Reference](https://pkg.go.dev/badge/halogenhq.dev/halogen.svg)](https://pkg.go.dev/halogenhq.dev/halogen)
+[![Go Reference](https://pkg.go.dev/badge/halogenhq.dev/halogen.svg)](https://pkg.go.dev/halogenhq.dev/halogen)
 
-Open-source admin panels for Laravel Rust and Laravel Go, declared in typed code and guarded by your policies.
+**Open-source admin panels for Laravel.** This module is for Laravel Go.
 
-This module is the Laravel Go edition: the panel, the resource builders and the request handlers. Builders bind to pointers into your model's fields, resolved to columns when the panel registers. Policies guard every record before the panel sends its schema through Inertia to the renderer. The React renderer, `halogenhq.dev/halogen/react`, serves its prebuilt bundle without a Node process.
+Describe a form and a table for a model. Halogen gives you the pages, and your policies decide who can use them.
+
+[Documentation](https://halogenhq.dev/go/docs) · [Demo](https://demo.halogenhq.dev) · [Plugins](https://halogenhq.dev/plugins)
 
 ## Install
 
 ```shell
-go get halogenhq.dev/halogen/console@main
+go get halogenhq.dev/halogen@latest
 ```
 
-The Go edition is untagged until it matches the Rust edition. Pin the resolved pseudo-version for repeatable builds; the [support policy](https://halogenhq.dev/docs/main/shared/support-policy) describes how it joins tagged releases.
+The module draws the panel with React, Vue or Svelte: you pick one when you run the installer. The [installation guide](https://halogenhq.dev/go/docs/0.x/getting-started/installation) takes you to your first login.
 
-## Example
+## A resource
 
-This excerpt from [Go Shop](https://github.com/halogenhq/halogen/blob/main/go/examples/shop/admin/products.go) uses its `models` and `policies` packages, plus `halogenhq.dev/halogen/form` and `halogenhq.dev/halogen/table`. The panel's package declares `panels`, `Resource` and `Policy` once, for its user type:
+A resource describes one model: its form and its table.
 
 ```go
 func Products() *Resource[models.Product] {
@@ -25,17 +27,27 @@ func Products() *Resource[models.Product] {
 			ViewAny: policies.ViewAnyProducts, Create: policies.CreateProduct,
 			Update: policies.UpdateProduct, Delete: policies.DeleteProduct,
 		}).
-		Form(func(p *models.Product) *form.Form {
-			return form.New(form.NewTextInput(&p.Name).Required().MaxLength(255))
-		}).
-		Table(func(p *models.Product) *table.Table {
-			return table.New(table.NewTextColumn(&p.Name).Sortable().Searchable())
-		})
+		Form(productForm).
+		Table(productTable)
+}
+
+func productForm(p *models.Product) *form.Form {
+	return form.New(form.NewTextInput(&p.Name).Required().MaxLength(255))
+}
+
+func productTable(p *models.Product) *table.Table {
+	return table.New(table.NewTextColumn(&p.Name).Sortable().Searchable())
 }
 ```
 
-Keep the model's other required fields in its form. The [Go installation guide](https://halogenhq.dev/go/docs/main/getting-started/installation) registers the panel and the renderer.
+A field or a column points to a field of your model, so a wrong name doesn't compile. A column of a related record is a pointer too, as in `table.NewTextColumn(&p.Category.Name)`. The policy decides who can open the list and who can save. `panels`, `Resource` and `Policy` are the panel's own names for your user type, as in [Shop](https://github.com/halogenhq/halogen/blob/main/go/examples/shop/admin/panel.go).
+
+The [quickstart](https://halogenhq.dev/go/docs/0.x/getting-started/quickstart) builds a whole resource, with a test. Each field and column has a page under [Forms](https://halogenhq.dev/go/docs/0.x/forms) and [Tables](https://halogenhq.dev/go/docs/0.x/tables).
+
+## Upgrade
+
+Each Halogen minor runs on one Laravel minor, and a minor may change the public API before 1.0. Read the [upgrade guide](https://halogenhq.dev/go/docs/0.x/prologue/upgrade) first.
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE)

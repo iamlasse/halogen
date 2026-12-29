@@ -1,5 +1,5 @@
-// Package admin holds the samples of the Go edition's page "Let users
-// reorder records" (docs/go/tables/reordering.md).
+// Package admin holds the samples of the page "Reordering"
+// (docs/tables/reordering.md).
 package admin
 
 //#region tables/reordering/1
@@ -29,8 +29,6 @@ func Categories() *halogen.Resource[models.Category, models.User] {
 		}).
 		Table(func(c *models.Category) *table.Table {
 			return table.New(table.NewTextColumn(&c.Name)).
-				WithoutPagination().
-				DefaultSort(&c.Position, table.SortDirectionAsc).
 				Reorderable(&c.Position)
 		})
 }
@@ -42,8 +40,6 @@ func Categories() *halogen.Resource[models.Category, models.User] {
 // RankingTable puts the category with the highest position on top.
 func RankingTable(c *models.Category) *table.Table {
 	return table.New(table.NewTextColumn(&c.Name)).
-		WithoutPagination().
-		DefaultSort(&c.Position, table.SortDirectionDesc).
 		Reorderable(&c.Position).
 		ReorderDirection(table.SortDirectionDesc)
 }

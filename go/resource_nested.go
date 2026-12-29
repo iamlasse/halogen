@@ -12,6 +12,7 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/names"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
@@ -32,6 +33,29 @@ type nesting struct {
 	record  any
 	slug    string
 	unnamed error
+}
+
+// managedBy narrows the records of owner's relation manager to those under a parent that the user reaches, as the nested
+// resource's own pages do. The user is on owner's page, so owner is one whatever the parent resource's scope.
+func (n *nesting) managedBy(owner any) (func(ctx context.Context, query rows.Rows) rows.Rows, error) {
+	var own any
+	if reflect.TypeOf(owner) == reflect.PointerTo(n.parent.modelType()) {
+		var err error
+		if own, err = n.owner(owner, n.ownerKey); err != nil {
+			return nil, err
+		}
+	}
+
+	return func(ctx context.Context, query rows.Rows) rows.Rows {
+		parents := n.parent.scope(ctx).Select(n.ownerKey)
+		if own == nil {
+			return query.WhereIn(n.foreignKey, parents)
+		}
+
+		return query.WhereGroup(func(group rows.Rows) rows.Rows {
+			return group.WhereIn(n.foreignKey, parents).OrWhere(n.foreignKey, "=", own)
+		})
+	}, nil
 }
 
 // ParentResource nests the resource under the records of parent, through
@@ -94,7 +118,7 @@ func (r *resource) nestedProblems(probe *bind.Probe) []error {
 	}
 	relation, err := r.nested.relationship(probe)
 	if err != nil {
-		return []error{fmt.Errorf("its ParentResource: %w", err)}
+		return []error{callsite.Within("its ParentResource", err)}
 	}
 	if relation.Kind != "belongs_to" {
 		return []error{fmt.Errorf("its ParentResource's relationship %s is %s: point it at the belongs-to relationship to the parent's model", relation.FieldName, relation.Kind)}
@@ -139,11 +163,39 @@ func (r *resource) nestUnder(ctx context.Context, base, key string) (*resource, 
 	if err := parent.authorize(ctx, schema.RecordAbilityView, record); err != nil {
 		return nil, err
 	}
-	owner, err := r.nested.owner(record, r.nested.ownerKey)
-	if err != nil {
+	if err := parent.outsideTrash(record); err != nil {
 		return nil, err
 	}
 	title, err := r.nested.title(ctx, record)
+	if err != nil {
+		return nil, err
+	}
+	bound, err := r.boundUnder(record)
+	if err != nil {
+		return nil, err
+	}
+	labels := parent.Labels().In(ctx)
+	path := labels.Slug + "/" + url.PathEscape(bound.nested.key)
+	bound.resolved.declared.Breadcrumbs = []schema.Breadcrumb{{Title: labels.NavigationLabel, URL: new(base + "/" + labels.Slug)}}
+	if title != "" {
+		bound.resolved.declared.Breadcrumbs = append(bound.resolved.declared.Breadcrumbs, parent.recordCrumb(title, base+"/"+path))
+	}
+	if c := clusterOf(parent); c != nil {
+		bound.resolved.declared.Breadcrumbs = append([]schema.Breadcrumb{c.crumb(ctx, base)}, bound.resolved.declared.Breadcrumbs...)
+	}
+
+	return bound, nil
+}
+
+// boundUnder is the resource under record, a parent record that its caller found and authorized: its records are
+// record's alone, a create sets its foreign key, and its slug is its path under record, as meetups/6/agenda-items.
+func (r *resource) boundUnder(record any) (*resource, error) {
+	parent := r.nested.parent
+	key, err := parent.routeKeyOf(record)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := r.nested.owner(record, r.nested.ownerKey)
 	if err != nil {
 		return nil, err
 	}
@@ -158,17 +210,8 @@ func (r *resource) nestUnder(ctx context.Context, base, key string) (*resource, 
 			return setField(reflect.ValueOf(record).Elem().FieldByIndex(field), owner)
 		},
 	}
-	labels := parent.Labels().In(ctx)
-	path := labels.Slug + "/" + url.PathEscape(key)
-	bound.labels.Slug = path + "/" + r.labels.Slug
-	bound.declared.Slug = bound.labels.Slug
-	bound.declared.Breadcrumbs = []schema.Breadcrumb{{Title: labels.NavigationLabel, URL: new(base + "/" + labels.Slug)}}
-	if title != "" {
-		bound.declared.Breadcrumbs = append(bound.declared.Breadcrumbs, parent.recordCrumb(title, base+"/"+path))
-	}
-	if c := clusterOf(parent); c != nil {
-		bound.declared.Breadcrumbs = append([]schema.Breadcrumb{c.crumb(ctx, base)}, bound.declared.Breadcrumbs...)
-	}
+	bound.labels.Slug = parent.Labels().Slug + "/" + url.PathEscape(key) + "/" + r.labels.Slug
+	bound.resolved.declared.Slug = bound.labels.Slug
 
 	return &bound, nil
 }
@@ -195,7 +238,7 @@ func (r *resource) nestedRoute() (string, string, bool, error) {
 //
 // Its URLs fail when the resource nests under no resource of P.
 func (r *Resource[M, U]) Under[P any](parent *P) *Resource[M, U] {
-	return &Resource[M, U]{r.engine.under(parent, reflect.TypeFor[P]())}
+	return resourceShell[M, U](r.engine.under(parent, reflect.TypeFor[P]()))
 }
 
 func (r *resource) under(parent any, model reflect.Type) *resource {

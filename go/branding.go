@@ -1,15 +1,20 @@
 package halogen
 
 import (
+	"cmp"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"html"
 	"html/template"
 	"net/http"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/config"
 	"go.laravel.com/inertia"
 	"go.laravel.com/urls"
 	"go.laravel.com/view"
@@ -24,6 +29,7 @@ import (
 )
 
 type panelLook struct {
+	environment     func(environment config.Environment) *EnvironmentIndicator
 	favicon         string
 	touchIcon       string
 	manifest        bool
@@ -41,7 +47,7 @@ type panelLook struct {
 }
 
 // Favicon sets the icon of the panel's pages in the browser's tab, at url,
-// such as /favicon.svg.
+// such as /favicon.svg, in place of the brand name's initials.
 func (p *Panel[U]) Favicon(url string) *Panel[U] {
 	p.engine.checks.sets("Favicon")
 	p.engine.look.favicon = url
@@ -89,23 +95,6 @@ func (p *Panel[U]) ThemeColor(color *ThemeColor) *Panel[U] {
 func (p *Panel[U]) DefaultThemeMode(mode schema.ThemeMode) *Panel[U] {
 	p.engine.checks.sets("DefaultThemeMode")
 	p.engine.look.defaultMode = mode
-
-	return p
-}
-
-// WithoutDarkMode shows every page light, without the user menu's theme
-// choice.
-func (p *Panel[U]) WithoutDarkMode() *Panel[U] {
-	p.engine.checks.sets("DefaultThemeMode")
-	p.engine.look.defaultMode, p.engine.look.withoutSwitcher = schema.ThemeModeLight, true
-
-	return p
-}
-
-// ForceDarkMode shows every page dark, without the user menu's theme choice.
-func (p *Panel[U]) ForceDarkMode() *Panel[U] {
-	p.engine.checks.sets("DefaultThemeMode")
-	p.engine.look.defaultMode, p.engine.look.withoutSwitcher = schema.ThemeModeDark, true
 
 	return p
 }
@@ -338,6 +327,18 @@ func (c *Colors) set(token, color string) *Colors {
 	return c
 }
 
+// registered are the colors beside the six.
+func (c *Colors) registered() *Colors {
+	kept := &Colors{}
+	for i, name := range c.names {
+		if strings.HasPrefix(name, "custom-") {
+			kept.names, kept.palettes = append(kept.names, name), append(kept.palettes, c.palettes[i])
+		}
+	}
+
+	return kept
+}
+
 func (c *Colors) declarations(dark bool) []string {
 	var tokens []string
 	for i, name := range c.names {
@@ -354,23 +355,30 @@ var fontFallbacks = [3][2]string{
 }
 
 func (l *panelLook) css() string {
-	var root, dark []string
+	var root []string
 	for i, font := range l.fonts {
 		if font != nil {
 			root = append(root, fmt.Sprintf("--font-%s:\"%s\", %s", fontFallbacks[i][0], font.family, fontFallbacks[i][1]))
 		}
 	}
+
+	return styleSheet(root, l.colors)
+}
+
+// styleSheet is root, the declarations of both modes, with those of colors.
+func styleSheet(root []string, colors *Colors) string {
+	var dark []string
 	var tones string
-	if l.colors != nil {
-		root = append(root, l.colors.declarations(false)...)
-		dark = l.colors.declarations(true)
-		for _, name := range l.colors.names {
+	if colors != nil {
+		root = append(root, colors.declarations(false)...)
+		dark = colors.declarations(true)
+		for _, name := range colors.names {
 			registered, ok := strings.CutPrefix(name, "custom-")
 			if !ok {
 				continue
 			}
 			var tone []string
-			for _, suffix := range []string{"", "-foreground", "-hover", "-subtle", "-text"} {
+			for _, suffix := range []string{"", "-foreground", "-text"} {
 				tone = append(tone, "--tone"+suffix+":var(--custom-"+registered+suffix+")")
 			}
 			tones += ".custom-color-" + registered + "{" + strings.Join(tone, ";") + "}"
@@ -388,12 +396,10 @@ func (l *panelLook) css() string {
 }
 
 // These tags stay outside Inertia's head, whose updates in the browser would remove them.
-func (l *panelLook) head(ctx context.Context, path string, dark bool) template.HTML {
+func (l *panelLook) head(ctx context.Context, brandName, path string, dark bool) template.HTML {
 	var head strings.Builder
 	attribute := html.EscapeString
-	if l.favicon != "" {
-		head.WriteString(`<link rel="icon" href="` + attribute(l.favicon) + `">`)
-	}
+	head.WriteString(`<link rel="icon" href="` + attribute(cmp.Or(l.favicon, brandIcon(brandName))) + `">`)
 	if l.touchIcon != "" {
 		head.WriteString(`<link rel="apple-touch-icon" href="` + attribute(l.touchIcon) + `">`)
 	}
@@ -423,6 +429,19 @@ func (l *panelLook) head(ctx context.Context, path string, dark bool) template.H
 	}
 
 	return template.HTML(head.String()) //nolint:gosec // Every attribute is escaped, and the CSS's values were checked at boot.
+}
+
+// The tab's icon of a panel that sets none: the sidebar's mark of the brand name, whose initials core's `initials` gives.
+func brandIcon(brandName string) string {
+	var initials strings.Builder
+	words := strings.Fields(brandName)
+	for _, word := range words[:min(len(words), 2)] {
+		first, _ := utf8.DecodeRuneInString(word)
+		initials.WriteRune(unicode.ToUpper(first))
+	}
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#151713"/><text x="16" y="16" dy=".35em" fill="#ffffff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="16" font-weight="600" text-anchor="middle">` + html.EscapeString(initials.String()) + `</text></svg>`
+
+	return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg))
 }
 
 type webManifest struct {
@@ -533,6 +552,7 @@ func (p *panel) rootViewData(r *web.Request) {
 	inertia.ViewData(r, "assets", namespace)
 	inertia.ViewData(r, "class", class)
 	inertia.ViewData(r, "words", func(key string) string { return p.trans(r, key, nil) })
+	inertia.ViewData(r, "idleLogout", p.idleLogoutReason(r))
 	inertia.ViewData(r, "appearance", string(choice))
 	inertia.ViewData(r, "head", func(component string, props map[string]any) rootHead {
 		modules, stylesheets, hasOnDemand := p.assets.head(r, p.rendererBundle, shownOn(component, props))
@@ -540,7 +560,7 @@ func (p *panel) rootViewData(r *web.Request) {
 		return rootHead{Modules: modules, Stylesheets: moduleLinks, MarksModuleStylesheets: hasOnDemand, OwnStylesheets: own}
 	})
 	inertia.ViewData(r, "stylesheet", stylesheet)
-	inertia.ViewData(r, "branding", p.look.head(r, p.path, dark))
+	inertia.ViewData(r, "branding", p.look.head(r, p.brandName, p.basePath(), dark))
 	links := func(files []string) []string {
 		links := make([]string, len(files))
 		for i, file := range files {
@@ -554,6 +574,8 @@ func (p *panel) rootViewData(r *web.Request) {
 	inertia.ViewData(r, "preloads", func(component string) []string {
 		return append([]string{p.catalogURL(r)}, links(p.assets.bundle.Preloads(component))...)
 	})
+	_, reloads := devServer(r)
+	inertia.ViewData(r, "reloads", reloads)
 	inertia.ViewData(r, "prefetches", func(component string) []string { return links(p.assets.bundle.Prefetches(component)) })
 }
 

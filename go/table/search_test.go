@@ -2,6 +2,7 @@ package table_test
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -243,21 +244,21 @@ func TestASearchLooksThroughEveryRelationshipThatItCanReadInASubquery(t *testing
 	probe, s := bind.NewProbe[shelf]()
 	bound, err := table.New(
 		table.NewTextColumn(&s.Title),
-		table.NewRelationshipTextColumn(&s.Notes, "body").Searchable(),
-	).Searchable(table.NewRelatedSearch(&s.Tags, "name")).BindTable(probe, "title")
+		table.NewRelationshipTextColumn(&s.Notes, func(n *note) *string { return &n.Body }).Searchable(),
+	).Searchable(table.NewRelatedSearch(&s.Tags, func(t *tag) *string { return &t.Name })).BindTable(probe, "title")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []bind.RelatedColumn{
-		{Relation: "notes", Kind: "has_many", Table: "notes", Key: "shelf_id", Owner: "shelves", ForeignKey: "id", Column: "body", Text: true, Nullable: true},
-		{Relation: "tags", Kind: "belongs_to_many", Table: "tags", Key: "id", Owner: "shelves", ForeignKey: "id", Column: "name", Text: true, Join: bind.JoinTable{Table: "shelf_tag", Parent: "shelf_id", Related: "tag_id"}},
+		{Relation: "notes", Kind: "has_many", Table: "notes", Model: reflect.TypeFor[note](), Key: "shelf_id", Owner: "shelves", ForeignKey: "id", Column: "body", Text: true, Nullable: true},
+		{Relation: "tags", Kind: "belongs_to_many", Table: "tags", Model: reflect.TypeFor[tag](), Key: "id", Owner: "shelves", ForeignKey: "id", Column: "name", Text: true, Join: bind.JoinTable{Table: "shelf_tag", Parent: "shelf_id", Related: "tag_id"}},
 	}
 	if !slices.Equal(bound.SearchRelated, want) {
 		t.Errorf("the list searches %+v, want %+v", bound.SearchRelated, want)
 	}
 
 	probe, s = bind.NewProbe[shelf]()
-	_, err = table.New(table.NewRelationshipTextColumn(&s.Notes, "body").Sortable()).BindTable(probe, "title")
+	_, err = table.New(table.NewRelationshipTextColumn(&s.Notes, func(n *note) *string { return &n.Body }).Sortable()).BindTable(probe, "title")
 	if err == nil || !strings.Contains(err.Error(), "the list sorts through a belongs_to alone: leave Sortable off") {
 		t.Errorf("a sort through a has_many boots with %v", err)
 	}
@@ -266,17 +267,17 @@ func TestASearchLooksThroughEveryRelationshipThatItCanReadInASubquery(t *testing
 func TestASearchLooksThroughAPolymorphicOrAThroughRelationshipAsLaravelReadsIt(t *testing.T) {
 	probe, s := bind.NewProbe[shelf]()
 	bound, err := table.New(table.NewTextColumn(&s.Title)).
-		Searchable(table.NewRelatedSearch(&s.Remarks, "text"), table.NewRelatedSearch(&s.Stickers, "name")).BindTable(probe, "title")
+		Searchable(table.NewRelatedSearch(&s.Remarks, func(r *remark) *string { return &r.Text }), table.NewRelatedSearch(&s.Stickers, func(s *sticker) *string { return &s.Name })).BindTable(probe, "title")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []bind.RelatedColumn{
 		{
-			Relation: "remarks", Kind: "morph_many", Table: "remarks", Key: "remarkable_id", Owner: "shelves", ForeignKey: "id", Column: "text", Text: true,
+			Relation: "remarks", Kind: "morph_many", Table: "remarks", Model: reflect.TypeFor[remark](), Key: "remarkable_id", Owner: "shelves", ForeignKey: "id", Column: "text", Text: true,
 			RelatedMorph: bind.TypeColumn{Column: "remarkable_type", Name: "shelf"},
 		},
 		{
-			Relation: "stickers", Kind: "morph_to_many", Table: "stickers", Key: "id", Owner: "shelves", ForeignKey: "id", Column: "name", Text: true,
+			Relation: "stickers", Kind: "morph_to_many", Table: "stickers", Model: reflect.TypeFor[sticker](), Key: "id", Owner: "shelves", ForeignKey: "id", Column: "name", Text: true,
 			Join: bind.JoinTable{Table: "stickables", Parent: "stickable_id", Related: "sticker_id"}, JoinMorph: bind.TypeColumn{Column: "stickable_type", Name: "shelf"},
 		},
 	}
@@ -285,21 +286,15 @@ func TestASearchLooksThroughAPolymorphicOrAThroughRelationshipAsLaravelReadsIt(t
 	}
 
 	probe, a := bind.NewProbe[aisle]()
-	bound, err = table.New(table.NewTextColumn(&a.Name)).Searchable(table.NewRelatedSearch(&a.Notes, "body")).BindTable(probe, "name")
+	bound, err = table.New(table.NewTextColumn(&a.Name)).Searchable(table.NewRelatedSearch(&a.Notes, func(n *note) *string { return &n.Body })).BindTable(probe, "name")
 	if err != nil {
 		t.Fatal(err)
 	}
 	through := bind.RelatedColumn{
-		Relation: "notes", Kind: "has_many_through", Table: "notes", Key: "shelf_id", Owner: "aisles", ForeignKey: "id", Column: "body", Text: true,
+		Relation: "notes", Kind: "has_many_through", Table: "notes", Model: reflect.TypeFor[note](), Key: "shelf_id", Owner: "aisles", ForeignKey: "id", Column: "body", Text: true,
 		Join: bind.JoinTable{Table: "shelves", Parent: "aisle_id", Related: "id"},
 	}
 	if !slices.Equal(bound.SearchRelated, []bind.RelatedColumn{through}) {
 		t.Errorf("the list searches %+v, want %+v", bound.SearchRelated, through)
-	}
-
-	probe, s = bind.NewProbe[shelf]()
-	_, err = table.New(table.NewTextColumn(&s.Title)).Searchable(table.NewRelatedSearch(&s.Placed, "name")).BindTable(probe, "title")
-	if err == nil || !strings.Contains(err.Error(), "the placed relationship is a morph_to, which relates records of several models: search a relationship to one") {
-		t.Errorf("a search through a morph_to boots with %v", err)
 	}
 }

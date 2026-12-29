@@ -87,18 +87,20 @@ type ScreenTable struct {
 	Group *string `json:"group,omitzero"`
 	// Heading is the heading over it.
 	Heading *string `json:"heading,omitzero"`
+	// Lens is one of the resource's lenses, by name, whose list takes the place of the resource's. Never with `tab`.
+	Lens *string `json:"lens,omitzero"`
 	// Parent is the key of the parent's record, for a nested resource.
 	Parent *RecordKey `json:"parent,omitzero"`
 	// PerPage is how many records a page has.
 	PerPage *int `json:"per_page,omitzero"`
-	// Read is one of the list's tabs or lenses, by name.
-	Read *string `json:"read,omitzero"`
 	// Resource is the resource's slug.
 	Resource string `json:"resource"`
 	// Search is words that each record matches.
 	Search *string `json:"search,omitzero"`
 	// Sort is columns apart by commas, each after a `-` for a descending order.
 	Sort *string `json:"sort,omitzero"`
+	// Tab is one of the list's tabs, by name. Never with `lens`.
+	Tab *string `json:"tab,omitzero"`
 	// Width is how much of the screen's width it takes, all of it unless set.
 	Width ScreenPartWidth `json:"width,omitzero"`
 }
@@ -140,14 +142,16 @@ type ScreenStat struct {
 	Filters map[string]jsontext.Value `json:"filters,omitzero"`
 	// Label is what it counts.
 	Label string `json:"label"`
+	// Lens is one of the resource's lenses, by name, whose list takes the place of the resource's. Never with `tab`.
+	Lens *string `json:"lens,omitzero"`
 	// Parent is the key of the parent's record, for a nested resource.
 	Parent *RecordKey `json:"parent,omitzero"`
-	// Read is one of the list's tabs or lenses, by name.
-	Read *string `json:"read,omitzero"`
 	// Resource is the resource's slug.
 	Resource string `json:"resource"`
 	// Search is words that each record matches.
 	Search *string `json:"search,omitzero"`
+	// Tab is one of the list's tabs, by name. Never with `lens`.
+	Tab *string `json:"tab,omitzero"`
 }
 
 // ScreenAggregate is what a figure computes over the records that its query matches.
@@ -187,14 +191,16 @@ type ScreenChart struct {
 	Interval ScreenInterval `json:"interval,omitzero"`
 	// Last is how many buckets it covers, up to today's.
 	Last *int `json:"last,omitzero"`
+	// Lens is one of the resource's lenses, by name, whose list takes the place of the resource's. Never with `tab`.
+	Lens *string `json:"lens,omitzero"`
 	// Parent is the key of the parent's record, for a nested resource.
 	Parent *RecordKey `json:"parent,omitzero"`
-	// Read is one of the list's tabs or lenses, by name.
-	Read *string `json:"read,omitzero"`
 	// Resource is the resource's slug.
 	Resource string `json:"resource"`
 	// Search is words that each record matches.
 	Search *string `json:"search,omitzero"`
+	// Tab is one of the list's tabs, by name. Never with `lens`.
+	Tab *string `json:"tab,omitzero"`
 	// Width is how much of the screen's width it takes, all of it unless set.
 	Width ScreenPartWidth `json:"width,omitzero"`
 }
@@ -445,4 +451,37 @@ type ScreenSource struct {
 	ConversationID string `json:"conversationId"`
 	// ToolCallID is the call's ID.
 	ToolCallID string `json:"toolCallId"`
+}
+
+// McpScreen is a screen in an AI client: what the `show-screen` tool of a panel's MCP server
+// answers under `_meta["halogenhq.dev/screen"]`, for the card that the client draws. It holds only
+// what its reader may see, though a client keeps it from the model.
+type McpScreen struct {
+	// Data is the data of each part, by the part's `dataUrl`, so that the card asks the server for
+	// nothing.
+	Data map[string]ScreenPartData `json:"data"`
+	// Panel is the panel that it comes from.
+	Panel McpScreenPanel `json:"panel"`
+	// ReadAt is when it was read, in RFC 3339.
+	ReadAt string `json:"readAt"`
+	// Screen is the screen. Its `url` is the page of the panel that shows the same.
+	Screen ScreenView `json:"screen"`
+	// V is the build of the document that draws it, which the document's `ui://` address names. A
+	// card of another build shows only the way to the panel.
+	V string `json:"v"`
+}
+
+// McpScreenPanel is what a card reads of the panel: its address, and how it writes words, numbers
+// and dates for the user.
+type McpScreenPanel struct {
+	// BrandName is the panel's name.
+	BrandName string `json:"brandName"`
+	// FormattingLocale is the locale that numbers and dates are written in, as a BCP 47 tag.
+	FormattingLocale string `json:"formattingLocale"`
+	// Locale is the language of its words, as a BCP 47 tag.
+	Locale string `json:"locale"`
+	// Timezone is the IANA time zone that dates and times are written in.
+	Timezone string `json:"timezone"`
+	// URL is the panel's address, with its origin.
+	URL string `json:"url"`
 }

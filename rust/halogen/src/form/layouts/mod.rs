@@ -16,6 +16,9 @@ pub(super) mod section;
 pub(super) mod tabs;
 pub(super) mod wizard;
 
+use serde::Serialize;
+use serde_json::Value;
+
 use self::related::Related;
 use crate::action::form_action::FormActionEntry;
 use crate::entries::{
@@ -43,6 +46,13 @@ fn children_schema(components: &FormChildren, access: &FieldAccess) -> Option<Ve
 
 fn children_fields(components: &FormChildren) -> Vec<&Field> {
     components.iter().flat_map(|component| component.fields()).collect()
+}
+
+fn children_visibilities(components: &FormChildren) -> Vec<&Visibility> {
+    components
+        .iter()
+        .flat_map(|component| component.visibilities())
+        .collect()
 }
 
 fn children_actions(components: &FormChildren) -> Vec<&FormActionEntry> {
@@ -152,6 +162,25 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
+    // Takes the expressions out of `visibility`, for the record to answer.
+    fn on_record<M: Serialize + 'static>(visibility: &mut Visibility) -> Self {
+        let (visible, hidden) = (visibility.visible_when.take(), visibility.hidden_when.take());
+        if visible.is_none() && hidden.is_none() {
+            return Self::default();
+        }
+        let holds = move |record: &M| {
+            let Ok(Value::Object(values)) = serde_json::to_value(record) else {
+                return false;
+            };
+            visible.as_ref().is_none_or(|expr| expr.evaluate(&values))
+                && !hidden.as_ref().is_some_and(|expr| expr.evaluate(&values))
+        };
+        Self {
+            visible_with: Some(RecordFn::new(holds)),
+            ..Self::default()
+        }
+    }
+
     fn add(&mut self, layout: &Visibility) {
         let visibility = &mut self.visibility;
         hide_within(
@@ -168,8 +197,12 @@ impl Shown {
             .is_some_and(|ability| access.is_denied(ability))
     }
 
-    fn restriction<'a>(&'a self, fields: Vec<&'a Field>) -> Option<Restriction<'a>> {
-        self.visible_for.as_ref().map(|ability| Restriction { ability, fields })
+    fn restriction<'a>(&'a self, fields: Vec<&'a Field>, entries: Vec<&'a dyn EntrySpec>) -> Option<Restriction<'a>> {
+        self.visible_for.as_ref().map(|ability| Restriction {
+            ability,
+            fields,
+            entries,
+        })
     }
 }
 
@@ -291,12 +324,20 @@ impl<F: Frame> FormComponentSpec for LayoutSpec<F, dyn FormComponentSpec> {
         children_entries(&self.components)
     }
 
+    fn visibilities(&self) -> Vec<&Visibility> {
+        let own = &self.shown.visibility;
+        [own]
+            .into_iter()
+            .chain(children_visibilities(&self.components))
+            .collect()
+    }
+
     fn form_actions(&self) -> Vec<&FormActionEntry> {
         children_actions(&self.components)
     }
 
     fn restrictions(&self) -> Vec<Restriction<'_>> {
-        let own = self.shown.restriction(self.fields());
+        let own = self.shown.restriction(self.fields(), self.entries());
         own.into_iter().chain(children_restrictions(&self.components)).collect()
     }
 
@@ -543,6 +584,10 @@ macro_rules! content {
                 self.add_visibility(layout);
             }
 
+            fn visibilities(&self) -> Vec<&$crate::schema::Visibility> {
+                vec![&self.visibility]
+            }
+
             fn form_actions(&self) -> Vec<&$crate::action::form_action::FormActionEntry> {
                 self.content_actions()
             }
@@ -551,6 +596,53 @@ macro_rules! content {
 }
 
 use content;
+
+// A content component that shows in an infolist too, where the server answers its conditions over the record.
+macro_rules! infolist_content {
+    ($ty:ident) => {
+        impl<M: serde::Serialize + 'static> $crate::entries::InfolistComponent<M> for $ty<M> {
+            fn into_spec(self: Box<Self>) -> Box<dyn $crate::entries::InfolistComponentSpec> {
+                let mut spec = self.spec;
+                let shown = $crate::form::layouts::Shown::on_record::<M>(&mut spec.visibility);
+                Box::new($crate::form::layouts::InfolistContent { spec, shown })
+            }
+        }
+    };
+}
+
+use infolist_content;
+
+struct InfolistContent<S> {
+    spec: S,
+    shown: Shown,
+}
+
+impl<S: FormComponentSpec> InfolistComponentSpec for InfolistContent<S> {
+    fn to_schema(&self) -> schema::Component {
+        self.spec.to_schema()
+    }
+
+    fn to_schema_for(&self, access: &InfolistAccess) -> Option<schema::Component> {
+        (!access.hides(&self.shown)).then(|| self.spec.to_schema())
+    }
+
+    fn layouts(&self) -> Vec<InfolistLayout<'_>> {
+        vec![InfolistLayout::content(
+            &self.shown,
+            !self.spec.form_actions().is_empty(),
+        )]
+    }
+
+    fn hide_with(&mut self, layout: &Visibility) {
+        self.spec.hide_with(layout);
+    }
+
+    fn bind_relations(&mut self, _relations: &[EntryRelationSpec]) {}
+
+    fn entries(&self) -> Vec<InfolistEntry<'_>> {
+        Vec::new()
+    }
+}
 
 fn infolist_schema(components: &InfolistChildren) -> Vec<schema::Component> {
     components.iter().map(|component| component.to_schema()).collect()

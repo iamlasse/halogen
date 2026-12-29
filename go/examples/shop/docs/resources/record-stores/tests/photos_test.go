@@ -1,8 +1,7 @@
-// Package tests holds the store's test of the Go edition's page "Build a
-// resource over other data" (docs/go/resources/record-stores.md).
+// Package tests holds the store's test of the page "Custom Data Sources"
+// (docs/resources/custom-data-sources.md).
 package tests
 
-//#region resources/record-stores/4
 import (
 	"testing"
 
@@ -14,6 +13,8 @@ import (
 	"shop/docs/resources/record-stores/stores"
 	"shop/tests"
 )
+
+//#region resources/record-stores/4
 
 func TestThePhotoStoreConforms(t *testing.T) {
 	client := tests.New(t, laraveltest.FakeDisk("public"))

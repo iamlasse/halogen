@@ -2,8 +2,8 @@ package action
 
 import (
 	"errors"
-	"fmt"
 
+	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/schema"
@@ -14,18 +14,27 @@ import (
 // action.NewEditAction(), which the resource binds over its model when the
 // panel registers.
 type Item interface {
-	BindAction(target bind.ActionTarget) (bind.ActionItem, error)
+	actionBinder
 }
+
+// Their own names keep the binder's and the bindings' types out of the
+// documentation.
+type (
+	actionBinder       = bind.ActionBinder
+	actionBinding      = bind.ActionBinding
+	formActionBinding  = bind.FormActionBinding[*form.State]
+	panelActionBinding = bind.PanelActionBinding
+)
 
 // ActionGroup is a group of actions behind one trigger, a menu unless
 // ButtonGroup shows them side by side. A group inside a group is a labelled
 // section of its menu.
 type ActionGroup struct {
+	actionBinding
 	trigger[*ActionGroup]
 
 	items             []Item
 	dropdownPlacement schema.DropdownPlacement
-	dropdownWidth     schema.Width
 	maxHeight         int64
 	buttonGroup       bool
 }
@@ -35,7 +44,7 @@ type ActionGroup struct {
 //	action.NewActionGroup(action.NewEditAction(), action.NewDeleteAction())
 func NewActionGroup(items ...Item) *ActionGroup {
 	g := &ActionGroup{items: items}
-	g.self = g
+	g.self, g.actionBinding = g, bind.PlacedAction(g.bindAction)
 
 	return g
 }
@@ -43,13 +52,6 @@ func NewActionGroup(items ...Item) *ActionGroup {
 // DropdownPlacement sets where the menu opens beside its trigger.
 func (g *ActionGroup) DropdownPlacement(placement schema.DropdownPlacement) *ActionGroup {
 	g.dropdownPlacement = placement
-
-	return g
-}
-
-// DropdownWidth sets how wide the menu is at most.
-func (g *ActionGroup) DropdownWidth(width schema.Width) *ActionGroup {
-	g.dropdownWidth = width
 
 	return g
 }
@@ -70,8 +72,7 @@ func (g *ActionGroup) ButtonGroup() *ActionGroup {
 	return g
 }
 
-// BindAction binds the group's actions over their resource.
-func (g *ActionGroup) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+func (g *ActionGroup) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	var action schema.Action
 	g.apply(&action, "")
 	group := &bind.ActionGroup{Schema: schema.ActionGroup{
@@ -79,7 +80,6 @@ func (g *ActionGroup) BindAction(target bind.ActionTarget) (bind.ActionItem, err
 		ButtonGroup:       optional.Of(g.buttonGroup),
 		Color:             action.Color,
 		DropdownPlacement: g.dropdownPlacement,
-		DropdownWidth:     g.dropdownWidth,
 		Icon:              action.Icon,
 		IconPosition:      action.IconPosition,
 		Label:             optional.Of(action.Label),
@@ -92,11 +92,17 @@ func (g *ActionGroup) BindAction(target bind.ActionTarget) (bind.ActionItem, err
 	if g.maxHeight > 0 {
 		group.Schema.MaxHeight = &g.maxHeight
 	}
+	if g.labelKey != nil {
+		group.LabelFunc = g.labelKey.Message
+	}
+	if g.tooltipKey != nil {
+		group.TooltipFunc = g.tooltipKey.Message
+	}
 	var problems []error
-	for i, item := range g.items {
+	for _, item := range g.items {
 		bound, err := item.BindAction(target)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("the group's action %d: %w", i+1, err))
+			problems = append(problems, err)
 			continue
 		}
 		group.Items = append(group.Items, bound)

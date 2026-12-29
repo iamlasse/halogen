@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
-import type {
-    Action,
-    Column,
-    RecordActionState,
-    ResourceRecord,
-    Resource,
-    TableQuery,
-    TableWidgetData,
+import {
+    trackVisits,
+    type Action,
+    type Column,
+    type RecordActionState,
+    type ResourceRecord,
+    type Resource,
+    type TableQuery,
+    type TableWidgetData,
 } from '@halogenhq/core';
 import { router } from '@inertiajs/react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
@@ -200,7 +201,7 @@ function takeListRenders() {
     return list;
 }
 
-const rowBoxes = () => screen.getAllByRole('checkbox', { name: translations['table.selection.select_row'] });
+const rowBoxes = () => screen.getAllByRole('checkbox', { name: /^Select (?!page)/ });
 
 beforeEach(() => {
     vi.spyOn(router, 'get').mockImplementation(() => {});
@@ -225,6 +226,16 @@ describe("a list's renders", () => {
         render(on(reload(pageWith(), recordProps(long))));
         expect(rowBoxes()).toHaveLength(21);
         expect(takeListRenders()).toBe(2);
+    });
+
+    it('are one as the user comes back to a long page, whose scroll needs the height of every row', async () => {
+        const stop = trackVisits();
+        window.dispatchEvent(new PopStateEvent('popstate', { state: { page: {} } }));
+        const long = Array.from({ length: 21 }, (_, index) => ({ ...posts[0], id: index + 1 }));
+        render(on(reload(pageWith(), recordProps(long))));
+        expect(rowBoxes()).toHaveLength(21);
+        expect(takeListRenders()).toBe(1);
+        stop();
     });
 
     it("are none as the tabs' counts arrive, which the tabs show", async () => {
@@ -386,7 +397,9 @@ describe("a list's renders", () => {
             ({
                 resource: resourceWith({ toolbarActions: [] }),
                 ...recordProps(),
+                recordUrls: undefined,
                 query: { ...query },
+                listUrl: '/admin/posts',
                 paginated: true,
             }) as unknown as TableWidgetData;
         const widget = (data: TableWidgetData) => (
@@ -400,6 +413,7 @@ describe("a list's renders", () => {
         takeCommits();
         rerender(widget(data()));
         expect(takeCommits()).toEqual(['list']);
+        expect(screen.getAllByRole('link', { name: 'Open the list' })[0].getAttribute('href')).toBe('/admin/posts');
     });
 });
 
@@ -495,7 +509,7 @@ describe("the rows' popups", () => {
 
     const feature: Action = { name: 'feature', label: 'Feature', requiresConfirmation: false };
     const withMenu = { recordActions: [archive, feature] };
-    const menuOf = (row: HTMLElement) => within(row).getByRole('button', { name: translations['table.actions.open'] });
+    const menuOf = (row: HTMLElement) => within(row).getByRole('button', { name: /^Open actions for / });
     const press = (element: HTMLElement) => act(async () => void fireEvent.click(element));
 
     it('are one menu, which shows and runs the actions of the row that opens it, and hands it the focus back', async () => {

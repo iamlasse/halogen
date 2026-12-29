@@ -14,8 +14,7 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use serde_json::{Value, json};
 
-use crate::edit_of;
-use crate::support::{draft, forge, new_post, staff};
+use crate::support::{draft, edit_of, forge, new_post, staff};
 
 #[laravel::test]
 async fn a_post_published_without_a_date_goes_out_now(app: Application) -> laravel::Result<()> {
@@ -237,7 +236,7 @@ async fn a_vietnamese_editor_reads_the_posts_in_vietnamese(app: Application) -> 
     assert_eq!(form.form_field(Post::excerpt)["label"], "Đoạn trích");
     assert_eq!(
         form.form_field(Post::excerpt)["helperText"],
-        "Đoạn giới thiệu dưới tiêu đề, bài viết cần có trước khi sẵn sàng."
+        "Cần có thì bài mới sẵn sàng"
     );
     assert_eq!(form.form_field(Post::content)["label"], "Nội dung");
     assert_eq!(form.form_field(Post::reading_time)["label"], "Thời gian đọc");
@@ -1196,7 +1195,7 @@ async fn saving_a_live_post_says_that_readers_see_it(app: Application) -> larave
         .assert_notification(
             halogen::Notification::new("Post saved")
                 .status(Status::Success)
-                .body("Rust 2027 is live: readers see this version now.")
+                .body("Rust 2027 is live: readers see this version now")
                 .actions([halogen::NotificationAction::new("View").url(view)]),
         );
     Ok(())

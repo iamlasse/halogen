@@ -37,7 +37,7 @@
                         },
                         {
                             "name": "detach",
-                            "label": "Detach",
+                            "label": "Remove",
                             "icon": "link-off",
                             "color": "danger",
                             "requiresConfirmation": true,
@@ -54,7 +54,7 @@
                         },
                         {
                             "name": "attach",
-                            "label": "Attach",
+                            "label": "Add existing",
                             "icon": "link",
                             "requiresConfirmation": false
                         }
@@ -124,7 +124,10 @@
                 {
                     "role": "button",
                     "name": {
-                        "message": "table.actions.open"
+                        "message": "table.actions.open_for",
+                        "replace": {
+                            "title": "Rust in production"
+                        }
                     }
                 }
             ]
@@ -167,7 +170,7 @@
                         },
                         {
                             "name": "dissociate",
-                            "label": "Dissociate",
+                            "label": "Remove",
                             "icon": "link-off",
                             "color": "danger",
                             "requiresConfirmation": true,
@@ -178,7 +181,7 @@
                     "headerActions": [
                         {
                             "name": "associate",
-                            "label": "Associate",
+                            "label": "Add existing",
                             "icon": "link",
                             "requiresConfirmation": false
                         }
@@ -233,7 +236,10 @@
                 {
                     "role": "button",
                     "name": {
-                        "message": "table.actions.open"
+                        "message": "table.actions.open_for",
+                        "replace": {
+                            "title": "Rust in production"
+                        }
                     }
                 }
             ]

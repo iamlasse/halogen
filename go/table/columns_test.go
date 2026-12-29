@@ -15,6 +15,7 @@ import (
 	"go.laravel.com/date"
 	"go.laravel.com/model"
 
+	"halogenhq.dev/halogen/entries"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/schema"
@@ -45,6 +46,21 @@ func bindTable(t *testing.T, build func(s *story) *table.Table) (bind.Table, err
 	probe, s := bind.NewProbe[story]()
 
 	return build(s).BindTable(probe, "title")
+}
+
+func TestATableRefusesTheFilesThatItCantOpen(t *testing.T) {
+	for problem, build := range map[string]func(s *story) *table.Table{
+		"the palette column opens its images' files, which it reads from no disk: call Disk": func(s *story) *table.Table {
+			return table.New(table.NewImageColumn(&s.Palette).Decorative().Openable())
+		},
+		"the table's expansion opens the files of its palette entry: open them on the View page": func(s *story) *table.Table {
+			return table.New(table.NewTextColumn(&s.Title)).Expand(entries.New(entries.NewFileEntry(&s.Palette).Disk("public")))
+		},
+	} {
+		if _, err := bindTable(t, build); err == nil || !strings.Contains(err.Error(), problem) {
+			t.Errorf("the table binds with %v, which doesn't say %q", err, problem)
+		}
+	}
 }
 
 func TestACustomColumnSearchesAndDescribesAsATextColumnDoes(t *testing.T) {
@@ -79,8 +95,8 @@ func TestACustomColumnSearchesAndDescribesAsATextColumnDoes(t *testing.T) {
 	if len(bound.Cells) != 1 {
 		t.Fatalf("%d columns give their cells a state", len(bound.Cells))
 	}
-	state := bound.Cells[0].State(t.Context(), &story{Status: "draft"})
-	if state == nil || state.Description == nil || *state.Description != "DRAFT" || state.Tooltip != nil {
+	state, err := bound.Cells[0].State(t.Context(), &story{Status: "draft"})
+	if err != nil || state == nil || state.Description == nil || *state.Description != "DRAFT" || state.Tooltip != nil {
 		t.Errorf("a draft's cell is %+v", state)
 	}
 
@@ -115,8 +131,14 @@ func TestAColumnRefusesAFormatThatItsColumnCantShow(t *testing.T) {
 			"whose type is string, shows yes or no",
 		},
 		"an icon column without icons": {
-			func(s *story) *table.Table { return table.New(table.NewIconColumn(&s.Status)) },
+			func(s *story) *table.Table { return table.New(table.NewIconColumn(&s.ID)) },
 			"shows no icon",
+		},
+		"an icon of a value that isn't one": {
+			func(s *story) *table.Table {
+				return table.New(table.NewTextColumn(&s.Status).Icons(table.ValueIcon(func() {}, schema.IconPencil)))
+			},
+			"the status column maps a value that isn't text, a number or a boolean",
 		},
 		"a ternary filter of a required text": {
 			func(s *story) *table.Table {
@@ -182,7 +204,7 @@ func TestAColumnRefusesAFormatThatItsColumnCantShow(t *testing.T) {
 		},
 		"bullets of one related record": {
 			func(s *story) *table.Table {
-				return table.New(table.NewRelationshipTextColumn(&s.Writer, "name").Bulleted())
+				return table.New(table.NewTextColumn(&s.Writer.Name).Bulleted())
 			},
 			"the writer__name column, whose type is string, holds no list",
 		},
@@ -195,6 +217,22 @@ func TestAColumnRefusesAFormatThatItsColumnCantShow(t *testing.T) {
 		"a link to the related record of a field": {
 			func(s *story) *table.Table { return table.New(table.NewTextColumn(&s.Title).URLToRelated()) },
 			"the title column shows no related record that URLToRelated can link to",
+		},
+		"a peek from a field": {
+			func(s *story) *table.Table { return table.New(table.NewTextColumn(&s.Title).Peek()) },
+			"the title column shows no related record that Peek can open",
+		},
+		"a peek at no entry": {
+			func(s *story) *table.Table {
+				return table.New(table.NewTextColumn(&s.Writer.Name).PeekFunc(func(*writer) *entries.Peek { return entries.NewPeek() }))
+			},
+			"the writer__name column's PeekFunc: it chooses no entry",
+		},
+		"a peek at the entries of another model": {
+			func(s *story) *table.Table {
+				return table.New(table.NewTextColumn(&s.Writer.Name).PeekFunc(func(s *story) *entries.Peek { return entries.NewPeek(&s.Title) }))
+			},
+			"the writer__name column's PeekFunc chooses entries of a *story, but its relationship relates a *writer",
 		},
 		"Markdown of an untyped value": {
 			func(s *story) *table.Table {
@@ -248,7 +286,7 @@ func TestFiltersKeepTheRecordsOfTheirValue(t *testing.T) {
 			table.NewTernaryFilter(&s.PublishedAt),
 			table.NewSelectFilter(&s.Words).Options(form.Option("100", "Short"), form.Option("1000", "Long")).Multiple(),
 			table.NewSelectFilter(&s.Status).Options(form.Option("draft", "Draft")).EmptyOption(),
-			table.NewRelationshipSelectFilter(&s.Writer, "name"),
+			table.NewRelationshipSelectFilter(&s.Writer, &s.Writer.Name),
 		)
 	})
 	if err != nil {
@@ -280,7 +318,7 @@ func TestFiltersKeepTheRecordsOfTheirValue(t *testing.T) {
 	}
 }
 
-// Laravel for Go loads the count of its stories into it.
+// Laravel Go loads the count of its stories into it.
 type desk struct {
 	ID           int64   `json:"id"`
 	Name         string  `json:"name"`
@@ -310,7 +348,7 @@ func TestACountColumnShowsItsRelationshipsCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"component":"TextColumn","name":"stories_count","label":"Stories count","sortable":true,"searchable":false,"toggleable":false,"card":"meta"}`
+	want := `{"component":"TextColumn","name":"stories_count","label":"Stories count","sortable":true,"searchable":false,"toggleable":false,"alignment":"end","card":"meta"}`
 	if !equalJSON(t, got, want) {
 		t.Errorf("the count column is\n%s\nnot\n%s", got, want)
 	}
@@ -319,7 +357,7 @@ func TestACountColumnShowsItsRelationshipsCount(t *testing.T) {
 func TestARelatedOrComputedColumnFormatsWhatItsTypeHolds(t *testing.T) {
 	probe, d := bind.NewProbe[desk]()
 	bound, err := table.New(
-		table.NewRelationshipTextColumn(&d.Stories, "title").Bulleted().LimitList(2).ExpandableLimitedList(),
+		table.NewRelationshipTextColumn(&d.Stories, func(s *story) *string { return &s.Title }).Bulleted().LimitList(2).ExpandableLimitedList(),
 		table.NewComputedTextColumn("opened", func(context.Context, *desk) time.Time { return time.Time{} }).Date().Timezone("Asia/Ho_Chi_Minh"),
 	).BindTable(probe, "name")
 	if err != nil {
@@ -410,12 +448,43 @@ func (p deskPhotos) Load(_ context.Context, desks []*desk) ([][]string, error) {
 	return photos, nil
 }
 
+func TestAComputedCustomColumnShowsWhatItsFunctionReturns(t *testing.T) {
+	length := func(_ context.Context, d *desk) int { return len(d.Name) }
+	probe, d := bind.NewProbe[desk]()
+	bound, err := table.New(
+		table.NewComputedCustomColumn("length", "Bar", length).SortableBy(&d.Name).SearchableBy(&d.Name),
+	).BindTable(probe, "name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(bound.Schema.Columns[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var column map[string]any
+	if err := json.Unmarshal(encoded, &column); err != nil {
+		t.Fatal(err)
+	}
+	if column["name"] != "length" || column["component"] != "Bar" || column["sortable"] != true || column["searchable"] != true || column["lazy"] != nil {
+		t.Errorf("the column is %s", encoded)
+	}
+	if len(bound.Computed) != 1 || bound.Computed[0].State(t.Context(), &desk{Name: "News"}) != 4 {
+		t.Errorf("the table computes %+v", bound.Computed)
+	}
+
+	probe, _ = bind.NewProbe[desk]()
+	_, err = table.New(table.NewComputedCustomColumn("length", "Bar", length).Sortable()).BindTable(probe, "name")
+	if err == nil || !strings.Contains(err.Error(), "SortableBy") {
+		t.Errorf("a computed column sorts by itself: %v", err)
+	}
+}
+
 func TestARelatedCustomColumnLoadsAPagesValuesAfterTheRowsInOneCall(t *testing.T) {
 	var asked [][]string
 	probe, d := bind.NewProbe[desk]()
 	bound, err := table.New(
 		table.NewTextColumn(&d.Name),
-		table.NewRelatedCustomColumn[desk, []string]("photos", "MediaThumbnails", deskPhotos{&asked}).
+		table.NewRelatedCustomColumn[desk, []string]("photos", "PhotoStrip", deskPhotos{&asked}).
 			Props(map[string]int{"size": 48}).
 			Label("Photos"),
 	).BindTable(probe, "name")
@@ -423,7 +492,7 @@ func TestARelatedCustomColumnLoadsAPagesValuesAfterTheRowsInOneCall(t *testing.T
 		t.Fatal(err)
 	}
 	photos := bound.Schema.Columns[1]
-	if photos.Component != "MediaThumbnails" {
+	if photos.Component != "PhotoStrip" {
 		t.Errorf("the column's component is %s", photos.Component)
 	}
 	for prop, want := range map[string]string{"name": `"photos"`, "custom": `"column"`, "lazy": "true", "props": `{"size":48}`} {
@@ -456,9 +525,44 @@ func TestARelatedCustomColumnLoadsAPagesValuesAfterTheRowsInOneCall(t *testing.T
 		t.Errorf("a column of the model's own is lazy: %s", bound.Schema.Columns[0].Props["lazy"])
 	}
 
-	_, err = table.New(table.NewRelatedCustomColumn[desk, []string]("photos", "MediaThumbnails", deskPhotos{&asked}).Sortable()).BindTable(probe, "name")
+	_, err = table.New(table.NewRelatedCustomColumn[desk, []string]("photos", "PhotoStrip", deskPhotos{&asked}).Sortable()).BindTable(probe, "name")
 	if want := "the photos column loads its values after the rows, so the list can't sort by it or search it"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("a related column that sorts says %v", err)
+	}
+}
+
+type deskPhoto struct{ file string }
+
+func (p deskPhoto) NamedImage() schema.NamedImage { return schema.NamedImage{Name: p.file} }
+
+type deskGallery struct{}
+
+func (deskGallery) Load(context.Context, []*desk) ([][]deskPhoto, error) {
+	return [][]deskPhoto{{{"front.jpg"}}, nil}, nil
+}
+
+func TestARelatedImageColumnLoadsNamedImagesAfterTheRows(t *testing.T) {
+	probe, _ := bind.NewProbe[desk]()
+	bound, err := table.New(table.NewRelatedImageColumn("photos", deskGallery{}).Limit(3)).BindTable(probe, "name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lazy := string(bound.Schema.Columns[0].Props["lazy"]); lazy != "true" {
+		t.Errorf("the column's lazy is %q", lazy)
+	}
+	states, err := bound.LazyStates(t.Context(), []any{&desk{Name: "News"}, &desk{Name: "Events"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for at, want := range []string{`[{"name":"front.jpg"}]`, "[]"} {
+		if got := string(states[at]["photos"]); got != want {
+			t.Errorf("record %d's photos are %s, want %s", at, got, want)
+		}
+	}
+
+	_, err = table.New(table.NewRelatedImageColumn("photos", deskGallery{}).Disk("local")).BindTable(probe, "name")
+	if want := "the photos column's images come with their own URLs"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("a related column that reads a disk says %v", err)
 	}
 }
 
@@ -594,7 +698,7 @@ func TestRelationshipGroupRespectsForeignKeyVisibility(t *testing.T) {
 			table.NewTextColumn(&s.WriterID).VisibleFor(func() auth.Ability[member] {
 				return func(_ context.Context, user *member) error { return auth.Allow(user.Admin) }
 			}),
-		).DefaultGroup(table.NewRelationshipGroup(&s.Writer, "name"))
+		).DefaultGroup(table.NewGroup(&s.Writer.Name))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -618,13 +722,13 @@ func TestARelationFollowsItsForeignKeyAndItsTitle(t *testing.T) {
 		constraints []string
 	}{
 		"a withheld foreign key": {func(s *story) *table.TextColumn { return table.NewTextColumn(&s.WriterID) }, []string{"title"}},
-		"a withheld title":       {func(s *story) *table.TextColumn { return table.NewRelationshipTextColumn(&s.Writer, "name") }, []string{"title", "writer"}},
+		"a withheld title":       {func(s *story) *table.TextColumn { return table.NewTextColumn(&s.Writer.Name) }, []string{"title", "writer"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			build := func(column func(s *story) *table.TextColumn) bind.Table {
 				bound, err := bindTable(t, func(s *story) *table.Table {
 					return table.New(table.NewTextColumn(&s.Title), column(s)).Filters(
-						table.NewRelationshipSelectFilter(&s.Writer, "name"),
+						table.NewRelationshipSelectFilter(&s.Writer, &s.Writer.Name),
 						table.NewQueryBuilder().Constraints(table.NewTextConstraint(&s.Title), table.NewRelationshipConstraint(&s.Writer)),
 					)
 				})
@@ -679,15 +783,15 @@ func TestWhatShowsARelationshipLeavesAClientsTableWithItsKeptOutForeignKey(t *te
 	probe, s := bind.NewProbe[story]()
 	bound, err := table.New(
 		table.NewTextColumn(&s.Title).Sortable().Searchable(),
-		table.NewRelationshipTextColumn(&s.Writer, "name").Sortable().Searchable(),
+		table.NewTextColumn(&s.Writer.Name).Sortable().Searchable(),
 		table.NewComputedTextColumn("byline", func(_ context.Context, s *story) string { return fmt.Sprint(s.WriterID) }).SortableBy(&s.Title),
 	).
-		Searchable(table.NewRelatedSearch(&s.Writer, "name")).
+		Searchable(&s.Writer.Name).
 		Filters(
-			table.NewRelationshipSelectFilter(&s.Writer, "name"),
+			table.NewRelationshipSelectFilter(&s.Writer, &s.Writer.Name),
 			table.NewQueryBuilder().Constraints(table.NewTextConstraint(&s.Title), table.NewRelationshipConstraint(&s.Writer)),
 		).
-		DefaultGroup(table.NewRelationshipGroup(&s.Writer, "name")).
+		DefaultGroup(table.NewGroup(&s.Writer.Name)).
 		BindTable(probe, "title")
 	if err != nil {
 		t.Fatal(err)
@@ -749,7 +853,7 @@ func TestTheSearchNamesWhatItLooksInThatNoColumnShows(t *testing.T) {
 			table.NewTextColumn(&s.ID),
 			table.NewTextColumn(&s.Title).Searchable(),
 			table.NewTextColumn(&s.Status).Searchable().VisibleFor(admins),
-		).Searchable(&s.ID, &s.Words, table.NewRelatedSearch(&s.Writer, "name"))
+		).Searchable(&s.ID, &s.Words, &s.Writer.Name)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -789,7 +893,7 @@ func TestAUserWhoMayNotSeeTheSearchedColumnsHasNoSearch(t *testing.T) {
 func TestACellLinksOnlyToASafeURL(t *testing.T) {
 	bound, err := bindTable(t, func(s *story) *table.Table {
 		return table.New(
-			table.NewTextColumn(&s.Status).URLFunc(func(s *story) string { return s.Title }).OpenURLInNewTab(),
+			table.NewTextColumn(&s.Status).URLFunc(func(_ context.Context, s *story) (string, error) { return s.Title, nil }).OpenURLInNewTab(),
 			table.NewTextColumn(&s.PublishedAt).Time(),
 		)
 	})
@@ -800,7 +904,10 @@ func TestACellLinksOnlyToASafeURL(t *testing.T) {
 		t.Errorf("the time column's format is %s, not \"time\"", got)
 	}
 	for url, linked := range map[string]bool{"https://example.com/status": true, "/admin/posts/1": true, "javascript:alert(1)": false, "": false} {
-		state := bound.Cells[0].State(t.Context(), &story{Title: url})
+		state, err := bound.Cells[0].State(t.Context(), &story{Title: url})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got := state != nil && state.URL != nil && *state.URL == url; got != linked {
 			t.Errorf("a cell links to %q: %v, not %v", url, got, linked)
 		}
@@ -809,12 +916,12 @@ func TestACellLinksOnlyToASafeURL(t *testing.T) {
 
 func TestARowLinksWhereItsTableSays(t *testing.T) {
 	bound, err := bindTable(t, func(s *story) *table.Table {
-		return table.New(table.NewTextColumn(&s.Title)).RecordURLFunc(func(s *story) string { return "/blog/" + s.Title })
+		return table.New(table.NewTextColumn(&s.Title)).RecordURLFunc(func(_ context.Context, s *story) (string, error) { return "/blog/" + s.Title, nil })
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := bound.RecordURL(&story{Title: "hello"}); got != "/blog/hello" {
+	if got, err := bound.RecordURL(t.Context(), &story{Title: "hello"}); err != nil || got != "/blog/hello" {
 		t.Errorf("the row links to %q", got)
 	}
 	bound, err = bindTable(t, func(s *story) *table.Table {
@@ -823,7 +930,7 @@ func TestARowLinksWhereItsTableSays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := bound.RecordURL(&story{Title: "hello"}); got != "" {
+	if got, err := bound.RecordURL(t.Context(), &story{Title: "hello"}); err != nil || got != "" {
 		t.Errorf("an unlinked row links to %q", got)
 	}
 }
@@ -833,13 +940,13 @@ type featureStory struct{}
 func TestATableSearchesAndSortsThroughItsOwnFunctionsAndTintsItsRows(t *testing.T) {
 	bound, err := bindTable(t, func(s *story) *table.Table {
 		return table.New(table.NewTextColumn(&s.Title)).
-			SearchFunc(func(_ context.Context, query *model.Builder[story], _ *writer, search string) *model.Builder[story] {
-				return query.WhereEq("title", search)
+			SearchFunc(func(_ context.Context, query *model.Builder[story], _ *writer, search string) (*model.Builder[story], error) {
+				return query.WhereEq("title", search), nil
 			}).
 			SearchOnBlur().
-			Searchable(table.NewRelatedSearch(&s.Writer, "name")).
+			Searchable(&s.Writer.Name).
 			DefaultSortBy(table.NewNamedSort("newest_first", table.SortDirectionDesc).
-				QueryFunc(func(query *model.Builder[story], _ table.SortDirection) *model.Builder[story] { return query })).
+				OrderFunc(func(query *model.Builder[story], _ table.SortDirection) *model.Builder[story] { return query })).
 			RecordColorFunc(func(s *story) schema.Color {
 				if s.Featured {
 					return schema.ColorWarning
@@ -876,13 +983,13 @@ func TestATableSearchesAndSortsThroughItsOwnFunctionsAndTintsItsRows(t *testing.
 	}
 
 	for want, build := range map[string]func(s *story) *table.Table{
-		"orders by soonest, which has no function: give it one with QueryFunc": func(s *story) *table.Table {
+		"orders by soonest, which has no function: give it one with OrderFunc": func(s *story) *table.Table {
 			return table.New(table.NewTextColumn(&s.Title)).DefaultSortBy(table.NewNamedSort("soonest", table.SortDirectionAsc))
 		},
 		"searches through its SearchFunc, which leaves its search mode unused": func(s *story) *table.Table {
 			return table.New(table.NewTextColumn(&s.Title)).SearchMode(schema.SearchModeTrigram).
-				SearchFunc(func(_ context.Context, query *model.Builder[story], _ *writer, _ string) *model.Builder[story] {
-					return query
+				SearchFunc(func(_ context.Context, query *model.Builder[story], _ *writer, _ string) (*model.Builder[story], error) {
+					return query, nil
 				})
 		},
 		"reads its search vector in a full-text search alone": func(s *story) *table.Table {
@@ -890,13 +997,13 @@ func TestATableSearchesAndSortsThroughItsOwnFunctionsAndTintsItsRows(t *testing.
 		},
 		"the table pages by cursor, which can't sort by soonest": func(s *story) *table.Table {
 			return table.New(table.NewTextColumn(&s.Title)).CursorPaginate().DefaultSortBy(table.NewNamedSort("soonest", table.SortDirectionAsc).
-				QueryFunc(func(query *model.Builder[story], _ table.SortDirection) *model.Builder[story] { return query }))
+				OrderFunc(func(query *model.Builder[story], _ table.SortDirection) *model.Builder[story] { return query }))
 		},
 		"the table's RecordColorFunc reads a *writer": func(s *story) *table.Table {
 			return table.New(table.NewTextColumn(&s.Title)).RecordColorFunc(func(*writer) schema.Color { return "" })
 		},
 		"the table's RecordURLFunc reads a *writer": func(s *story) *table.Table {
-			return table.New(table.NewTextColumn(&s.Title)).RecordURLFunc(func(*writer) string { return "" })
+			return table.New(table.NewTextColumn(&s.Title)).RecordURLFunc(func(_ context.Context, _ *writer) (string, error) { return "", nil })
 		},
 		"the props of the table's empty state, forge-empty-desk, don't encode as JSON": func(s *story) *table.Table {
 			return table.New(table.NewTextColumn(&s.Title)).EmptyState("forge-empty-desk", func() {})

@@ -1,6 +1,6 @@
 import {
     cellState,
-    colorClass,
+    recordTitle,
     recordUrl,
     type ActionItem,
     type ContainerSize,
@@ -10,34 +10,35 @@ import {
     type Resource,
     type ResourceRecord,
 } from '@halogenhq/core';
+import {
+    actionLabel,
+    hasShownAction,
+    recordActionRun,
+    rowSlots,
+    type SelectedRecords,
+} from '@halogenhq/core/action-items';
 import { actionUrl, actionsOf } from '@halogenhq/core/action-run';
-import { ROW_PROPS, type Selection } from '@halogenhq/core/table';
+import {
+    isRowClick,
+    ROW_PROPS,
+    rowTint,
+    type RowRules,
+    type Selection,
+    type RowState,
+    type RecordNesting,
+} from '@halogenhq/core/table';
 import type { Row } from '@tanstack/react-table';
 import { useCallback, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from 'react';
 import { menusOf } from '@/components/actions/action-group-menu';
 import type { ActionRunner } from '@/components/actions/action-runner';
-import {
-    isShown,
-    recordActionRun,
-    RowActions,
-    RowMenuItems,
-    rowSlots,
-    type SelectedRecords,
-} from '@/components/actions/record-actions';
+import { RowActions, RowMenuItems } from '@/components/actions/record-actions';
 import { RenderHook } from '@/components/render-hook';
-import {
-    forwardToRowLink,
-    isRowClick,
-    recordColor,
-    WithSelected,
-    type RowsContextValue,
-    type RowState,
-} from '@/components/table/data-table-cells';
-import type { EmbeddedTable } from '@/components/table/data-table';
-import type { RowRules } from '@/components/table/use-row-target';
+import { forwardToRowLink, WithSelected, type RowsContextValue } from '@/components/table/data-table-cells';
+import type { EmbeddedTable } from '@/components/table/data-table-props';
 import type { useRowExpansion } from '@/components/table/use-row-expansion';
 import { useRowKeyBindings } from '@/hooks/use-key-bindings';
 import { useTranslator } from '@/lib/i18n';
+import { toast } from '@/lib/toast';
 import type { ListFeatures } from '@/lib/table-features';
 
 const ROW_ACTIONS_LABELED_FROM: ContainerSize = '4xl';
@@ -58,6 +59,8 @@ type Options = {
     // The resource's address, which its records' are under, and the list's own.
     base: string;
     listBase: string;
+    // The list's query, which the links to its records carry.
+    carried: string | undefined;
     panelPath: string;
     embedded?: EmbeddedTable;
     runner: ActionRunner;
@@ -71,6 +74,9 @@ type Options = {
     rules: RowRules;
     expansion: ReturnType<typeof useRowExpansion>;
     hasRowHooks: boolean;
+    nesting: RecordNesting | undefined;
+    // The column that the tree's levels show in.
+    treeColumn: string | undefined;
     // The rows move by their handles, and set what a click on them does aside.
     reordering: boolean;
     // Previews the record whose route key is given in the View modal.
@@ -88,6 +94,7 @@ export function useRowsContext({
     recordVersions,
     base,
     listBase,
+    carried,
     panelPath,
     embedded,
     runner,
@@ -100,6 +107,8 @@ export function useRowsContext({
     rules,
     expansion,
     hasRowHooks,
+    nesting,
+    treeColumn,
     reordering,
     onPreview,
 }: Options): { rows: RowsContextValue; stateOf: RowStateOf } {
@@ -122,6 +131,7 @@ export function useRowsContext({
         return {
             key: row.id,
             record,
+            title: recordTitle(resource, record),
             url,
             target: reordering ? null : rules.rowTarget(record),
             actions,
@@ -129,7 +139,10 @@ export function useRowsContext({
             canSelect,
             canUpdate: !reordering && !embedded && resource.table.readOnly !== true && rules.allows(record, 'update'),
             clicks: !reordering && rules.clicks(record, canSelect),
-            expanded: !!expansion.expanded[row.id],
+            opens: reordering ? null : rules.rowAction(record),
+            expands: expansion.rowExpands(record),
+            expanded: expansion.rowExpands(record) && !!expansion.expanded[row.id],
+            tree: nesting?.place(row.id) ?? null,
         };
     };
 
@@ -146,12 +159,15 @@ export function useRowsContext({
     // View only show inline where no row opens its record, as in a table without a record URL.
     const rowsOpenRecords = records.data.some((record) => rules.rowTarget(record) !== null);
     const slots = useMemo(() => rowSlots(rowItems, rowsOpenRecords), [rowItems, rowsOpenRecords]);
-    const menus = useMemo(() => [slots.primary, slots.menu].flatMap((item) => (item ? menusOf(item) : [])), [slots]);
+    const menus = useMemo(() => {
+        const items = [slots.primary, slots.menu].filter((item) => item !== undefined);
+        return [...new Set(items.flatMap(menusOf))];
+    }, [slots]);
     const fills = (item: ActionItem | undefined) =>
-        !!item && records.data.some((record) => isShown(item, recordActions[rules.key(record)] ?? NO_STATES));
+        !!item && records.data.some((record) => hasShownAction(item, recordActions[rules.key(record)] ?? NO_STATES));
     const hasPrimary = fills(slots.primary);
     const hasMenu = fills(slots.menu);
-    const { expands, expandToggle, expansion: expansionOf, toggleExpanded } = expansion;
+    const { expandToggle, expansion: expansionOf, toggleExpanded } = expansion;
     const tableProp = embedded?.prop;
     const withoutLinks = !!embedded?.choosing;
     const choosesOne = embedded?.choosing?.multiple === false;
@@ -163,9 +179,19 @@ export function useRowsContext({
                 running,
                 modal: null,
             };
-            return { items: rowItems, states: actions, resource, record, recordUrl: url, runner, selected, tableProp };
+            return {
+                items: rowItems,
+                states: actions,
+                resource,
+                record,
+                recordUrl: url,
+                list: carried,
+                runner,
+                selected,
+                tableProp,
+            };
         },
-        [rowItems, resource, tableProp],
+        [rowItems, resource, carried, tableProp],
     );
     // Those that any row shows.
     const keyed = tableActions.filter(
@@ -176,14 +202,21 @@ export function useRowsContext({
         const row = shownRows.find(({ id }) => id === key);
         const { keys } = selection.getSnapshot();
         const selected = { isEmpty: keys.size === 0, keys: () => [...keys] };
-        return row ? recordActionRun(runOf(stateOf(row), selected), t) : null;
+        return row ? recordActionRun(runOf(stateOf(row), selected), t, toast) : null;
     });
 
+    const { recordClick } = rules;
+    const toggleBranch = nesting?.toggle;
     const rows = useMemo((): RowsContextValue => {
         const readsSelection = tableActions.some((action) => action.selectedRecordsField);
         const withSelected = (shown: (selected?: SelectedRecords) => ReactNode) =>
             readsSelection ? <WithSelected>{shown}</WithSelected> : shown();
-        const recordClick = resource.table.recordClick ?? 'page';
+        const columnAction: RowsContextValue['columnAction'] = (row, name, selected) => {
+            const action = tableActions.find((candidate) => candidate.name === name);
+            const { states, run } = recordActionRun(runOf(row, selected), t, toast);
+            if (!action || !states[name] || states[name].disabled) return null;
+            return { label: actionLabel(action, t), run: (trigger) => run(action, trigger) };
+        };
         return {
             selection,
             selectRow: (key, isSelected, range) =>
@@ -191,22 +224,17 @@ export function useRowsContext({
             choosesOne,
             linkColumns,
             title,
+            tree: toggleBranch ? { column: treeColumn, toggle: toggleBranch, focusable: reordering } : null,
             withoutLinks,
             panelPath,
             focusableLinks: cards,
-            newTab: resource.table.openRecordUrlInNewTab === true,
-            columnAction: (row, name, selected) => {
-                const action = tableActions.find((candidate) => candidate.name === name);
-                const { states, run } = recordActionRun(runOf(row, selected), t);
-                if (!action || !states[name] || states[name].disabled) return null;
-                return { label: action.label, run: (trigger) => run(action, trigger) };
-            },
+            columnAction,
             readsSelection: (name) => !!tableActions.find((action) => action.name === name)?.selectedRecordsField,
             edit: (row, column) => {
-                if (!row.canUpdate || cellState(row.record, column.name)?.disabled === true) return null;
+                if (!row.canUpdate || cellState(row.record, column)?.disabled === true) return null;
                 return {
-                    url: `${recordUrl(listBase, resource, row.record)}/columns/${encodeURIComponent(column.name)}`,
-                    optionsUrl: `${listBase}/columns/${encodeURIComponent(column.name)}/options`,
+                    url: `${recordUrl(listBase, resource, row.record)}/columns/${encodeURIComponent(column)}`,
+                    optionsUrl: `${listBase}/columns/${encodeURIComponent(column)}/options`,
                     slug: resource.slug,
                     keyName: resource.recordRouteKeyName,
                     key: row.key,
@@ -217,39 +245,45 @@ export function useRowsContext({
                 };
             },
             expandToggle,
-            actions: (row, inline) => {
+            actions: (row, place) => {
                 const actions = withSelected((selected) => (
                     <RowActions
                         {...runOf(row, selected)}
                         view="link"
                         slots={slots}
                         reserved={{ primary: hasPrimary, menu: hasMenu }}
-                        inline={inline}
+                        inline={place === 'inline'}
+                        only={place === 'primary' || place === 'menu' ? place : undefined}
                     />
                 ));
-                if (!hasRowHooks) return actions;
+                if (!hasRowHooks || place === 'primary') return actions;
                 return (
-                    <div className="flex items-center justify-end gap-3">
+                    <div className="flex items-center justify-end gap-2">
                         <RenderHook hook="tableRecordActionsBefore" recordKey={row.key} />
                         {actions}
                         <RenderHook hook="tableRecordActionsAfter" recordKey={row.key} />
                     </div>
                 );
             },
+            hooks: (row) =>
+                hasRowHooks && (
+                    <div className="flex items-center justify-end gap-2">
+                        <RenderHook hook="tableRecordActionsBefore" recordKey={row.key} />
+                        <RenderHook hook="tableRecordActionsAfter" recordKey={row.key} />
+                    </div>
+                ),
+            hasPrimaryAction: hasPrimary,
             menus,
             menuItems: (row, group, trigger) =>
                 withSelected((selected) => <RowMenuItems {...runOf(row, selected)} group={group} trigger={trigger} />),
-            expands,
             expansion: expansionOf,
-            tint: (record, index) => {
-                const color = recordColor(record);
-                if (color) return colorClass(color, 'tint');
-                return resource.table.striped && index % 2 === 1 ? 'bg-inset' : undefined;
-            },
+            tint: (record, index, surface) =>
+                rowTint(record, index, { striped: resource.table.striped === true, surface }),
             click: (event, row) => {
-                if (recordClick === 'page') return forwardToRowLink(event);
-                if (event.type !== 'click' || !isRowClick(event) || !row.clicks) return;
-                if (recordClick === 'select') selection.toggleRow(row.key);
+                if (recordClick === 'page' && row.opens === null) return forwardToRowLink(event);
+                if (event.type !== 'click' || !isRowClick(event.currentTarget, event) || !row.clicks) return;
+                if (row.opens !== null) columnAction(row, row.opens)?.run(event.currentTarget);
+                else if (recordClick === 'select') selection.toggleRow(row.key);
                 else if (recordClick === 'expand') toggleExpanded(row.key);
                 else latest.current.onPreview(row.key);
             },
@@ -257,18 +291,21 @@ export function useRowsContext({
     }, [
         selection,
         resource,
+        recordClick,
         tableActions,
         runOf,
         listBase,
         linkColumns,
         title,
+        toggleBranch,
+        treeColumn,
+        reordering,
         withoutLinks,
         choosesOne,
         panelPath,
         cards,
         t,
         infinite,
-        expands,
         expandToggle,
         expansionOf,
         toggleExpanded,

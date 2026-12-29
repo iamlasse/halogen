@@ -95,8 +95,8 @@ func TestAPanelRefusesEveryFieldThatIsntAColumnAtOnce(t *testing.T) {
 		`the admin panel's posts resource`,
 		`its title field's UniqueWhere narrows a query of another model than post: write it over *model.Builder[post]`,
 		`post's body column is "content" in JSON: tag it json:"body"`,
-		`the form's component 3: a field of type string isn't a column of post`,
-		`the form's component 4: a field of type string isn't a column of post`,
+		`go/panel_test.go:85: halogen: the admin panel's posts resource: its form: a field of type string isn't a column of post`,
+		`go/panel_test.go:86: halogen: the admin panel's posts resource: its form: a field of type string isn't a column of post`,
 		`the table has two columns of post's title column`,
 		`the admin panel has no renderer`,
 	} {
@@ -147,7 +147,7 @@ func TestAPanelRefusesAResourceWithNoTableOrAnIDThatIsntKebabCase(t *testing.T) 
 	message := boot(t, halogen.NewPanel("Admin", everyone).Resources(posts))
 	for _, want := range []string{
 		`the panel's ID "Admin" isn't in kebab case`,
-		`it has no table: give it one with Table`,
+		`it has no form and no table, so no pages`,
 		`its slug "Blog_Posts" isn't in kebab case: set one with Slug, such as "blog-posts"`,
 	} {
 		if !strings.Contains(message, want) {

@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://halogenhq.dev/conformance/http/case.schema.json",
     "title": "HTTP conformance case",
-    "description": "A case of conformance/http: requests that a Halogen panel answers the same in every language, sent in order to the app that runs the case's area, each case on the app's seed in a database of its own and with the environment it names. The Forge runs every area but smoke/, whose cases each Shop runs. A step sends the cookies that its persona's steps before it set, as a browser does. Expected values match exactly, but \"$any\", which matches any value, \"$absent\", for a key that its object doesn't have, an object's \"$etc\": true, which allows keys that it doesn't name, and { \"$contains\": [..] }, which matches a list that holds an item for each of its own, and { \"$capture\": \"name\" } in a JSON body, in a page's props or flash, or for a header, which matches any text, or a number outside the headers, and keeps it for the path, the headers and the JSON body of the steps after it, as {name}.",
+    "description": "A case of conformance/http: requests that a Halogen panel answers the same in every language, sent in order to the app that runs the case's area, each case on the app's seed in a database of its own and with the environment it names. The Forge runs every area but smoke/, whose cases each Shop runs. A step sends the cookies that its persona's steps before it set, as a browser does. Expected values match exactly, but \"$any\", which matches any value, \"$absent\", for a key that its object doesn't have, an object's \"$etc\": true, which allows keys that it doesn't name, and { \"$contains\": [..] }, which matches a list that holds an item for each of its own, and { \"$capture\": \"name\" } in a JSON body, in a page's props or flash, or for a header, which matches any text, or a number outside the headers, and keeps it for the path, the headers, the form and the JSON body of the steps after it, as {name}.",
     "type": "object",
     "required": ["description", "steps"],
     "additionalProperties": false,
@@ -62,10 +62,20 @@
                     "pattern": "^/",
                     "description": "The page the request is sent from, its Referer, where a redirect back leads."
                 },
+                "travel": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The seconds that pass before the request, by the app's own clock, which stands still from then on."
+                },
+                "ip": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f.:]+$",
+                    "description": "The IPv4 or IPv6 address that the request comes from, for a limit by network, rather than the test client's."
+                },
                 "json": { "description": "A JSON body, sent with Accept: application/json unless the request is an Inertia visit. {name} in a text stands for what an earlier step captured under that name, and a text that is {name} alone becomes the value itself, a number too." },
                 "form": {
                     "type": "object",
-                    "description": "A form body, multipart when the request uploads files.",
+                    "description": "A form body, multipart when the request uploads files. {name} in a text stands for what an earlier step captured under that name.",
                     "additionalProperties": { "type": ["string", "number", "boolean"] }
                 },
                 "body": { "type": "string", "description": "A body sent as it is, such as one that doesn't parse, of the Content-Type that the headers name." },
@@ -94,7 +104,11 @@
                         "except": { "type": "array", "items": { "type": "string" } }
                     }
                 },
-                "followRedirects": { "type": "boolean", "description": "Whether the request follows redirects, as a browser does." }
+                "followRedirects": { "type": "boolean", "description": "Whether the request follows redirects, as a browser does." },
+                "passkey": {
+                    "enum": ["create", "get"],
+                    "description": "The case's authenticator answers the WebAuthn options that the step before answered, as `navigator.credentials.create` or `get` does, into the JSON body's `credential`. The case has one passkey, made by `create`, whose counter grows with each `get`."
+                }
             },
             "not": { "anyOf": [{ "required": ["json", "form"] }, { "required": ["body", "json"] }, { "required": ["body", "form"] }] }
         },
@@ -113,7 +127,8 @@
         "response": {
             "type": "object",
             "required": ["status"],
-            "additionalProperties": false,
+            "$ref": "#/$defs/languages",
+            "unevaluatedProperties": false,
             "properties": {
                 "status": { "type": "integer", "minimum": 100, "maximum": 599 },
                 "headers": {
@@ -131,22 +146,55 @@
                         ]
                     }
                 },
-                "redirect": { "type": "string", "description": "Where a redirect leads: a path of the app, or a URL." },
+                "redirect": {
+                    "description": "Where a redirect leads: a path of the app, or a URL. An object holds the URL without its query, as the header has it, and the query's parameters, matched as json is, such as the code that an OAuth client gets.",
+                    "anyOf": [
+                        { "type": "string" },
+                        {
+                            "type": "object",
+                            "required": ["url", "query"],
+                            "additionalProperties": false,
+                            "properties": { "url": { "type": "string" }, "query": { "type": "object" } }
+                        }
+                    ]
+                },
                 "component": { "type": "string", "description": "The Inertia page's component, such as Halogen/Resources/Index." },
                 "props": { "description": "The page's props, but errors, which the contract validates too." },
                 "flash": { "description": "The page's flash data." },
                 "errors": { "description": "The page's validation errors, by field." },
                 "json": { "description": "A JSON body." },
+                "body": { "type": "string", "description": "The body as it is, such as an empty one." },
                 "stream": {
                     "type": "array",
                     "description": "The chunks of a body of the AI SDK's UI message stream: the JSON of each server-sent `data:` line in order, each a MessageChunk of the contract, matched as json is. The body ends with `data: [DONE]`, which the list leaves out.",
                     "items": {}
                 },
-                "rust": { "$ref": "#/$defs/accepted" },
-                "go": { "$ref": "#/$defs/accepted" }
+                "resetLink": {
+                    "type": "object",
+                    "description": "The URL in the last password reset email that the case's requests queued, as { \"$capture\": \"name\" } keeps it for a later step to open.",
+                    "required": ["$capture"],
+                    "additionalProperties": false,
+                    "properties": { "$capture": { "type": "string", "pattern": "^[a-zA-Z]+$" } }
+                },
+                "verificationLink": {
+                    "type": "object",
+                    "description": "The URL in the last verification email that the case's requests queued, as { \"$capture\": \"name\" } keeps it for a later step to open.",
+                    "required": ["$capture"],
+                    "additionalProperties": false,
+                    "properties": { "$capture": { "type": "string", "pattern": "^[a-zA-Z]+$" } }
+                }
             },
             "dependentRequired": { "props": ["component"], "flash": ["component"], "errors": ["component"] },
             "not": { "required": ["json", "stream"] }
+        },
+        "languages": {
+            "type": "object",
+            "description": "Each language's accepted difference, by the language.",
+            "properties": {
+                "rust": { "$ref": "#/$defs/accepted" },
+                "go": { "$ref": "#/$defs/accepted" },
+                "php": { "$ref": "#/$defs/accepted" }
+            }
         },
         "accepted": {
             "type": "object",

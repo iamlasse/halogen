@@ -1,20 +1,15 @@
-import type { Translator } from '@halogenhq/core';
-import { ROW_KEYS } from '@halogenhq/core/rows';
+import { type Translator, type KeyBinding, availableKeys } from '@halogenhq/core';
+import { CARD_KEYS, ROW_KEYS, TREE_KEYS } from '@halogenhq/core/rows';
 import { shortcuts, useShortcutHint } from '@ui-sdk/react/shortcuts';
 import { useId, useState } from 'react';
-import { DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
 import { Field, FieldContent, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Kbd } from '@/components/ui/kbd';
 import { Switch } from '@/components/ui/switch';
-import {
-    availableKeys,
-    pageKeyBindings,
-    useRegisteredKeyBindings,
-    useSingleKeyShortcuts,
-    type KeyBinding,
-} from '@/hooks/use-key-bindings';
-import { useHasRowNavigation } from '@/hooks/use-row-navigation';
+import { pageKeyBindings, useRegisteredKeyBindings, useSingleKeyShortcuts } from '@/hooks/use-key-bindings';
+import { useHasNavigation } from '@/hooks/use-row-navigation';
+import { SIDEBAR_KEYS, useShellSidebar } from '@/hooks/use-shell-sidebar';
 import { useTranslator } from '@/lib/i18n';
 
 // As UI SDK writes the keys for the platform, `⇧⌘P` on a Mac and `Ctrl+Shift+P` elsewhere, with the names that
@@ -41,8 +36,8 @@ function Shortcuts({ keys }: { keys: string }) {
 
 type Listed = Pick<KeyBinding, 'id' | 'label' | 'keys' | 'onRow'>;
 
-function ShortcutList({ heading, bindings }: { heading: string; bindings: Listed[] }) {
-    const t = useTranslator();
+// `onRow` says where a record's own shortcut runs.
+function ShortcutList({ heading, bindings, onRow }: { heading: string; bindings: Listed[]; onRow?: string }) {
     const id = useId();
     return (
         <section aria-labelledby={id} className="flex flex-col gap-1">
@@ -53,13 +48,11 @@ function ShortcutList({ heading, bindings }: { heading: string; bindings: Listed
                 {bindings.map((binding) => (
                     <div
                         key={binding.id}
-                        className="flex min-h-(--control-h) items-center justify-between gap-4 border-b border-border last:border-b-0"
+                        className="flex min-h-8 items-center justify-between gap-4 border-b border-border last:border-b-0"
                     >
                         <dt className="flex flex-col">
                             {binding.label}
-                            {binding.onRow && (
-                                <span className="text-xs text-muted-foreground">{t('shortcuts.on_row')}</span>
-                            )}
+                            {binding.onRow && <span className="text-xs text-muted-foreground">{onRow}</span>}
                         </dt>
                         <dd>
                             <Shortcuts keys={binding.keys} />
@@ -71,12 +64,29 @@ function ShortcutList({ heading, bindings }: { heading: string; bindings: Listed
     );
 }
 
-function rowKeys(t: Translator): Listed[] {
+function rowKeys(t: Translator, hasBranches: boolean): Listed[] {
     return [
         { id: 'previous', label: t('shortcuts.row.previous'), keys: ROW_KEYS.previous },
         { id: 'next', label: t('shortcuts.row.next'), keys: ROW_KEYS.next },
         { id: 'open', label: t('shortcuts.row.open'), keys: ROW_KEYS.open },
         { id: 'select', label: t('shortcuts.row.select'), keys: ROW_KEYS.select },
+        ...(hasBranches
+            ? [
+                  { id: 'expand', label: t('shortcuts.row.expand'), keys: TREE_KEYS.open },
+                  { id: 'collapse', label: t('shortcuts.row.collapse'), keys: TREE_KEYS.close },
+              ]
+            : []),
+    ];
+}
+
+function cardKeys(t: Translator): Listed[] {
+    return [
+        { id: 'previous', label: t('shortcuts.card.previous'), keys: CARD_KEYS.previous },
+        { id: 'next', label: t('shortcuts.card.next'), keys: CARD_KEYS.next },
+        { id: 'left', label: t('shortcuts.card.left'), keys: CARD_KEYS.left },
+        { id: 'right', label: t('shortcuts.card.right'), keys: CARD_KEYS.right },
+        { id: 'open', label: t('shortcuts.card.open'), keys: CARD_KEYS.open },
+        { id: 'select', label: t('shortcuts.card.select'), keys: CARD_KEYS.select },
     ];
 }
 
@@ -92,14 +102,16 @@ function runnable(bindings: KeyBinding[]): KeyBinding[] {
     });
 }
 
-// The rows' keys run only while a row has the focus, so the switch that turns single-key shortcuts off (WCAG 2.1.4)
-// leaves them on.
+// The rows' and the cards' keys run only while one has the focus, so the switch that turns single-key shortcuts off
+// (WCAG 2.1.4) leaves them on.
 export function ShortcutSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
     const t = useTranslator();
     const bindings = useRegisteredKeyBindings();
     const [singleKeys, setSingleKeys] = useSingleKeyShortcuts();
     const switchId = useId();
-    const hasRows = useHasRowNavigation();
+    const hasRows = useHasNavigation('rows');
+    const hasBranches = useHasNavigation('branches');
+    const hasCards = useHasNavigation('cards');
     // The shortcuts as the sheet opens, before its own layer pauses the page's, which turning single keys off in it
     // leaves listed.
     const [listed, setListed] = useState<KeyBinding[]>([]);
@@ -109,20 +121,28 @@ export function ShortcutSheet({ open, onOpenChange }: { open: boolean; onOpenCha
         if (open) setListed(runnable(bindings));
     }
     const page = pageKeyBindings(listed);
+    // The registry binds the sidebar's own keys, which a binding here would run twice.
+    const { hasToggle } = useShellSidebar();
+    const panel: Listed[] = listed.filter((binding) => binding.isPanel);
+    if (hasToggle) panel.push({ id: 'halogen:sidebar', label: t('layout.sidebar.toggle'), keys: SIDEBAR_KEYS });
     return (
         <ResponsiveDialog open={open} onOpenChange={onOpenChange}>
             <ResponsiveDialogContent className="sm:max-w-lg" initialFocus="content">
                 <DialogHeader>
                     <DialogTitle>{t('shortcuts.title')}</DialogTitle>
-                    <DialogDescription>{t('shortcuts.description')}</DialogDescription>
                 </DialogHeader>
-                <ShortcutList heading={t('shortcuts.panel')} bindings={listed.filter((binding) => binding.isPanel)} />
+                <ShortcutList heading={t('shortcuts.panel')} bindings={panel} />
                 {page.length > 0 ? (
-                    <ShortcutList heading={t('shortcuts.page')} bindings={page} />
+                    <ShortcutList
+                        heading={t('shortcuts.page')}
+                        bindings={page}
+                        onRow={t(hasCards ? 'shortcuts.on_card' : 'shortcuts.on_row')}
+                    />
                 ) : (
-                    <p className="text-muted-foreground">{t('shortcuts.none')}</p>
+                    !hasRows && !hasCards && <p className="text-muted-foreground">{t('shortcuts.none')}</p>
                 )}
-                {hasRows && <ShortcutList heading={t('shortcuts.rows')} bindings={rowKeys(t)} />}
+                {hasRows && <ShortcutList heading={t('shortcuts.rows')} bindings={rowKeys(t, hasBranches)} />}
+                {hasCards && <ShortcutList heading={t('shortcuts.cards')} bindings={cardKeys(t)} />}
                 <Field orientation="horizontal">
                     <Switch
                         id={switchId}

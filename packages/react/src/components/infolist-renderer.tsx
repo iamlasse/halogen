@@ -1,34 +1,41 @@
 import {
+    entrySpan,
     isBuiltin,
     isCustomEntry,
     isCustomLayout,
     isEntry,
     isLayout,
+    isStaticContent,
     placement,
     shownComponents,
     unreachable,
     type Component,
     type BuiltinComponent,
     type ColumnSpan,
+    type EntryComponent,
     type EntryStates,
     type Infolist,
     type LayoutComponent,
     type ResourceRecord,
+    type ResponsiveCount,
 } from '@halogenhq/core';
 import { fallbackLocale } from '@halogenhq/core/content-locales';
-import { pageCards } from '@halogenhq/core/page-cards';
+import { flexColumn, flexItem } from '@halogenhq/core/form-layout';
 import { gridColumns, gridItem, type PerSize } from '@halogenhq/core/grid';
+import { listCount, mainColumn, pageCards } from '@halogenhq/core/page-cards';
 import { WhenVisible } from '@inertiajs/react';
-import type { CSSProperties, ReactNode } from 'react';
+import { use, useMemo, type CSSProperties, type ReactNode } from 'react';
 import { EntryView, type RenderSuffixAction } from '@/components/entries/entry';
+import { FileProps } from '@/components/files/file-refresh';
 import { GridLayout } from '@/components/fields/grid';
 import { UnknownComponent } from '@/components/host-component';
 import { SectionLayout } from '@/components/fields/section';
 import { CustomLayoutView } from '@/components/layouts/custom-layout';
 import { FieldsetLayout } from '@/components/layouts/fieldset';
-import { FlexLayout, flexItem } from '@/components/layouts/flex';
+import { FlexLayout } from '@/components/layouts/flex';
+import { StaticContentView } from '@/components/layouts/static-content';
 import { TabsLayout } from '@/components/layouts/tabs';
-import { SectionBody } from '@/components/patterns/section';
+import { SectionBody, SectionCard } from '@/components/patterns/section';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
@@ -49,7 +56,12 @@ type Props = {
     // A page's infolist shows its entries in cards: its sections are cards, and the entries between them sit in a card
     // of their own.
     fillsPage?: boolean;
+    // What the record's page shows after the infolist, at the end of its main column when it has a side column.
+    after?: ReactNode;
 };
+
+// A card's facts sit closer than its sections.
+const FACTS = 'gap-x-3 gap-y-4';
 
 type Context = {
     values: Record<string, unknown>;
@@ -60,6 +72,7 @@ type Context = {
     renderHeaderAction?: RenderSuffixAction;
     // Inside a card, a section is drawn flat rather than as a card of its own.
     nested?: boolean;
+    after?: ReactNode;
 };
 
 // A lazy section asks for its entries' states as the prop `lazyEntries.<key>` once it scrolls into view.
@@ -71,9 +84,17 @@ export function InfolistRenderer({
     renderSuffixAction,
     renderHeaderAction,
     fillsPage,
+    after,
 }: Props) {
     const columns = gridColumns(infolist.columns);
-    const context = { values: record, urls: entryUrls, lazyEntries, columns, renderSuffixAction, renderHeaderAction };
+    const context: Context = {
+        values: record,
+        urls: entryUrls,
+        lazyEntries,
+        columns,
+        renderSuffixAction,
+        renderHeaderAction,
+    };
     if (!fillsPage) {
         return (
             <GridLayout columns={columns}>
@@ -82,20 +103,22 @@ export function InfolistRenderer({
         );
     }
     // The page's cards (core's `pageCards`): each run of entries between the sections sits in a card of its own.
+    const cards = pageCards(infolist.components, 'view');
+    const inColumn = !!after && cards.every((card) => card.framed) && !!mainColumn(infolist.components, 'view');
     return (
         <GridLayout columns={columns}>
-            {pageCards(infolist.components, 'view').map((card, index) =>
+            {cards.map((card, index) =>
                 card.framed ? (
                     <Items
                         key={index}
                         components={card.components}
                         columns={columns}
                         fallback="full"
-                        context={context}
+                        context={inColumn ? { ...context, after } : context}
                     />
                 ) : (
                     <div key={index} className="col-span-full min-w-0">
-                        <div data-halogen-card="" className="section-card">
+                        <SectionCard>
                             <SectionBody>
                                 <GridLayout columns={columns}>
                                     <Items
@@ -106,15 +129,24 @@ export function InfolistRenderer({
                                     />
                                 </GridLayout>
                             </SectionBody>
-                        </div>
+                        </SectionCard>
                     </div>
                 ),
             )}
+            {!inColumn && after && <div className="col-span-full flex min-w-0 flex-col gap-3 sm:gap-5">{after}</div>}
         </GridLayout>
     );
 }
 
-// `fallback` is the span of a component without a `columnSpan`. An infolist holds no fields, so a field shows nothing.
+// A formatted text without a label reads as the card's own, between rules that part it from the entries around it.
+const ARTICLE = 'not-first:border-t not-first:pt-5 not-last:border-b not-last:pb-5';
+
+function isArticle(component: EntryComponent) {
+    return component.component === 'TextEntry' && !!component.hiddenLabel && !!component.html;
+}
+
+// `fallback` is the span of a component without a `columnSpan`, where a short fact still takes one column. An infolist
+// holds no fields, so a field shows nothing.
 function Items({
     components,
     columns,
@@ -169,7 +201,11 @@ function Items({
                 </div>
             );
         }
-        const span = gridItem(columns, placement(component), fallback);
+        const span = gridItem(
+            columns,
+            placement(component),
+            fallback === 'full' && isEntry(component) ? entrySpan(component) : fallback,
+        );
         if (isLayout(component)) {
             return (
                 <div
@@ -185,13 +221,14 @@ function Items({
             return (
                 <div
                     key={`entry-${component.name}`}
-                    className={cn('min-w-0', span.className)}
+                    className={cn('min-w-0', span.className, context.nested && isArticle(component) && ARTICLE)}
                     style={span.style as CSSProperties}
                 >
                     <EntryView
                         component={component}
                         value={context.values[component.name]}
                         url={context.urls[component.name]}
+                        values={context.values}
                         fallback={fallbackLocale(context.values, component.name)}
                         renderSuffixAction={context.renderSuffixAction}
                         nested={context.nested}
@@ -214,21 +251,45 @@ function Items({
                 </div>
             );
         }
+        if (isStaticContent(component)) {
+            return (
+                <div
+                    key={`content-${index}`}
+                    className={cn('min-w-0', span.className)}
+                    style={span.style as CSSProperties}
+                >
+                    <StaticContentView component={component} />
+                </div>
+            );
+        }
         return null;
     });
 }
 
-// A section's and a tab's components are laid out in the infolist's columns, and those of a grid, a group or a fieldset
-// in its own.
+// A group that stacks its components without columns or a condition of its own.
+function isColumn(component: Component): component is Extract<BuiltinComponent, { component: 'Group' }> {
+    return (
+        isBuiltin(component) &&
+        component.component === 'Group' &&
+        !Object.values(component.columns ?? {}).some((count) => count > 1)
+    );
+}
+
+// A section's, a tab's and a step's components are laid out in the infolist's columns unless they set their own, and
+// those of a grid, a group or a fieldset in its own.
 function Layout({ component, context }: { component: LayoutComponent; context: Context }) {
     const infolistColumns = (children: Component[], context: Context) => (
-        <GridLayout columns={context.columns}>
+        <GridLayout columns={context.columns} className={cn(context.nested && FACTS)}>
             <Items components={children} columns={context.columns} fallback="full" context={context} />
         </GridLayout>
     );
-    const ownColumns = (children: Component[], columns: PerSize<number>) => (
-        <GridLayout columns={columns}>
-            <Items components={children} columns={columns} fallback={1} context={context} />
+    const laidOut = (children: Component[], columns: ResponsiveCount | undefined, context: Context) =>
+        columns && Object.keys(columns).length > 0
+            ? ownColumns(children, gridColumns(columns), context)
+            : infolistColumns(children, context);
+    const ownColumns = (children: Component[], columns: PerSize<number>, within = context) => (
+        <GridLayout columns={columns} className={cn(within.nested && FACTS)}>
+            <Items components={children} columns={columns} fallback={1} context={within} />
         </GridLayout>
     );
     switch (component.component) {
@@ -238,14 +299,18 @@ function Layout({ component, context }: { component: LayoutComponent; context: C
                     component={component}
                     invalid={false}
                     nested={context.nested}
+                    count={listCount(component.children, {
+                        ...context.values,
+                        ...(component.lazy && context.lazyEntries[component.lazy]?.values),
+                    })}
                     renderRecordAction={context.renderHeaderAction}
                 >
                     {component.lazy ? (
                         <LazySection section={component.lazy} heading={component.heading} context={context}>
-                            {(loaded) => infolistColumns(component.children, { ...loaded, nested: true })}
+                            {(loaded) => laidOut(component.children, component.columns, { ...loaded, nested: true })}
                         </LazySection>
                     ) : (
-                        infolistColumns(component.children, { ...context, nested: true })
+                        laidOut(component.children, component.columns, { ...context, nested: true })
                     )}
                 </SectionLayout>
             );
@@ -255,11 +320,23 @@ function Layout({ component, context }: { component: LayoutComponent; context: C
         case 'Flex':
             return (
                 <FlexLayout component={component}>
-                    {component.children.map((child, index) => (
-                        <div key={index} className={flexItem(component, child as { grow?: boolean | null })}>
-                            {ownColumns([child], gridColumns({}))}
-                        </div>
-                    ))}
+                    {shownComponents(component.children, 'view').map((child, index) => {
+                        const item = flexItem(component, child as { grow?: boolean | null });
+                        const after = context.after && child === mainColumn([component], 'view') && context.after;
+                        const inner = { ...context, after: undefined };
+                        const one = gridColumns({});
+                        return isColumn(child) ? (
+                            <div key={index} className={cn(item, flexColumn(component))}>
+                                <Items components={child.children} columns={one} fallback="full" context={inner} />
+                                {after}
+                            </div>
+                        ) : (
+                            <div key={index} className={cn(item, after && 'flex flex-col gap-3 sm:gap-5')}>
+                                {ownColumns([child], one, inner)}
+                                {after}
+                            </div>
+                        );
+                    })}
                 </FlexLayout>
             );
         // An infolist holds no fields, so fused ones show only what else the group holds.
@@ -282,18 +359,20 @@ function Layout({ component, context }: { component: LayoutComponent; context: C
                         )
                         .map((tab) => ({ tab, errors: 0 }))}
                     renderTab={(tab) =>
-                        infolistColumns(tab.children, {
+                        laidOut(tab.children, tab.columns, {
                             ...context,
                             nested: context.nested || (component.contained ?? true),
                         })
                     }
                 />
             );
-        // An infolist has no wizard and no fields, so one shows its steps' components as they are, and a date range
-        // shows nothing, as its pickers do.
-        case 'Wizard':
+        // Only tabs and a wizard hold a tab and a step, and an infolist has no wizard, so one anywhere else shows its
+        // components as they are.
         case 'Tab':
         case 'Step':
+            return laidOut(component.children, component.columns, context);
+        // A date range shows nothing, as its pickers do.
+        case 'Wizard':
         case 'DateRangePicker':
             return infolistColumns(component.children, context);
         default:
@@ -316,11 +395,15 @@ function LazySection({
     const writing = useIsWriting();
     const states = context.lazyEntries[section];
     if (states) {
-        return children({
-            ...context,
-            values: { ...context.values, ...states.values },
-            urls: { ...context.urls, ...states.urls },
-        });
+        return (
+            <LazyFiles section={section}>
+                {children({
+                    ...context,
+                    values: { ...context.values, ...states.values },
+                    urls: { ...context.urls, ...states.urls },
+                })}
+            </LazyFiles>
+        );
     }
     const fallback = <EntriesSkeleton label={heading} />;
     return writing ? (
@@ -330,6 +413,13 @@ function LazySection({
             {fallback}
         </WhenVisible>
     );
+}
+
+// The section's own prop holds its files.
+function LazyFiles({ section, children }: { section: string; children: ReactNode }) {
+    const refreshes = use(FileProps) !== null;
+    const props = useMemo(() => (refreshes ? [`lazyEntries.${section}`] : null), [refreshes, section]);
+    return <FileProps value={props}>{children}</FileProps>;
 }
 
 function EntriesSkeleton({ label }: { label: string }) {

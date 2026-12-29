@@ -108,7 +108,7 @@ func DescriptionInfolist(p *models.Product) *entries.Infolist {
 func CategoryInfolist(p *models.Product) *entries.Infolist {
 	return entries.New(
 		//#region infolists/text-entry/33
-		entries.NewRelationshipTextEntry(&p.Category, "name").
+		entries.NewTextEntry(&p.Category.Name).
 			Label("Category"),
 		//#endregion infolists/text-entry/33
 	)
@@ -129,5 +129,26 @@ func MarginInfolist(p *models.Product) *entries.Infolist {
 			Placeholder("No cost set").
 			VisibleFor(policies.ViewProductCost),
 		//#endregion infolists/text-entry/35
+	)
+}
+
+// IllustratedDescriptionInfolist reads the images of the description from the bucket.
+func IllustratedDescriptionInfolist(p *models.Product) *entries.Infolist {
+	return entries.New(
+		//#region infolists/text-entry/attachments
+		entries.NewTextEntry(&p.Description).
+			HTML().
+			FileAttachmentsDisk("s3").
+			FileAttachmentsVisibility(schema.FileVisibilityPublic),
+		//#endregion infolists/text-entry/attachments
+	)
+}
+
+// TranslatedSummaryInfolist shows the summary in the selected language.
+func TranslatedSummaryInfolist(p *models.Product) *entries.Infolist {
+	return entries.New(
+		//#region infolists/text-entry/translated
+		entries.NewTextEntry(&p.Summary).Translatable(),
+		//#endregion infolists/text-entry/translated
 	)
 }

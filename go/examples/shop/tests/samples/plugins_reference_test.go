@@ -15,16 +15,18 @@ import (
 	shop "shop/admin"
 	"shop/bootstrap"
 	"shop/database/factories"
-	banner "shop/docs/plugins/reference/banner"
-	boot "shop/docs/plugins/reference/boot"
-	dashboard "shop/docs/plugins/reference/dashboard"
-	links "shop/docs/plugins/reference/links"
-	reading "shop/docs/plugins/reference/reading"
-	routes "shop/docs/plugins/reference/routes"
-	"shop/docs/plugins/reference/statuslink"
-	supplier "shop/docs/plugins/reference/supplier"
-	widgets "shop/docs/plugins/reference/widgets"
-	tenants "shop/docs/tenancy/set-up/admin"
+	banner "shop/docs/extending/build-a-plugin/banner"
+	boot "shop/docs/extending/build-a-plugin/boot"
+	dashboard "shop/docs/extending/build-a-plugin/dashboard"
+	links "shop/docs/extending/build-a-plugin/links"
+	lists "shop/docs/extending/build-a-plugin/lists"
+	placement "shop/docs/extending/build-a-plugin/placement"
+	reading "shop/docs/extending/build-a-plugin/reading"
+	routes "shop/docs/extending/build-a-plugin/routes"
+	"shop/docs/extending/build-a-plugin/statuslink"
+	supplier "shop/docs/extending/build-a-plugin/supplier"
+	widgets "shop/docs/extending/build-a-plugin/widgets"
+	tenants "shop/docs/users-and-access/tenancy/set-up/admin"
 	"shop/models"
 	"shop/policies"
 	"shop/tests"
@@ -74,7 +76,9 @@ func TestTheExamplesBoot(t *testing.T) {
 	halogentest.AssertPanelBoots(t, panel().Plugins(&reading.CatalogLinks{Group: "Catalog"}))
 	halogentest.AssertPanelBoots(t, panel().Plugins(banner.New[models.User](), statuslink.New[models.User]()))
 	halogentest.AssertPanelBoots(t, shop.Panel().Plugins(supplier.SupplierCatalog{}))
+	halogentest.AssertPanelBoots(t, panel().Resources(shop.Tags()).Plugins(lists.StockAlerts{}))
 	halogentest.AssertPanelBoots(t, panel().Dashboards(dashboard.ShopDashboard()).Plugins(widgets.StockAlerts{}))
+	halogentest.AssertPanelBoots(t, panel().Plugins(placement.NewTagManager().NavigationGroup("Catalog")))
 	halogentest.AssertPanelBoots(t, routes.Panel().Renderer(react.New()))
 }
 

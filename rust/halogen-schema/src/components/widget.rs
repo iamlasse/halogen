@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroU32;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ColumnSpan, ContainerSize, DateFormat, NumberFormat, Responsive, is_false};
-use crate::props::{RecordAbilities, RecordActionStates, TableQuery};
+use super::{ColumnSpan, ContainerSize, DateFormat, NumberFormat, Responsive, StatProgress, is_false};
+use crate::props::{RecordAbilities, RecordActionStates, RecordUrls, TableQuery, TableSummaries};
 use crate::{ActionItem, Color, Form, Icon, IconNodes, Resource, Version};
 
 /// A dashboard of the panel: its widgets, and the form of the filters that they read, which the
@@ -31,11 +34,49 @@ pub struct Dashboard {
     /// Whether the filters open in a modal from the page's header, rather than above the widgets.
     #[serde(default, skip_serializing_if = "is_false")]
     pub filters_in_modal: bool,
-    /// The actions in the dashboard's header, which run on no record.
+    /// The actions in the dashboard's header that the user sees, which run on no record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub header_actions: Vec<ActionItem>,
     /// The widgets, in order.
     pub widgets: Vec<Widget>,
+    /// How the user arranges the widgets, where the panel keeps a layout for each user.
+    pub layout: Option<DashboardLayout>,
+}
+
+/// How a user arranges a dashboard: the widgets that they may add to it, and where a change goes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardLayout {
+    /// The widgets that the dashboard offers and doesn't show, in their declared order.
+    pub hidden: Vec<Widget>,
+    /// Whether the user has a layout of their own, which `DELETE {url}` drops.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub customized: bool,
+    /// The URL that takes a [`DashboardLayoutWrite`] by `PUT`, and `DELETE` to go back to the declared
+    /// layout. Both answer with a redirect to the page that sent them.
+    pub url: String,
+}
+
+/// The JSON body that arranges a dashboard for its user. A name that the dashboard doesn't have, or
+/// that the user may not see, is left out without a word. A name in it twice is refused.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DashboardLayoutWrite {
+    /// The names of the widgets that it doesn't show.
+    pub hidden: Vec<String>,
+    /// The widgets that it shows, in their order.
+    pub widgets: Vec<DashboardLayoutWidget>,
+}
+
+/// A widget that a dashboard layout shows.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DashboardLayoutWidget {
+    /// The widget's `name`.
+    pub name: String,
+    /// The width that the user chose, or none to keep the one that the widget has.
+    pub column_span: Option<ColumnSpan>,
 }
 
 /// A widget of the dashboard, or of the header or footer of a resource's page. Its data is the
@@ -47,8 +88,8 @@ pub struct Dashboard {
 pub struct Widget {
     /// The widget's key, which names its page prop `widget:{name}`.
     pub name: String,
-    /// The component that renders it: `StatsOverviewWidget`, `ChartWidget`, `TableWidget`, or the
-    /// name that the host's asset module registers a custom widget under.
+    /// The component that renders it: `StatsOverviewWidget`, `ChartWidget`, `TableWidget`,
+    /// `CalendarWidget`, or the name that the host's asset module registers a custom widget under.
     pub component: String,
     /// The widget's heading.
     pub heading: Option<String>,
@@ -97,9 +138,10 @@ pub struct WidgetLink {
     pub url: String,
 }
 
-/// The data of a `TableWidget`: its resource's schema and a page of its records, as a relation
-/// manager's tab receives them, with the record actions that the widget offers, and whether the
-/// table has a pager.
+/// The data of a `TableWidget`, and of a `CalendarWidget`, whose `query` lays the records out on the
+/// table's calendar: its resource's schema and a page of its records, as a relation
+/// manager's tab receives them, with the record actions that the widget offers, whether the table
+/// has a pager, and its columns' summaries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TableWidgetData {
@@ -115,10 +157,25 @@ pub struct TableWidgetData {
     /// the columns and the actions.
     #[serde(default, skip_serializing_if = "IconNodes::is_empty")]
     pub record_icon_nodes: IconNodes,
+    /// Where the rows lead that don't lead to `{resource}/{key}/edit`, or to the View page: where the
+    /// table's `record_url` says, to the list that opens a simple resource's modal, or nowhere for a
+    /// nested resource's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_urls: Option<RecordUrls>,
     /// The table's search, sort, filters, tab and page.
     pub query: TableQuery,
+    /// The resource's list, without a query, which **Open the list** leads to with the table's own.
+    /// None when the list can't show the same records: for a nested resource, for a widget that
+    /// narrows its query, and for a table apart from a resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_url: Option<String>,
     /// Whether the table pages its records, rather than showing the first of them alone.
     pub paginated: bool,
+    /// The summaries of the columns that summarize their values, when any of those that the widget
+    /// shows does: over the records that the widget's query, search, filters and tab keep, and over
+    /// the page's when they take several pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summaries: Option<TableSummaries>,
 }
 
 /// The data of a `StatsOverviewWidget`.
@@ -163,7 +220,8 @@ pub struct Stat {
     pub description_values: BTreeMap<String, FormattedValue>,
     /// The icon beside the description.
     pub description_icon: Option<Icon>,
-    /// The color of the description and of the sparkline, unless they set their own.
+    /// The color of the description and of the sparkline, unless they set their own, and of the target's
+    /// bar, unless its thresholds do.
     pub color: Option<Color>,
     /// The color of the description and its icon.
     pub description_color: Option<Color>,
@@ -174,6 +232,89 @@ pub struct Stat {
     pub chart: Vec<f64>,
     /// How the value compares with the one of the period before it.
     pub comparison: Option<StatComparison>,
+    /// The target that the value fills a bar toward.
+    pub progress: Option<StatProgress>,
+    /// The range that the value and its comparison cover, one of `ranges`: the one that the viewer
+    /// picked, which the query string carries as `{widget}[range]=value`, or the stat's default.
+    pub range: Option<StatRange>,
+    /// The ranges that the viewer picks from to reload the widget, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<StatRange>,
+}
+
+/// A range that a stat covers, up to the current moment, which the wire and the query string carry
+/// as `30d`, `mtd`, `qtd` or `ytd`. The month, the quarter and the year start at midnight in the
+/// panel's time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr)]
+pub enum StatRange {
+    /// The last days, of 24 hours each, which [`StatRange::days`] gives.
+    Days(NonZeroU32),
+    /// The month so far, from its first day.
+    MonthToDate,
+    /// The quarter so far, from the first day of January, April, July or October.
+    QuarterToDate,
+    /// The year so far, from its first day.
+    YearToDate,
+}
+
+impl StatRange {
+    /// The last `days` days, as `StatRange::days(30)`.
+    ///
+    /// # Panics
+    ///
+    /// When `days` is zero.
+    #[track_caller]
+    pub const fn days(days: u32) -> Self {
+        match NonZeroU32::new(days) {
+            Some(days) => Self::Days(days),
+            None => panic!("a stat's range of days spans one day or more"),
+        }
+    }
+}
+
+impl fmt::Display for StatRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Days(days) => write!(f, "{days}d"),
+            Self::MonthToDate => f.write_str("mtd"),
+            Self::QuarterToDate => f.write_str("qtd"),
+            Self::YearToDate => f.write_str("ytd"),
+        }
+    }
+}
+
+/// Why a string isn't a [`StatRange`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatRangeError(String);
+
+impl fmt::Display for StatRangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` isn't a stat's range, such as `30d`, `mtd`, `qtd` or `ytd`",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for StatRangeError {}
+
+impl FromStr for StatRange {
+    type Err = StatRangeError;
+
+    fn from_str(range: &str) -> Result<Self, Self::Err> {
+        match range {
+            "mtd" => Ok(Self::MonthToDate),
+            "qtd" => Ok(Self::QuarterToDate),
+            "ytd" => Ok(Self::YearToDate),
+            _ => range
+                .strip_suffix('d')
+                .filter(|days| days.bytes().all(|digit| digit.is_ascii_digit()) && !days.starts_with('0'))
+                .and_then(|days| days.parse().ok())
+                .map(Self::Days)
+                .ok_or_else(|| StatRangeError(range.to_owned())),
+        }
+    }
 }
 
 /// How the renderer writes a value that a number or a timestamp gives, in the reader's locale and a
@@ -339,6 +480,10 @@ pub struct ChartDataset {
     /// The points of a scatter or bubble chart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<ChartPoint>,
+    /// The list of the records behind each value or point, in their order, `None` for one without a
+    /// list. Empty when none has one that the user may open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<Option<String>>,
     /// Its color, or the next of the theme's chart colors.
     pub color: Option<Color>,
 }
@@ -560,6 +705,43 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn a_stat_carries_its_ranges_and_the_one_it_covers() {
+        let stat = Stat {
+            label: "New subscribers".into(),
+            value: json!(42),
+            range: Some(StatRange::MonthToDate),
+            ranges: vec![
+                StatRange::days(7),
+                StatRange::days(30),
+                StatRange::MonthToDate,
+                StatRange::QuarterToDate,
+                StatRange::YearToDate,
+            ],
+            comparison: Some(StatComparison { change: None, days: 21 }),
+            ..Stat::default()
+        };
+        assert_eq!(
+            round_trip(stat),
+            json!({
+                "label": "New subscribers",
+                "value": 42,
+                "comparison": { "change": null, "days": 21 },
+                "range": "mtd",
+                "ranges": ["7d", "30d", "mtd", "qtd", "ytd"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_stat_range_reads_only_what_the_contract_writes() {
+        for range in ["0d", "07d", "+7d", "d", "7", "7D", "mtd ", "wtd"] {
+            assert!(range.parse::<StatRange>().is_err(), "{range}");
+        }
+        assert_eq!("90d".parse(), Ok(StatRange::days(90)));
+        assert_eq!("ytd".parse(), Ok(StatRange::YearToDate));
     }
 
     #[test]

@@ -1,4 +1,5 @@
-import { type PresenceMember, initials } from '@halogenhq/core';
+import { avatarClass, type PresenceMember, initials } from '@halogenhq/core';
+import type { LiveFields } from '@halogenhq/core/realtime';
 import { createContext, useContext } from 'react';
 import type { Presence } from '@/hooks/use-field-focus';
 import { Avatar, AvatarFallback, AvatarGroup, AvatarGroupCount, AvatarImage } from '@/components/ui/avatar';
@@ -30,7 +31,9 @@ export function PresenceAvatars({
                     {/* An image, which the tooltip may name: a plain element may not take a name. */}
                     <TooltipTrigger render={<Avatar size={size} role="img" />}>
                         {member.avatarUrl && <AvatarImage src={member.avatarUrl} alt="" />}
-                        <AvatarFallback aria-hidden="true">{initials(member.name)}</AvatarFallback>
+                        <AvatarFallback aria-hidden="true" className={avatarClass(member.name)}>
+                            {initials(member.name)}
+                        </AvatarFallback>
                     </TooltipTrigger>
                     <TooltipContent>{member.name}</TooltipContent>
                 </Tooltip>
@@ -50,16 +53,6 @@ export function RecordPresence({ presence }: { presence: Presence }) {
         </div>
     );
 }
-
-// What a live record form tells each field's heading, by the control's `id`. `review` opens the choice between the
-// user's value and the one that another user saved. The collaborative fields' documents sync under the record's URL and
-// presence channel.
-export type LiveFields = {
-    focusedOn: (id: string) => PresenceMember[];
-    conflictOf: (id: string) => { by?: PresenceMember } | undefined;
-    review: () => void;
-    record: { url: string; presence: string };
-};
 
 export const LiveFieldsContext = createContext<LiveFields | null>(null);
 

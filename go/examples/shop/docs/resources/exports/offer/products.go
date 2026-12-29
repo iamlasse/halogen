@@ -1,9 +1,9 @@
-// Package admin holds the products that export their table of the Go edition's page "Export records"
-// (docs/go/resources/exports.md).
+// Package admin holds the products that export their table of the page "Exporting" (docs/resources/exporting.md).
 package admin
 
 //#region resources/exports/1
 import (
+	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/export"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/table"
@@ -13,9 +13,9 @@ import (
 )
 
 // Products is the catalog, whose list downloads as the table shows it.
-func Products() *Resource[models.Product] {
+func Products() *halogen.Resource[models.Product, models.User] {
 	return panels.NewResource[models.Product]().
-		Policy(Policy[models.Product]{
+		Policy(halogen.Policy[models.Product, models.User]{
 			ViewAny: policies.ViewAnyProducts,
 			Create:  policies.CreateProduct,
 			Update:  policies.UpdateProduct,
@@ -29,7 +29,7 @@ func Products() *Resource[models.Product] {
 		Table(func(p *models.Product) *table.Table {
 			return table.New(
 				table.NewTextColumn(&p.Name).Description(&p.SKU).Searchable(),
-				table.NewRelationshipTextColumn(&p.Category, "name").Label("Category"),
+				table.NewTextColumn(&p.Category.Name).Label("Category"),
 				table.NewTextColumn(&p.Price).Money("USD").Sortable(),
 				table.NewTextColumn(&p.Stock).Numeric(0).Sortable(),
 			)

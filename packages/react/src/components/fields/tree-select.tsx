@@ -1,20 +1,18 @@
-import { errorId, type FieldProps, type SelectOption, type TreeSelect } from '@halogenhq/core';
+import { fieldUrl, type FieldProps, type SelectOption, type TreeSelect } from '@halogenhq/core';
+import { nestOptions, optionAncestors, toKey } from '@halogenhq/core/choices';
 import { Tree, TreeGroup, TreeItem, TreeItemIndicator, TreeItemLabel, type TreeItemData } from '@ui-sdk/react/tree';
-import { ChevronDownIcon, ChevronRightIcon } from 'lucide-react';
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
-import { controlState } from '@/components/fields/control-state';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
-import { toKey } from '@/components/fields/select';
 import { ClearButton } from '@/components/fields/select-parts';
-import { Button } from '@/components/ui/button';
-import { Field, FieldDescription, FieldError } from '@/components/ui/field';
+import { SelectButton } from '@/components/patterns/select';
+import { FieldDescription } from '@/components/ui/field';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { cn } from '@/lib/cn';
 import { useJson } from '@/lib/http';
 import { useTranslator } from '@/lib/i18n';
 
-// `optionsUrl` is the URL of the form's owner, under which the tree loads its records. `recordKey` goes with the load of a tree
-// that ignores the record being edited.
+// `optionsUrl` is the URL of the form's owner, under which the tree loads its records. `recordKey` names the
+// record that the form edits.
 type Props = FieldProps<TreeSelect> & {
     optionsUrl: string;
     optionLabel?: string;
@@ -34,42 +32,34 @@ export function TreeSelectField({
     disabled,
     ...props
 }: Props) {
-    const { name, relationship, nullable, required, placeholder, expanded } = component;
+    const { name, nullable, required, placeholder, expanded } = component;
     const t = useTranslator();
     const trigger = useRef<HTMLButtonElement>(null);
     const [open, setOpen] = useState(false);
-    const options = useTreeOptions(
-        `${props.optionsUrl}/fields/${encodeURIComponent(name)}/options`,
-        relationship.ignoreRecord && props.recordKey !== undefined ? { record: props.recordKey } : {},
-    );
-    const items = useMemo(() => nest(options.items), [options.items]);
+    const options = useTreeOptions(fieldUrl(props.optionsUrl, name, 'options', props.recordKey));
+    const items = useMemo(() => nestOptions(options.items), [options.items]);
     const chosen = toKey(value);
     const label =
         chosen === null
-            ? (placeholder ?? '—')
+            ? (placeholder ?? (disabled ? '—' : t('forms.fields.select.placeholder')))
             : (options.items.find((option) => option.value === chosen)?.label ?? props.optionLabel ?? chosen);
     const clearable = nullable && !required && chosen !== null && !disabled;
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
+        <>
             <div className="relative">
                 <Popover open={open} onOpenChange={setOpen}>
                     <PopoverTrigger
                         render={
-                            <Button
+                            <SelectButton
                                 ref={trigger}
                                 id={id}
                                 type="button"
-                                variant="outline"
                                 disabled={disabled}
                                 onBlur={onBlur}
                                 aria-invalid={!!error}
                                 aria-describedby={ariaDescribedBy}
-                                className={cn(
-                                    'h-control w-full justify-between border-input font-normal aria-invalid:border-danger max-md:text-base',
-                                    controlState({ disabled }),
-                                )}
+                                className="max-md:text-base"
                             />
                         }
                     >
@@ -92,7 +82,7 @@ export function TreeSelectField({
                                 aria-label={component.label}
                                 items={items}
                                 value={chosen}
-                                defaultExpanded={expanded ? branches(items) : ancestors(options.items, chosen)}
+                                defaultExpanded={expanded ? branches(items) : optionAncestors(options.items, chosen)}
                                 expandOnPress={false}
                                 onValueChange={(next: string | null) => {
                                     onChange(next);
@@ -113,17 +103,19 @@ export function TreeSelectField({
                     />
                 )}
             </div>
-            <FieldHelperText component={component} id={id} value={value} />
             {options.failed && <FieldDescription role="alert">{t('forms.fields.select.failed')}</FieldDescription>}
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </Field>
+        </>
     );
 }
 
 function Items({ items }: { items: TreeItemData[] }) {
     return items.map((item) => (
-        <TreeItem key={item.value} value={item.value}>
-            <TreeItemLabel className="flex items-center gap-1 rounded-md px-2 py-1.5 text-sm data-[selected]:bg-accent data-highlighted:bg-muted">
+        <TreeItem
+            key={item.value}
+            value={item.value}
+            className="outline-none [&:focus-visible>[data-slot=tree-label]]:bg-accent"
+        >
+            <TreeItemLabel className="group/label flex items-center gap-1 rounded-md px-2 py-1.5 text-sm hover:bg-accent">
                 {item.children ? (
                     <TreeItemIndicator className="text-muted-foreground data-expanded:rotate-90">
                         <ChevronRightIcon className="size-4 rtl:-scale-x-100" />
@@ -132,6 +124,7 @@ function Items({ items }: { items: TreeItemData[] }) {
                     <span className="size-4 shrink-0" />
                 )}
                 {item.label}
+                <CheckIcon aria-hidden="true" className="ms-auto hidden size-4 group-data-[selected]/label:block" />
             </TreeItemLabel>
             {item.children && (
                 <TreeGroup className="ps-4">
@@ -142,42 +135,12 @@ function Items({ items }: { items: TreeItemData[] }) {
     ));
 }
 
-// Each option goes under the one whose value is its `parent`.
-export function nest(options: SelectOption[]): TreeItemData[] {
-    const children = new Map<string | null, SelectOption[]>();
-    for (const option of options) {
-        const parent = option.parent ?? null;
-        children.set(parent, [...(children.get(parent) ?? []), option]);
-    }
-    // Only what hangs from the root shows, so an option whose parent is missing leaves with its own children.
-    const under = (parent: string | null): TreeItemData[] =>
-        (children.get(parent) ?? []).map((option) => {
-            const nested = under(option.value);
-            return nested.length > 0
-                ? { value: option.value, label: option.label, children: nested }
-                : { value: option.value, label: option.label };
-        });
-    return under(null);
-}
-
 function branches(items: TreeItemData[]): string[] {
     return items.flatMap((item) => (item.children ? [item.value, ...branches(item.children)] : []));
 }
 
-// They start expanded, so that the chosen option shows.
-function ancestors(options: SelectOption[], value: string | null): string[] {
-    const parents = new Map(options.map((option) => [option.value, option.parent ?? null]));
-    const above: string[] = [];
-    let parent = value === null ? null : (parents.get(value) ?? null);
-    while (parent !== null && !above.includes(parent)) {
-        above.push(parent);
-        parent = parents.get(parent) ?? null;
-    }
-    return above;
-}
-
-function useTreeOptions(url: string, params: Record<string, string>) {
-    const { data, error, loading } = useJson<unknown>(url, { params });
+function useTreeOptions(url: string) {
+    const { data, error, loading } = useJson<unknown>(url);
     const items = Array.isArray(data) ? (data as SelectOption[]) : [];
     return { items, loading, failed: error !== undefined || (!loading && !Array.isArray(data)) };
 }

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { router, type VisitOptions } from '@inertiajs/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,6 +14,7 @@ import {
 } from './action-run';
 import type { Action, ActionItem } from './contract.gen';
 import type { Translator } from './i18n';
+import { onRetry } from './part-load-error';
 
 const action = (name: string, rest: Partial<Action> = {}): Action => ({
     name,
@@ -41,7 +43,7 @@ describe('createActionRun', () => {
         const listener = vi.fn();
         session.subscribe(listener);
         const onSuccess = vi.fn();
-        session.run(action('publish'), '/admin/posts/7/actions/publish', { version: 3, onSuccess });
+        session.run(action('publish'), '/admin/posts/7/actions/publish', null, { version: 3, onSuccess });
         const [url, body, visit] = sent();
         expect(url).toBe('/admin/posts/7/actions/publish?version=3');
         expect(body).toEqual({});
@@ -55,17 +57,46 @@ describe('createActionRun', () => {
         expect(listener).toHaveBeenCalledTimes(2);
     });
 
+    it('has run once the browser leaves for its file, and not on the answer of an updated server', () => {
+        const onSuccess = vi.fn();
+        const leave = (versionChange: boolean) =>
+            document.dispatchEvent(
+                new CustomEvent('inertia:location', {
+                    detail: { url: new URL('http://localhost/file'), versionChange },
+                }),
+            );
+        page().run(action('statements'), '/admin/posts/bulk-actions/statements', null, { onSuccess });
+        leave(true);
+        expect(onSuccess).not.toHaveBeenCalled();
+        leave(false);
+        const [, , visit] = sent();
+        visit.onFinish?.({} as never);
+        leave(false);
+        expect(onSuccess).toHaveBeenCalledOnce();
+    });
+
     it('opens the modal of an action that has one, whose action stays as it closes', () => {
         const onOpen = vi.fn();
         const session = page({ onOpen });
         const remove = action('delete', { requiresConfirmation: true });
-        session.run(remove, '/admin/posts/7/actions/delete', { key: '7' });
+        session.run(remove, '/admin/posts/7/actions/delete', null, { key: '7' });
         expect(post).not.toHaveBeenCalled();
         expect(onOpen).toHaveBeenCalledExactlyOnceWith(remove);
         const opened = { action: remove, url: '/admin/posts/7/actions/delete', options: { key: '7' } };
-        expect(session.getSnapshot()).toEqual({ opened, open: true, running: null });
+        expect(session.getSnapshot()).toEqual({ opened, opening: 1, open: true, running: null });
         session.setOpen(false);
-        expect(session.getSnapshot()).toEqual({ opened, open: false, running: null });
+        expect(session.getSnapshot()).toEqual({ opened, opening: 1, open: false, running: null });
+    });
+
+    it('is another opening each time, which loads the code that failed again', () => {
+        const session = page();
+        const reset = vi.fn();
+        const publish = action('publish', { requiresConfirmation: true });
+        session.run(publish, '/admin/posts/7/actions/publish', null);
+        onRetry(reset);
+        session.run(publish, '/admin/posts/7/actions/publish', null);
+        expect(reset).toHaveBeenCalledOnce();
+        expect(session.getSnapshot()).toMatchObject({ opening: 2, open: true });
     });
 
     it('opens the record action that a link names, once the page authorizes it, and no other', () => {
@@ -100,7 +131,7 @@ describe('postRun', () => {
     it("shows an optimistic run's outcome at once, and its refusal as a toast over the page", async () => {
         const optimistic = () => undefined;
         const onProcessing = vi.fn();
-        postRun('/admin/posts/7/actions/approve', runs, { optimistic }, onProcessing);
+        postRun({}, '/admin/posts/7/actions/approve', runs, { optimistic }, { onProcessing });
         await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
         const [, , visit] = sent();
         expect(visit.optimistic).toBe(optimistic);
@@ -113,10 +144,19 @@ describe('postRun', () => {
 
     it('keeps a run that flashed a refusal from its success', () => {
         const onSuccess = vi.fn();
-        postRun('/admin/posts/7/actions/publish', runs, { onSuccess });
+        postRun({}, '/admin/posts/7/actions/publish', runs, { onSuccess });
         const refused = { props: {}, flash: { toasts: [{ status: 'danger', title: 'Not yet' }] } };
         sent()[2].onSuccess?.(refused as never, undefined as never);
         expect(onSuccess).not.toHaveBeenCalled();
+    });
+
+    it('shows the errors of a run without a form as toasts', () => {
+        postRun({}, '/admin/posts/7/actions/replicate', runs, {});
+        sent()[2].onError?.({ slug: 'The slug has already been taken.' });
+        expect(notify).toHaveBeenCalledExactlyOnceWith({
+            status: 'danger',
+            title: 'The slug has already been taken.',
+        });
     });
 });
 

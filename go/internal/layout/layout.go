@@ -5,6 +5,7 @@
 package layout
 
 import (
+	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"go.laravel.com/str"
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/icons"
@@ -42,6 +45,12 @@ type Shell struct {
 	CollapsedWidth string
 	WithNavigation bool
 	WithTopbar     bool
+	// Title is the page's, or "" where the renderer words it, and on a page
+	// that the renderer narrows to its form, where the title would move.
+	Title string
+	// ContentWidth is how wide the page is at most, by the name of the width,
+	// or "" for the renderer's own.
+	ContentWidth schema.Width
 	// Login is the login page's form, which the shell draws as a plain form
 	// that logs in before the bundle runs, or nil on another page.
 	Login *Login
@@ -49,8 +58,8 @@ type Shell struct {
 
 // Login is the login page's form as the shell draws it: where it
 // posts, its title, the login field with its label, its type, its default
-// and the error that a refused login gives it, the password's and "Remember
-// me"'s labels and the button's.
+// and the error that a refused login gives it, the password's label,
+// "Remember me"'s, empty for a form without it, and the button's.
 type Login struct {
 	URL, Title                   string
 	Field, FieldLabel, FieldType string
@@ -95,6 +104,9 @@ func Of(component string, props map[string]any, words func(key string) string) S
 	}
 
 	painted.Kind = "app"
+	held := pageOf(props)
+	painted.Title = held.title(component)
+	painted.ContentWidth = cmp.Or(held.Resource.MaxContentWidth, panel.MaxContentWidth)
 	if !ok {
 		return painted
 	}
@@ -118,7 +130,7 @@ func Of(component string, props map[string]any, words func(key string) string) S
 	first := Group{}
 	if _, ok := panel.HomeURL.Value(); !ok {
 		first.Items = append(first.Items, Item{
-			Label: words("pages.dashboard.title"),
+			Label: cmp.Or(optional.Value(panel.HomeLabel), words("pages.dashboard.title")),
 			Icon:  drawing(panel.IconNodes[panel.Icons[schema.IconAliasDashboardNavigationItem]]),
 		})
 	}
@@ -139,12 +151,63 @@ func Of(component string, props map[string]any, words func(key string) string) S
 	return painted
 }
 
+// page is what the props of a panel's page hold of its title and its width.
+type page struct {
+	Title     string             `json:"title"`
+	Heading   schema.PageHeading `json:"heading"`
+	Dashboard struct {
+		Title string `json:"title"`
+	} `json:"dashboard"`
+	Resource struct {
+		NavigationLabel string       `json:"navigationLabel"`
+		MaxContentWidth schema.Width `json:"maxContentWidth"`
+	} `json:"resource"`
+	View struct {
+		Title string `json:"title"`
+	} `json:"view"`
+}
+
+// title returns the first of the page's props that holds its title.
+func (p page) title(component string) string {
+	switch schema.PageComponent(component) {
+	case schema.PageComponentDashboard:
+		return p.Dashboard.Title
+	case schema.PageComponentScreensShow:
+		return p.View.Title
+	case schema.PageComponentActivityIndex:
+		return p.Resource.NavigationLabel
+	case schema.PageComponentResourcesRelated:
+		return p.Title
+	case schema.PageComponentResourcesIndex:
+		return cmp.Or(optional.Value(p.Heading.Heading), optional.Value(p.Heading.Title), p.Resource.NavigationLabel)
+	}
+
+	return ""
+}
+
+func pageOf(props map[string]any) page {
+	read := map[string]any{}
+	for _, name := range []string{"dashboard", "heading", "resource", "title", "view"} {
+		if prop, ok := props[name]; ok {
+			read[name] = prop
+		}
+	}
+	var decoded page
+	encoded, err := json.Marshal(read)
+	// A host's page may hold others under these names.
+	if err != nil || json.Unmarshal(encoded, &decoded) != nil {
+		return page{}
+	}
+
+	return decoded
+}
+
 // Inertia took the login's error from the session as it built the page, so it comes from the page's errors.
 func loginOf(props map[string]any, field string, words func(key string) string) *Login {
 	var page struct {
 		URL    string         `json:"url"`
 		Errors map[string]any `json:"errors"`
-		Form   struct {
+		Form   *struct {
 			Components []struct {
 				Name    string `json:"name"`
 				Label   string `json:"label"`
@@ -152,7 +215,7 @@ func loginOf(props map[string]any, field string, words func(key string) string) 
 			} `json:"components"`
 		} `json:"form"`
 	}
-	if encoded, err := json.Marshal(props); err != nil || json.Unmarshal(encoded, &page) != nil {
+	if encoded, err := json.Marshal(props); err != nil || json.Unmarshal(encoded, &page) != nil || page.Form == nil {
 		return nil
 	}
 	login := &Login{
@@ -162,14 +225,10 @@ func loginOf(props map[string]any, field string, words func(key string) string) 
 		FieldLabel:    words("auth.login.fields.email"),
 		FieldType:     "email",
 		PasswordLabel: words("auth.login.fields.password"),
-		RememberLabel: words("auth.login.fields.remember"),
 		SubmitLabel:   words("auth.login.actions.login"),
 	}
 	if field != "email" {
-		login.FieldLabel, login.FieldType = strings.ReplaceAll(field, "_", " "), "text"
-		if login.FieldLabel != "" {
-			login.FieldLabel = strings.ToUpper(login.FieldLabel[:1]) + login.FieldLabel[1:]
-		}
+		login.FieldLabel, login.FieldType = str.UpperFirst(strings.ReplaceAll(field, "_", " ")), "text"
 	}
 	for _, component := range page.Form.Components {
 		var label *string
@@ -185,6 +244,7 @@ func loginOf(props map[string]any, field string, words func(key string) string) 
 				login.PasswordDefault = fmt.Sprint(component.Default)
 			}
 		case "remember":
+			login.RememberLabel = words("auth.login.fields.remember")
 			label = &login.RememberLabel
 		}
 		if label != nil && component.Label != "" {

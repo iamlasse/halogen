@@ -43,7 +43,7 @@ pub(super) fn form_records(parts: FormRecords) -> TokenStream {
             };
             let (mut record, entries, infolist, lazy_sections) = match (operation, &resource.infolist) {
                 (::halogen::form::Operation::View, ::core::option::Option::Some(infolist)) => {
-                    let fields = resource.form.access(user).await?;
+                    let fields = ::halogen::macro_support::field_access(&resource.form, user).await?;
                     let hidden = move |name: &str| fields.is_hidden(name);
                     attributes.extend(resource.edit_form().plugin_values(read.record(), &hidden).await?);
                     let access = infolist_access(resource, user, read.record(), infolist).await?;
@@ -58,9 +58,12 @@ pub(super) fn form_records(parts: FormRecords) -> TokenStream {
                     (Value::Object(record), entries, ::core::option::Option::Some(access), lazy_sections)
                 }
                 _ => {
-                    let entries = resource.form.entry_states(operation, read.record(), &attributes)?;
+                    let access = ::halogen::macro_support::field_access(&resource.form, user).await?;
+                    let entries = resource.form.entry_states(operation, read.record(), &attributes, &access)?;
                     let mut record = resource.edit_form().page_record(read.record()).await?;
-                    #mutate_before_fill
+                    if let Value::Object(values) = &mut record {
+                        fill_form(values, model, user).await?;
+                    }
                     (record, entries, ::core::option::Option::None, ::std::vec::Vec::new())
                 }
             };
@@ -108,16 +111,49 @@ pub(super) fn form_records(parts: FormRecords) -> TokenStream {
 
         /// The record of a guest's View page: its route key, its title and the states of the
         /// infolist's entries outside lazy sections, with the infolist as a guest may see it on
-        /// the record, and no action, since a guest runs none.
+        /// the record, or without an infolist the form's record, which the page shows read-only
+        /// without the fields that a guest may not see, and no action, since a guest runs none.
         async fn guest_record(
             resource: &::halogen::macro_support::DeclaredResource<'_, #user>,
             read: &::halogen::macro_support::ReadRecord,
         ) -> ::laravel::Result<::halogen::macro_support::FormRecord> {
             let model = read.record().downcast_ref::<ResourceModel>()?;
-            let infolist = resource.infolist.as_ref().ok_or_else(|| ::laravel::abort(403))?;
             let attributes = match to_json(model)? {
                 Value::Object(attributes) => attributes,
                 _ => Map::new(),
+            };
+            let key = attributes
+                .get(<ResourceModel as ::laravel::model::Model>::META.key.name())
+                .cloned()
+                .unwrap_or_default();
+            let ::core::option::Option::Some(infolist) = resource.infolist.as_ref() else {
+                let access = resource.form.guest_access().await?;
+                let entries = resource.form.entry_states(
+                    ::halogen::form::Operation::View,
+                    read.record(),
+                    &attributes,
+                    &access,
+                )?;
+                let mut record = resource.edit_form().page_record(read.record()).await?;
+                if let Value::Object(record) = &mut record {
+                    record.extend(entries.values);
+                    if let ::core::option::Option::Some(title) = own_title(model) {
+                        record.insert(::halogen::schema::RECORD_TITLE.into(), Value::String(title));
+                    }
+                }
+                return ::core::result::Result::Ok(::halogen::macro_support::FormRecord {
+                    model: ::core::clone::Clone::clone(read),
+                    key,
+                    record,
+                    entry_urls: entries.urls,
+                    header_actions: ::std::vec::Vec::new(),
+                    action_states: ::std::collections::BTreeMap::new(),
+                    action_badges: ::core::default::Default::default(),
+                    can_view: true,
+                    locked_form: ::core::option::Option::None,
+                    lazy_sections: ::std::vec::Vec::new(),
+                    infolist: ::core::option::Option::None,
+                });
             };
             let access = infolist.access_to(::core::option::Option::None::<&#user>, read.record()).await?;
             let title: ::core::option::Option<::std::string::String> = #record_title_attribute;
@@ -133,10 +169,7 @@ pub(super) fn form_records(parts: FormRecords) -> TokenStream {
             }
             ::core::result::Result::Ok(::halogen::macro_support::FormRecord {
                 model: ::core::clone::Clone::clone(read),
-                key: attributes
-                    .get(<ResourceModel as ::laravel::model::Model>::META.key.name())
-                    .cloned()
-                    .unwrap_or_default(),
+                key,
                 record: Value::Object(record),
                 entry_urls: entries.urls,
                 header_actions: ::std::vec::Vec::new(),
@@ -147,6 +180,16 @@ pub(super) fn form_records(parts: FormRecords) -> TokenStream {
                 lazy_sections: infolist.lazy_sections(&access),
                 infolist: ::core::option::Option::Some(access),
             })
+        }
+
+        /// Changes `values`, the form's values of the record, as the resource's `mutate_before_fill` does.
+        async fn fill_form(
+            values: &mut Map<::std::string::String, Value>,
+            record: &ResourceModel,
+            user: &#user,
+        ) -> ::laravel::Result<()> {
+            #mutate_before_fill
+            ::core::result::Result::Ok(())
         }
 
         /// Why the record's form is locked, which the resource's `form_locked` says, if it is.
@@ -162,13 +205,14 @@ pub(super) fn form_records(parts: FormRecords) -> TokenStream {
 pub(super) fn current_version(resource: &Ident, user: &syn::Path) -> TokenStream {
     quote! {
         /// The record's version token (D24), which an action that requires one compares.
-        fn current_version(
+        async fn current_version(
             resource: &::halogen::macro_support::DeclaredResource<'_, #user>,
             model: &ResourceModel,
         ) -> ::laravel::Result<::core::option::Option<Value>> {
             resource
                 .edit_form()
                 .current_version(&::halogen::ErasedRecord::new(::core::stringify!(#resource), model))
+                .await
         }
     }
 }

@@ -14,6 +14,7 @@ import (
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/localize"
 	"halogenhq.dev/halogen/internal/messages"
+	"halogenhq.dev/halogen/internal/upload"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -21,7 +22,7 @@ import (
 // record, a JSON object from content locale to value. A plugin implements it
 // over its translations package and gives it to the panel's
 // TranslationDriver, so that Halogen names no package. Each method takes its
-// locale, since Laravel for Go keeps none of its own, and record, a pointer to
+// locale, since Laravel Go keeps none of its own, and record, a pointer to
 // the resource's model, so that the package runs the model's own mutator,
 // accessor and fallback, and dispatches its events.
 type TranslationDriver interface {
@@ -53,16 +54,15 @@ type contentLocale struct {
 	labelKey *i18n.Label
 }
 
-// ContentLocale adds locale, a BCP 47 tag such as vi, to the content
-// locales that a translatable field keeps a value in, after those that came
-// before it, labelled for the switcher at the top of the form with words or
-// a catalog's label, which reads in the reader's language: an editor may
-// write Vietnamese in an English panel. The first is the one whose value an
+// ContentLocale adds locale, a BCP 47 tag such as vi, to the content locales
+// that a translatable field keeps a value in, after those that came before it,
+// labelled for the switcher at the top of the form with: an editor may write
+// Vietnamese in an English panel. The first is the one whose value an
 // expression reads, and the one that a required field needs unless it names
 // others. A form starts in the reader's own locale when the panel lists it,
 // else in the first:
 //
-//	panel.ContentLocale("en", "English").ContentLocale("vi", forge.Label(Vietnamese))
+//	panel.ContentLocale("en", "English").ContentLocale("vi", "Vietnamese")
 //
 // The panel fails to boot when a locale isn't a BCP 47 tag, is named twice
 // or has no label, and when a form has a translatable field and the panel
@@ -155,7 +155,7 @@ func (p *panel) translationProblems(booted map[*resource]bool) []error {
 		if slices.ContainsFunc(locales[:i], func(other contentLocale) bool { return strings.EqualFold(other.code, locale.code) }) {
 			problems = append(problems, fmt.Errorf("halogen: the %s panel names the content locale %s twice: name each once", p.id, locale.code))
 		}
-		if locale.labelKey == nil && strings.TrimSpace(locale.label) == "" {
+		if strings.TrimSpace(locale.label) == "" {
 			problems = append(problems, fmt.Errorf("halogen: the %s panel's content locale %s has no label: name it, as ContentLocale(%q, \"English\")", p.id, locale.code, locale.code))
 		}
 	}
@@ -193,21 +193,21 @@ type translatedPart struct {
 
 func (r *resource) translated() []translatedPart {
 	var parts []translatedPart
-	for _, input := range r.inputs {
+	for _, input := range r.resolved.inputs {
 		if input.Translatable {
 			parts = append(parts, translatedPart{part: "field", column: input.Field.Column, required: input.RequiredLocales})
 		}
 	}
-	for _, column := range r.list.Translatable {
+	for _, column := range r.resolved.list.Translatable {
 		parts = append(parts, translatedPart{part: "column", column: column})
 	}
-	for _, filter := range r.list.Filters {
+	for _, filter := range r.resolved.list.Filters {
 		if filter.Locales {
 			parts = append(parts, translatedPart{part: "filter", column: filter.Column})
 		}
 	}
-	if r.entries.infolist != nil {
-		for _, entry := range r.entries.infolist.Translatable() {
+	if r.resolved.entries.infolist != nil {
+		for _, entry := range r.resolved.entries.infolist.Translatable() {
 			parts = append(parts, translatedPart{part: "entry", column: entry})
 		}
 	}
@@ -275,7 +275,7 @@ func (r *resource) translate(ctx context.Context, record, stored any, written *w
 		}
 		column := reflect.ValueOf(record).Elem().FieldByIndex(input.Field.Index)
 		// A copy of the stored record shares its map, which the driver mustn't change.
-		if err := setDecoded(column, held); err != nil {
+		if err := upload.SetPlain(column, held); err != nil {
 			return fmt.Errorf("halogen: the %s field's translations: %w", input.Field.Column, err)
 		}
 		sent, err := decodedMap(written.of(input.Field).Interface())
@@ -319,20 +319,6 @@ func decodedMap(value any) (map[string]any, error) {
 	}
 
 	return decoded, nil
-}
-
-func setDecoded(target reflect.Value, value any) error {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	decoded := reflect.New(target.Type())
-	if err := json.Unmarshal(encoded, decoded.Interface()); err != nil {
-		return err
-	}
-	target.Set(decoded.Elem())
-
-	return nil
 }
 
 func isBlank(value any) bool {

@@ -15,6 +15,7 @@
 //! ```
 
 mod aggregate;
+mod calendar;
 mod chart;
 pub(crate) mod filters;
 mod stats;
@@ -22,22 +23,28 @@ mod table;
 mod widget;
 
 pub use aggregate::{
-    Aggregate, AggregateQuery, Aggregates, Function, GroupRow, Grouped, Groups, MAX_GROUPS, Number, Partition,
-    PartitionLabels, PartitionValue, StatAggregate, Summable, Trend, TrendRow, TrendValue, Within,
+    Aggregate, AggregateQuery, Aggregates, Buckets, Function, GroupRow, Grouped, Groups, Moment, Number, Partition,
+    PartitionLabels, PartitionValue, StatAggregate, Stretch, Summable, Trend, TrendRow, TrendValue, Within,
 };
 pub(crate) use aggregate::{
-    OTHER, arranged, compared, decimal_average, grouped, last_buckets, other, ranked, zero_for_no_sum,
+    Held, OTHER, TrendTable, Trends, arranged, compared, decimal_average, grouped, last_buckets, other, ranked,
+    zero_for_no_sum,
 };
+pub use calendar::CalendarWidget;
 pub use chart::{ChartFilter, ChartWidget, Dataset};
 pub use halogen_macros::Widget;
 pub use stats::{EmptyState, Formatted, ListUrl, Stat, StatValue, StatsOverviewWidget};
 pub use table::{ModelQueryOf, TableWidget};
-pub(crate) use table::{TableDefaults, can_list, page as table_page};
+pub(crate) use table::{TableDefaults, can_list, named_columns, page as table_page, urls_outside_the_list};
 pub use widget::CustomWidget;
 pub use widget::{
     Context, Data, Widget, WidgetConfiguration, WidgetContent, WidgetName, WidgetOptions, WidgetPage, Widgets,
 };
-pub(crate) use widget::{Location, placement_problems, prop_name, props, resource_props};
+pub(crate) use widget::{
+    Location, hidden_by_default_problem, hidden_by_default_problems, placement_problems, prop_name, props,
+    resource_props,
+};
 pub(crate) use widget::{LoneWidget, lone};
 
-pub use crate::schema::{ChartType, Columns, ContainerSize, Curve, Interval, Responsive};
+pub use crate::schema::props::CalendarView;
+pub use crate::schema::{ChartType, Columns, ContainerSize, Curve, Interval, Responsive, StatRange};

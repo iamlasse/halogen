@@ -22,7 +22,10 @@ describe('sortable', () => {
             await view.keys('ArrowDown', 'ArrowDown');
             expect(onValueChange).not.toHaveBeenCalled();
             await view.keys('Space');
-            expect(onValueChange).toHaveBeenCalledExactlyOnceWith(['b', 'c', 'a'], expect.anything());
+            expect(onValueChange).toHaveBeenCalledExactlyOnceWith(
+                ['b', 'c', 'a'],
+                expect.objectContaining({ moved: 'a' }),
+            );
             expect(view.part('handle', 'a')!.getAttribute('aria-pressed')).toBe('false');
         } finally {
             view.unmount();
@@ -37,6 +40,23 @@ describe('sortable', () => {
             await view.keys('Enter', 'ArrowUp', 'Escape');
             expect(onValueChange).not.toHaveBeenCalled();
             expect(view.state.value).toEqual(['a', 'b', 'c']);
+        } finally {
+            view.unmount();
+        }
+    });
+
+    it.each([
+        ['a', 1, ['b', 'a', 'c']],
+        ['c', -1, ['a', 'c', 'b']],
+        ['a', -1, null],
+        ['c', 1, null],
+    ])('moves %s by %i on a press alone, unless it is at the end', (key, by, order) => {
+        const onValueChange = vi.fn();
+        const buttons = markup.replace(`<item value="${key}">`, `$&<move item="${key}" by="${by}">Move</move>`);
+        const view = mount(sortable, { value: ['a', 'b', 'c'], onValueChange }, buttons);
+        try {
+            view.part('move')!.click();
+            expect(onValueChange.mock.calls.map(([value]) => value)).toEqual(order ? [order] : []);
         } finally {
             view.unmount();
         }

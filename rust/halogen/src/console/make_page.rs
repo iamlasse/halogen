@@ -5,7 +5,7 @@ use laravel::prelude::Inject;
 use laravel::str::Str;
 
 use super::make_component::{ELEMENTS, EXTENSIONS, Listed, Module, Registration, app_tag};
-use super::project::{Flags, Note, Project, report};
+use super::project::{Flags, Note, PanelModule, Project, report};
 use super::stub::Uses;
 use crate::renderer::PanelRenderer;
 
@@ -22,7 +22,7 @@ pub(crate) enum Kind {
     Custom,
     /// The user's profile: a schema page of their name and email, and their AI access.
     Profile,
-    /// The sign-up page: a [`Registration`](crate::auth::Registration) that creates the user.
+    /// The sign-up page: a [`Registration`](crate::accounts::Registration) that creates the user.
     Registration,
     /// A schema page that registers a new tenant, with the user as its first member.
     TenantRegistration,
@@ -122,15 +122,8 @@ pub(super) async fn make_page(
 /// The model of a tenant's page: the one that `--model` names, or else the page's name without its `Register` or
 /// `Edit` and its `Profile`, as `Publication` in `RegisterPublication` and `EditPublicationProfile`.
 fn tenant_model(flags: &Flags, name: &str) -> Result<String, String> {
-    let given: Vec<&str> = [(flags.path.is_some(), "--path"), (flags.generate, "--generate")]
-        .into_iter()
-        .filter_map(|(given, flag)| given.then_some(flag))
-        .collect();
-    if !given.is_empty() {
-        return Err(format!(
-            "A tenant's page reads no model's fields, so it takes no {}.",
-            given.join(" or ")
-        ));
+    if flags.path.is_some() {
+        return Err("A tenant's page reads no model's fields, so it takes no --path.".to_owned());
     }
     if let Some(model) = &flags.model {
         return Ok(model.studly());
@@ -162,8 +155,10 @@ pub(crate) fn make(
     force: bool,
 ) -> Result<Vec<Note>, String> {
     let custom = kind == Kind::Custom;
-    let panel = panel.map(Str::studly).filter(|panel| panel != "Admin");
-    let directory = panel.as_deref().map_or_else(|| "admin".to_owned(), Str::snake);
+    let PanelModule {
+        id: panel,
+        name: directory,
+    } = PanelModule::of(panel);
     let studly = name.studly();
     let base_name = studly
         .strip_suffix("Page")
@@ -285,18 +280,15 @@ pub(crate) fn make(
             trait_path: "halogen::custom::CustomPage",
         };
         module.register(&project, &admin, &registration, &mut notes)?;
-        notes.push(Note::Warn(match module {
-            Module::Extensions(_) => format!(
-                "Describe `{props}` in resources/js/halogen/{kebab}.schema.json, from which `npx json2ts -i \
-                 'resources/js/halogen/*.schema.json' -o resources/js/halogen --unreachableDefinitions` generates its \
-                 TypeScript, and run `npm run build:halogen` to build {EXTENSIONS}."
-            ),
-            Module::Elements => format!(
-                "Describe `{props}` in resources/js/halogen/{kebab}.schema.json, from which `npx json2ts -i \
-                 'resources/js/halogen/*.schema.json' -o resources/js/halogen --unreachableDefinitions` generates its \
-                 TypeScript. {ELEMENTS} registers the page."
-            ),
-        }));
+        let registered = match module {
+            Module::Extensions(_) => format!(", and run `npm run build:halogen` to build {EXTENSIONS}"),
+            Module::Elements => format!(". {ELEMENTS} registers the page"),
+        };
+        notes.push(Note::Warn(format!(
+            "Describe `{props}` in resources/js/halogen/{kebab}.schema.json, from which `{}` generates its \
+             TypeScript{registered}.",
+            module.types_command()
+        )));
     }
     Ok(notes)
 }
@@ -336,6 +328,7 @@ mod tests {
         assert!(page.contains("impl PanelPage for SalesReportsPage {"), "{page}");
         assert!(page.contains("impl CustomPage for SalesReportsPage {"), "{page}");
         assert!(page.contains(r#"const COMPONENT: &'static str = "SalesReports";"#));
+        assert!(page.contains(r#"const OWNER: &'static str = "SalesReportsPage";"#));
         assert!(page.contains(r#"const SLUG: &'static str = "sales-reports";"#));
         assert!(page.contains(r#""Sales Reports".into()"#), "{page}");
         assert!(
@@ -656,7 +649,7 @@ mod tests {
             "{test}"
         );
         assert!(
-            test.contains(r#".assert_notified(Status::Success, "Saved.");"#),
+            test.contains(r#".assert_notified(Status::Success, "Saved");"#),
             "{test}"
         );
         assert!(!test.contains("{{"), "{test}");
@@ -725,7 +718,7 @@ mod tests {
         assert!(page.contains("impl halogen::Page for EditProfilePage {"));
         assert!(page.contains("TextInput::new(Profile::current_password)"));
         assert!(
-            without_layout(&page).contains("halogen::auth::check_current_password(user,"),
+            without_layout(&page).contains("halogen::accounts::require_password_confirmation::<User>()"),
             "{page}"
         );
         assert!(page.contains("Rule::unique(User::email).ignore(user.id)"));
@@ -859,6 +852,10 @@ mod tests {
             tenant_model(&Flags::default(), "EditProfile").unwrap_err(),
             "Name the tenant's model with --model, such as `--model Publication`."
         );
-        assert!(tenant_model(&Flags::with(true, false), "RegisterPublication").is_err());
+        let flags = Flags {
+            path: Some("src/models/publication.rs".into()),
+            ..Flags::default()
+        };
+        assert!(tenant_model(&flags, "RegisterPublication").is_err());
     }
 }

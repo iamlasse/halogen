@@ -1,33 +1,38 @@
-<script setup lang="ts">
-import { searchesOptions, selectOptions } from '@halogenhq/core/filters';
-import { computed, toRef } from 'vue';
-import { useTranslator } from '@/lib/i18n';
-import FilterSelect, { type FilterProps } from '@/components/filters/filter-select.vue';
-import Skeleton from '@/components/ui/skeleton.vue';
+<script lang="ts">
+import { lazyPart } from '@/lib/lazy';
 
-const props = defineProps<FilterProps<import('@halogenhq/core/filters').FilterOf<'SelectFilter'>>>();
+// The searching list, with its sheet and its virtual rows, loads with the first list that has a filter that searches.
+const FilterCombobox = lazyPart(() => import('@/components/filters/filter-combobox/filter-combobox.vue'));
+</script>
+
+<script setup lang="ts">
+import { searchesOptions, selectOptions, type FilterOf } from '@halogenhq/core/filters';
+import { computed } from 'vue';
+import { FilterSelect, type FilterEmits, type FilterProps, type FilterSlots } from '@/components/filters/filter-select';
+import PartSuspense from '@/components/suspense.vue';
+import { Skeleton } from '@/components/ui/skeleton';
+import { useTranslator } from '@/lib/i18n';
+
+const { filter, value, labels, labelId, popup } = defineProps<FilterProps<FilterOf<'SelectFilter'>>>();
+defineEmits<FilterEmits>();
+defineSlots<FilterSlots>();
 
 const t = useTranslator();
-const options = computed(() => selectOptions(props.filter, t));
-// shortcut: a filter that searches its options shows its skeleton, until filter-combobox ports; none of the walked
-// resources names one yet.
-const searching = computed(() => searchesOptions(props.filter, options.value));
+const options = computed(() => selectOptions(filter, t));
+const control = computed(() => ({ filter, value, labels, labelId, popup, options: options.value }));
 </script>
 
 <template>
-    <template v-if="!searching">
-        <FilterSelect
-            :filter="filter"
-            :value="value"
-            :labels="labels"
-            :label-id="labelId"
-            :popup="popup"
-            :options="options"
-            @change="$emit('change', $event)"
-        />
-    </template>
-    <template v-else>
-        <component :is="popup?.trigger" v-if="popup?.trigger" />
-        <Skeleton v-else aria-hidden="true" class="h-control w-full" />
-    </template>
+    <FilterSelect v-if="!searchesOptions(filter, options)" v-bind="control" @change="(next) => $emit('change', next)">
+        <template v-if="$slots.trigger" #trigger="scope"><slot name="trigger" v-bind="scope" /></template>
+    </FilterSelect>
+    <PartSuspense v-else>
+        <FilterCombobox v-bind="control" :options-url="optionsUrl" @change="(next) => $emit('change', next)">
+            <template v-if="$slots.trigger" #trigger="scope"><slot name="trigger" v-bind="scope" /></template>
+        </FilterCombobox>
+        <template #fallback>
+            <slot v-if="$slots.trigger" name="trigger" :props="{}" />
+            <Skeleton v-else aria-hidden="true" class="h-8 w-full" />
+        </template>
+    </PartSuspense>
 </template>

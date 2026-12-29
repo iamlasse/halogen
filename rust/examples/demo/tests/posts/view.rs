@@ -42,12 +42,9 @@ async fn a_moderator_sees_the_tags_and_comments_of_a_post_but_not_its_author(app
     // Moderators have no staff list, so the author's entry shows its placeholder.
     view.equals("record.user__name", json!(null))
         .equals("record.tags__handle", json!(["rust"]));
-    view.reload_only(&["lazyEntries.dates-words-and-comments"])
+    view.reload_only(&["lazyEntries.comments"])
         .await
-        .equals(
-            "lazyEntries.dates-words-and-comments.values.comments.0.values.body",
-            "First!",
-        );
+        .equals("lazyEntries.comments.values.comments.0.values.body", "First!");
     Ok(())
 }
 
@@ -116,7 +113,7 @@ async fn an_author_that_the_query_loads_stays_hidden_from_a_moderator(_app: Appl
         (&editor, json!("Ann Author"), json!("ann@example.com")),
     ] {
         let view = posts.reads().view_record(Some(user), &key, &related).await?;
-        assert_eq!(view.record["user__name"], name, "{:?}", user.role);
+        assert_eq!(view.values()["user__name"], name, "{:?}", user.role);
         let contact = posts
             .reads()
             .lazy_entries(Some(user), &key, "contact", &related)

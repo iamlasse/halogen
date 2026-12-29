@@ -10,8 +10,8 @@ use super::staff::member;
 use super::{at, ulid_at};
 use crate::admin::pages::Settings;
 use crate::models::{
-    DiscussionMessage, EDITIONS, HeadingBlock, Issue, IssueSection, IssueStatus, Leadable, Meetup, Post, Publication,
-    SponsorBlock, StoryBlock, Subscriber, SubscriberStatus,
+    Delivery, DiscussionMessage, EDITIONS, HeadingBlock, Issue, IssueSection, IssueStatus, Leadable, Meetup, Post,
+    Publication, SponsorBlock, StoryBlock, Subscriber, SubscriberStatus,
 };
 
 const FIRST_NAMES: [&str; 20] = [
@@ -85,6 +85,16 @@ const ISSUES: [SeededIssue; 6] = [
     ),
 ];
 
+/// What the newsletter's provider reported of The Forge's first three issues: the addresses that took each, the readers
+/// who opened it and the addresses that refused it. The third tracks no opens, and the fourth waits for its report.
+const DELIVERIES: [(i32, i32, i32); 3] = [(482, 213, 6), (488, 197, 4), (491, 0, 3)];
+
+/// The readers whom each of The Forge's sent issues went to, whose addresses took the email or refused it.
+const READERS: [i32; 4] = [488, 492, 494, 495];
+
+/// The Anvil's readers when its first issue went out.
+const ANVIL_READERS: i32 = 45;
+
 /// The Anvil's issues, numbered from 1 as The Forge's are, with the same parts.
 const ANVIL_ISSUES: [SeededIssue; 2] = [
     (
@@ -111,16 +121,17 @@ fn preheader(english: &str, vietnamese: Option<&str>) -> Option<Json<Value>> {
 }
 
 /// The audience desk: The Forge's 500 subscribers across statuses, editions and languages, the first of
-/// them from its launch year, six issues of its newsletter (four sent, one scheduled, one draft), the
-/// editors' thread on the scheduled one, and the publication's settings; then The Anvil's 60 readers,
-/// whose addresses also read The Forge, and its two issues, one sent and one draft.
+/// them from its launch year, six issues of its newsletter (four sent, one scheduled, one draft) with the
+/// deliveries of the first three, the editors' thread on the scheduled one, and the publication's settings;
+/// then The Anvil's 60 readers, whose addresses also read The Forge, and its two issues, one sent and one draft.
 #[seeder]
 pub async fn audience() -> laravel::Result<()> {
     super::publications().await?;
     let (forge, anvil) = (title("forge").await?, title("anvil").await?);
 
+    let sign_ups = sign_ups();
     let subscribers = (0..500)
-        .map(|index| subscriber(&forge, index, forge_joined(index)?))
+        .map(|index| subscriber(&forge, index, forge_joined(index, &sign_ups)?))
         .collect::<laravel::Result<Vec<_>>>()?;
     Subscriber::insert(subscribers).await?;
 
@@ -143,6 +154,7 @@ pub async fn audience() -> laravel::Result<()> {
             r#"<p>Hi <span data-type="mergeTag" data-id="first_name">{{{{ First name }}}}</span>,</p><p>{intro}</p>"#
         );
         let lead = lead(&forge, leads_with).await?;
+        let readers = READERS.get(usize::try_from(number - 1)?).copied();
         let issue = create!(Issue {
             publication_id: forge.id,
             number,
@@ -156,9 +168,20 @@ pub async fn audience() -> laravel::Result<()> {
             status,
             send_at: (status == IssueStatus::Scheduled).then(|| at(3, 1, 0)).transpose()?,
             sent_at: sent,
+            readers,
+            reached: readers,
             created_at: at(written, 1, 0)?,
         })
         .await?;
+        if let Some(&(delivered, opened, bounced)) = DELIVERIES.get(usize::try_from(number - 1)?) {
+            create!(Delivery {
+                issue_id: issue.id,
+                delivered,
+                opened,
+                bounced,
+            })
+            .await?;
+        }
         if status == IssueStatus::Scheduled {
             next = Some(issue);
         }
@@ -168,7 +191,7 @@ pub async fn audience() -> laravel::Result<()> {
     }
 
     let readers = (0..60)
-        .map(|index| subscriber(&anvil, index, joined(index)?))
+        .map(|index| subscriber(&anvil, index, joined(index, &sign_ups)?))
         .collect::<laravel::Result<Vec<_>>>()?;
     Subscriber::insert(readers).await?;
     for (number, (subject, english, vietnamese, intro, leads_with)) in (1..).zip(ANVIL_ISSUES) {
@@ -185,6 +208,8 @@ pub async fn audience() -> laravel::Result<()> {
             sections: sections(subject),
             status: if sent { IssueStatus::Sent } else { IssueStatus::Draft },
             sent_at: sent.then(|| at(-14, 1, 0)).transpose()?,
+            readers: sent.then_some(ANVIL_READERS),
+            reached: sent.then_some(ANVIL_READERS),
             created_at: at(if sent { -17 } else { -1 }, 1, 0)?,
         })
         .await?;
@@ -253,25 +278,38 @@ async fn planning_thread(issue: &Issue) -> laravel::Result<()> {
     Ok(())
 }
 
-/// When the `index`th reader of a title joined: over the last year, the newest last.
-fn joined(index: usize) -> laravel::Result<Timestamp> {
-    at(
-        -365 + (index as i64 * 365) / 500,
-        (index % 14) as i8 + 1,
-        (index % 60) as i8,
-    )
+/// How many readers join on a day, by how long ago it was in the 28 days between two issues: most as one
+/// goes out and readers pass it on, and some more with a big story.
+const SIGN_UPS: [i64; 28] = [
+    5, 2, 1, 0, 2, 2, 1, 0, 0, 1, 4, 2, 1, 1, 0, 1, 1, 1, 3, 1, 0, 1, 1, 0, 2, 3, 4, 5,
+];
+
+/// How many days ago each of 500 readers joined, the newest first: fewer the longer ago.
+fn sign_ups() -> Vec<i64> {
+    (1..)
+        .flat_map(|day: i64| {
+            let readers = (SIGN_UPS[(day % 28) as usize] * (730 - day) + 365) / 730;
+            (0..readers).map(move |_| day)
+        })
+        .take(500)
+        .collect()
+}
+
+/// When the `index`th reader of a title joined, the newest last.
+fn joined(index: usize, sign_ups: &[i64]) -> laravel::Result<Timestamp> {
+    at(-sign_ups[499 - index], (index % 14) as i8 + 1, (index % 60) as i8)
 }
 
 /// When The Forge's `index`th reader joined. Its first readers subscribed in its launch year, 2024, at
 /// the edges of the year in Hanoi, which a year's filter in the panel's zone and one in UTC count
 /// apart: 14 as the year began, 14 in its last minute and 7 as 2025 began. The rest joined over the
 /// last year.
-fn forge_joined(index: usize) -> laravel::Result<Timestamp> {
+fn forge_joined(index: usize, sign_ups: &[i64]) -> laravel::Result<Timestamp> {
     let moment = match index {
         0..14 => "2024-01-01T00:00:00+07:00",
         14..28 => "2024-12-31T23:59:00+07:00",
         28..35 => "2025-01-01T00:00:00+07:00",
-        _ => return joined(index),
+        _ => return joined(index, sign_ups),
     };
     Ok(moment.parse()?)
 }
@@ -279,7 +317,13 @@ fn forge_joined(index: usize) -> laravel::Result<Timestamp> {
 /// The `index`th subscriber of `publication`, who joined at `joined`: most are subscribed, the rest
 /// pending, unsubscribed or bounced.
 fn subscriber(publication: &Publication, index: usize, joined: Timestamp) -> laravel::Result<impl IntoRow<Subscriber>> {
-    let (first, last) = (FIRST_NAMES[index % 20], LAST_NAMES[index / 20]);
+    // Past the first 40, whom the HTTP cases find by name, the names come in no order.
+    let named = if index < 40 {
+        index
+    } else {
+        40 + (index - 40) * 187 % 460
+    };
+    let (first, last) = (FIRST_NAMES[named % 20], LAST_NAMES[named / 20]);
     let status = match index % 10 {
         1 => SubscriberStatus::Unsubscribed,
         3 => SubscriberStatus::Pending,

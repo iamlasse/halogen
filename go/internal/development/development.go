@@ -5,8 +5,9 @@ package development
 
 import (
 	"context"
+	"io/fs"
 
-	"halogenhq.dev/halogen/doctor"
+	"halogenhq.dev/halogen/internal/doctor"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -17,6 +18,10 @@ var Panels func(ctx context.Context) []Panel
 // Version returns the version of Halogen that the application was built
 // with, or "" when the binary records none.
 var Version func() string
+
+// Docs returns the docs of this version, as scripts/docs.mjs writes them. It
+// is nil in a build without the tag halogen_dev_mcp, which embeds none.
+var Docs func() (fs.FS, error)
 
 // Refusal is what a coding agent can put right in its call, in words for it.
 type Refusal string
@@ -95,6 +100,18 @@ type Description struct {
 	HeaderActions HeaderActions      `json:"headerActions"`
 	Widgets       []Widget           `json:"widgets"`
 	Abilities     []ComponentAbility `json:"abilities"`
+	JSONSchemas   JSONSchemas        `json:"jsonSchemas"`
+}
+
+// JSONSchemas are the JSON Schemas of what a resource takes, whoever sends it.
+type JSONSchemas struct {
+	Create  map[string]any `json:"create"`
+	Update  map[string]any `json:"update"`
+	Filters map[string]any `json:"filters"`
+	// Actions and BulkActions are the input of each action that takes one, by
+	// the action's name.
+	Actions     map[string]map[string]any `json:"actions"`
+	BulkActions map[string]map[string]any `json:"bulkActions"`
 }
 
 // HeaderActions are the actions in the header of each page.

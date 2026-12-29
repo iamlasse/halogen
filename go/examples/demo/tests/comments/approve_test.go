@@ -49,7 +49,7 @@ func TestAPostsCommentsBadgeTheirStatusInTheReadersLanguage(t *testing.T) {
 	const status = "relationManager:comments.resource.table.columns.2."
 	tests.As(t, client, models.RoleModerator).Get(page).AssertOK().
 		AssertProp(status+"name", "status").
-		AssertProp(status+"labels.0.label", "Chờ duyệt").
+		AssertProp(status+"labels.0.label", "Đang chờ").
 		AssertProp(status+"colors.0.color", "warning")
 	tests.As(t, client, models.RoleAdmin).Get(page).AssertOK().AssertProp(status+"labels.0.label", "Pending")
 }
@@ -86,6 +86,11 @@ func TestTheDashboardsPendingCommentsOfferTheQueuesActions(t *testing.T) {
 	}
 	if len(pending.RecordActions) == 0 {
 		t.Error("the widget's rows offer no action")
+	}
+	// Its footer counts the 40 pending comments that the seed holds, those past
+	// its first page too, which scrolls on rather than numbering pages.
+	if summaries := pending.Summaries; summaries == nil || summaries.Page != nil || summaryCount(summaries.All, "body") != 40 {
+		t.Errorf("the widget sums its comments up as %+v", summaries)
 	}
 }
 
@@ -126,5 +131,16 @@ func TestTheDashboardsPendingCommentsTurnTheirPagesByCursor(t *testing.T) {
 func TestApproveAndMarkAsSpamLeadEachRowOfTheQueue(t *testing.T) {
 	client := tests.New(t)
 	tests.As(t, client, models.RoleModerator).Get(queue).AssertOK().
-		AssertProp("resource.table.recordActionsPosition", "beforeColumns")
+		AssertProp("resource.table.recordActionsPosition", "beforeColumns").
+		AssertProp("resource.table.columns.4.visibleFrom", "5xl")
+}
+
+// summaryCount is the count of column's records in all, or -1 without one.
+func summaryCount(all schema.Nullable[schema.ColumnSummaries], column string) int64 {
+	summaries, ok := all.Value()
+	if !ok || summaries[column].Count == nil {
+		return -1
+	}
+
+	return *summaries[column].Count
 }

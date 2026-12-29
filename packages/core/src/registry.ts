@@ -1,7 +1,9 @@
 import { isBuiltinName } from './components';
 import type { AssetModule, RenderHookComponent } from './contract.gen';
 import type { Translator } from './i18n';
+import { loadShown } from './part-load-error';
 import { placeOf, renderHooksAt } from './render-hooks';
+import { reportFailure } from './report-failure';
 
 // `@halogenhq/core/registry`: the host's components, pages and icons, by the names that the server's custom classes
 // give them. The page's import map resolves it to the panel's own copy, so that the host's asset modules fill the
@@ -14,7 +16,7 @@ export type Loader<C = unknown> = () => Promise<{ default: C }>;
 export type IconNode = [tag: string, attributes: Record<string, string | number>][];
 
 // `load` imports the module that defines the tag with `customElements.define`.
-export type HalogenElement = { tag: string; load: () => Promise<unknown> };
+type HalogenElement = { tag: string; load: () => Promise<unknown> };
 
 const components = new Map<string, Loader>();
 const pages = new Map<string, Loader>();
@@ -40,13 +42,13 @@ function assertAvailable(name: string) {
 // when it belongs to a built-in, starts with `Halogen/` or is already registered.
 export function registerHalogenComponent<C>(name: string, load: Loader<C>): void {
     assertAvailable(name);
-    components.set(name, load);
+    components.set(name, () => loadShown(load));
 }
 
 // `name` is the custom page's `COMPONENT`. Throws as `registerHalogenComponent` does.
 export function registerHalogenPage<C>(name: string, load: Loader<C>): void {
     assertAvailable(name);
-    pages.set(name, load);
+    pages.set(name, () => loadShown(load));
 }
 
 // Every renderer hosts a custom element, and gives it the component's props as properties (`HalogenFieldElement` and
@@ -75,26 +77,31 @@ export function registerHalogenIcon(name: string, icon: IconNode): void {
 // copy. Throws when `name` is already registered.
 export function registerHalogenEditorExtensions(name: string, load: Loader<unknown[]>): void {
     if (editorExtensions.has(name)) throw duplicate(`the editor extensions ${name}`);
-    editorExtensions.set(name, load);
+    editorExtensions.set(name, () => loadShown(load));
 }
 
+/** @internal */
 export function registeredEditorExtensions(name: string): Loader<unknown[]> | undefined {
     return editorExtensions.get(name);
 }
 
+/** @internal */
 export function registeredComponent(name: string): Loader | undefined {
     return components.get(name);
 }
 
+/** @internal */
 export function registeredPage(name: string): Loader | undefined {
     return pages.get(name);
 }
 
 // A component or a page.
+/** @internal */
 export function registeredElement(name: string): HalogenElement | undefined {
     return elements.get(name);
 }
 
+/** @internal */
 export function registeredIcon(name: string): IconNode | undefined {
     return icons.get(name);
 }
@@ -103,19 +110,23 @@ const defined = new Map<string, Promise<string | undefined>>();
 
 // Resolves to the tag once the platform has it, or to `undefined` when the module fails to load or defines no such tag.
 // The same promise answers every call, so a renderer may suspend on it.
+/** @internal */
 export function defineHalogenElement(name: string): Promise<string | undefined> {
     let tag = defined.get(name);
     if (!tag) {
         const element = elements.get(name);
         tag = element
-            ? element.load().then(
+            ? loadShown(element.load).then(
                   () => {
                       if (customElements.get(element.tag)) return element.tag;
-                      console.error(`halogen: the module of ${name} defines no custom element ${element.tag}`);
+                      reportFailure(
+                          new Error(`halogen: the module of ${name} defines no custom element ${element.tag}`),
+                      );
                       return undefined;
                   },
-                  (error: unknown) => {
-                      console.error(`halogen: the module of the custom element ${element.tag} failed to load:`, error);
+                  (cause: unknown) => {
+                      const failure = `halogen: the module of the custom element ${element.tag} failed to load`;
+                      reportFailure(new Error(failure, { cause }));
                       return undefined;
                   },
               )
@@ -147,6 +158,7 @@ function namedComponents(value: unknown, found: Set<string>) {
 // component that it shows, in its props or in one of the render hooks on it. The shared `panel` names every render
 // hook, so only the hooks that the page shows count. A component that a later response brings waits for its own
 // module (`moduleLoading`).
+/** @internal */
 export function modulesOf(page: { component: string; props: object }): AssetModule[] {
     const { panel, ...props } = page.props as {
         panel?: { assetModules?: AssetModule[]; renderHooks?: RenderHookComponent[] };
@@ -173,7 +185,7 @@ function linkStylesheet(href: string): Promise<void> {
     const loading = new Promise<void>((resolve) => {
         link.addEventListener('load', () => resolve());
         link.addEventListener('error', () => {
-            console.error("halogen: an asset module's stylesheet failed to load:", href);
+            reportFailure(new Error(`halogen: an asset module's stylesheet failed to load: ${href}`));
             resolve();
         });
     });
@@ -187,11 +199,11 @@ function loadModule({ url, stylesheets = [] }: AssetModule): Promise<void> {
     let module = loaded.get(url);
     if (!module) {
         module = Promise.all([
-            import(/* @vite-ignore */ url).then(
+            loadShown(() => import(/* @vite-ignore */ url)).then(
                 () => undefined,
-                (error: unknown) => {
+                (cause: unknown) => {
                     failed.add(url);
-                    console.error('halogen: an asset module failed to load:', url, error);
+                    reportFailure(new Error(`halogen: an asset module failed to load: ${url}`, { cause }));
                 },
             ),
             ...stylesheets.map(linkStylesheet),
@@ -203,12 +215,14 @@ function loadModule({ url, stylesheets = [] }: AssetModule): Promise<void> {
 
 // Imports each module once, with its stylesheets. One that fails to load is reported, and its components and pages
 // render as missing (`describeMissing`), so that the rest of the panel works.
+/** @internal */
 export function loadAssetModules(modules: AssetModule[]): Promise<void> {
     return Promise.all(modules.map(loadModule)).then(() => undefined);
 }
 
 // The load of the module that lists `name` and hasn't loaded yet, as when a partial reload brings a component that the
 // page didn't show. The same promise answers every call, so a renderer may suspend on it.
+/** @internal */
 export function moduleLoading(name: string, modules: AssetModule[]): Promise<void> | undefined {
     const module = modules.find(
         (module) => !settled.has(module.url) && (module.components?.includes(name) || module.pages?.includes(name)),
@@ -216,13 +230,39 @@ export function moduleLoading(name: string, modules: AssetModule[]): Promise<voi
     return module && loadModule(module);
 }
 
+// Whether loading again may bring the host's component `name`, which shows as missing.
+/** @internal */
+export function hasFailedModule(name: string, modules: AssetModule[]): boolean {
+    return defined.has(name) || modules.some((module) => failed.has(module.url));
+}
+
+// Loads what failed of the component `name` again: the asset modules, and the code of its custom element, which
+// `defineHalogenElement` then asks for anew. Resolves once the modules have loaded or failed again.
+/** @internal */
+export function retryHostPart(name: string, modules: AssetModule[]): Promise<void> {
+    const element = elements.get(name);
+    if (!element || !customElements.get(element.tag)) defined.delete(name);
+    const broken = modules.filter((module) => failed.has(module.url));
+    for (const { url } of broken) {
+        failed.delete(url);
+        settled.delete(url);
+        loaded.delete(url);
+    }
+    return loadAssetModules(broken);
+}
+
+const reported = new Set<string>();
+
 // What the notice or the error page in the place of the host's component says. `isBroken` means that its own code
-// failed to load.
+// failed to load. The console names the component and its modules, for the developer alone.
+/** @internal */
 export function describeMissing(t: Translator, name: string, modules: AssetModule[], isBroken = false): string {
-    if (isBroken) return t('errors.descriptions.component_failed', { component: name });
-    const urls = modules.map((module) => module.url);
-    const broken = urls.filter((url) => failed.has(url));
-    if (broken.length) return t('errors.descriptions.module_failed', { component: name, module: broken.join(', ') });
-    if (urls.length) return t('errors.descriptions.unregistered', { component: name, module: urls.join(', ') });
-    return t('errors.descriptions.no_asset_modules', { component: name });
+    if (isBroken) return t('errors.descriptions.component_failed');
+    if (!modules.some((module) => failed.has(module.url)) && !reported.has(name)) {
+        reported.add(name);
+        const urls = modules.map((module) => module.url).join(', ');
+        const failure = `halogen: no asset module registers ${name}. The panel loads ${urls || 'none'}.`;
+        reportFailure(new Error(failure));
+    }
+    return t('errors.descriptions.module_failed');
 }

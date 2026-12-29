@@ -20,6 +20,9 @@ type CellState struct {
 	Label *string `json:"label,omitzero"`
 	// Color is the color of the cell's value.
 	Color Color `json:"color,omitzero"`
+	// Currency is the ISO 4217 code of the currency of the record's own amount, which wins over
+	// the column's.
+	Currency string `json:"currency,omitzero"`
 	// Description is the text shown, smaller, below the value.
 	Description *string `json:"description,omitzero"`
 	// Disabled is whether an editable column's control is disabled in this record's cell, whose
@@ -27,6 +30,9 @@ type CellState struct {
 	Disabled *bool `json:"disabled,omitzero"`
 	// Icon is the icon of the cell's value.
 	Icon Icon `json:"icon,omitzero"`
+	// Peek is the URL that answers the [RecordPeek] of the cell's related record, which a card beside
+	// the value shows. Absent where the user may not view the record.
+	Peek *string `json:"peek,omitzero"`
 	// Tooltip is the text shown on hover or focus of the cell.
 	Tooltip *string `json:"tooltip,omitzero"`
 	// URL is the URL that the cell's value links to, in place of the row's link.
@@ -54,8 +60,12 @@ type Checkbox struct {
 type CheckboxList struct {
 	FieldBase
 
-	// BulkToggleable is whether the list offers to check or uncheck every option at once.
+	// BulkToggleable is whether the list offers to check or uncheck every option at once, and those
+	// of each group.
 	BulkToggleable *bool `json:"bulkToggleable,omitzero"`
+	// Cards is whether each option is drawn as a card, with its icon beside its label and its
+	// description under it.
+	Cards *bool `json:"cards,omitzero"`
 	// Columns is how many columns the checkboxes are laid out in at each size of their container.
 	Columns *Responsive[int] `json:"columns,omitzero"`
 	// Descriptions is the text shown under an option's label, keyed by the option's value.
@@ -65,9 +75,12 @@ type CheckboxList struct {
 	DisabledOptions []string `json:"disabledOptions,omitzero"`
 	// GridDirection is the order the options fill the columns in. It defaults to across, row by row.
 	GridDirection GridDirection `json:"gridDirection,omitzero"`
+	// Icons is the icon on an option's card, keyed by the option's value.
+	Icons map[string]Icon `json:"icons,omitzero"`
 	// MaxItems is the most options that may be checked.
 	MaxItems *int `json:"maxItems,omitzero"`
-	// MinItems is the fewest options that may be checked, when any is.
+	// MinItems is the fewest options to check. An empty list falls short of it
+	// too.
 	MinItems *int `json:"minItems,omitzero"`
 	// OptionGroups is the options shown under a heading, after Options, in the order they are shown.
 	OptionGroups []OptionGroup `json:"optionGroups,omitzero"`
@@ -81,8 +94,8 @@ type CheckboxList struct {
 	// Relationship is the relationship whose related records are the options, when the field edits
 	// one.
 	Relationship *Relationship `json:"relationship,omitzero"`
-	// Searchable is whether a search box above the options shows only those whose label holds what is
-	// typed.
+	// Searchable is whether a search box above the options shows only those whose label, description
+	// or heading holds each word that is typed.
 	Searchable *bool `json:"searchable,omitzero"`
 }
 
@@ -152,6 +165,57 @@ type ColorPicker struct {
 	Swatches []string `json:"swatches,omitzero"`
 }
 
+// IconPicker is an input that picks one of the panel's icons by its drawing. The wire carries the
+// icon's name, as [Icon] spells it, and the field-options endpoint finds the icons.
+type IconPicker struct {
+	FieldBase
+
+	// Nullable is whether the column takes `null`, which a button clears the icon to.
+	Nullable *bool `json:"nullable,omitzero"`
+}
+
+// IconOptions is the icons that an [IconPicker] finds for a search, which the field-options endpoint
+// answers a page at a time.
+type IconOptions struct {
+	// Icons is the icons, the closest matches first.
+	Icons []Icon `json:"icons"`
+	// IconNodes is the drawings of the icons.
+	IconNodes IconNodes `json:"iconNodes"`
+	// Total is how many icons the search finds over every page.
+	Total int `json:"total"`
+}
+
+// PhoneFormat is how a phone number is written. The value itself stays in E.164, as in
+// `+842438260199`.
+type PhoneFormat string
+
+// The values of PhoneFormat.
+const (
+	// With the country's calling code, as in `+84 24 3826 0199`.
+	PhoneFormatInternational PhoneFormat = "international"
+	// As its own country dials it, as in `024 3826 0199`.
+	PhoneFormatNational PhoneFormat = "national"
+)
+
+// PhoneInput is a phone number input. The wire carries the number in E.164, as in `+842438260199`,
+// and the text as typed where it isn't a number, which the server refuses.
+type PhoneInput struct {
+	FieldBase
+
+	// Autocomplete is what the browser may fill the input with. It defaults to `tel`.
+	Autocomplete Autocomplete `json:"autocomplete,omitzero"`
+	// Countries is the ISO 3166-1 alpha-2 codes of the countries whose numbers the input takes, in the
+	// order that it offers them. Without it, the input takes any country's.
+	Countries []string `json:"countries,omitzero"`
+	// DefaultCountry is the ISO 3166-1 alpha-2 code of the country that a number without a calling code
+	// belongs to.
+	DefaultCountry *string `json:"defaultCountry,omitzero"`
+	// Format is how the input shows a number. It defaults to PhoneFormatInternational.
+	Format PhoneFormat `json:"format,omitzero"`
+	// Nullable is whether the column takes `null`, which an empty input then sends.
+	Nullable *bool `json:"nullable,omitzero"`
+}
+
 // DateRangePicker is a range of dates, or of dates and times, that one calendar picks from its start
 // to its end: one control over two fields, the two [DateTimePicker]s of its Children, each of which
 // writes its own column as a picker does. Its fields carry its conditions too, so that a range it
@@ -168,6 +232,8 @@ type DateRangePicker struct {
 	ColumnStart *Responsive[int] `json:"columnStart,omitzero"`
 	// HelperText is text shown under the inputs.
 	HelperText *string `json:"helperText,omitzero"`
+	// HiddenLabel is whether the label is only read out to screen readers.
+	HiddenLabel *bool `json:"hiddenLabel,omitzero"`
 	// HiddenOn is the pages that leave the range out.
 	HiddenOn []Operation `json:"hiddenOn,omitzero"`
 	// HiddenWhen hides the range while the condition holds.
@@ -183,18 +249,11 @@ type DateRangePicker struct {
 type DateTimePicker struct {
 	FieldBase
 
-	// WithoutClosingOnDateSelection keeps the calendar open after the user picks a date.
-	WithoutClosingOnDateSelection *bool `json:"withoutClosingOnDateSelection,omitzero"`
-	// DefaultFocusedDate is the date the calendar opens on while the input is empty, as `YYYY-MM-DD`,
-	// rather than today.
-	DefaultFocusedDate *string `json:"defaultFocusedDate,omitzero"`
 	// DisabledDates is the dates that can't be picked, as `YYYY-MM-DD`.
 	DisabledDates []string `json:"disabledDates,omitzero"`
 	// FirstDayOfWeek is the day the calendar's weeks start on, from 0 for Sunday to 6 for Saturday,
 	// or the locale's.
 	FirstDayOfWeek *int `json:"firstDayOfWeek,omitzero"`
-	// HoursStep is the step of the hours: the time's hour is a multiple of it.
-	HoursStep *int `json:"hoursStep,omitzero"`
 	// InputWidth is how wide the date's input is at most, a CSS length that fits a date rather than
 	// the whole column.
 	InputWidth string `json:"inputWidth"`
@@ -208,8 +267,6 @@ type DateTimePicker struct {
 	Native *bool `json:"native,omitzero"`
 	// PrefixIcon is the icon before the input.
 	PrefixIcon Icon `json:"prefixIcon,omitzero"`
-	// SecondsStep is the step of the seconds: the time's second is a multiple of it.
-	SecondsStep *int `json:"secondsStep,omitzero"`
 	// SuffixIcon is the icon after the input.
 	SuffixIcon Icon `json:"suffixIcon,omitzero"`
 	// Timezone is the IANA time zone, such as `Asia/Ho_Chi_Minh`, that the input shows an instant in,
@@ -274,15 +331,16 @@ type FileUpload struct {
 	MinSize *int64 `json:"minSize,omitzero"`
 	// Multiple is whether the field holds a list of files.
 	Multiple *bool `json:"multiple,omitzero"`
-	// Openable is whether each stored file offers a link that opens it in a new tab.
+	// Openable is whether each stored file opens over the page, as `fileDetails` says, or downloads when
+	// it has no viewer.
 	Openable *bool `json:"openable,omitzero"`
 	// PanelLayout is how the field lays out its files.
 	PanelLayout PanelLayout `json:"panelLayout,omitzero"`
 	// Reorderable is whether the user reorders the files of a list.
 	Reorderable *bool `json:"reorderable,omitzero"`
-	// ReorderableWithButtons is whether each file of a reorderable list has buttons that move it up
-	// and down.
-	ReorderableWithButtons *bool `json:"reorderableWithButtons,omitzero"`
+	// WithoutReorderingButtons is whether the handle alone moves a file, without the buttons that move
+	// it up and down.
+	WithoutReorderingButtons *bool `json:"withoutReorderingButtons,omitzero"`
 	// WithoutDeleting prevents removing a chosen file.
 	WithoutDeleting *bool `json:"withoutDeleting,omitzero"`
 	// WithoutPasting is whether a file pasted into the drop zone is left alone.
@@ -332,6 +390,9 @@ type IconColumn struct {
 	OpenURLInNewTab *bool `json:"openUrlInNewTab,omitzero"`
 	// Size is the size of each icon. It defaults to large.
 	Size IconSize `json:"size,omitzero"`
+	// Summarizers is the summaries of the column that the table's footer and its group rows show, in
+	// order: a `count`, which may count each icon apart.
+	Summarizers []Summarizer `json:"summarizers,omitzero"`
 	// TrueColor is the color of `true`. It defaults to success.
 	TrueColor Color `json:"trueColor,omitzero"`
 	// TrueIcon is the icon of `true`. It defaults to a check.
@@ -360,7 +421,8 @@ const (
 )
 
 // ImageColumn is a column that shows the image at its value's URL, or a stack of the images of a
-// list of URLs. Each image has Alt as its text alternative, or is Decorative and has none.
+// list of URLs. Each image has Alt as its text alternative, or is Decorative and has none. The value
+// may be a list of [NamedImage], whose own names describe them.
 type ImageColumn struct {
 	ColumnBase
 
@@ -374,8 +436,14 @@ type ImageColumn struct {
 	DefaultURL *string `json:"defaultUrl,omitzero"`
 	// ImageWidth is the width of each image, in CSS pixels.
 	ImageWidth *int64 `json:"imageWidth,omitzero"`
+	// Lazy is whether the images are ones that the server loads apart from the record, which the cell
+	// shows a placeholder for until the page's `lazyStates` holds them.
+	Lazy *bool `json:"lazy,omitzero"`
 	// Limit is how many images of a list show, followed by how many more there are.
 	Limit *int64 `json:"limit,omitzero"`
+	// Openable is whether an image opens over the page. The images whose bytes the server found to be
+	// one are then FileDetails in place of their URLs.
+	Openable *bool `json:"openable,omitzero"`
 	// Overlap is how far each stacked image overlaps the one before it, in CSS pixels.
 	Overlap *int64 `json:"overlap,omitzero"`
 	// Ring is the width of the ring around each stacked image, in CSS pixels.
@@ -403,7 +471,7 @@ type ImageDimensions struct {
 }
 
 // KeyValue is an editor of pairs of text, one row per key. The wire carries them as a JSON object of
-// strings.
+// strings, or as a list of [key, value] pairs in their order where the field is Reorderable.
 type KeyValue struct {
 	FieldBase
 
@@ -415,6 +483,13 @@ type KeyValue struct {
 	WithoutEditingKeys *bool `json:"withoutEditingKeys,omitzero"`
 	// WithoutEditingValues locks row values.
 	WithoutEditingValues *bool `json:"withoutEditingValues,omitzero"`
+	// Reorderable is whether the pairs keep the order that the user gives them, by dragging a row's
+	// handle or with the keyboard, as a column that holds a list of pairs does. The value is then a
+	// list of [key, value] pairs rather than an object.
+	Reorderable *bool `json:"reorderable,omitzero"`
+	// WithoutReorderingButtons is whether the handle alone moves a row, without the buttons that move
+	// it up and down.
+	WithoutReorderingButtons *bool `json:"withoutReorderingButtons,omitzero"`
 	// KeyLabel is the heading of the keys' column. The renderer's default is the catalog's.
 	KeyLabel *string `json:"keyLabel,omitzero"`
 	// KeyPlaceholder is text shown in an empty key input.
@@ -479,6 +554,18 @@ func (o *OptionsFrom) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
+// OptionsSource is the codes of a standard that a [Select] offers. The renderer names each in the
+// viewer's language and sorts them by name.
+type OptionsSource struct {
+	// Codes is the codes that the select offers. The value may be another that the server takes, such
+	// as a time zone's former name, which the renderer names too.
+	Codes []string `json:"codes"`
+	// Kind is the standard that the codes come from.
+	Kind CodeKind `json:"kind"`
+	// Preferred is those of Codes that show first, in this order.
+	Preferred []string `json:"preferred,omitzero"`
+}
+
 // NewResponsive returns value at every container size, which From changes from a size up:
 //
 //	schema.NewResponsive(1).From(schema.ContainerSizeMD, 2).From(schema.ContainerSizeXL, 3)
@@ -517,6 +604,49 @@ type OneTimeCodeInput struct {
 	SubmitOnCompletion *bool `json:"submitOnCompletion,omitzero"`
 }
 
+// ProgressColumn is a column that shows a number as a bar that fills as the value nears its maximum,
+// beside both as text, as "6 of 80". A value above the maximum fills the bar and one below zero leaves
+// it empty, and the text keeps the value as it is.
+type ProgressColumn struct {
+	ColumnBase
+
+	// Color is the color of the bar, or with `thresholds`, of the bar below the lowest. Without either,
+	// the bar is `primary`, and `success` once it is full.
+	Color Color `json:"color,omitzero"`
+	// MaxValue is the value that fills the bar, when every record has the same. A maximum of the
+	// record's own arrives in its `$maxValues`, which wins. Without a maximum above zero, the column
+	// shows its value and no bar.
+	MaxValue *float64 `json:"maxValue,omitzero"`
+	// Placeholder is the text shown for a blank value.
+	Placeholder *string `json:"placeholder,omitzero"`
+	// Thresholds is the colors of the bar from a share of its maximum up, where the highest that the
+	// value reaches wins.
+	Thresholds []ProgressThreshold `json:"thresholds,omitzero"`
+}
+
+// ProgressThreshold is the color of a progress bar from a share of its maximum up.
+type ProgressThreshold struct {
+	// Color is the color of the bar.
+	Color Color `json:"color"`
+	// From is the share of the maximum, in percent, from which the bar takes the color.
+	From int64 `json:"from"`
+}
+
+// SparklineColumn is a column that draws the record's values, an array of numbers in the order of time,
+// such as a section's posts per week, as a line without axes. Its text alternative gives the lowest, the
+// highest and the last value. `null` and an empty array show the placeholder.
+type SparklineColumn struct {
+	ColumnBase
+
+	// Color is the color of the line, `primary` unless set.
+	Color Color `json:"color,omitzero"`
+	// Lazy is whether the values are ones that the server loads apart from the record, which the cell
+	// shows a placeholder for until the page's `lazyStates` holds them.
+	Lazy *bool `json:"lazy,omitzero"`
+	// Placeholder is the text shown for a record without values.
+	Placeholder *string `json:"placeholder,omitzero"`
+}
+
 // Radio is a choice of one option among radio buttons, all shown at once.
 type Radio struct {
 	FieldBase
@@ -524,6 +654,9 @@ type Radio struct {
 	// Boolean is whether the options are `true` and `false`, which the renderer sends as booleans
 	// rather than as the text of their values.
 	Boolean *bool `json:"boolean,omitzero"`
+	// Cards is whether each option is drawn as a card, with its icon beside its label and its
+	// description under it.
+	Cards *bool `json:"cards,omitzero"`
 	// Columns is how many columns the options are laid out in at each size of their container.
 	Columns *Responsive[int] `json:"columns,omitzero"`
 	// Descriptions is the text shown under an option's label, keyed by the option's value.
@@ -533,6 +666,8 @@ type Radio struct {
 	DisabledOptions []string `json:"disabledOptions,omitzero"`
 	// GridDirection is the order the options fill the columns in. It defaults to across, row by row.
 	GridDirection GridDirection `json:"gridDirection,omitzero"`
+	// Icons is the icon on an option's card, keyed by the option's value.
+	Icons map[string]Icon `json:"icons,omitzero"`
 	// Inline is whether the options are laid out in a row rather than stacked.
 	Inline *bool `json:"inline,omitzero"`
 	// Nullable is whether the column takes `null`, which the renderer sends when no option is chosen.
@@ -572,20 +707,15 @@ type Select struct {
 	// EditOptionForm is whether the user may edit the chosen related record in a modal, through the
 	// related resource's form.
 	EditOptionForm *bool `json:"editOptionForm,omitzero"`
-	// LoadingMessage is the text shown while the first options load, in place of the catalog's.
-	LoadingMessage *string `json:"loadingMessage,omitzero"`
+	// EmptyMessage is the text shown when there is no option to choose, or a search finds none, in
+	// place of the catalog's.
+	EmptyMessage *string `json:"emptyMessage,omitzero"`
 	// MaxItems is the most options that a multiple select takes.
 	MaxItems *int `json:"maxItems,omitzero"`
 	// MinItems is the fewest options that a multiple select takes.
 	MinItems *int `json:"minItems,omitzero"`
 	// Multiple is whether the user chooses several options, which the field writes as a list.
 	Multiple *bool `json:"multiple,omitzero"`
-	// NoOptionsMessage is the text shown when there is no option to choose at all, in place of the
-	// catalog's.
-	NoOptionsMessage *string `json:"noOptionsMessage,omitzero"`
-	// NoSearchResultsMessage is the text shown when a search finds no option, in place of the
-	// catalog's.
-	NoSearchResultsMessage *string `json:"noSearchResultsMessage,omitzero"`
 	// Nullable is whether the column takes `null`, which the renderer sends when the choice is
 	// cleared.
 	Nullable *bool `json:"nullable,omitzero"`
@@ -596,6 +726,8 @@ type Select struct {
 	// OptionsFrom is the fields whose values the options depend on, which the renderer loads them for
 	// from the field-options endpoint.
 	OptionsFrom *OptionsFrom `json:"optionsFrom,omitzero"`
+	// OptionsSource is the codes that are the options, such as every country's.
+	OptionsSource *OptionsSource `json:"optionsSource,omitzero"`
 	// Position is the side that the list opens on.
 	Position SelectPosition `json:"position,omitzero"`
 	// Prefix is text shown before the select.
@@ -611,9 +743,6 @@ type Select struct {
 	// SearchDebounce is how long, in milliseconds, the user's typing pauses before a search goes to
 	// the server.
 	SearchDebounce *int64 `json:"searchDebounce,omitzero"`
-	// SearchPrompt is the text that invites the user to type, shown while the search is empty, in
-	// place of the catalog's.
-	SearchPrompt *string `json:"searchPrompt,omitzero"`
 	// SearchResults is whether the server finds the options as the user types, from the
 	// field-options endpoint's `?search=`. With OptionsFrom, each search carries the values of those
 	// fields as `parent`, the select offers nothing while one of them has no value, and a change of
@@ -621,8 +750,6 @@ type Select struct {
 	SearchResults *bool `json:"searchResults,omitzero"`
 	// Searchable is whether the user can filter the options by typing.
 	Searchable *bool `json:"searchable,omitzero"`
-	// SearchingMessage is the text shown while a search runs, in place of the catalog's.
-	SearchingMessage *string `json:"searchingMessage,omitzero"`
 	// Suffix is text shown after the select.
 	Suffix *string `json:"suffix,omitzero"`
 	// SuffixIcon is an icon shown after the select, before the suffix.
@@ -630,9 +757,11 @@ type Select struct {
 	// TableSelect is whether the user may choose from the related resource's table in a modal, with its
 	// search, sort, filters and tabs, which the field's table endpoint serves.
 	TableSelect *bool `json:"tableSelect,omitzero"`
-	// WithoutOptionLabelWrapping is whether an option's label that is wider than the list is cut short
-	// rather than wrapped.
-	WithoutOptionLabelWrapping *bool `json:"withoutOptionLabelWrapping,omitzero"`
+	// TypeModals are the modals that the record select of a polymorphic relation opens for each of its
+	// types, by the morph name that the type field holds: the select offers the chosen type's alone,
+	// and its option-form and table endpoints take the type as `parent`. A type that offers the user
+	// none is left out.
+	TypeModals map[string]OptionModals `json:"typeModals,omitzero"`
 	// WithoutSelectablePlaceholder is whether the user can't go back to no choice once one is made,
 	// even on a nullable column.
 	WithoutSelectablePlaceholder *bool `json:"withoutSelectablePlaceholder,omitzero"`
@@ -690,27 +819,40 @@ type TagsInput struct {
 
 	// Color is the color of the tags' chips. It defaults to the neutral one.
 	Color Color `json:"color,omitzero"`
+	// EmptyMessage is the text shown when no suggested tag matches, in place of the catalog's, while
+	// the input takes no new tags.
+	EmptyMessage *string `json:"emptyMessage,omitzero"`
 	// MaxItems is the most tags that may be added.
 	MaxItems *int `json:"maxItems,omitzero"`
-	// MinItems is the fewest tags that may be added, when any is.
+	// MinItems is the fewest tags to add. An empty list falls short of it too.
 	MinItems *int `json:"minItems,omitzero"`
 	// Reorderable is whether the user may reorder the tags, by dragging their chips or with the
 	// keyboard.
 	Reorderable *bool `json:"reorderable,omitzero"`
-	// ReorderableWithButtons is whether each chip of a reorderable list also has buttons that move it
-	// back and forth.
-	ReorderableWithButtons *bool `json:"reorderableWithButtons,omitzero"`
+	// WithoutReorderingButtons is whether the handle alone moves a chip, without the buttons that move
+	// it back and forth.
+	WithoutReorderingButtons *bool `json:"withoutReorderingButtons,omitzero"`
+	// SearchDebounce is how long, in milliseconds, the user's typing pauses before a search goes to
+	// the server.
+	SearchDebounce *int64 `json:"searchDebounce,omitzero"`
+	// SearchResults is whether the server finds more tags to suggest as the user types, from the
+	// field-options endpoint's ?search=. An option's value is the tag.
+	SearchResults *bool `json:"searchResults,omitzero"`
 	// Separator is the text that joins the tags in a text column. Typing or pasting it also adds the
 	// tags typed so far. A list column has none.
 	Separator *string `json:"separator,omitzero"`
 	// SplitKeys is the keys that add the tag typed so far, besides Enter.
 	SplitKeys []SplitKey `json:"splitKeys,omitzero"`
-	// Suggestions is tags that the input offers as the user types. The user may still add others.
+	// Suggestions is tags that the input offers as the user types. The user may add others too,
+	// unless WithoutNewTags.
 	Suggestions []string `json:"suggestions,omitzero"`
 	// TagPrefix is text shown before each tag in its chip, which the value doesn't hold.
 	TagPrefix *string `json:"tagPrefix,omitzero"`
 	// TagSuffix is text shown after each tag in its chip, which the value doesn't hold.
 	TagSuffix *string `json:"tagSuffix,omitzero"`
+	// WithoutNewTags is whether the user adds only the tags that the input suggests. Those that the
+	// record holds stay.
+	WithoutNewTags *bool `json:"withoutNewTags,omitzero"`
 }
 
 // Textarea is an input of several lines of text.
@@ -837,4 +979,18 @@ type ValueIcon struct {
 	Icon Icon `json:"icon"`
 	// Value is the value, as the record carries it.
 	Value jsontext.Value `json:"value"`
+}
+
+// OptionModals are the modals that a [Select] opens for one type of a
+// polymorphic relation, as its own CreateOptionForm, EditOptionForm and
+// TableSelect do for its one related model.
+type OptionModals struct {
+	// CreateOptionForm is whether the user may create a record of the type in a modal, through its
+	// resource's form, and choose it.
+	CreateOptionForm *bool `json:"createOptionForm,omitzero"`
+	// EditOptionForm is whether the user may edit the chosen record of the type in a modal, through
+	// its resource's form.
+	EditOptionForm *bool `json:"editOptionForm,omitzero"`
+	// TableSelect is whether the user may choose from the type's resource's table in a modal.
+	TableSelect *bool `json:"tableSelect,omitzero"`
 }

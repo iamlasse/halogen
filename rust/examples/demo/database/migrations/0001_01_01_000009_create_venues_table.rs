@@ -13,9 +13,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("website").nullable();
             table.integer("capacity");
             table.json("amenities").default("[]");
-            table.json("details").default("{}");
+            table.json("details").default("[]");
             table.json("photos").default("[]");
-            table.json("location").nullable();
+            table.double("latitude").nullable();
+            table.double("longitude").nullable();
             table.timestamps();
 
             // The Venues list's sorts.

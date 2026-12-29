@@ -1,0 +1,62 @@
+// Package admin holds the samples of the page "Resource pages"
+// (docs/resources/listing-records.md).
+package admin
+
+//#region resources/pages/view-page-1
+import (
+	"halogenhq.dev/halogen/entries"
+	"halogenhq.dev/halogen/form"
+	"halogenhq.dev/halogen/table"
+
+	"shop/models"
+	"shop/policies"
+)
+
+// Orders reads each order on its View page: who placed it, where it stands,
+// what it holds and where it goes.
+func Orders() *Resource[models.Order] {
+	return panels.NewResource[models.Order]().
+		Policy(Policy[models.Order]{
+			ViewAny: policies.ViewAnyOrders,
+			Create:  policies.CreateOrder,
+			Update:  policies.UpdateOrder,
+			Delete:  policies.DeleteOrder,
+		}).
+		RecordTitleAttribute(func(o *models.Order) *string { return &o.Number }).
+		Infolist(func(o *models.Order) *entries.Infolist {
+			return entries.New(
+				entries.NewTextEntry(&o.Customer.Name).Label("Customer"),
+				entries.NewTextEntry(&o.Status).
+					Badge().
+					EnumLabels(models.OrderStatuses...).
+					EnumColors(models.OrderStatuses...),
+				entries.NewTextEntry(&o.Total).Money("USD"),
+				entries.NewTextEntry(&o.PlacedAt).Label("Placed").DateTime(),
+				entries.NewTextEntry(&o.ShippingCountry).Label("Ships to"),
+				entries.NewTextEntry(&o.ShippedAt).
+					DateTime().
+					Placeholder("Not shipped yet"),
+				entries.NewRelationshipRepeatableEntry(&o.Items).
+					Label("Items").
+					Grid(2).
+					Schema(func(item *models.OrderItem) []form.Component {
+						return []form.Component{
+							entries.NewTextEntry(&item.Quantity),
+							entries.NewTextEntry(&item.UnitPrice).Label("Each").Money("USD"),
+						}
+					}).
+					ColumnSpanFull(),
+				entries.NewTextEntry(&o.Notes).
+					Placeholder("No notes").
+					ColumnSpanFull(),
+			).Columns(2)
+		}).
+		Form(func(o *models.Order) *form.Form {
+			return form.New(form.NewTextInput(&o.Number).Required().MaxLength(20))
+		}).
+		Table(func(o *models.Order) *table.Table {
+			return table.New(table.NewTextColumn(&o.Number).Searchable())
+		})
+}
+
+//#endregion resources/pages/view-page-1

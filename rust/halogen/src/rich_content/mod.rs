@@ -10,10 +10,13 @@
 //!
 //! impl CustomBlock for MeetupCard {
 //!     const ID: &'static str = "meetup-card";
-//!     const LABEL: &'static str = "Meetup card";
+//!
+//!     fn label() -> Label {
+//!         "Meetup card".into()
+//!     }
 //!
 //!     async fn form(form: Form<Self>) -> laravel::Result<Form<Self>> {
-//!         Ok(form.components((Select::new(MeetupCard::meetup_id).options(upcoming().await?).required(),)))
+//!         Ok(form.components([Select::new(MeetupCard::meetup_id).options(upcoming().await?).required()]))
 //!     }
 //!
 //!     async fn render(&self) -> laravel::Result<Html> {
@@ -41,9 +44,9 @@ use serde_json::{Map, Value};
 pub(crate) use self::http::{block_form, block_preview, mentions, stored_block_preview};
 use crate::action::Input;
 use crate::form::fields::rich_editor::{
-    Piece, Rules, escape, html_builder, is_tag, node_type, pieces, rewrite_images, settle_nodes, tag_attributes,
+    Piece, Rules, escape, is_tag, node_type, pieces, rewrite_images, sanitize_html_with, tag_attributes,
 };
-use crate::form::{FieldAccess, FileStorage, FileVisibility, Form, FormSpec, RichEditorExtension, TextColor};
+use crate::form::{FileStorage, FileVisibility, Form, FormSpec, RichEditorExtension, TextColor};
 use crate::i18n::Label;
 use crate::model_column::{HasQuery, ModelColumn, Searchable};
 use crate::resource::{BoxFuture, RecordOptions};
@@ -59,12 +62,17 @@ use crate::schema::{self, Icon, Operation};
 /// columns, and a config that doesn't decode into it is dropped from the content. The form takes a
 /// form's own fields, without a file upload, a relationship or `unique`, and is built for each
 /// request, so its options can come from the database.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a custom block of a rich editor",
+    label = "no `impl halogen::rich_content::CustomBlock` for this type",
+    note = "implement `halogen::rich_content::CustomBlock` for `{Self}` with its `ID`, `label` and form"
+)]
 pub trait CustomBlock: Input + Sync {
     /// What the content stores as the block's type, unique among an editor's blocks.
     const ID: &'static str;
 
-    /// What the custom blocks tool and the block's modal call it.
-    const LABEL: &'static str;
+    /// What the custom blocks tool and the block's modal call it, as `"Meetup card".into()`.
+    fn label() -> Label;
 
     /// The icon beside its label in the custom blocks tool.
     fn icon() -> Option<Icon> {
@@ -143,7 +151,7 @@ impl<B: CustomBlock> BlockType for Block<B> {
     }
 
     fn label(&self) -> String {
-        Label::from(B::LABEL).text()
+        B::label().text()
     }
 
     fn icon(&self) -> Option<Icon> {
@@ -162,13 +170,14 @@ impl<B: CustomBlock> BlockType for Block<B> {
     fn preview(&self, values: Map<String, Value>) -> BoxFuture<'_, schema::RichEditorBlockPreview> {
         Box::pin(async move {
             let form = Self::form().await?;
-            let access = FieldAccess::default();
+            let access = form.guest_access().await?;
             let wording = crate::form::Wording::current().await;
             let (states, mut values) = form.resolve(Operation::Create, values, None, &access, &[], &wording)?;
             let rules = laravel::validation::Rules::new();
             let unique = |_| -> Rule { unreachable!("`Block::form` refuses a unique field") };
             form.validate_resolved(Operation::Create, &states, &mut values, &access, rules, unique)
                 .await?;
+            form.check_new_tags(Operation::Create, &values, None, &access).await?;
             let block = B::decode(values)?;
             let preview = block.preview().await?;
             Ok(schema::RichEditorBlockPreview {
@@ -246,9 +255,20 @@ impl<R> Mentions<R> {
 }
 
 impl<R: HasQuery> Mentions<R> {
-    /// Narrows the records with `modify`, which takes the query of `R`'s records, in its resource's
-    /// query scope, and the panel's user, as in
-    /// `modify_query(|query, _: &User| query.filter(User::role.ne(Role::Viewer)))`.
+    /// Narrows the records with `scope`, which takes the query of `R`'s records, in its resource's query
+    /// scope, as in `scope(|query| query.filter(User::role.ne(Role::Viewer)))`.
+    /// Beside [`query_with`](Self::query_with), both apply, in the order of the calls.
+    pub fn scope<F>(mut self, scope: F) -> Self
+    where
+        F: Fn(R::Query) -> R::Query + Send + Sync + 'static,
+    {
+        self.options.set_scope(scope);
+        self
+    }
+
+    /// Narrows the records for the panel's user, as [`scope`](Self::scope) does for everyone, as in
+    /// `query_with(|query, user: &User| query.filter(User::team_id.eq(user.team_id)))`.
+    /// Beside [`scope`](Self::scope), both apply, in the order of the calls.
     pub fn query_with<U, F>(mut self, modify: F) -> Self
     where
         U: Send + Sync + 'static,
@@ -274,6 +294,7 @@ pub trait RichContentSource {
 
 /// Rich content as its column holds it.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Source<'a> {
     /// HTML.
     Html(&'a str),
@@ -433,61 +454,9 @@ impl<'a> RichContentRenderer<'a> {
             Some(Source::Html(html)) => html.to_owned(),
             Some(Source::Json(document)) => html::document(document, &self.colors),
         };
-        let html = settle_nodes(&html_builder(&self.rules).clean(&html).to_string(), &self.rules);
-        let html = self.replace_nodes(&html).await?;
+        let html = sanitize_html_with(&html, &self.rules);
+        let html = replace_nodes(&html, &self.rules, self.merge_tag.as_ref()).await?;
         self.attach_images(html).await.map(Html::raw)
-    }
-
-    async fn replace_nodes(&self, html: &str) -> laravel::Result<String> {
-        let mut rendered = String::with_capacity(html.len());
-        // The element that is being skipped, as a block's or a merge tag's own content, and how deep.
-        let mut skipping: Option<(&str, usize)> = None;
-        for piece in pieces(html) {
-            if let Some((name, depth)) = &mut skipping {
-                if let Piece::Tag(tag) = piece {
-                    if tag.starts_with(&format!("</{name}")) {
-                        *depth -= 1;
-                    } else if is_tag(tag, name) {
-                        *depth += 1;
-                    }
-                }
-                if *depth == 0 {
-                    skipping = None;
-                }
-                continue;
-            }
-            let Piece::Tag(tag) = piece else {
-                if let Piece::Text(text) = piece {
-                    rendered.push_str(text);
-                }
-                continue;
-            };
-            let attribute = |key: &str| {
-                tag_attributes(tag)?
-                    .1
-                    .into_iter()
-                    .find_map(|(name, value)| (name == key).then_some(value))
-            };
-            match node_type(tag) {
-                Some("customBlock") => {
-                    if let Some((id, config)) = attribute("data-id").zip(attribute("data-config"))
-                        && let Some(block) = self.rules.block(&id)
-                    {
-                        let config: Value = serde_json::from_str(&config)?;
-                        rendered.push_str(block.render(&config).await?.as_str());
-                    }
-                    skipping = Some(("div", 1));
-                }
-                Some("mergeTag") if is_tag(tag, "span") => {
-                    let name = attribute("data-id").unwrap_or_default();
-                    let value = self.merge_tag.as_ref().and_then(|value| value(&name));
-                    rendered.push_str(&escape(&value.unwrap_or_else(|| format!("{{{{ {name} }}}}"))));
-                    skipping = Some(("span", 1));
-                }
-                _ => rendered.push_str(tag),
-            }
-        }
-        Ok(rendered)
     }
 
     async fn attach_images(&self, html: String) -> laravel::Result<String> {
@@ -520,6 +489,64 @@ impl<'a> RichContentRenderer<'a> {
             }
         }))
     }
+}
+
+/// Replaces each custom block of `html`, sanitized under `rules`, with its [`render`](CustomBlock::render), and each merge
+/// tag with its value.
+pub(crate) async fn replace_nodes(
+    html: &str,
+    rules: &Rules,
+    merge_tag: Option<&MergeTagFn<'_>>,
+) -> laravel::Result<String> {
+    let mut rendered = String::with_capacity(html.len());
+    // The element that is being skipped, as a block's or a merge tag's own content, and how deep.
+    let mut skipping: Option<(&str, usize)> = None;
+    for piece in pieces(html) {
+        if let Some((name, depth)) = &mut skipping {
+            if let Piece::Tag(tag) = piece {
+                if tag.starts_with(&format!("</{name}")) {
+                    *depth -= 1;
+                } else if is_tag(tag, name) {
+                    *depth += 1;
+                }
+            }
+            if *depth == 0 {
+                skipping = None;
+            }
+            continue;
+        }
+        let Piece::Tag(tag) = piece else {
+            if let Piece::Text(text) = piece {
+                rendered.push_str(text);
+            }
+            continue;
+        };
+        let attribute = |key: &str| {
+            tag_attributes(tag)?
+                .1
+                .into_iter()
+                .find_map(|(name, value)| (name == key).then_some(value))
+        };
+        match node_type(tag) {
+            Some("customBlock") => {
+                if let Some((id, config)) = attribute("data-id").zip(attribute("data-config"))
+                    && let Some(block) = rules.block(&id)
+                {
+                    let config: Value = serde_json::from_str(&config)?;
+                    rendered.push_str(block.render(&config).await?.as_str());
+                }
+                skipping = Some(("div", 1));
+            }
+            Some("mergeTag") if is_tag(tag, "span") => {
+                let name = attribute("data-id").unwrap_or_default();
+                let value = merge_tag.and_then(|value| value(&name));
+                rendered.push_str(&escape(&value.unwrap_or_else(|| format!("{{{{ {name} }}}}"))));
+                skipping = Some(("span", 1));
+            }
+            _ => rendered.push_str(tag),
+        }
+    }
+    Ok(rendered)
 }
 
 #[cfg(test)]

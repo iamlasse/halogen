@@ -1,15 +1,15 @@
 import {
     formDraftKey,
     failed,
-    isBuiltin,
+    listOf,
     recordKey,
     recordUrl,
     rememberDraft,
     resourceCacheTag,
     restoreDraft,
-    shownFields,
+    withList,
     type ActionsEndpoint,
-    type Component,
+    type FileDetailsByPath,
     type FileUrls,
     type FormEndpoint,
     type FormValues,
@@ -18,30 +18,37 @@ import {
     type RecordActionState,
     type Resource,
     type ResourceRecord,
+    type SaveButton,
+    hasWizard,
 } from '@halogenhq/core';
+import { fieldOf, focusError } from '@halogenhq/core/form-control';
+import { collaborativeFields } from '@halogenhq/core/form-session';
+import { cardsWidth, isOneCard, formWidth } from '@halogenhq/core/page-cards';
+import type { LiveFields } from '@halogenhq/core/realtime';
 import { usePage } from '@inertiajs/react';
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
-import { controlSurface } from '@/components/fields/control-state';
-import { FormActionsBar } from '@/components/form/form-actions-bar';
+import { useMemo, useRef, useState } from 'react';
+import { FormActionsBar, FormStatus } from '@/components/form/form-actions-bar';
 import { FormRenderer } from '@/components/form/form-renderer';
+import { SaveButtons } from '@/components/form/save-buttons';
 import { PanelLink } from '@/components/panel-link';
 import { Banner } from '@/components/patterns/banner';
-import { hasWizard, WizardActions } from '@/components/layouts/wizard-actions';
-import { LiveFieldsContext, RecordPresence, type LiveFields } from '@/components/presence-avatars';
+import { FormCard } from '@/components/patterns/form-card';
+import { WizardActions } from '@/components/layouts/wizard-actions';
+import { LiveFieldsContext, RecordPresence } from '@/components/presence-avatars';
 import { RecordChangedBanner } from '@/components/record-changed-banner';
 import { SuggestionsBanner, useFormOffer } from '@/components/form/suggestions';
 import { RenderHook } from '@/components/render-hook';
 import { SubmitButton } from '@/components/submit-button';
 import { Suspense } from '@/components/suspense';
-import { Button } from '@/components/ui/button';
-import { fieldOf, useFieldFocus } from '@/hooks/use-field-focus';
+import { Button } from '@/components/patterns/button';
+import { useFieldFocus } from '@/hooks/use-field-focus';
+import { useFormStatus } from '@/hooks/use-form-status';
+import { HostFormProvider } from '@/hooks/use-form-context';
 import { useFormSelector, useFormStore } from '@/hooks/use-form-store';
 import { useBrowserState } from '@/hooks/use-hydrated';
 import { useKeyBindings } from '@/hooks/use-key-bindings';
 import { useLiveRecord } from '@/hooks/use-live-record';
 import { useUnsavedChanges } from '@/hooks/use-unsaved-changes';
-import { cn } from '@/lib/cn';
-import { formWidth } from '@/lib/form-width';
 import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
 import { usePanel } from '@/lib/panel-context';
@@ -55,6 +62,7 @@ type Props = {
     optionLabels?: OptionLabels;
     fileUrls?: FileUrls;
     downloadUrls?: FileUrls;
+    fileDetails?: FileDetailsByPath;
     // By the entry's name.
     entryUrls?: Record<string, string>;
     // What each action that runs on the server is for the user, by name.
@@ -66,8 +74,8 @@ const ANOTHER = 'another';
 
 // A locked form, whose record the server refuses to save, shows no save button, binds no shortcut, never autosaves and
 // validates nothing, so that its wizard moves between steps freely. A collaborative field's edits start no autosave: its
-// shared draft keeps them, and only a save publishes them. A save that the network fails goes again once when the
-// browser is back online, which the record's version keeps from overwriting a later save. A live form tells the others
+// shared draft keeps them, and only a save publishes them. A save that the network fails goes again once the browser is
+// back online, which the record's version keeps from overwriting a later save. A live form tells the others
 // the field that its user is in, never its value, and another user's save reloads the record alone, whose changes go
 // into the fields that the user left alone.
 export function ResourceForm(props: Props) {
@@ -96,6 +104,7 @@ function DraftedForm({
     optionLabels,
     fileUrls,
     downloadUrls,
+    fileDetails,
     entryUrls,
     formActions = {},
     draft,
@@ -106,14 +115,12 @@ function DraftedForm({
     const panel = usePanel();
     const t = useTranslator();
     const base = `${panel.path}/${resource.slug}`;
-    const invalidateCacheTags = resourceCacheTag(resource.slug);
+    const url = record ? recordUrl(base, resource, record) : base;
+    // A save that the network drops keeps the form's values, unsaved, and the form's status says so.
+    const options = { invalidateCacheTags: resourceCacheTag(resource.slug), onNetworkError: () => false };
     const endpoint: FormEndpoint = record
-        ? {
-              method: 'patch',
-              url: recordUrl(base, resource, record),
-              options: { invalidateCacheTags },
-          }
-        : { method: 'post', url: base };
+        ? { method: 'patch', url: withList(url, url, listOf(page.url)), options }
+        : { method: 'post', url, options };
     const live: LiveEndpoint = record
         ? {
               url: `${base}/form-state`,
@@ -148,13 +155,14 @@ function DraftedForm({
         draftKey,
         autosave: delay === undefined ? undefined : { delay, except: shared },
         locales: resource.form.locales,
+        saveButtons: resource.form.saveButtons,
         address: page.url,
     });
-    const isDirty = useFormSelector(store, (form) => form.isDirty);
     const fields = useFormSelector(store, (form) => form.fields);
-    const processing = useFormSelector(store, (form) => form.processing);
     const busy = useFormSelector(store, (form) => form.processing || form.uploading);
     const autosave = useFormSelector(store, (form) => form.autosave);
+    const status = useFormStatus(store);
+    const { saving: processing, isDirty } = status;
     const conflicts = useFormSelector(store, (form) => form.conflicts);
     const recordConflicts = useFormSelector(store, (form) => form.recordConflicts);
     useUnsavedChanges(isDirty);
@@ -163,7 +171,6 @@ function DraftedForm({
     const change = useLiveRecord(store, resource.slug, presence);
     const [reviewing, setReviewing] = useState(false);
     const names = useMemo(() => new Set(fields.map(({ name }) => name)), [fields]);
-    const { url } = endpoint;
     const { focusedOn } = presence;
     const liveFields = useMemo<LiveFields | null>(
         () =>
@@ -178,12 +185,15 @@ function DraftedForm({
                 : null,
         [channel, url, focusedOn, recordConflicts, change],
     );
-    const [offline, setOffline] = useState(false);
     const form = useRef<HTMLFormElement>(null);
-    // The button that sent the last save, which a retry presses again.
-    const [submitter, setSubmitter] = useState<HTMLElement | null>(null);
+    // Where the user was before the form's status.
+    const focused = useRef<Element>(null);
+    // What sent the last save: the form's own, "Create and add another" or one of the form's save buttons.
+    const [sender, setSender] = useState<'save' | 'another' | SaveButton>('save');
     const save = useRef<HTMLButtonElement>(null);
     const wizard = hasWizard(resource.form.components);
+    const operation = record ? 'edit' : 'create';
+    const oneCard = !wizard && !resource.formActionsAreSticky && isOneCard(resource.form, operation);
 
     useKeyBindings(
         wizard || locked
@@ -199,36 +209,96 @@ function DraftedForm({
               ],
     );
 
-    const retry = () => form.current?.requestSubmit(submitter);
-    const onOnline = useEffectEvent(retry);
-    useEffect(() => {
-        if (!offline) return;
-        const again = () => onOnline();
-        window.addEventListener('online', again, { once: true });
-        return () => window.removeEventListener('online', again);
-    }, [offline]);
-
     // A save that the user sent, rather than the autosave, shows on the button that sent it.
-    const sending = processing && autosave !== 'saving';
-    const another = sending && submitter?.getAttribute('name') === ANOTHER;
+    const sent = processing && autosave !== 'saving' ? sender : null;
+    const size = wizard || oneCard ? 'default' : 'lg';
+    const saveButtons = (
+        <SaveButtons
+            store={store}
+            size={size}
+            sent={typeof sent === 'object' ? sent?.name : undefined}
+            disabled={busy}
+            onPress={(button, element) => {
+                setSender(button);
+                store.saveWith(button, {
+                    ...options,
+                    // The form then holds what the button sets, so the button goes.
+                    onSuccess: () => document.activeElement === element && save.current?.focus(),
+                });
+            }}
+        />
+    );
     // A wizard may name the save button itself.
     const submit = (label?: string) =>
         !locked && (
             <>
-                <SubmitButton ref={save} pending={sending && !another} disabled={busy}>
+                <SubmitButton
+                    ref={save}
+                    size={size}
+                    pending={sent === 'save'}
+                    disabled={busy}
+                    focusableWhenDisabled={processing}
+                >
                     {label ?? t(record ? 'resources.form.save' : 'resources.form.create')}
                 </SubmitButton>
                 {!record && resource.table.createAnother && (
-                    <SubmitButton name={ANOTHER} variant="outline" pending={another} disabled={busy}>
+                    <SubmitButton
+                        name={ANOTHER}
+                        size={size}
+                        variant="outline"
+                        pending={sent === 'another'}
+                        disabled={busy}
+                    >
                         {t('resources.form.create_another')}
                     </SubmitButton>
                 )}
+                {saveButtons}
             </>
         );
     const cancel = (
-        <Button variant="outline" className={cn('h-control', controlSurface)} render={<PanelLink href={base} />}>
+        <Button variant="outline" size={size} render={<PanelLink href={base} />}>
             {t('actions.cancel')}
         </Button>
+    );
+
+    const statusLine = !locked && (
+        <FormStatus
+            {...status}
+            onRetry={() => {
+                // The button goes with the failure.
+                save.current?.focus();
+                store.retry();
+            }}
+            onNextError={wizard ? undefined : () => form.current && focusError(form.current, focused.current)}
+        />
+    );
+    const buttons = (
+        <>
+            {submit()}
+            {cancel}
+            {statusLine}
+        </>
+    );
+    const controls = (
+        <FormRenderer
+            store={store}
+            resourceUrl={base}
+            optionLabels={optionLabels}
+            entryUrls={entryUrls}
+            columns={resource.form.columns}
+            recordKey={record ? recordKey(resource, record) : undefined}
+            files={{
+                target: {
+                    resource: resource.slug,
+                    record: record && recordKey(resource, record),
+                },
+                urls: fileUrls,
+                downloadUrls,
+                details: fileDetails,
+            }}
+            tableOfContents={resource.form.tableOfContents}
+            fillsPage
+        />
     );
 
     return (
@@ -240,34 +310,21 @@ function DraftedForm({
             onSubmit={(event) => {
                 event.preventDefault();
                 if (locked) return;
-                const button = (event.nativeEvent as SubmitEvent).submitter;
-                setSubmitter(button);
-                setOffline(false);
-                // The form keeps its values, unsaved, rather than Inertia's rejecting the visit.
-                const onNetworkError = () => {
-                    setOffline(true);
-                    return false;
-                };
-                if (record) {
-                    store.submit(endpoint.method, endpoint.url, {
-                        invalidateCacheTags,
-                        onNetworkError,
-                    });
-                } else if (button?.getAttribute('name') === ANOTHER) {
+                const another =
+                    !record && (event.nativeEvent as SubmitEvent).submitter?.getAttribute('name') === ANOTHER;
+                setSender(another ? 'another' : 'save');
+                if (another) {
                     // The server returns to this page, whose form then starts over blank unless the save failed.
                     store.submit('post', `${base}?_another=1`, {
-                        invalidateCacheTags,
-                        onNetworkError,
+                        ...options,
                         preserveState: (page) => Object.keys(page.props.errors ?? {}).length > 0 || failed(page),
                     });
                 } else {
-                    store.submit(endpoint.method, endpoint.url, {
-                        invalidateCacheTags,
-                        onNetworkError,
-                    });
+                    store.submit(endpoint.method, endpoint.url, options);
                 }
             }}
             onFocus={(event) => {
+                if (!event.target.closest('[data-form-status]')) focused.current = event.target;
                 if (form.current) presence.focus(fieldOf(event.target, form.current, names));
             }}
             onBlur={(event) => {
@@ -275,7 +332,7 @@ function DraftedForm({
             }}
             className={formWidth(resource.form)}
         >
-            <div className="flex flex-col gap-sections">
+            <div className="flex flex-col gap-3 sm:gap-5">
                 <RecordPresence presence={presence} />
                 <RecordChangedBanner
                     change={change}
@@ -283,24 +340,6 @@ function DraftedForm({
                     onReview={() => setReviewing(true)}
                 />
                 <SuggestionsBanner store={store} />
-                {offline && (
-                    <Banner
-                        tone="danger"
-                        actions={
-                            <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className={cn('h-control-sm', controlSurface)}
-                                onClick={retry}
-                            >
-                                {t('network.retry')}
-                            </Button>
-                        }
-                    >
-                        {t('resources.form.offline')}
-                    </Banner>
-                )}
                 {draft && isDirty && (
                     <Banner
                         actions={
@@ -308,7 +347,6 @@ function DraftedForm({
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                className={cn('h-control-sm', controlSurface)}
                                 onClick={() => {
                                     rememberDraft(draftKey, fields, null, record?.version);
                                     onDiscard();
@@ -321,34 +359,39 @@ function DraftedForm({
                         {t('resources.form.draft_restored')}
                     </Banner>
                 )}
-                <RenderHook hook="formStart" />
-                <WizardActions value={{ submit, cancel }}>
+                <HostFormProvider value={store}>
+                    <RenderHook hook="formStart" />
+                </HostFormProvider>
+                <WizardActions
+                    value={{
+                        submit,
+                        cancel: (
+                            <>
+                                {cancel}
+                                {statusLine}
+                            </>
+                        ),
+                    }}
+                >
                     <LiveFieldsContext value={liveFields}>
-                        <FormRenderer
-                            store={store}
-                            resourceUrl={base}
-                            optionLabels={optionLabels}
-                            entryUrls={entryUrls}
-                            columns={resource.form.columns}
-                            recordKey={record ? recordKey(resource, record) : undefined}
-                            files={{
-                                target: {
-                                    resource: resource.slug,
-                                    record: record && recordKey(resource, record),
-                                },
-                                urls: fileUrls,
-                                downloadUrls,
-                            }}
-                            tableOfContents={resource.form.tableOfContents}
-                            fillsPage
-                        />
+                        {oneCard ? (
+                            <div className={cardsWidth(resource.form.components, operation)}>
+                                <FormCard footer={buttons}>{controls}</FormCard>
+                            </div>
+                        ) : (
+                            controls
+                        )}
                     </LiveFieldsContext>
                 </WizardActions>
-                <RenderHook hook="formEnd" />
-                {!wizard && (
-                    <FormActionsBar sticky={!!resource.formActionsAreSticky} isDirty={isDirty} autosave={autosave}>
-                        {submit()}
-                        {cancel}
+                <HostFormProvider value={store}>
+                    <RenderHook hook="formEnd" />
+                </HostFormProvider>
+                {!wizard && !oneCard && (
+                    <FormActionsBar
+                        sticky={!!resource.formActionsAreSticky}
+                        className={cardsWidth(resource.form.components, operation)}
+                    >
+                        {buttons}
                     </FormActionsBar>
                 )}
             </div>
@@ -373,11 +416,5 @@ function DraftedForm({
                 )}
             </Suspense>
         </form>
-    );
-}
-
-function collaborativeFields(components: Component[]): string[] {
-    return shownFields(components, 'edit').flatMap((field) =>
-        isBuiltin(field) && field.component === 'RichEditor' && field.collaborative ? [field.name] : [],
     );
 }

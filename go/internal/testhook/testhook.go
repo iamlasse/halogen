@@ -104,13 +104,15 @@ type Resource struct {
 	// Declared returns the resource's schema as the user on ctx sees it.
 	Declared func(ctx context.Context) (schema.Resource, error)
 	// Query returns the list's query that r's query string asks for.
-	Query func(r *web.Request) schema.TableQuery
+	Query func(r *web.Request) (schema.TableQuery, error)
 	// Attributes returns the record as its edit and View pages receive it
 	// for the user on ctx.
 	Attributes func(ctx context.Context, record any) (schema.ResourceRecord, error)
 	// IsSimple reports whether the resource creates and edits its records
 	// in its list's modal.
 	IsSimple func() bool
+	// Pages reports which of its pages the resource has.
+	Pages func() Pages
 	// Parent returns the slug of the resource that the resource nests
 	// under, and false for none.
 	Parent           func() (string, bool)
@@ -123,6 +125,9 @@ type Resource struct {
 	// DefaultFunc computes their default for each request.
 	DefaultFuncColumns func() []string
 }
+
+// Pages are the pages that a resource may leave out.
+type Pages struct{ Create, View, Edit bool }
 
 var (
 	// ResourceOf returns what halogentest reads of resource, a value that

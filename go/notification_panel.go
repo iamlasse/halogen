@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"time"
 
 	laravel "go.laravel.com"
@@ -33,6 +34,10 @@ const defaultPollingInterval = 30 * time.Second
 // shows, which package databasenotifications implements over a table of the
 // application's database. A user is their key as text. A store that is a
 // laravel.Package, as that one is, registers with the panel that takes it.
+//
+// An application may implement one of its own. Halogen adds no method to it:
+// what a later release asks of a store is an interface of its own, which a
+// store may implement too.
 type DatabaseNotificationStore interface {
 	// Store stores message as one of user's notifications.
 	Store(ctx context.Context, user string, message databasenotifications.Message) error
@@ -58,7 +63,9 @@ type DatabaseNotificationStore interface {
 }
 
 type panelNotifications struct {
-	store           DatabaseNotificationStore
+	store DatabaseNotificationStore
+	// others are the users whose notifications the store keeps, where they aren't the panel's.
+	others          reflect.Type
 	pollingInterval time.Duration
 	withoutPolling  bool
 	position        schema.DatabaseNotificationsPosition
@@ -126,9 +133,14 @@ func (n *panelNotifications) problems(id string) []error {
 	return nil
 }
 
+// isOn reports whether the panel shows and stores its users' notifications.
+func (n *panelNotifications) isOn() bool {
+	return n.store != nil && n.others == nil
+}
+
 func (n *panelNotifications) shell(panel *schema.Panel) {
 	panel.NotificationsPosition = n.toasts
-	if n.store != nil {
+	if n.isOn() {
 		bell := &schema.DatabaseNotifications{Position: bellPosition(panel, n.position)}
 		if !n.withoutPolling {
 			bell.PollingInterval = new(cmpInterval(n.pollingInterval).Milliseconds())
@@ -156,8 +168,8 @@ func bellPosition(panel *schema.Panel, position schema.DatabaseNotificationsPosi
 }
 
 // A count that fails is reported and null, since every page carries it and would fail with it.
-func (n *panelNotifications) share(r *web.Request, props inertia.Props, user string, connected bool) {
-	if n.store == nil {
+func (n *panelNotifications) share(r *web.Request, props inertia.Props, kind reflect.Type, user string, connected bool) {
+	if !n.isOn() {
 		return
 	}
 	store := n.store
@@ -170,7 +182,8 @@ func (n *panelNotifications) share(r *web.Request, props inertia.Props, user str
 		return &unread, nil
 	})
 	if connected {
-		count.LiveOn(userChannel(user), notificationBroadcast{})
+		// A run that ends tells of itself alone, and its notification is among the unread ones.
+		count.LiveOn(userChannel(r, kind, user), notificationBroadcast{}, queuedRunBroadcast{})
 	}
 	props["unreadDatabaseNotificationsCount"] = count
 	page := r.PageNamed(notificationsCursor, notificationsPerPage)
@@ -210,7 +223,7 @@ func (notificationBroadcast) BroadcastAs() string {
 }
 
 func (p *panel) notificationRoutes(route *routing.Router) {
-	if p.notifications.store != nil {
+	if p.notifications.isOn() {
 		route.Patch("/database-notifications", p.markAllNotificationsRead)
 		route.Delete("/database-notifications", p.clearNotifications)
 		route.Patch("/database-notifications/{id}", p.markNotification)

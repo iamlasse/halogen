@@ -88,12 +88,8 @@ func TestASectionsHeaderShowsTheRecordActionsThatTheRecordOffers(t *testing.T) {
 		AssertProp(header+".0.action.name", "bookmark").
 		AssertProp(header+".0.state", map[string]any{}).
 		AssertProp(header+".1.state.url", "https://images.example/hanoi.png")
-	// The record hides bookmark, which shows with no state, and gives the URL
-	// action no URL, which leaves it out.
-	editor.Get("/admin/clippings/hue.png").AssertOK().
-		AssertProp(header+".0.action.name", "bookmark").
-		AssertPropMissing(header + ".0.state").
-		AssertPropMissing(header + ".1")
+	// The record hides bookmark, and gives the URL action no URL.
+	editor.Get("/admin/clippings/hue.png").AssertOK().AssertProp(header, []any{})
 }
 
 func TestASectionsHeaderRefusesARecordActionThatTheResourceDoesntOffer(t *testing.T) {
@@ -113,7 +109,7 @@ func TestASectionsHeaderRefusesARecordActionThatTheResourceDoesntOffer(t *testin
 		Form(func(e *entry) *form.Form {
 			return form.New(form.NewSection("Shelf").HeaderActions(infolist.HeaderAction[archive]()).Schema(form.NewTextInput(&e.Title)))
 		})).Boot()
-	if want := "header action 1 is a record action, which only an infolist's section shows"; err == nil || !strings.Contains(err.Error(), want) {
+	if want := "section's header has a record action, which only an infolist's section shows"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("the boot error doesn't say %q:\n%v", want, err)
 	}
 }
@@ -149,6 +145,34 @@ func TestAViewPageLeavesOutTheLayoutsAndTheMissingImagesOfItsRecord(t *testing.T
 		AssertProp("record.name", nil).
 		AssertPropMissing("record.note").
 		AssertPropMissing("resource.infolist.components.1")
+}
+
+func TestAViewPageShowsACalloutWhileItsConditionHoldsOnTheRecord(t *testing.T) {
+	store := editableClippings{
+		clippings: clippings{rows: []clipping{{Name: "hanoi.png", Note: "Old Quarter"}, {Name: "hue.png"}}},
+		versions:  map[string]string{},
+	}
+	resource := clippingResource(store).WithoutCreatePage().WithoutEditPage().RecordActions().ViewHeaderActions().
+		Infolist(func(c *clipping) *infolist.Infolist {
+			return infolist.New(
+				infolist.NewTextEntry(&c.Name),
+				form.NewCallout("Without a caption").HiddenWhen(form.Field(&c.Note).Filled()),
+				form.NewSection("Caption").VisibleWhen(form.Field(&c.Note).Filled()).Schema(infolist.NewTextEntry(&c.Note)),
+			)
+		})
+	panel := halogen.NewPanel("admin", func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }).
+		Renderer(halogentest.NewFixtureRenderer()).Resources(resource)
+	editor := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}}).ActingAs(&staffer{ID: 1})
+
+	editor.Get("/admin/clippings/hanoi.png").AssertOK().
+		AssertProp("record.note", "Old Quarter").
+		AssertProp("resource.infolist.components.1.heading", "Caption").
+		AssertPropMissing("resource.infolist.components.1.visibleWhen").
+		AssertPropMissing("resource.infolist.components.2")
+	editor.Get("/admin/clippings/hue.png").AssertOK().
+		AssertPropMissing("record.note").
+		AssertProp("resource.infolist.components.1.heading", "Without a caption").
+		AssertPropMissing("resource.infolist.components.2")
 }
 
 func TestAnHTMLEntryShowsItsImagesByTheURLsOfTheirDisk(t *testing.T) {

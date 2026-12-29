@@ -1,11 +1,12 @@
 // Drafts and network failures. A writer's unsaved post comes back when they return to its form through the browser's
 // history, from another page of the panel or from another site, under a bar that discards it; the Staff form's draft
 // never keeps a password. Offline, a banner says so, a click in the sidebar toasts with Retry, and a save keeps the form,
-// says that nothing was saved, and goes once the browser is back online. It creates a staff member named for the run,
-// and two posts, which it deletes, as no writer holds more than 20 drafts.
+// says beside its buttons that nothing was saved, and goes once the browser is back online. An optimistic write that the
+// network drops, an editable cell's or an action's, rolls its row back under a toast. It creates a staff member and a
+// pending comment named for the run, and two posts, which it deletes, as no writer holds more than 20 drafts.
 import type { Page } from '@playwright/test';
 
-import { expect, navigation, staff, test, toast } from './support';
+import { expect, filePending, navigation, records, staff, test, toast } from './support';
 
 test.use({ storageState: staff('admin') });
 
@@ -22,6 +23,12 @@ async function createPost(page: Page, name: string) {
     return `/admin/forge/posts/${/\/admin\/forge\/posts\/(\d+)/.exec(page.url())![1]}/edit`;
 }
 
+const discard = (page: Page) =>
+    page
+        .getByRole('alertdialog', { name: 'Discard your changes?' })
+        .getByRole('button', { name: 'Discard changes' })
+        .click();
+
 /** Deletes the post whose edit page is open, from the header's "More" menu, where destructive actions go apart. */
 async function deletePost(page: Page) {
     await page.getByRole('group', { name: 'Page actions' }).getByRole('button', { name: 'More' }).click();
@@ -31,7 +38,7 @@ async function deletePost(page: Page) {
 }
 
 test("a post's draft comes back through the history, and is discarded", async ({ page, run }) => {
-    // Leaving the dirty form asks first (`unsaved_changes_alerts`), and the writer leaves.
+    // The browser asks before it leaves the dirty form for another site.
     page.on('dialog', (dialog) => void dialog.accept());
     const edit = await createPost(page, `Draft ${run}`);
     await page.goto(edit);
@@ -39,6 +46,7 @@ test("a post's draft comes back through the history, and is discarded", async ({
 
     await title(page).fill(`Draft ${run}, rewritten`);
     await sidebarLink(page, 'Categories').click();
+    await discard(page);
     await page.waitForURL('/admin/forge/categories');
     await page.goBack();
     await page.waitForURL(edit);
@@ -53,7 +61,7 @@ test("a post's draft comes back through the history, and is discarded", async ({
         `Draft ${run}, rewritten`,
     );
 
-    await restored(page).getByRole('button', { name: 'Discard' }).click();
+    await restored(page).getByRole('button', { name: 'Discard changes' }).click();
     await expect(title(page), "discarding starts over from the post's title").toHaveValue(`Draft ${run}`);
     await expect(restored(page), 'and hides the bar').toHaveCount(0);
     await sidebarLink(page, 'Categories').click();
@@ -65,7 +73,6 @@ test("a post's draft comes back through the history, and is discarded", async ({
 });
 
 test("the Staff form's draft never keeps the password", async ({ page, run }) => {
-    page.on('dialog', (dialog) => void dialog.accept());
     await page.goto('/admin/forge/staff/create');
     await page.getByLabel('Name', { exact: true }).fill(`Draft Tester ${run}`);
     await page.getByLabel('Email', { exact: true }).fill(`draft-${run}@example.com`);
@@ -78,6 +85,7 @@ test("the Staff form's draft never keeps the password", async ({ page, run }) =>
     await page.getByRole('textbox', { name: 'Password', exact: true }).fill('a-new-password');
     await page.getByLabel('Confirm password', { exact: true }).fill('a-new-password');
     await sidebarLink(page, 'Posts').click();
+    await discard(page);
     await page.waitForURL('/admin/forge/posts');
     await page.goBack();
     await page.waitForURL((url) => url.pathname === edit);
@@ -85,11 +93,18 @@ test("the Staff form's draft never keeps the password", async ({ page, run }) =>
         `Draft Tester ${run}, renamed`,
     );
     await page.getByRole('tab', { name: 'Security' }).click();
-    await expect(page.getByRole('textbox', { name: 'Password', exact: true }), 'but never the password').toHaveValue('');
+    await expect(page.getByRole('textbox', { name: 'Password', exact: true }), 'but never the password').toHaveValue(
+        '',
+    );
     await expect(page.getByLabel('Confirm password', { exact: true }), 'nor its confirmation').toHaveValue('');
 });
 
-test('offline, the banner, a failed visit and a save that waits for the network', async ({ page, context, errors, run }) => {
+test('offline, the banner, a failed visit and a save that waits for the network', async ({
+    page,
+    context,
+    errors,
+    run,
+}) => {
     errors.allow(/ERR_INTERNET_DISCONNECTED/);
     const edit = await createPost(page, `Offline ${run}`);
     await page.goto(edit);
@@ -103,14 +118,14 @@ test('offline, the banner, a failed visit and a save that waits for the network'
     await sidebarLink(page, 'Categories').click();
     const failed = toast(page, "The page couldn't load.");
     await expect(failed, 'a failed visit toasts').toBeVisible();
-    await expect(failed.getByRole('button', { name: 'Retry' }), 'with Retry').toBeVisible();
+    await expect(failed.getByRole('button', { name: 'Try again' }), 'with Retry').toBeVisible();
     await expect(page, 'and stays on the page').toHaveURL(edit);
 
     await title(page).fill(`Offline ${run}, saved later`);
     await page.getByRole('button', { name: 'Save changes', exact: true }).click();
-    const notSaved = page.getByRole('alert').filter({ hasText: "Not saved, you're offline." });
-    await expect(notSaved, 'an offline save says that nothing was saved').toBeVisible();
-    await expect(notSaved.getByRole('button', { name: 'Retry' })).toBeVisible();
+    const notSaved = page.getByRole('alert').filter({ hasText: "Not saved, you're offline" });
+    await expect(notSaved, 'an offline save says that nothing was saved').toBeInViewport();
+    await expect(notSaved.getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(title(page), 'and keeps the form').toHaveValue(`Offline ${run}, saved later`);
 
     const saved = page.waitForRequest((request) => request.method() === 'PATCH');
@@ -122,4 +137,31 @@ test('offline, the banner, a failed visit and a save that waits for the network'
     await expect(banner, 'the banner goes').toHaveCount(0);
     await expect(notSaved, 'and so does the not-saved notice').toHaveCount(0);
     await deletePost(page);
+});
+
+test('an editable cell and an action that the network drops roll back and say so', async ({ page, errors, run }) => {
+    errors.allow(/ERR_FAILED/);
+    const reader = `Dropped reader ${run}`;
+    await filePending(page, reader, 'en');
+    await page.goto(`/admin/forge/comments?tab=pending&search=${encodeURIComponent(run)}`);
+    const row = records(page.getByRole('table', { name: 'Comments', exact: true })).filter({ hasText: reader });
+    await expect(row).toContainText('Pending');
+
+    await page.route('**/admin/forge/comments/**', (route) =>
+        route.request().method() === 'GET' ? route.continue() : route.abort(),
+    );
+    const dropped = toast(page, "The server couldn't be reached, so nothing was saved");
+    await row.getByRole('combobox').click();
+    await page.getByRole('option', { name: 'Approved', exact: true }).click();
+    await expect(dropped, "the cell's dropped write toasts").toBeVisible();
+    await expect(row, 'and its row shows what the server holds').toContainText('Pending');
+    await dropped.hover();
+    await dropped.getByRole('button', { name: 'Close' }).click();
+    await expect(dropped).toHaveCount(0);
+
+    await row.getByRole('button', { name: 'Approve', exact: true }).click();
+    const approve = page.getByRole('dialog', { name: `Approve ${reader}'s comment?` });
+    await approve.getByRole('button', { name: 'Approve', exact: true }).click();
+    await expect(dropped, "the action's dropped run toasts").toBeVisible();
+    await expect(row, 'and its row rolls back').toContainText('Pending');
 });

@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/icons"
 	"halogenhq.dev/halogen/internal/upload"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
@@ -44,7 +46,7 @@ func (r *resource) modelType() reflect.Type {
 }
 
 func (r *resource) holdsAll(ctx context.Context, keys []any) (bool, error) {
-	count, err := r.scoped(ctx).WhereIn(r.keyColumn, keys).Count(ctx)
+	count, err := r.scoped(ctx).WhereIn(r.resolved.keyColumn, keys).Count(ctx)
 
 	return count == len(keys), err
 }
@@ -70,7 +72,7 @@ func narrowingProblems(inputs []bind.Input, user reflect.Type) []error {
 	for path, input := range bind.FieldsOf(inputs, "") {
 		for _, input := range input.Selects() {
 			if input.NarrowsFor != nil && input.NarrowsFor != user {
-				problems = append(problems, fmt.Errorf("its %s field's QueryFunc narrows the options for a *%s, but the panel's users are %s: write it over *%s", path, input.NarrowsFor.Name(), user.Name(), user.Name()))
+				problems = append(problems, input.Site.At(fmt.Errorf("its %s field's QueryFunc narrows the options for a *%s, but the panel's users are %s: write it over *%s", path, input.NarrowsFor.Name(), user.Name(), user.Name())))
 			}
 		}
 	}
@@ -88,14 +90,24 @@ func optionFields(inputs []bind.Input) iter.Seq2[string, bind.Input] {
 	}
 }
 
-func (r *resource) optionField(field string) (bind.Input, bool) {
-	for path, input := range optionFields(r.inputs) {
-		if path == field {
-			return input, true
-		}
+// fieldAt returns the field at path on operation's page whose options the field-options endpoint serves: a select's, or an
+// icon picker's.
+func fieldAt(inputs []bind.Input, path string, operation schema.Operation) (bind.Input, bool) {
+	serves := func(input bind.Input) bool { return input.Options != nil || input.Icons != nil }
+	offers := func(input bind.Input) bool { return serves(input) || input.Items != nil }
+	_, input, ok := bind.Find(inputs, path, offers, bind.ShownOn(operation))
+
+	return input, ok && serves(input)
+}
+
+// operationOf returns the page whose field r asks about: the edit page when it names the record that the form edits, and
+// the create page without one.
+func operationOf(r *web.Request) schema.Operation {
+	if strings.TrimSpace(r.URL.Query().Get("record")) == "" {
+		return schema.OperationCreate
 	}
 
-	return bind.Input{}, false
+	return schema.OperationEdit
 }
 
 func (r *resource) filterRelated(ctx context.Context, filter string) (reflect.Type, bool) {
@@ -124,7 +136,7 @@ func (r *resource) filterOptions(ctx context.Context, filter string, query optio
 
 // filterLoader returns the function that reads the options of filter's OptionsFunc for a request, or nil.
 func (r *resource) filterLoader(filter string) func(ctx context.Context) ([]schema.SelectOption, error) {
-	for _, bound := range r.list.Filters {
+	for _, bound := range r.resolved.list.Filters {
 		if bound.Name == filter {
 			return bound.LoadOptions
 		}
@@ -134,11 +146,11 @@ func (r *resource) filterLoader(filter string) func(ctx context.Context) ([]sche
 }
 
 func (r *resource) loadsFilterOptions() bool {
-	return slices.ContainsFunc(r.list.Filters, func(filter bind.Filter) bool { return filter.LoadOptions != nil })
+	return slices.ContainsFunc(r.resolved.list.Filters, func(filter bind.Filter) bool { return filter.LoadOptions != nil })
 }
 
 func (r *resource) filterPreloads(filter string) bool {
-	for _, bound := range r.list.Filters {
+	for _, bound := range r.resolved.list.Filters {
 		if bound.Name == filter {
 			return bound.Options != nil && bound.Preloads
 		}
@@ -147,21 +159,19 @@ func (r *resource) filterPreloads(filter string) bool {
 	return false
 }
 
-func (r *resource) optionLabels(ctx context.Context, record any) (schema.OptionLabels, error) {
-	access, err := bind.ResolveAccess(ctx, r.inputs)
+// The labels of the choices that operation's page of record shows.
+func (r *resource) optionLabels(ctx context.Context, operation schema.Operation, record any) (schema.OptionLabels, error) {
+	access, err := r.accessOn(ctx, pageReader, record)
 	if err != nil {
 		return nil, err
 	}
-	if access, err = r.onRecord(ctx, access, record); err != nil {
-		return nil, err
-	}
-	attributes, err := r.editAttributes(record)
+	attributes, err := r.editAttributes(ctx, record)
 	if err != nil {
 		return nil, err
 	}
 	access.Hide(attributes)
 
-	return formLabels(ctx, recordInputs(r.inputs), attributes)
+	return formLabels(ctx, recordInputs(r.resolved.inputs), operation, attributes)
 }
 
 // The create form starts on fill, from the URL, or else on each field's default.
@@ -170,30 +180,40 @@ func (r *resource) defaultLabels(ctx context.Context, fill map[string]jsontext.V
 	if err != nil {
 		return nil, err
 	}
-	defaults, err := bind.ResolveDefaults(ctx, r.inputs)
+	defaults, err := bind.ResolveDefaults(ctx, r.resolved.inputs)
 	if err != nil {
 		return nil, err
 	}
+	inputs := recordInputs(r.resolved.inputs)
+
+	return formLabels(ctx, inputs, schema.OperationCreate, startingValues(inputs, schema.OperationCreate, access, fill, defaults))
+}
+
+// startingValues are what the form of inputs starts with on operation's page, short of what access hides: the first of
+// computed to hold a field, or else its own default.
+func startingValues(inputs []bind.Input, operation schema.Operation, access bind.Access, computed ...map[string]jsontext.Value) schema.ResourceRecord {
 	start := schema.ResourceRecord{}
-	for _, input := range recordInputs(r.inputs) {
+	for _, input := range bind.On(inputs, operation) {
 		column := input.Field.Column
-		if access.IsHidden(column) || slices.Contains(input.HiddenOn, schema.OperationCreate) {
+		if access.IsHidden(column) {
 			continue
 		}
-		if value, ok := fill[column]; ok {
-			start[column] = value
-		} else if value, ok := defaults[column]; ok {
-			start[column] = value
-		} else if len(input.Default) > 0 {
+		if len(input.Default) > 0 {
 			start[column] = input.Default
+		}
+		for _, values := range slices.Backward(computed) {
+			if value, ok := values[column]; ok {
+				start[column] = value
+			}
 		}
 	}
 
-	return formLabels(ctx, recordInputs(r.inputs), start)
+	return start
 }
 
-// formLabels names the choices that values, those of a form of inputs by column, make.
-func formLabels(ctx context.Context, inputs []bind.Input, values schema.ResourceRecord) (schema.OptionLabels, error) {
+// formLabels names the choices that values, those by column of a form of inputs on operation's page, make.
+func formLabels(ctx context.Context, inputs []bind.Input, operation schema.Operation, values schema.ResourceRecord) (schema.OptionLabels, error) {
+	inputs = bind.On(inputs, operation)
 	labels, err := itemOptionLabels(ctx, inputs, values)
 	if err != nil {
 		return nil, err
@@ -210,6 +230,18 @@ func formLabels(ctx context.Context, inputs []bind.Input, values schema.Resource
 			labels[input.Field.Column] = label
 		}
 	}
+	for path, input := range bind.FieldsOf(inputs, "") {
+		if input.Icons == nil {
+			continue
+		}
+		var held []schema.Icon
+		for _, icon := range itemOptionValues(inputs, values, path) {
+			held = append(held, schema.Icon(icon))
+		}
+		if drawings := icons.Named(held...); drawings != nil {
+			labels[path] = schema.OptionLabel{IconNodes: drawings}
+		}
+	}
 
 	return labels, nil
 }
@@ -217,7 +249,8 @@ func formLabels(ctx context.Context, inputs []bind.Input, values schema.Resource
 // optionsOf returns the options of keys, the values that input's select chose. A relationship's are of the records
 // that the user on ctx may list, in its resource's scope and the field's own query, and no other key gets one.
 func optionsOf(ctx context.Context, input bind.Input, keys []string) ([]schema.SelectOption, error) {
-	if input.OptionLabels == nil || len(keys) == 0 {
+	// A tag is its own label.
+	if input.OptionLabels == nil || input.Tags != nil || len(keys) == 0 {
 		return nil, nil
 	}
 	if input.Related == nil {
@@ -266,7 +299,13 @@ func itemOptionLabels(ctx context.Context, inputs []bind.Input, record schema.Re
 		if !strings.Contains(path, ".") {
 			continue
 		}
-		found, err := optionsOf(ctx, input, itemOptionValues(inputs, record, path))
+		var found []schema.SelectOption
+		var err error
+		if input.Morph != nil {
+			found, err = itemMorphOptions(ctx, input, itemsHolding(inputs, record, path))
+		} else {
+			found, err = optionsOf(ctx, input, itemOptionValues(inputs, record, path))
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -278,15 +317,61 @@ func itemOptionLabels(ctx context.Context, inputs []bind.Input, record schema.Re
 	return labels, nil
 }
 
-func itemOptionValues(inputs []bind.Input, record schema.ResourceRecord, path string) []string {
-	column, rest, nested := strings.Cut(path, ".")
-	raw := record[column]
-	if !nested {
-		if key := keyOf(raw); len(raw) > 0 && key != "" {
-			return []string{key}
+// Records of two types may share a key, so each option names its type as its parent, the types in order.
+func itemMorphOptions(ctx context.Context, input bind.Input, items []schema.ResourceRecord) ([]schema.SelectOption, error) {
+	var kinds []string
+	keys := map[string][]string{}
+	for _, item := range items {
+		kind, key := keyOf(item[input.Morph.Kind.Column]), keyOf(item[input.Field.Column])
+		if kind == "" || key == "" || slices.Contains(keys[kind], key) {
+			continue
 		}
-		return nil
+		if _, ok := keys[kind]; !ok {
+			kinds = append(kinds, kind)
+		}
+		keys[kind] = append(keys[kind], key)
 	}
+	slices.Sort(kinds)
+	var found []schema.SelectOption
+	for _, kind := range kinds {
+		of := input.OfMorph(kind)
+		if of.Morph != nil {
+			continue
+		}
+		options, err := optionsOf(ctx, of, keys[kind])
+		if err != nil {
+			return nil, err
+		}
+		for _, option := range options {
+			option.Parent = new(kind)
+			found = append(found, option)
+		}
+	}
+
+	return found, nil
+}
+
+func itemOptionValues(inputs []bind.Input, record schema.ResourceRecord, path string) []string {
+	column := path[strings.LastIndex(path, ".")+1:]
+	var keys []string
+	for _, item := range itemsHolding(inputs, record, path) {
+		if raw := item[column]; len(raw) > 0 {
+			if key := keyOf(raw); key != "" {
+				keys = append(keys, key)
+			}
+		}
+	}
+
+	return keys
+}
+
+// The items of record's lists that hold the field at path, such as sections.story.post_id.
+func itemsHolding(inputs []bind.Input, record schema.ResourceRecord, path string) []schema.ResourceRecord {
+	column, rest, nested := strings.Cut(path, ".")
+	if !nested {
+		return []schema.ResourceRecord{record}
+	}
+	raw := record[column]
 	list, ok := upload.InputAt(inputs, column, schema.OperationEdit)
 	if !ok || list.Items == nil {
 		return nil
@@ -304,7 +389,7 @@ func itemOptionValues(inputs []bind.Input, record schema.ResourceRecord, path st
 	if !ok || json.Unmarshal(raw, into) != nil {
 		return nil
 	}
-	var keys []string
+	var held []schema.ResourceRecord
 	for _, item := range items {
 		if block != "" {
 			var data schema.ResourceRecord
@@ -313,28 +398,33 @@ func itemOptionValues(inputs []bind.Input, record schema.ResourceRecord, path st
 			}
 			item = data
 		}
-		keys = append(keys, itemOptionValues(kind.Inputs, item, rest)...)
+		held = append(held, itemsHolding(kind.Inputs, item, rest)...)
 	}
 
-	return keys
+	return held
 }
 
 func boundQuery(ctx context.Context, query optionsQuery) bind.OptionsQuery {
 	bound := bind.OptionsQuery{Search: query.Search, Parents: query.Parents, Record: query.Record, Limit: query.Limit}
 	if query.Related != nil {
-		bound.Base = query.Related.scoped(ctx)
+		bound.Base, bound.Trigrams = query.Related.scoped(ctx), query.Related.resolved.list.Trigrams()
 	}
 
 	return bound
 }
 
+// offered returns what a list's cell or board asks of r's records as its options.
+func (r *resource) offered(ctx context.Context, search string) bind.OptionsQuery {
+	return bind.OptionsQuery{Search: search, Base: r.scoped(ctx), Trigrams: r.resolved.list.Trigrams()}
+}
+
 // A locked select is a 403: the page's option labels already show its choice, and nothing is searched.
 func (pg *resourcePages) fieldOptions(r *web.Request) *web.Response {
 	field := r.PathValue("field")
-	if input, ok := pg.resource.recordOptionsField(field); ok {
+	if input, ok := pg.resource.recordOptionsField(field, operationOf(r)); ok {
 		return pg.relatedOptions(r, input)
 	}
-	input, ok := pg.resource.optionField(field)
+	input, ok := fieldAt(pg.resource.resolved.inputs, field, operationOf(r))
 	if !ok {
 		return web.Abort(http.StatusNotFound)
 	}
@@ -343,10 +433,11 @@ func (pg *resourcePages) fieldOptions(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	owner, _, nested := strings.Cut(field, ".")
+	hidden, locked := access.At(field)
 	// A read-only select shows its choice from the page's option labels and
 	// never searches.
-	searches := input.Related != nil || input.Morph != nil || input.SearchResults || input.RelatedValue != nil
-	if access.IsHidden(owner) || (nested || searches) && access.IsLocked(owner) {
+	searches := input.Related != nil || input.Morph != nil || input.SearchResults || input.Icons != nil || input.RelatedValue != nil
+	if hidden || searches && locked || nested && access.IsLocked(owner) {
 		return web.Abort(http.StatusForbidden)
 	}
 	query := optionsQueryOf(r)
@@ -378,22 +469,18 @@ func (pg *resourcePages) fieldOptions(r *web.Request) *web.Response {
 			return web.JSON(nonNil(labelled))
 		}
 	}
-	found, err := input.Options(r, boundQuery(r, query))
-	if err != nil {
-		return web.Fail(err)
+	if input.Icons != nil {
+		return pg.panel.iconOptions(r, input.Icons)
 	}
 
-	return web.JSON(nonNil(found))
+	return foundOptions(r, input, query)
 }
 
-func (r *resource) recordOptionsField(field string) (bind.Input, bool) {
-	for _, input := range r.inputs {
-		if input.Field.Column == field && input.RecordOptions != nil {
-			return input, true
-		}
-	}
+func (r *resource) recordOptionsField(field string, operation schema.Operation) (bind.Input, bool) {
+	offers := func(input bind.Input) bool { return input.RecordOptions != nil }
+	input, ok := bind.InputAt(r.resolved.inputs, field, offers, bind.ShownOn(operation))
 
-	return bind.Input{}, false
+	return input, ok && offers(input)
 }
 
 // relatedOptions answers the options of a related value's checkbox list for the record that ?record= names, which the
@@ -455,20 +542,35 @@ func (p *panel) formOptions(r *web.Request, inputs []bind.Input) *web.Response {
 	}
 	field := r.PathValue("field")
 	owner, _, _ := strings.Cut(field, ".")
-	for path, input := range optionFields(inputs) {
-		if path != field {
-			continue
-		}
-		if access.IsHidden(owner) || access.IsLocked(owner) {
-			return web.Abort(http.StatusForbidden)
-		}
-		return p.selectOptions(r, input)
+	input, ok := fieldAt(inputs, field, schema.OperationCreate)
+	if !ok {
+		return web.Abort(http.StatusNotFound)
+	}
+	if access.IsHidden(owner) || access.IsLocked(owner) {
+		return web.Abort(http.StatusForbidden)
 	}
 
-	return web.Abort(http.StatusNotFound)
+	return p.inputOptions(r, input)
 }
 
-func (p *panel) selectOptions(r *web.Request, input bind.Input) *web.Response {
+func (p *panel) iconOptions(r *web.Request, offers *bind.Icons) *web.Response {
+	offered := offers.Only
+	if len(offered) == 0 {
+		var sets []string
+		for _, set := range p.look.iconSets {
+			sets = append(sets, set.id)
+		}
+		offered = icons.Offered(sets)
+	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+
+	return web.JSON(icons.Options(offered, r.URL.Query().Get("search"), page))
+}
+
+func (p *panel) inputOptions(r *web.Request, input bind.Input) *web.Response {
+	if input.Icons != nil {
+		return p.iconOptions(r, input.Icons)
+	}
 	query := optionsQueryOf(r)
 	if input = searchedIn(input, query); input.Related != nil {
 		related, err := (&resourcePages{panel: p}).related(r, input.Related)
@@ -477,12 +579,27 @@ func (p *panel) selectOptions(r *web.Request, input bind.Input) *web.Response {
 		}
 		query.Related = related
 	}
-	options, err := input.Options(r, boundQuery(r, query))
+
+	return foundOptions(r, input, query)
+}
+
+// foundOptions answers the options that query finds: a page of a relationship's records with their total for ?page=,
+// and a list otherwise.
+func foundOptions(r *web.Request, input bind.Input, query optionsQuery) *web.Response {
+	if input.OptionsPage != nil && r.URL.Query().Has("page") {
+		page, err := input.OptionsPage(r, boundQuery(r, query), r.Page(optionsLimit))
+		if err != nil {
+			return web.Fail(err)
+		}
+
+		return web.JSON(page)
+	}
+	found, err := input.Options(r, boundQuery(r, query))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(nonNil(options))
+	return web.JSON(nonNil(found))
 }
 
 func (pg *resourcePages) filterOptions(r *web.Request) *web.Response {
@@ -513,6 +630,26 @@ func (pg *resourcePages) filterOptions(r *web.Request) *web.Response {
 	return web.JSON(nonNil(found))
 }
 
+// filterFieldOptions answers for a select of a filter's form as a dashboard's filters do.
+func (pg *resourcePages) filterFieldOptions(r *web.Request) *web.Response {
+	if err := pg.resource.authorizeViewAny(r); err != nil {
+		return web.Fail(err)
+	}
+	seen, err := pg.resource.tableFor(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	for _, filter := range seen.list.Filters {
+		if filter.Name == r.PathValue("filter") && filter.FormValues != nil {
+			return pg.panel.formOptions(r, filter.Inputs)
+		}
+	}
+
+	return web.Abort(http.StatusNotFound)
+}
+
+// related is the resource of model, whose records a select or a filter offers. The user may list them, and the tenant
+// has the subscription that they need, whatever the resource that offers them needs.
 func (pg *resourcePages) related(r *web.Request, model reflect.Type) (*resource, error) {
 	resource, ok := pg.panel.resourceOf(model)
 	if !ok {
@@ -524,6 +661,9 @@ func (pg *resourcePages) related(r *web.Request, model reflect.Type) (*resource,
 	}
 	if !allowed {
 		return nil, web.Errorf(http.StatusForbidden, "Forbidden")
+	}
+	if err := pg.panel.refusesReached(r, resource); err != nil {
+		return nil, err
 	}
 
 	return resource, nil

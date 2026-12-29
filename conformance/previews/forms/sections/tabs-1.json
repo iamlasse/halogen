@@ -1,0 +1,77 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Tabs",
+                "children": [
+                    {
+                        "component": "Tab",
+                        "children": [
+                            {
+                                "component": "TextInput",
+                                "name": "name",
+                                "label": "Name",
+                                "required": true
+                            },
+                            {
+                                "component": "Textarea",
+                                "name": "keywords",
+                                "label": "Keywords",
+                                "required": false,
+                                "nullable": true
+                            }
+                        ],
+                        "key": "details",
+                        "label": "Details",
+                        "icon": "info"
+                    },
+                    {
+                        "component": "Tab",
+                        "children": [
+                            {
+                                "component": "TextInput",
+                                "name": "price",
+                                "label": "Price",
+                                "required": true,
+                                "prefix": "$",
+                                "inputMode": "decimal"
+                            },
+                            {
+                                "component": "TextInput",
+                                "name": "cost",
+                                "label": "Cost",
+                                "required": false,
+                                "prefix": "$",
+                                "inputMode": "decimal",
+                                "nullable": true
+                            }
+                        ],
+                        "key": "pricing",
+                        "label": "Pricing",
+                        "icon": "tag",
+                        "columns": {
+                            "default": 1,
+                            "md": 2
+                        }
+                    }
+                ]
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 1,
+        "name": "Aria Wireless Headphones",
+        "price": "249.00",
+        "cost": "118.50",
+        "keywords": "over-ear, noise cancelling, travel"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

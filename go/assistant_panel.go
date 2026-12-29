@@ -34,15 +34,18 @@ func (p *panel) assistantProblems() []error {
 	}
 	bound, widgetProblems := bindWidgets(settings.Widgets, bind.WidgetTarget{User: p.users.Type(), OwnFilters: true}, "assistant's widget")
 	p.ai.widgets = bound
-	problems = append(problems, widgetProblems...)
+	problems = append(append(problems, widgetProblems...), hiddenByDefaultProblems(bound, "a dashboard")...)
 	if settings.ShareScreens != nil && p.ai.screens == nil {
 		problem("its assistant's ShareScreensFor shares the saved screens, and the panel keeps none: add Screens, with the table that halogen:install --assistant writes")
 	}
 	if users := p.users.Type(); settings.ShareScreensUser != nil && settings.ShareScreensUser != users {
 		problem("its assistant's ShareScreensFor takes an ability of %s, and the panel's users are %s: pass one of the panel's policies", settings.ShareScreensUser, users)
 	}
-	if len(settings.Suggestions) > maxSuggestions {
-		problem("its assistant offers %d suggestions, and an empty conversation shows %d at most: keep the questions that matter most", len(settings.Suggestions), maxSuggestions)
+	if err := settings.VisibleFor.Problem("its assistant's VisibleFor"); err != nil {
+		problem("%w", err)
+	}
+	if err := settings.ShareScreens.Problem("its assistant's ShareScreensFor"); err != nil {
+		problem("%w", err)
 	}
 	if settings.MaxSteps < 1 || settings.MaxSteps > mostSteps {
 		problem("its assistant takes %d steps at most, and a run takes from 1 to %d", settings.MaxSteps, mostSteps)

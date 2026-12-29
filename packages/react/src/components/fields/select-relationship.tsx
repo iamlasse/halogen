@@ -1,11 +1,12 @@
 import type { SelectOption, SelectOptionPaginator } from '@halogenhq/core';
+import type { OptionFormTarget } from '@halogenhq/core/choices';
 import { useAsyncOptions } from '@ui-sdk/react/async-options';
 import { ComboboxCreate } from '@ui-sdk/react/combobox';
 import { PencilIcon, PlusIcon, TableIcon } from 'lucide-react';
 import { useState, type ComponentProps } from 'react';
 import { Suspense } from '@/components/suspense';
 import type { ListProps, SingleProps } from '@/components/fields/select';
-import { Chips, labelOf, Options, SearchInput } from '@/components/fields/select-parts';
+import { Chips, labelOf, Options, SearchInput, useSelectedLabel } from '@/components/fields/select-parts';
 import { Combobox, useComboboxAnchor } from '@/components/ui/combobox';
 import { InputGroupButton } from '@/components/ui/input-group';
 import { useListAnnouncement } from '@/hooks/use-list-announcement';
@@ -25,9 +26,6 @@ export type Related = {
     table: TableTarget;
 };
 
-// `titleAttribute` is the related model's column that labels its records, which a created record takes from the search.
-type OptionFormTarget = { url: string; create: boolean; edit: boolean; label: string; titleAttribute?: string };
-
 type TableTarget = { url: string; show: boolean; label: string };
 
 // A combobox over a related model's records, searched on the server as the user types. It starts with the chosen
@@ -44,8 +42,9 @@ export function RelationshipSingle({
         value === null ? [] : [{ value, label: label ?? value }],
     );
     const related = useRelatedSearch(search, known);
-    const t = useTranslator();
     const announcement = useListAnnouncement();
+    const anchor = useComboboxAnchor();
+    const selected = useSelectedLabel();
     const isDisabled = (key: string) => choice.disabledOptions.includes(key);
     const forms = useOptionForms(search.optionForm, (option) => {
         setKnown([option]);
@@ -66,6 +65,11 @@ export function RelationshipSingle({
         <>
             <Combobox
                 {...related.props}
+                onOpenChange={(open, details) => {
+                    related.props.onOpenChange(open);
+                    selected.onOpenChange(open, details);
+                }}
+                onOpenChangeComplete={selected.onOpenChangeComplete}
                 announcement={announcement}
                 autoHighlight={!!forms.create}
                 itemToLabel={(key) => labelOf([...known, ...related.options], key)}
@@ -81,8 +85,10 @@ export function RelationshipSingle({
                 }}
             >
                 <SearchInput
+                    ref={selected.input}
+                    anchor={anchor}
                     choice={choice}
-                    placeholder={choice.placeholder ?? choice.messages.searchPrompt ?? t('forms.fields.select.search')}
+                    placeholder={choice.placeholder}
                     actions={
                         <>
                             {value !== null && forms.editButton(value)}
@@ -94,8 +100,8 @@ export function RelationshipSingle({
                     choice={choice}
                     options={related.options}
                     isDisabled={isDisabled}
+                    anchor={anchor}
                     failed={related.failed}
-                    searched={related.searched}
                     total={related.total}
                     create={forms.create}
                 />
@@ -117,7 +123,6 @@ export function RelationshipMultiple({
     // The chosen records keep their labels while the options show the results of another search.
     const [known, setKnown] = useState(labels);
     const related = useRelatedSearch(search, []);
-    const t = useTranslator();
     const announcement = useListAnnouncement();
     const anchor = useComboboxAnchor();
     const isDisabled = (key: string) => choice.disabledOptions.includes(key);
@@ -164,8 +169,9 @@ export function RelationshipMultiple({
                     choice={choice}
                     anchor={anchor}
                     label={label}
-                    placeholder={choice.placeholder ?? choice.messages.searchPrompt ?? t('forms.fields.select.search')}
+                    placeholder={choice.placeholder}
                     actions={table.button}
+                    onReorder={choice.reorderable ? onChange : undefined}
                 />
                 <Options
                     choice={choice}
@@ -173,7 +179,6 @@ export function RelationshipMultiple({
                     isDisabled={isDisabled}
                     anchor={anchor}
                     failed={related.failed}
-                    searched={related.searched}
                     total={related.total}
                     create={forms.create}
                 />
@@ -192,7 +197,6 @@ export function useRelatedSearch(
     initial: SelectOption[],
 ) {
     const [opened, setOpened] = useState(preload);
-    const [searched, setSearched] = useState(false);
     const [total, setTotal] = useState<number>();
     const async = useAsyncOptions<SelectOption>(
         async (search, { signal, page }) => {
@@ -214,8 +218,8 @@ export function useRelatedSearch(
     return {
         options,
         failed: async.status === 'error',
-        searched,
         total: opened ? total : undefined,
+        search: async.setQuery,
         props: {
             items: options,
             filter: false as const,
@@ -227,10 +231,8 @@ export function useRelatedSearch(
                 async.reload();
             },
             onQueryChange: (search: string, details: { reason: string; composing?: boolean }) => {
-                if (details.reason === 'input-change' || details.reason === 'clear-press') {
-                    setSearched(search !== '');
+                if (details.reason === 'input-change' || details.reason === 'clear-press')
                     async.setQuery(search, details);
-                }
             },
         },
     };
@@ -250,7 +252,7 @@ function useOptionForms(target: OptionFormTarget, onSaved: (option: SelectOption
             <ComboboxCreate
                 onCreate={(query) =>
                     setOpen({
-                        url: target.url,
+                        url: `${target.url}${target.query}`,
                         title: created,
                         draft: target.titleAttribute ? { [target.titleAttribute]: query } : undefined,
                     })
@@ -273,7 +275,9 @@ function useOptionForms(target: OptionFormTarget, onSaved: (option: SelectOption
                     size="icon-xs"
                     variant="ghost"
                     aria-label={change}
-                    onClick={() => setOpen({ url: `${target.url}/${encodeURIComponent(chosen)}`, title: change })}
+                    onClick={() =>
+                        setOpen({ url: `${target.url}/${encodeURIComponent(chosen)}${target.query}`, title: change })
+                    }
                 >
                     <PencilIcon />
                 </InputGroupButton>

@@ -14,9 +14,9 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/names"
-	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -46,12 +46,13 @@ type Lens[M any, U auth.Authenticatable] struct {
 }
 
 type lens struct {
+	site     callsite.Site
 	name     string
 	label    string
 	labelKey *i18n.Label
 	icon     schema.Icon
 	table    func(probe *bind.Probe, title string) (bind.Table, error)
-	query    func(ctx context.Context, query rows.Rows) rows.Rows
+	narrowed bind.Narrowed
 }
 
 // NewLens returns the lens at {resource}/lenses/{name} of a resource of the
@@ -60,11 +61,10 @@ type lens struct {
 func (Typed[U]) NewLens[M any](name string) *Lens[M, U] {
 	label := bind.Field{Column: strings.ReplaceAll(name, "-", "_")}.Label()
 
-	return &Lens[M, U]{&lens{name: name, label: label}}
+	return &Lens[M, U]{&lens{site: callsite.Here(), name: name, label: label}}
 }
 
-// Label sets the lens's name in the sub-navigation and over its table:
-// words, or a catalog's label, which reads in the request's locale.
+// Label sets the lens's name in the sub-navigation and over its table.
 func (l *Lens[M, U]) Label[T i18n.Words](label T) *Lens[M, U] {
 	l.engine.label, l.engine.labelKey = messages.WordsOf(label)
 
@@ -88,12 +88,26 @@ func (l *Lens[M, U]) Table[T TableSchema](build func(p *M) T) *Lens[M, U] {
 	return l
 }
 
-// QueryFunc keeps the records that narrow keeps of those that the panel's
-// user reaches through the resource. Everything that the list reads starts
-// from it: its rows, tabs, summaries, selections and exports. Give the order
-// to the table's DefaultSort or DefaultSortBy.
-func (l *Lens[M, U]) QueryFunc(narrow func(ctx context.Context, query *model.Builder[M], user *U) *model.Builder[M]) *Lens[M, U] {
-	l.engine.query = bind.NarrowedFor(narrow)
+// Scope keeps the lens to the records that scope keeps of those that the
+// panel's user reaches through the resource:
+//
+//	panels.NewLens[models.Product]("low-stock").Scope(func(query *model.Builder[models.Product]) *model.Builder[models.Product] {
+//		return query.WhereLt("stock", 10)
+//	})
+//
+// Everything that the list reads starts from them: its rows, tabs,
+// summaries, selections and exports. Give the order to the table's
+// DefaultSort or DefaultSortBy.
+func (l *Lens[M, U]) Scope(scope func(query *model.Builder[M]) *model.Builder[M]) *Lens[M, U] {
+	l.engine.narrowed.Scope = bind.ScopeOf(scope)
+
+	return l
+}
+
+// QueryFunc narrows the lens as Scope does, for the request on ctx and its
+// user. With both, the lens keeps the records that both keep.
+func (l *Lens[M, U]) QueryFunc(narrow func(ctx context.Context, query *model.Builder[M], user *U) (*model.Builder[M], error)) *Lens[M, U] {
+	l.engine.narrowed.Query = bind.QueryOf(narrow)
 
 	return l
 }
@@ -128,17 +142,17 @@ func (r *resource) listPath() string {
 
 // Each list of the resource's records: its own, then its lenses'.
 func (r *resource) everyList() []*resource {
-	own := cmp.Or(r.lensOf, r)
+	own := cmp.Or(r.resolved.lensOf, r)
 
-	return append([]*resource{own}, own.lensLists...)
+	return append([]*resource{own}, own.resolved.lensLists...)
 }
 
 // What shows a record's entries: the View page, and a row's expansion in each of the lists. One that the resource lacks
 // is nil.
 func (r *resource) infolists() []*bind.Infolist {
-	shown := []*bind.Infolist{r.entries.infolist}
+	shown := []*bind.Infolist{r.resolved.entries.infolist}
 	for _, list := range r.everyList() {
-		shown = append(shown, list.list.Expansion)
+		shown = append(shown, list.resolved.list.Expansion)
 	}
 
 	return shown
@@ -146,7 +160,7 @@ func (r *resource) infolists() []*bind.Infolist {
 
 // The resource with its lens name in place of its list, or nil for a name that no lens of it has.
 func (r *resource) lensNamed(name string) *resource {
-	for _, list := range r.lensLists {
+	for _, list := range r.resolved.lensLists {
 		if list.lens.name == name {
 			return list
 		}
@@ -181,31 +195,39 @@ func (r *resource) bootLenses(declared resource) []error {
 	}
 	var problems []error
 	for i, lens := range r.lenses {
-		refuse := func(problem error) { problems = append(problems, fmt.Errorf("its %s lens: %w", lens.name, problem)) }
+		refuse := func(problem error) {
+			problems = append(problems, lens.site.At(callsite.Within("its "+lens.name+" lens", problem)))
+		}
 		named := r.lensNameProblem(i)
 		if named != nil {
 			refuse(named)
 		}
-		if lens.labelKey == nil && strings.TrimSpace(lens.label) == "" {
+		if strings.TrimSpace(lens.label) == "" {
 			refuse(errors.New("it has an empty label: give it one with Label, or drop Label to keep its name's"))
 		}
+		if err := lens.narrowed.Problem("its"); err != nil {
+			refuse(err)
+		}
 		list := declared
-		list.lens, list.lensOf, list.table = lens, r, lens.table
+		list.site, list.lens, list.resolved.lensOf, list.table = lens.site, lens, r, lens.table
 		list.managers, list.subNavigation, list.widgets = nil, nil, resourceWidgets{}
-		list.search, list.reorderHooks = globalSearch{}, reorderHooks{}
+		list.search, list.lifecycle.reorderHooks = globalSearch{}, reorderHooks{}
 		if err := list.boot(); err != nil {
 			refuse(err)
 			continue
 		}
-		if len(list.list.Schema.Columns) == 0 {
+		if len(list.resolved.list.Schema.Columns) == 0 {
 			refuse(errors.New("it has no columns: give it some in its Table"))
 		}
-		if list.list.Reorder != nil {
+		if list.resolved.list.Reorder != nil {
 			refuse(errors.New("it can't reorder its records, which are some of those that the order holds: reorder them in the resource's own Table, and drop the lens's Reorderable"))
 		}
-		list.list.WithholdAs(&r.list)
+		if list.resolved.list.Tree != nil {
+			refuse(errors.New("it can't show a tree, which needs every record of the resource: show it in the resource's own Table, and drop the lens's Tree"))
+		}
+		list.resolved.list.WithholdAs(&r.resolved.list)
 		if named == nil {
-			r.lensLists = append(r.lensLists, &list)
+			r.resolved.lensLists = append(r.resolved.lensLists, &list)
 		}
 	}
 
@@ -221,7 +243,7 @@ func (r *resource) lensNameProblem(index int) error {
 		return errors.New("it has the name of one of a record's own routes, which would shadow it: give NewLens another")
 	case slices.ContainsFunc(r.lenses[:index], func(other *lens) bool { return other.name == name }):
 		return errors.New("it is declared twice: give each its own name")
-	case slices.ContainsFunc(r.list.Tabs, func(tab bind.Tab) bool { return tab.Name == name }):
+	case slices.ContainsFunc(r.resolved.list.Tabs, func(tab bind.Tab) bool { return tab.Name == name }):
 		return errors.New("it has the name of one of the list's tabs, and a program reads both by name: give NewLens another")
 	}
 
@@ -235,12 +257,12 @@ func (r *resource) lensOwner(owner string) string {
 func (p *panel) lensProblems(resource *resource, owner string) []error {
 	var problems []error
 	children := p.nestedUnder(resource)
-	for _, list := range resource.lensLists {
+	for _, list := range resource.resolved.lensLists {
 		owner := list.lensOwner(owner)
 		problems = append(problems, p.liveChannelProblems(list, owner)...)
 		if p.tenancy != nil {
 			for _, problem := range list.ownershipFieldProblems(p.tenancy.model()) {
-				problems = append(problems, fmt.Errorf("halogen: %s: %w", owner, problem))
+				problems = append(problems, callsite.Within("halogen: "+owner, problem))
 			}
 		}
 		for _, child := range children {
@@ -288,7 +310,7 @@ func (l *lens) heading(ctx context.Context) *schema.PageHeading {
 
 // Each lens has its own routes: its name as a parameter would be as specific as a record's fixed segments.
 func (p *panel) lensRoutes(route *routing.Router, listed *resource) {
-	for _, list := range listed.lensLists {
+	for _, list := range listed.resolved.lensLists {
 		name := list.lens.name
 		pages := &resourcePages{panel: p, resource: list}
 		route.Prefix("/" + lensesSegment + "/" + name).Name(lensesSegment + "." + name + ".").Group(func(route *routing.Router) {
@@ -296,9 +318,11 @@ func (p *panel) lensRoutes(route *routing.Router, listed *resource) {
 			part, bulk := reading(route), pages.resolving((*resourcePages).bulkAction)
 			part.Post("/bulk-actions/{action}/"+formStateSegment, modalState(bulk)).Name("bulk-actions.form-state")
 			part.Get("/bulk-actions/{action}/fields/{field}/options", modalOptions(bulk)).Name("bulk-actions.fields.options")
+			optionFormRoutes(route, "/bulk-actions/{action}/fields/{field}", modalOptionForm(bulk), "bulk-actions.")
+			part.Get("/filters/{filter}/fields/{field}/options", pages.resolving((*resourcePages).filterFieldOptions)).Name("filters.fields.options")
 			// A fixed segment would be as specific as /{record}/expansion.
 			route.Where("exports", routing.In(exportsRoute)).
-				Get("/{exports}/{file}", pages.transferHandler(false)((*resource).downloadExport)).Name(exportsRoute + ".show")
+				Get("/{exports}/{file}", pages.transferHandler(false, bind.BuiltinExport)((*resource).downloadExport)).Name(exportsRoute + ".show")
 		})
 	}
 }

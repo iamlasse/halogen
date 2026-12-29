@@ -1,0 +1,282 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Halogen\Http;
+
+use Closure;
+use Halogen\Action\Action;
+use Halogen\Action\ActionGroup;
+use Halogen\Action\ActionKind;
+use Halogen\Action\BoundAction;
+use Halogen\Action\BoundActions;
+use Halogen\Action\ClientAction;
+use Halogen\Action\ExportAction;
+use Halogen\Action\HasDefinition;
+use Halogen\Action\ImportAction;
+use Halogen\Action\Input;
+use Halogen\Action\Item;
+use Halogen\Action\Page;
+use Halogen\Action\RestoreAction;
+use Halogen\Action\SaveSectionAction;
+use Halogen\Action\TransferAction;
+use Halogen\Action\UrlAction;
+use Halogen\Form\Field;
+use Halogen\Form\Layout;
+use Halogen\Form\ShownForm;
+use Halogen\Page as PanelPage;
+use Halogen\Relations\ManagedResource;
+use Halogen\Resource;
+use Halogen\Schema\Operation;
+use Halogen\Table\Lens;
+use Illuminate\Container\Attributes\Scoped;
+use Illuminate\Contracts\Container\Container;
+use Illuminate\Database\Eloquent\Model;
+use LogicException;
+
+/**
+ * The actions that a resource places on its table and in its pages' headers.
+ *
+ * @internal
+ */
+#[Scoped]
+final readonly class ResourceActions
+{
+    public function __construct(private Container $container, private ResourceAccess $access) {}
+
+    /** @param \Halogen\Resource<*> $resource */
+    public function ofRows(Resource $resource): BoundActions
+    {
+        return BoundActions::of($this->access->table($resource)->recordActions, $resource->model(), $this->container);
+    }
+
+    /** @param \Halogen\Resource<*> $resource */
+    public function ofToolbar(Resource $resource): BoundActions
+    {
+        return BoundActions::of($this->access->table($resource)->toolbarActions, $resource->model(), $this->container);
+    }
+
+    /** @param \Halogen\Resource<*> $resource */
+    public function ofHeader(Resource $resource, Page $page): BoundActions
+    {
+        $actions = $resource->resolveHeaderActions($page);
+
+        return BoundActions::of($page === Page::Index ? [...$actions, ...self::transfers($resource, $actions)] : $actions, $resource->model(), $this->container, isOfRecords: $page === Page::View || $page === Page::Edit);
+    }
+
+    /**
+     * Those of a form that the server runs.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  list<Item|class-string<HasDefinition<*, *>>>  $items
+     */
+    public function inLayout(Resource $resource, array $items): BoundActions
+    {
+        return BoundActions::of(array_values(array_filter($items, fn (Item|string $item): bool => ! $item instanceof SaveSectionAction && ! $item instanceof ClientAction)), self::formModel($resource), $this->container, isOfRecords: false);
+    }
+
+    /**
+     * What a form of the resource holds: a record of its model, or the data of the page that it stands for.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @return class-string<Model|Input>
+     */
+    public static function formModel(Resource $resource): string
+    {
+        return $resource instanceof PageResource && $resource->page instanceof PanelPage ? $resource->page->data() : $resource->model();
+    }
+
+    /**
+     * Those that the user sees in the form of the page.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     */
+    public function ofForm(Resource $resource, ShownForm $form, Operation $operation): BoundActions
+    {
+        $layouts = array_filter($resource->resolveForm()->layouts(), fn (Layout $layout): bool => $layout->isSeen($form) && ! in_array($operation, $layout->shown->hiddenOn, true));
+
+        $fields = array_filter($form->fields(), fn (Field $field): bool => $field->showsOn($operation));
+
+        return $this->inLayout($resource, array_merge([], ...array_map(fn (Layout|Field $part): array => $part->actions(), [...array_values($fields), ...array_values($layouts)])));
+    }
+
+    /**
+     * The action as the rows or the View page's header place it, which an infolist shows too. Null where neither does.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  Item|class-string<HasDefinition<*, *>>  $item
+     */
+    public function placed(Resource $resource, Item|string $item): ?BoundAction
+    {
+        $named = BoundActions::of([$item], $resource->model(), $this->container)->all()[0] ?? null;
+        if ($named === null || $named->definition instanceof UrlAction) {
+            return $named;
+        }
+        $placed = [...$this->ofRows($resource)->all(), ...($resource->hasViewPage() ? $this->ofHeader($resource, Page::View)->all() : [])];
+
+        return array_find($placed, fn (BoundAction $action): bool => $action->isOnRecords()
+            && ($action->handler === null ? $action->name === $named->name : $named->handler !== null && $action->handler::class === $named->handler::class));
+    }
+
+    /**
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  class-string  $class
+     */
+    public function placedOnRecord(Resource $resource, string $class): ?BoundAction
+    {
+        $placed = array_merge($this->ofRows($resource)->all(), ...array_map(fn (Closure $page): array => $page()->all(), $this->recordPages($resource)));
+
+        return array_find($placed, fn (BoundAction $action): bool => $action->kind === ActionKind::Record && $action->handler instanceof $class);
+    }
+
+    /** @param \Halogen\Resource<*> $resource */
+    public function onRecord(Resource $resource, string $name): BoundAction
+    {
+        // The toast of a delete offers it, wherever the resource places it.
+        $restore = $name === 'restore' && $resource->hasTrash() && ! ($resource instanceof ManagedResource && $resource->isReadOnly) ? [fn (): BoundActions => BoundActions::of([RestoreAction::make()], $resource->model(), $this->container)] : [];
+
+        return $this->first($name, ActionKind::Record, [fn (): BoundActions => $this->ofRows($resource), ...$this->recordPages($resource), ...$this->lenses($resource, $this->ofRows(...)), ...$restore]);
+    }
+
+    /**
+     * The name of the action that a button outside the resource's pages runs, which has no place for a form.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  class-string<Action<*, *>>  $class
+     */
+    public function runnable(Resource $resource, string $class): string
+    {
+        foreach ([fn (): BoundActions => $this->ofRows($resource), ...$this->recordPages($resource)] as $place) {
+            $action = array_find($place()->all(), fn (BoundAction $action): bool => $action->handler !== null && $class === $action->handler::class);
+            if ($action === null) {
+                continue;
+            }
+            if ($action->fields !== []) {
+                throw new LogicException("A button of a notification can't run {$class}, whose form it has no place for. Link to the record's page.");
+            }
+
+            return $action->name;
+        }
+        throw new LogicException($resource::class." has no record action {$class} to run.");
+    }
+
+    /**
+     * The action of the class as the resource places it, for a program that the resource opens it to.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  class-string  $class
+     */
+    public function opened(Resource $resource, string $class): ?BoundAction
+    {
+        foreach ($this->all($resource) as $action) {
+            if (($action->handler ?? $action->definition)::class === $class) {
+                return $action;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Those of every place, as each has them.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @return iterable<BoundAction>
+     */
+    public function all(Resource $resource): iterable
+    {
+        $places = [
+            fn (): BoundActions => $this->ofRows($resource),
+            fn (): BoundActions => $this->ofToolbar($resource),
+            fn (): BoundActions => $this->ofHeader($resource, Page::Index),
+            fn (): BoundActions => $this->ofHeader($resource, Page::Create),
+            ...$this->recordPages($resource),
+            ...$this->lenses($resource, $this->ofRows(...)),
+            ...$this->lenses($resource, $this->ofToolbar(...)),
+        ];
+        foreach ($places as $place) {
+            foreach ($place()->all() as $action) {
+                yield $action;
+            }
+        }
+    }
+
+    /**
+     * Whether a row or a page of a record has the action.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     */
+    public function has(Resource $resource, string $name): bool
+    {
+        return array_any([fn (): BoundActions => $this->ofRows($resource), ...$this->recordPages($resource), ...$this->lenses($resource, $this->ofRows(...))],
+            fn (Closure $place): bool => array_any($place()->all(), fn (BoundAction $action): bool => $action->name === $name));
+    }
+
+    /** @param \Halogen\Resource<*> $resource */
+    public function onSelection(Resource $resource, string $name): BoundAction
+    {
+        return $this->first($name, ActionKind::Bulk, [fn (): BoundActions => $this->ofToolbar($resource)]);
+    }
+
+    /** @param \Halogen\Resource<*> $resource */
+    public function onResource(Resource $resource, string $name): BoundAction
+    {
+        return $this->first($name, ActionKind::Resource, [
+            fn (): BoundActions => $this->ofHeader($resource, Page::Index),
+            fn (): BoundActions => $this->ofHeader($resource, Page::Create),
+            fn (): BoundActions => $this->ofToolbar($resource),
+            ...$this->recordPages($resource),
+            ...$this->lenses($resource, $this->ofToolbar(...)),
+        ]);
+    }
+
+    /**
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  Closure(\Halogen\Resource<*>): BoundActions  $of
+     * @return list<Closure(): BoundActions>
+     */
+    private function lenses(Resource $resource, Closure $of): array
+    {
+        return array_map(fn (Lens $lens): Closure => fn (): BoundActions => $of($resource->through($lens)), $resource->resolveLenses());
+    }
+
+    /**
+     * @param  \Halogen\Resource<*>  $resource
+     * @return list<Closure(): BoundActions>
+     */
+    private function recordPages(Resource $resource): array
+    {
+        return [
+            ...($resource->isSimple() || ! $resource->hasEditPage() ? [] : [fn (): BoundActions => $this->ofHeader($resource, Page::Edit)]),
+            ...($resource->hasViewPage() ? [fn (): BoundActions => $this->ofHeader($resource, Page::View)] : []),
+        ];
+    }
+
+    /**
+     * The resource's import and export, for one that nothing else over the list places.
+     *
+     * @param  \Halogen\Resource<*>  $resource
+     * @param  list<Item|class-string<HasDefinition<*, *>>>  $header
+     * @return list<TransferAction>
+     */
+    private static function transfers(Resource $resource, array $header): array
+    {
+        $placed = array_map(fn (TransferAction $action): string => $action->builtin(), ActionGroup::within([...$header, ...$resource->resolveTable()->toolbarActions], TransferAction::class));
+        $transfers = array_filter([$resource->resolveImporter() === null ? null : ImportAction::make(), $resource->resolveExporter() === null ? null : ExportAction::make()]);
+
+        return array_values(array_filter($transfers, fn (TransferAction $action): bool => ! in_array($action->builtin(), $placed, true)));
+    }
+
+    /** @param list<Closure(): BoundActions> $places */
+    private function first(string $name, ActionKind $kind, array $places): BoundAction
+    {
+        foreach ($places as $place) {
+            $action = $place()->find($name);
+            // An export and an import run from their dialogs.
+            if ($action?->kind === $kind && ! $action->definition instanceof TransferAction) {
+                return $action;
+            }
+        }
+        abort(404);
+    }
+}

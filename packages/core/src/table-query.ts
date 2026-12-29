@@ -1,4 +1,5 @@
 import type { FilterValue, Table, TableQuery } from './contract.gen';
+import { sameJson } from './json';
 import { RECORD_PROPS } from './record-props';
 import { groupParam } from './table-group';
 import { defaultLevels, sortParam } from './table-sort';
@@ -33,14 +34,29 @@ export const LIST_SEARCH = '';
 // A reorderable table takes only this list's order, its default sort, which the server sends as the query's sort when
 // the list asks for none, since the server writes every record's position. A tab narrows the list as a filter does.
 export function listsTableOrder(query: TableQuery, table: Pick<Table, 'defaultSort' | 'defaultSortThen'>): boolean {
-    const searched = searchValue(query.search) || Object.values(query.searchColumns).some(searchValue);
     const filtered =
         query.tab != null ||
         Object.values(query.filters).some((value) =>
             typeof value === 'string' ? value !== '' : Object.keys(value).length > 0,
         );
     const sort = sortParam(query.sort);
-    return !searched && !filtered && !query.group && (!sort || sort === sortParam(defaultLevels(table)));
+    return !isSearched(query) && !filtered && !query.group && (!sort || sort === sortParam(defaultLevels(table)));
+}
+
+// Whether the user looks for some of the records. The filters at their defaults narrow no list: it opens with them, and
+// clearing the search and the filters goes back to them.
+export function isNarrowed(query: TableQuery, table: Pick<Table, 'filters'>): boolean {
+    return (
+        isSearched(query) ||
+        Object.entries(query.filters).some(([name, value]) => {
+            const filter = table.filters.find((filter) => filter.name === name);
+            return !(filter && 'default' in filter && sameJson(filter.default, value));
+        })
+    );
+}
+
+function isSearched(query: TableQuery) {
+    return !!searchValue(query.search) || Object.values(query.searchColumns).some(searchValue);
 }
 
 export function querySearches(query: Pick<TableQuery, 'search' | 'searchColumns'>): Record<string, string> {
@@ -85,7 +101,12 @@ export function listParams(
     const params: ListParams = {
         ...searchParams(querySearches(query)),
         sort: sortParam(query.sort),
-        [GROUP]: groupParam(table, query.group),
+        // A layout groups the records itself, and leaves the table's group for the rows.
+        ...(query.layout ? {} : { [GROUP]: groupParam(table, query.group) }),
+        layout: query.layout,
+        ...Object.fromEntries(Object.entries(query.limits ?? {}).map(([key, limit]) => [`limits[${key}]`, limit])),
+        calendar: query.calendar,
+        date: query.date,
         page: query.page ?? undefined,
         per_page: query.perPage ?? undefined,
         tab: table.tabs?.length ? tab : undefined,
@@ -97,6 +118,17 @@ export function listParams(
         Object.entries(params).filter(([name, value]) => value !== undefined && (value !== '' || name === GROUP)),
     );
     return cleared ? { ...data, 'filter[]': '' } : data;
+}
+
+// Where a layout stands, which another layout leaves behind: how far each column of a board loaded, or a calendar's view
+// and date.
+export function withoutPlace(query: TableQuery): ListParams {
+    return { ...withoutLimits(query), calendar: undefined, date: undefined };
+}
+
+// The pages of a board's records also leave behind how far its columns loaded.
+export function withoutLimits(query: TableQuery): ListParams {
+    return Object.fromEntries(Object.keys(query.limits ?? {}).map((key) => [`limits[${key}]`, undefined]));
 }
 
 export function withoutNamespace(href: string, namespace: string): string {

@@ -1,7 +1,6 @@
 package staff
 
 import (
-	"strconv"
 	"strings"
 	"testing"
 
@@ -11,6 +10,7 @@ import (
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/halogentest"
+	"halogenhq.dev/halogen/schema"
 
 	"demo/admin"
 	"demo/models"
@@ -85,21 +85,17 @@ func TestAColleagueAddedToTheStaffIsInvited(t *testing.T) {
 	}
 }
 
-func TestTheTimeZoneIsFoundAmongEveryZoneAsTheAdminTypes(t *testing.T) {
+func TestAFailedInvitationLeavesNoAccount(t *testing.T) {
 	client := tests.New(t)
-	ctx := client.Context()
+	emails := mailtest.New(client)
 	admin := tests.As(t, client, models.RoleAdmin)
-	dung := tests.Staff(t, ctx, models.RoleViewer)
+	const form = "/admin/forge/staff/create"
 
-	found := admin.GetJSON("/admin/forge/staff/fields/timezone/options?search=sao+pa").AssertOK().JSON[[]map[string]any]()
-	if len(found) != 1 || found[0]["value"] != "America/Sao_Paulo" || found[0]["label"] != "America/Sao Paulo" {
-		t.Errorf("searching the zones for sao pa finds %v", found)
-	}
-
-	// The edit page names the zone that the member keeps before any search.
-	if err := model.Update(ctx, dung, db.Values{"timezone": "America/Sao_Paulo"}); err != nil {
-		t.Fatal(err)
-	}
-	admin.Get("/admin/forge/staff/"+strconv.FormatInt(dung.ID, 10)+"/edit").AssertOK().
-		AssertProp("optionLabels.timezone", "America/Sao Paulo")
+	// Mail rejects the two-line recipient name after the invitation inserts the account.
+	admin.From(form).WithoutRedirects().PostJSON("/admin/forge/staff", map[string]any{
+		"name": "Hoa\nNguyen", "email": "hoa@example.com", "role": models.RoleAuthor,
+	}).AssertRedirect(form)
+	halogentest.AssertNotified(t, admin.Get(form).AssertOK(), schema.StatusDanger, "Something went wrong, so nothing was saved. Try again.")
+	client.AssertDatabaseMissing("users", db.Values{"email": "hoa@example.com"})
+	emails.AssertNothingSent()
 }

@@ -1,9 +1,11 @@
-import type { MessageKey, RichEditorTool } from '@halogenhq/core';
+import type { RichEditorTool } from '@halogenhq/core';
+import { colorLabel, insertMergeTag, LINK_PROMPT, RICH_TEXT_TOOLS } from '@halogenhq/core/rich-editor';
 import { MenuCheckboxItem } from '@ui-sdk/react/menu';
 import { ToolbarButton } from '@ui-sdk/react/toolbar';
-import { type RefObject } from 'react';
+import type { ReactElement, RefObject } from 'react';
 import { toolClassName } from '@/components/fields/editor-toolbar';
 import { Icon } from '@/components/icon';
+import { NameTip } from '@/components/patterns/tip';
 import {
     DropdownMenu,
     DropdownMenuCheckboxItem,
@@ -17,7 +19,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
-import { TOOLS } from './tools';
+import { TOOL_ICONS } from './tool-icons';
 import { keepSelection, useTools } from './tools-context';
 
 // With their labels beside their icons when `textual`, or else as icons named for assistive technology and on hover.
@@ -32,19 +34,20 @@ export function MenuTools({
     opener: RefObject<HTMLElement | null>;
 }) {
     const t = useTranslator();
-    const { editor, states, onAttach, openLink } = useTools();
+    const { editor, states, onAttach, ask } = useTools();
 
     return (
         <>
             {tools.map((tool) => {
                 if (tool === 'textColor') return <ColorItems key={tool} />;
                 if (tool === 'customBlocks' || tool === 'mergeTags') return <InsertItems key={tool} tool={tool} />;
-                const { icon: ToolIcon, label, run, isActive } = TOOLS[tool];
+                const { label, keys, run, isActive } = RICH_TEXT_TOOLS[tool];
+                const ToolIcon = TOOL_ICONS[tool];
                 const { active, available } = states[tool] ?? { active: false, available: true };
                 const select = () => {
                     if (tool === 'attachFiles') onAttach();
                     else if (tool === 'link') {
-                        if (opener.current) openLink(opener.current);
+                        if (opener.current) ask(LINK_PROMPT, opener.current);
                     } else run?.(editor);
                 };
                 const content = textual ? (
@@ -55,10 +58,11 @@ export function MenuTools({
                 ) : (
                     <ToolIcon aria-hidden="true" />
                 );
-                const named = textual ? {} : { 'aria-label': t(label), title: t(label) };
+                const named = (item: ReactElement) =>
+                    textual ? item : <NameTip key={tool} name={t(label)} keys={keys} render={item} />;
                 if (isActive && tool !== 'link') {
                     if (!textual) {
-                        return (
+                        return named(
                             <MenuCheckboxItem
                                 key={tool}
                                 value={tool}
@@ -67,10 +71,9 @@ export function MenuTools({
                                 closeOnSelect
                                 onCheckedChange={select}
                                 className={iconItemClassName}
-                                {...named}
                             >
                                 {content}
-                            </MenuCheckboxItem>
+                            </MenuCheckboxItem>,
                         );
                     }
                     return (
@@ -86,16 +89,15 @@ export function MenuTools({
                         </DropdownMenuCheckboxItem>
                     );
                 }
-                return (
+                return named(
                     <DropdownMenuItem
                         key={tool}
                         disabled={!available}
                         onSelect={select}
                         className={textual ? undefined : iconItemClassName}
-                        {...named}
                     >
                         {content}
-                    </DropdownMenuItem>
+                    </DropdownMenuItem>,
                 );
             })}
         </>
@@ -104,25 +106,29 @@ export function MenuTools({
 
 // A cell of the dropdown's grid, which shows its tool's icon alone.
 const iconItemClassName =
-    "flex size-(--control-h) cursor-default items-center justify-center rounded-md outline-hidden select-none data-checked:bg-inset data-checked:text-foreground data-disabled:pointer-events-none data-disabled:opacity-50 data-[highlighted]:bg-inset [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4";
+    "flex size-8 cursor-default items-center justify-center rounded-md outline-hidden select-none data-checked:bg-muted data-checked:text-foreground data-disabled:pointer-events-none data-disabled:opacity-50 data-[highlighted]:bg-muted [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4";
 
 export function ColorMenu() {
     const t = useTranslator();
     const { states } = useTools();
-    const { icon: ToolIcon, label } = TOOLS.textColor;
+    const { label } = RICH_TEXT_TOOLS.textColor;
+    const ToolIcon = TOOL_ICONS.textColor;
 
     return (
         <DropdownMenu>
-            <ToolbarButton
-                render={<DropdownMenuTrigger />}
-                aria-label={t(label)}
-                title={t(label)}
-                data-active={states.textColor?.active || undefined}
-                className={cn(toolClassName, 'data-active:bg-muted')}
-                onMouseDown={keepSelection}
+            <NameTip
+                name={t(label)}
+                render={
+                    <ToolbarButton
+                        render={<DropdownMenuTrigger />}
+                        data-active={states.textColor?.active || undefined}
+                        className={cn(toolClassName, 'data-active:bg-accent')}
+                        onMouseDown={keepSelection}
+                    />
+                }
             >
                 <ToolIcon aria-hidden="true" />
-            </ToolbarButton>
+            </NameTip>
             <DropdownMenuContent className="w-auto min-w-48">
                 <ColorItems />
             </DropdownMenuContent>
@@ -132,19 +138,23 @@ export function ColorMenu() {
 
 export function InsertMenu({ tool }: { tool: 'customBlocks' | 'mergeTags' }) {
     const t = useTranslator();
-    const { icon: ToolIcon, label } = TOOLS[tool];
+    const { label } = RICH_TEXT_TOOLS[tool];
+    const ToolIcon = TOOL_ICONS[tool];
 
     return (
         <DropdownMenu>
-            <ToolbarButton
-                render={<DropdownMenuTrigger />}
-                aria-label={t(label)}
-                title={t(label)}
-                className={toolClassName}
-                onMouseDown={keepSelection}
+            <NameTip
+                name={t(label)}
+                render={
+                    <ToolbarButton
+                        render={<DropdownMenuTrigger />}
+                        className={toolClassName}
+                        onMouseDown={keepSelection}
+                    />
+                }
             >
                 <ToolIcon aria-hidden="true" />
-            </ToolbarButton>
+            </NameTip>
             <DropdownMenuContent className="w-auto min-w-48">
                 <InsertItems tool={tool} />
             </DropdownMenuContent>
@@ -158,7 +168,7 @@ function InsertItems({ tool }: { tool: 'customBlocks' | 'mergeTags' }) {
 
     return (
         <DropdownMenuGroup>
-            <DropdownMenuLabel>{t(TOOLS[tool].label)}</DropdownMenuLabel>
+            <DropdownMenuLabel>{t(RICH_TEXT_TOOLS[tool].label)}</DropdownMenuLabel>
             {tool === 'customBlocks'
                 ? blocks.map((block) => (
                       <DropdownMenuItem key={block.id} onSelect={() => onInsertBlock(block)}>
@@ -167,37 +177,13 @@ function InsertItems({ tool }: { tool: 'customBlocks' | 'mergeTags' }) {
                       </DropdownMenuItem>
                   ))
                 : mergeTags.map((tag) => (
-                      <DropdownMenuItem
-                          key={tag.name}
-                          onSelect={() =>
-                              editor
-                                  .chain()
-                                  .focus()
-                                  .insertContent([
-                                      { type: 'mergeTag', attrs: { id: tag.name, label: tag.label } },
-                                      { type: 'text', text: ' ' },
-                                  ])
-                                  .run()
-                          }
-                      >
+                      <DropdownMenuItem key={tag.name} onSelect={() => insertMergeTag(editor, tag)}>
                           {tag.label}
                       </DropdownMenuItem>
                   ))}
         </DropdownMenuGroup>
     );
 }
-
-// The server sends the default colors without a label.
-const COLOR_LABELS: Record<string, MessageKey> = {
-    red: 'forms.fields.editor.color_red',
-    orange: 'forms.fields.editor.color_orange',
-    amber: 'forms.fields.editor.color_amber',
-    green: 'forms.fields.editor.color_green',
-    teal: 'forms.fields.editor.color_teal',
-    blue: 'forms.fields.editor.color_blue',
-    violet: 'forms.fields.editor.color_violet',
-    pink: 'forms.fields.editor.color_pink',
-};
 
 function ColorItems() {
     const t = useTranslator();
@@ -224,7 +210,7 @@ function ColorItems() {
                             className="size-3 rounded-full"
                             style={{ background: `light-dark(${option.color}, ${option.darkColor})` }}
                         />
-                        {option.label ?? (COLOR_LABELS[option.name] ? t(COLOR_LABELS[option.name]) : option.name)}
+                        {colorLabel(option, t)}
                     </DropdownMenuRadioItem>
                 ))}
             </DropdownMenuRadioGroup>

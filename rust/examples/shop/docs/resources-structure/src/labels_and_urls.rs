@@ -1,4 +1,4 @@
-//! The samples of docs/rust/resources/labels-and-urls.md.
+//! The samples of docs/resources/labels-and-urls.md.
 
 pub mod set_record_labels {
     //#region resources/labels-and-urls/1
@@ -21,11 +21,11 @@ pub mod set_record_labels {
     )]
     impl halogen::ResourceHooks for TeamResource {
         fn form(form: Form<User>) -> Form<User> {
-            form.components((TextInput::new(User::name).required().max_length(255),))
+            form.components([TextInput::new(User::name).required().max_length(255)])
         }
 
         fn table(table: Table<User>) -> Table<User> {
-            table.columns((TextColumn::new(User::name).sortable().searchable(),))
+            table.columns([TextColumn::new(User::name).sortable().searchable()])
         }
     }
 
@@ -71,15 +71,16 @@ pub mod arrange_navigation {
         navigation_active_icon = Icon::FolderOpen,
         navigation_group = Department::Catalog,
         navigation_parent_item = ProductResource,
+        navigation_sort = 2,
         record_title_attribute = Category::name
     )]
     impl halogen::ResourceHooks for CategoryResource {
         fn form(form: Form<Category>) -> Form<Category> {
-            form.components((TextInput::new(Category::name).required(),))
+            form.components([TextInput::new(Category::name).required()])
         }
 
         fn table(table: Table<Category>) -> Table<Category> {
-            table.columns((TextColumn::new(Category::name),))
+            table.columns([TextColumn::new(Category::name)])
         }
         // …
     }
@@ -110,11 +111,11 @@ pub mod show_badge_item {
         }
 
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
 
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table.columns([TextColumn::new(Order::number).searchable()])
         }
     }
     //#endregion resources/labels-and-urls/4
@@ -134,12 +135,10 @@ pub mod name_individual_records {
         record_title_attribute = Order::number
     )]
     impl halogen::ResourceHooks for OrderResource {
-        /// Each order reads with its customer, whom its title names.
         fn query(query: Builder<Order>, _user: Option<&User>, _: &()) -> Builder<Order> {
             query.with(Order::customer)
         }
 
-        /// "Order #10263 for Olivia Martin".
         fn record_title(order: &Order) -> String {
             match order.customer.try_loaded() {
                 Some(customer) => {
@@ -150,11 +149,11 @@ pub mod name_individual_records {
         }
 
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
 
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table.columns([TextColumn::new(Order::number).searchable()])
         }
     }
     //#endregion resources/labels-and-urls/5
@@ -186,7 +185,7 @@ pub mod word_page_headings {
                     subheading: Some("Paid orders ship within two working days.".into()),
                     ..PageHeading::default()
                 },
-                RecordLessPage::Create => PageHeading::default(),
+                _ => PageHeading::default(),
             })
         }
 
@@ -209,11 +208,11 @@ pub mod word_page_headings {
         }
 
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
 
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).searchable(),))
+            table.columns([TextColumn::new(Order::number).searchable()])
         }
     }
     //#endregion resources/labels-and-urls/6
@@ -221,10 +220,10 @@ pub mod word_page_headings {
 
 pub mod register_configured_resource {
     //#region resources/labels-and-urls/7
+    use halogen::ResourceConfiguration;
     use halogen::form::{Form, TextInput};
     use halogen::i18n::Label;
     use halogen::table::{SelectFilter, Table, TextColumn};
-    use halogen::{HasOptions, ResourceConfiguration};
     use laravel::db::Builder;
 
     use crate::models::{Order, OrderPolicy, OrderStatus, User};
@@ -286,20 +285,18 @@ pub mod register_configured_resource {
         }
 
         fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required().max_length(20),))
+            form.components([TextInput::new(Order::number).required().max_length(20)])
         }
 
         fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number).sortable().searchable(),))
+            table.columns([TextColumn::new(Order::number).sortable().searchable()])
         }
 
         fn configured_table(table: Table<Order>, list: &OrderList) -> Table<Order> {
             let table = Self::table(table);
             match list {
                 OrderList::All => {
-                    table
-                        .filters((SelectFilter::new(Order::status)
-                            .options(OrderStatus::options()),))
+                    table.filters([SelectFilter::new(Order::status).enum_options()])
                 }
                 OrderList::Packing => table,
             }
@@ -309,33 +306,7 @@ pub mod register_configured_resource {
 }
 
 pub mod register_configured_resource_2 {
-    use crate::models::{Order, OrderPolicy};
-    use halogen::ResourceConfiguration;
-    use halogen::form::{Form, TextInput};
-    use halogen::table::{Table, TextColumn};
-    #[derive(Default)]
-    pub enum OrderList {
-        #[default]
-        All,
-        Packing,
-    }
-    impl ResourceConfiguration for OrderList {
-        fn slug(&self) -> Option<&str> {
-            match self {
-                Self::All => None,
-                Self::Packing => Some("packing-queue"),
-            }
-        }
-    }
-    #[halogen::resource(model = Order, policy = OrderPolicy, configuration = OrderList)]
-    impl halogen::ResourceHooks for OrderResource {
-        fn form(form: Form<Order>) -> Form<Order> {
-            form.components((TextInput::new(Order::number).required(),))
-        }
-        fn table(table: Table<Order>) -> Table<Order> {
-            table.columns((TextColumn::new(Order::number),))
-        }
-    }
+    use super::register_configured_resource::{OrderList, OrderResource};
     //#region resources/labels-and-urls/8
     use halogen::{Panel, ResourcePage};
     use halogen_react::React;
@@ -354,5 +325,135 @@ pub mod register_configured_resource_2 {
     pub fn packing_queue() -> laravel::Result<String> {
         OrderResource::configured_url(&OrderList::Packing, ResourcePage::Index)
     }
+
+    pub fn queue_in<P: halogen::PanelId>() -> laravel::Result<String> {
+        OrderResource::configured_url_in::<P>(&OrderList::Packing, ResourcePage::Index)
+    }
     //#endregion resources/labels-and-urls/8
+}
+
+pub mod link_record_pages {
+    //#region resources/labels-and-urls/linking-1
+    use halogen::{Icon, Notification, NotificationAction, ResourcePage, Status};
+
+    use crate::admin::resources::OrderResource;
+    use crate::models::Order;
+
+    /// `notification` about `order`, with a link to the order.
+    pub fn about_order(
+        notification: Notification,
+        order: &Order,
+    ) -> laravel::Result<Notification> {
+        let url = OrderResource::url(ResourcePage::Edit(&order.number))?;
+        Ok(notification
+            .body(format!("Order #{}", order.number))
+            .status(Status::Info)
+            .icon(Icon::ShoppingCart)
+            .actions([NotificationAction::new("Open the order")
+                .url(url)
+                .mark_as_read()]))
+    }
+    //#endregion resources/labels-and-urls/linking-1
+}
+
+pub mod retain_panel_tenant_context {
+    //#region resources/labels-and-urls/linking-3
+    use halogen::ResourcePage;
+
+    use crate::admin::resources::OrderResource;
+    use crate::models::Order;
+
+    /// The order in the warehouse's panel, whose ID type is `Warehouse`.
+    pub fn in_the_warehouse(order: &Order) -> laravel::Result<String> {
+        OrderResource::url_in::<Warehouse>(ResourcePage::Edit(&order.number))
+    }
+
+    pub fn warehouse_links(order: &Order) -> laravel::Result<[String; 3]> {
+        Ok([
+            OrderResource::url_in::<Warehouse>(ResourcePage::Index)?,
+            OrderResource::url_in::<Warehouse>(ResourcePage::Create)?,
+            OrderResource::url_in::<Warehouse>(ResourcePage::View(&order.number))?,
+        ])
+    }
+    //#endregion resources/labels-and-urls/linking-3
+    #[derive(Debug, Default)]
+    pub struct Warehouse;
+    impl halogen::PanelId for Warehouse {
+        const ID: &'static str = "warehouse";
+    }
+}
+
+pub mod open_action_modal {
+    //#region resources/labels-and-urls/linking-4
+    use crate::admin::actions::MarkAsShipped;
+    use crate::admin::resources::OrderResource;
+    use crate::models::Order;
+
+    /// Open the shipping action for this order.
+    pub fn ship_link(order: &Order) -> laravel::Result<String> {
+        OrderResource::action_url::<MarkAsShipped>(&order.number)
+    }
+    //#endregion resources/labels-and-urls/linking-4
+}
+
+pub mod prefill_creation {
+    //#region resources/labels-and-urls/linking-5
+    use crate::admin::resources::OrderResource;
+    use crate::models::{Customer, Order};
+
+    /// The order form, with `customer` chosen.
+    pub fn new_order_for(customer: &Customer) -> laravel::Result<String> {
+        OrderResource::create_url_with(|data| {
+            data.insert(Order::customer_id, customer.id)
+        })
+    }
+    //#endregion resources/labels-and-urls/linking-5
+}
+
+pub mod middleware_stack {
+    //#region resources/labels-and-urls/routes-1
+    use laravel::Application;
+    use laravel::foundation::ApplicationBuilder;
+
+    pub fn configure() -> ApplicationBuilder {
+        Application::configure().with_providers(|providers| {
+            providers.add(crate::admin::panel());
+        })
+    }
+    //#endregion resources/labels-and-urls/routes-1
+}
+
+pub mod resources_routes {
+    //#region resources/labels-and-urls/routes-2
+    use halogen::ResourcePage;
+
+    use crate::admin::resources::OrderResource;
+    use crate::models::Order;
+
+    pub fn edit_order(order: &Order) -> laravel::Result<String> {
+        OrderResource::url(ResourcePage::Edit(&order.number))
+    }
+
+    pub fn order_links(order: &Order) -> laravel::Result<[String; 3]> {
+        Ok([
+            OrderResource::url(ResourcePage::Index)?,
+            OrderResource::url(ResourcePage::Create)?,
+            OrderResource::url(ResourcePage::View(&order.number))?,
+        ])
+    }
+    //#endregion resources/labels-and-urls/routes-2
+}
+
+pub mod hidden {
+    use crate::models::{Order, OrderPolicy};
+    use halogen::table::{Table, TextColumn};
+
+    //#region resources/labels-and-urls/hidden
+    #[halogen::resource(model = Order, policy = OrderPolicy, navigation = false)]
+    //#endregion resources/labels-and-urls/hidden
+    impl halogen::ResourceHooks for OrderResource {
+        fn table(table: Table<Order>) -> Table<Order> {
+            table.columns([TextColumn::new(Order::number)])
+        }
+    }
 }

@@ -1,11 +1,14 @@
 use laravel::auth::{Access, policy};
 use laravel::db::Json;
-use laravel::model::{Faker, HasMany, IntoCreate, create, factory, model};
+use laravel::model::{
+    Faker, HasMany, HasManyThrough, IntoCreate, create, factory, model,
+};
 use laravel::time::{Timestamp, civil};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Order, User};
+use crate::models::{Order, OrderItem, User};
 
+//#region resources/enums/descriptions
 /// An email that the shop sends to the customers who asked for it.
 #[derive(
     Clone,
@@ -33,6 +36,7 @@ pub enum Newsletter {
     #[description("A product the customer looked at is in stock again.")]
     BackInStock,
 }
+//#endregion resources/enums/descriptions
 
 /// An address that a customer ships to, one of the list on their record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, halogen::Input)]
@@ -49,6 +53,7 @@ pub struct Address {
     pub primary: bool,
 }
 
+//#region resources/enums/labels
 /// A way the shop may contact a customer about their orders, which the customer agreed
 /// to.
 #[derive(
@@ -73,6 +78,7 @@ pub enum ContactChannel {
     #[icon(Phone)]
     Phone,
 }
+//#endregion resources/enums/labels
 
 /// Someone who buys from the shop.
 #[model]
@@ -104,6 +110,9 @@ pub struct Customer {
 
     #[has_many]
     pub orders: HasMany<Order>,
+    /// What the customer bought: the items of their orders.
+    #[has_many_through(Customer::orders, Order::items)]
+    pub items: HasManyThrough<OrderItem>,
 }
 
 /// The whole team looks after the customers, and only an admin deletes one, restores one

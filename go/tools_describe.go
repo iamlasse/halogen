@@ -2,6 +2,7 @@ package halogen
 
 import (
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"slices"
 
 	"go.laravel.com/web"
@@ -11,7 +12,7 @@ import (
 )
 
 type describeArguments struct {
-	Resource *string `json:"resource,omitzero" jsonschema:"The resource slug from describe-resources."`
+	Resource *string `json:"resource,omitzero"`
 }
 
 type describeOutput struct {
@@ -28,22 +29,25 @@ type resourceDescription struct {
 	TitleAttribute *string            `json:"titleAttribute"`
 	Parent         *parentDescription `json:"parent"`
 	Fields         []describedField   `json:"fields"`
-	Reads          []describedRead    `json:"reads"`
+	Tabs           []namedLabel       `json:"tabs"`
+	Lenses         []describedLens    `json:"lenses"`
 	listDescription
-	Create  any                 `json:"create"`
-	Update  any                 `json:"update"`
-	Actions []actionDescription `json:"actions"`
-	Tools   []string            `json:"tools"`
+	Create        any                       `json:"create"`
+	Update        any                       `json:"update"`
+	Actions       []actionDescription       `json:"actions"`
+	Relationships []relationshipDescription `json:"relationships"`
+	Tools         []string                  `json:"tools"`
 }
 
-// describedRead is one of the list's tabs, or a lens, whose list offers a query of its own.
-type describedRead struct {
+// describedLens is a lens, whose list offers a query of its own.
+type describedLens struct {
 	namedLabel
-	*listDescription
+	listDescription
 }
 
 // listDescription is what a list offers a client's query.
 type listDescription struct {
+	Columns []namedLabel      `json:"columns"`
 	Filters map[string]any    `json:"filters"`
 	Sorts   []string          `json:"sorts"`
 	Groups  []namedLabel      `json:"groups"`
@@ -75,8 +79,10 @@ type searchDescription struct {
 }
 
 type actionDescription struct {
-	Name            string         `json:"name"`
-	Label           string         `json:"label"`
+	Name  string `json:"name"`
+	Label string `json:"label"`
+	// Description is what the action's own tool says that it does, null without one.
+	Description     *string        `json:"description"`
 	RunsOn          string         `json:"runsOn"`
 	Destructive     bool           `json:"destructive"`
 	Confirms        bool           `json:"confirms"`
@@ -96,7 +102,7 @@ type panelActionDescription struct {
 // describeResources describes a nested resource without its parent's record, whose key the calls for its records name.
 func (b *toolbox) describeResources(r *web.Request, asked describeArguments) (toolReply, error) {
 	answer := describeOutput{}
-	for _, res := range b.reachable(r) {
+	for _, res := range b.panel.reachable(r) {
 		slug := res.labels.Slug
 		if asked.Resource != nil && *asked.Resource != slug {
 			continue
@@ -161,30 +167,37 @@ func (b *toolbox) describe(r *web.Request, e exposed) (resourceDescription, erro
 	if err != nil {
 		return resourceDescription{}, err
 	}
+	if err := b.tellRelated(r, e, list); err != nil {
+		return resourceDescription{}, err
+	}
 	labels, kept := e.resource.labels.In(r), e.exposure().KeptOut
 	described := resourceDescription{
-		Resource: labels.Slug, Label: labels.NavigationLabel, RecordLabel: labels.ModelLabel, Key: e.resource.routeKey,
+		Resource: labels.Slug, Label: labels.NavigationLabel, RecordLabel: labels.ModelLabel, Key: e.resource.resolved.routeKey,
 		listDescription: list, Tools: reach.tools,
 	}
 	if text := e.exposure().Description; text != "" {
 		described.Description = &text
 	}
-	if column := e.resource.titleColumn; column != "" && !kept.Holds(column) {
+	if column := e.resource.resolved.titleColumn; column != "" && !kept.Holds(column) {
 		described.TitleAttribute = &column
 	}
 	if parent := e.resource.parent(); parent != nil {
 		described.Parent = &parentDescription{Resource: parent.labels.Slug, Required: true}
 	}
 	for _, tab := range shown.Table.Tabs {
-		described.Reads = append(described.Reads, describedRead{namedLabel: namedLabel{tab.Name, tab.Label}})
+		described.Tabs = append(described.Tabs, namedLabel{tab.Name, tab.Label})
 	}
-	for _, listed := range e.resource.lensLists {
-		offered, err := exposed{panel: e.panel, resource: listed, at: e.at}.describedList(r)
+	for _, listed := range e.resource.resolved.lensLists {
+		of := exposed{panel: e.panel, resource: listed, at: e.at}
+		offered, err := of.describedList(r)
+		if err == nil {
+			err = b.tellRelated(r, of, offered)
+		}
 		if err != nil {
 			return resourceDescription{}, err
 		}
 		label := message(r, listed.lens.label, listed.lens.labelKey)
-		described.Reads = append(described.Reads, describedRead{namedLabel{listed.lens.name, label}, &offered})
+		described.Lenses = append(described.Lenses, describedLens{namedLabel{listed.lens.name, label}, offered})
 	}
 	access, err := e.resource.fieldAccess(r)
 	if err != nil {
@@ -195,7 +208,7 @@ func (b *toolbox) describe(r *web.Request, e exposed) (resourceDescription, erro
 		return resourceDescription{}, err
 	}
 	if slices.Contains(reach.tools, createRecord) {
-		write, requires := writeSchemaOf(e.resource.inputs, props, access, kept, schema.OperationCreate)
+		write, requires := writeSchemaOf(e.resource.resolved.inputs, props, access, kept, schema.OperationCreate)
 		described.Create = write.document()
 		if len(requires) > 0 {
 			described.Create = map[string]any{"unavailable": uncreatable(requires)}
@@ -203,7 +216,7 @@ func (b *toolbox) describe(r *web.Request, e exposed) (resourceDescription, erro
 		}
 	}
 	if slices.Contains(reach.tools, updateRecord) {
-		write, _ := writeSchemaOf(e.resource.inputs, props, access, kept, schema.OperationEdit)
+		write, _ := writeSchemaOf(e.resource.resolved.inputs, props, access, kept, schema.OperationEdit)
 		described.Update = write.document()
 	}
 	for _, reached := range reach.actions {
@@ -211,14 +224,40 @@ func (b *toolbox) describe(r *web.Request, e exposed) (resourceDescription, erro
 		if err != nil {
 			return resourceDescription{}, err
 		}
-		described.Actions = append(described.Actions, actionDescription{
+		action := actionDescription{
 			Name: reached.action.Schema.Name, Label: label, RunsOn: reached.target.String(),
 			Destructive: reached.action.Destructive, Confirms: confirmsRun(reached.action),
 			Queued: isQueued(reached.action), RequiresVersion: e.requiresVersions(reached.action), Input: input,
-		})
+		}
+		if tool, ok := e.exposure().ActionTool(action.Name); ok && reached.target != runsOnRecords {
+			if tool.Description != "" {
+				action.Description = &tool.Description
+			}
+			if tool.Input != nil {
+				if action.Input, err = toolInputSchema(tool.Input); err != nil {
+					return resourceDescription{}, err
+				}
+			}
+		}
+		described.Actions = append(described.Actions, action)
+	}
+	if described.Relationships, err = b.describedRelations(r, reach.relations); err != nil {
+		return resourceDescription{}, err
 	}
 
 	return described, nil
+}
+
+// toolInputSchema is the JSON Schema of what an action's own tool takes in place of its modal.
+func toolInputSchema(input *bind.ActionInput) (map[string]any, error) {
+	inferred, err := inferredSchema(input.Type)
+	if err != nil {
+		return nil, err
+	}
+	var described map[string]any
+	err = remarshal(inferred, &described)
+
+	return described, err
 }
 
 func (e exposed) describedList(r *web.Request) (listDescription, error) {
@@ -231,12 +270,52 @@ func (e exposed) describedList(r *web.Request) (listDescription, error) {
 		return listDescription{}, err
 	}
 	described := listDescription{Sorts: seen.list.Sortable, Search: searchOf(seen.list)}
+	// A screen names a column by them: a program can't tell from the fields whether a list shows an author as `user_id` or
+	// as `user__name`.
+	for _, column := range shown.Table.Columns {
+		var label string
+		if err := json.Unmarshal(column.Props["label"], &label); err != nil {
+			return listDescription{}, err
+		}
+		described.Columns = append(described.Columns, namedLabel{columnName(column), label})
+	}
 	for _, group := range shown.Table.Groups {
 		described.Groups = append(described.Groups, namedLabel{group.Name, group.Label})
 	}
-	described.Filters, err = e.filterSchemas(r, seen.list, shown.Table.Filters)
+	described.Filters, err = e.filterSchemas(seen.list, shown.Table.Filters, func(inputs []bind.Input) (bind.Access, error) {
+		return bind.ResolveAccess(r, inputs)
+	})
 
 	return described, err
+}
+
+// tellRelated says of each filter of a relationship which resource's records its keys are, to a caller who may ask for
+// it.
+func (b *toolbox) tellRelated(r *web.Request, e exposed, list listDescription) error {
+	seen, err := e.resource.tableFor(r)
+	if err != nil {
+		return err
+	}
+	filters, _ := list.Filters["properties"].(map[string]any)
+	for _, filter := range seen.list.Filters {
+		described, _ := filters[filter.Name].(map[string]any)
+		if filter.Related == nil || described == nil {
+			continue
+		}
+		related, ok := b.panel.linkedResourceOf(filter.Related)
+		if !ok || related.resolved.routeKey != related.resolved.keyColumn {
+			continue
+		}
+		open, err := b.describes(r, related)
+		if err != nil {
+			return err
+		}
+		if open {
+			described["description"] = "The key of a `" + related.labels.Slug + "` record."
+		}
+	}
+
+	return nil
 }
 
 func searchOf(list *bind.Table) searchDescription {
@@ -251,17 +330,17 @@ func searchOf(list *bind.Table) searchDescription {
 // describedFields are the form's fields that the user sees. A field names the resource that it relates only to a caller
 // who may ask for it.
 func (b *toolbox) describedFields(r *web.Request, e exposed, access bind.Access, props map[string]map[string]jsontext.Value) ([]describedField, error) {
-	relations, err := b.relations(r, e)
+	relations, err := e.relations(r)
 	if err != nil {
 		return nil, err
 	}
 	var fields []describedField
-	for _, input := range e.resource.inputs {
+	for _, input := range e.resource.resolved.inputs {
 		column := input.Field.Column
 		if access.IsHidden(column) || input.CurrentPassword || e.exposure().KeptOut.Holds(column) {
 			continue
 		}
-		described := fieldSchema(input, props[column])
+		described := fieldSchema(input, props[column], access)
 		label, _ := described["title"].(string)
 		field := describedField{Name: column, Label: label, Schema: described}
 		related := relations[column].resource
@@ -294,7 +373,7 @@ func (b *toolbox) describedFields(r *web.Request, e exposed, access bind.Access,
 }
 
 func (b *toolbox) describes(r *web.Request, related *resource) (bool, error) {
-	if related == nil || !slices.Contains(b.reachable(r), related) {
+	if related == nil || !slices.Contains(b.panel.reachable(r), related) {
 		return false, nil
 	}
 

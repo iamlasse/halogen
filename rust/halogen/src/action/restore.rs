@@ -1,6 +1,6 @@
 use laravel::auth::Access;
 
-use super::{Action, ActionDefinition, ActionName, ActionResult, BulkAction};
+use super::{ActionDefinition, ActionName, ActionOf, ActionResult, BulkActionOf};
 use crate::resource::{RecordAbility, SoftDeletes};
 use crate::schema::BuiltinActionName;
 use crate::{Icon, PanelUser};
@@ -29,7 +29,9 @@ impl ActionName for RestoreBulkAction {
     const NAME: &'static str = BuiltinActionName::Restore.as_str();
 }
 
-impl<R: SoftDeletes<User: PanelUser>> Action<R> for RestoreAction {
+impl<R: SoftDeletes<User: PanelUser>> ActionOf<R> for RestoreAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -45,12 +47,13 @@ impl<R: SoftDeletes<User: PanelUser>> Action<R> for RestoreAction {
 
     async fn handle(record: &mut R::Model, user: &R::User, _input: ()) -> laravel::Result<ActionResult> {
         R::restore(user, record).await?;
-        let panel = crate::panel::current::<R::User>().await?;
-        Ok(ActionResult::success(panel.trans("resources.restored", &[])))
+        Ok(ActionResult::none())
     }
 }
 
-impl<R: SoftDeletes> BulkAction<R> for RestoreBulkAction {
+impl<R: SoftDeletes> BulkActionOf<R> for RestoreBulkAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {

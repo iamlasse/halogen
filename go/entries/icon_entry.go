@@ -12,7 +12,8 @@ import (
 )
 
 // IconEntry shows a value as an icon, as a table's IconColumn does: a check
-// or a cross for a yes or no value, or the icon that Icons names for it.
+// or a cross for a yes or no value, the icon that Icons gives the value, or
+// without Icons the icon that the value names, as an icon picker stores it.
 type IconEntry struct {
 	entry[*IconEntry]
 
@@ -26,7 +27,7 @@ type IconEntry struct {
 //	entries.NewIconEntry(&p.Published).Boolean()
 func NewIconEntry[V any](field *V) *IconEntry {
 	e := &IconEntry{}
-	e.of(e, e, field)
+	e.of(e, e.bindEntry, field)
 
 	return e
 }
@@ -74,6 +75,12 @@ func (e *IconEntry) Icons(icons ...schema.ValueIcon) *IconEntry {
 	return e
 }
 
+// EnumIcons shows the icon of each of values, such as each constant of an
+// enum type, from their Icon method.
+func (e *IconEntry) EnumIcons[E schema.Iconed](values ...E) *IconEntry {
+	return e.Icons(bind.EnumIcons(values)...)
+}
+
 // Colors sets the color of each value, as table.ValueColor gives it. A
 // later color of a value replaces the earlier one.
 func (e *IconEntry) Colors(colors ...schema.ValueColor) *IconEntry {
@@ -82,14 +89,25 @@ func (e *IconEntry) Colors(colors ...schema.ValueColor) *IconEntry {
 	return e
 }
 
+// EnumColors colors the icon of each of values, such as each constant of an enum
+// type, by their Color method.
+func (e *IconEntry) EnumColors[E schema.Colored](values ...E) *IconEntry {
+	return e.Colors(bind.EnumColors(values)...)
+}
+
 // Labels sets the words of each value, as table.ValueLabel gives them,
 // which show beside its icon and name it to assistive technology. A
-// catalog's label reads in the request's locale. A later label of a value
-// replaces the earlier one.
+// later label of a value replaces the earlier one.
 func (e *IconEntry) Labels(labels ...i18n.ValueLabel) *IconEntry {
 	e.icon.Labels = bind.AddLabels(e.icon.Labels, &e.labelKeys, labels)
 
 	return e
+}
+
+// EnumLabels shows the label of each of values in place of it, such as each
+// constant of an enum type, from their Label method.
+func (e *IconEntry) EnumLabels[E i18n.Labeled[T], T i18n.Words](values ...E) *IconEntry {
+	return e.Labels(bind.EnumLabels(values)...)
 }
 
 // IconOnly shows each icon alone, with its value's label on hover and focus.
@@ -113,8 +131,7 @@ func (e *IconEntry) Wrap() *IconEntry {
 	return e
 }
 
-// BindEntry binds the entry over probe in place.
-func (e *IconEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
+func (e *IconEntry) bindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
 	b, err := e.bind(probe, place)
 	if err != nil && b.entry.Name == "" {
 		return schema.Component{}, nil, err

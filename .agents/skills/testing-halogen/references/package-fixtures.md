@@ -36,12 +36,13 @@ The session provider of these applications finds nobody, so a signed-in request 
 | `icon_sets.rs` | Icon sets: their order under the panel's own icons, their drawings in a response, and their refusals |
 | `mcp_links.rs` | The link to the panel's page where the user of an AI client that takes no form confirms a run |
 | `modal_forms.rs` | An action's modal fields, live and with options, asking at the action's own address wherever it stands |
+| `nested_search.rs` | The global search of a nested resource, under a parent record that the user can't open |
 | `page_activity.rs` | A schema page's saves in the activity log, and what each reader of the Activity page sees of them |
 | `plugin_conformance.rs` | A plugin with a queued action, conforming on the test kit's panel with its `FixtureNotification`s |
 | `plugin_providers.rs` | A second factor and a global search provider that a plugin supplies |
 | `plugin_service_providers.rs` | The service providers that plugins bring, registered once whichever panels add them |
 | `plugin_settings.rs` | A plugin's additions beside the host's settings, and their conflicts |
-| `record_page_activity.rs` | A record page's save as one entry of the activity log, and what its reader sees |
+| `record_page_activity.rs` | A record page's save as one entry of the activity log, and what its reader sees, the record's title included |
 | `related_fields.rs` | A related value that searches its options, behind the gates of a select's |
 | `related_search.rs` | A list's search through a relation that reaches its records through others |
 | `renderer.rs` | The renderer contract: the bundle and its compressed copies, the import map, the preloads, the prefetches and the boot's refusals |

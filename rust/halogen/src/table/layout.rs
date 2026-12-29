@@ -4,13 +4,17 @@ use crate::custom::HostColumn;
 use crate::form::tuples;
 use crate::i18n::Label;
 use crate::schema::{self, Alignment, ColumnLayout, ContainerSize};
-use crate::table::{ColorColumn, ColumnSpec, Described, IconColumn, ImageColumn, IntoColumns, TableColumn, TextColumn};
+use crate::table::{
+    ColorColumn, ColumnSpec, Described, IconColumn, ImageColumn, IntoColumns, Loaded, ProgressColumn, SparklineColumn,
+    TableColumn, TextColumn,
+};
 
 /// A part of a table's columns layout: a column, or a [`Split`], a [`Stack`] or a [`CollapsiblePanel`] of parts.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a part of a `Table<{M}>`'s columns layout",
     label = "expected a column of `{M}`, or a `Split`, `Stack` or `CollapsiblePanel` of them",
-    note = "a columns layout holds the table's own columns, as in `Stack::new((TextColumn::new(Venue::name), TextColumn::new(Venue::city)))`"
+    note = "a columns layout holds the table's own columns, as in `Stack::new((TextColumn::new(Venue::name), \
+            TextColumn::new(Venue::city)))`"
 )]
 pub trait LayoutComponent<M>: Send + Sync + 'static {
     /// The part, with its columns.
@@ -249,10 +253,16 @@ macro_rules! column_parts {
     };
 }
 
-column_parts!(TextColumn<V, S>, IconColumn<V, S>, ColorColumn<V>);
+column_parts!(TextColumn<V, S>, IconColumn<V, S>, ProgressColumn<V, S>, SparklineColumn<V, S>, ColorColumn<V>);
 column_parts!(HostColumn<V, S>);
 
 impl<M: 'static, V: 'static> LayoutComponent<M> for ImageColumn<M, V, Described> {
+    fn into_part(self) -> Part<M> {
+        PartSpec::Column(Box::new(self).into_spec()).into()
+    }
+}
+
+impl<M: 'static> LayoutComponent<M> for ImageColumn<M, Vec<String>, Loaded> {
     fn into_part(self) -> Part<M> {
         PartSpec::Column(Box::new(self).into_spec()).into()
     }
@@ -264,7 +274,9 @@ impl<M: 'static, V: 'static> LayoutComponent<M> for ImageColumn<M, V, Described>
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a list of parts of this table's columns layout",
     label = "expected a tuple, array or `Vec` of columns and layouts bound to this table's model",
-    note = "write the parts as a tuple to mix types: `(ImageColumn::new(Venue::photos).decorative(), Stack::new((TextColumn::new(Venue::name),)))`"
+    note = "write the parts as a tuple to mix types: `(ImageColumn::new(Venue::photos).decorative(), \
+            Stack::new([TextColumn::new(Venue::name)]))`",
+    note = "for one part, write `[part]`"
 )]
 pub trait IntoLayoutComponents<M> {
     /// The parts, in order.
@@ -342,10 +354,30 @@ impl<M: 'static> ColumnGroup<M> {
         self
     }
 
-    pub(super) fn to_schema(&self, columns: Vec<String>) -> schema::ColumnGroup {
+    pub(super) fn into_spec(self, columns: Vec<String>) -> ColumnGroupSpec {
+        ColumnGroupSpec {
+            label: self.label,
+            columns,
+            alignment: self.alignment,
+            wrap_header: self.wrap_header,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ColumnGroupSpec {
+    label: Label,
+    columns: Vec<String>,
+    alignment: Option<Alignment>,
+    wrap_header: bool,
+}
+
+impl ColumnGroupSpec {
+    /// The group in the request's locale, with those of its columns that `is_shown` keeps.
+    pub(super) fn to_schema(&self, is_shown: &dyn Fn(&str) -> bool) -> schema::ColumnGroup {
         schema::ColumnGroup {
             label: self.label.text(),
-            columns,
+            columns: self.columns.iter().filter(|name| is_shown(name)).cloned().collect(),
             alignment: self.alignment,
             wrap_header: self.wrap_header,
         }

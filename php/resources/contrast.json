@@ -1,0 +1,118 @@
+{
+    "description": "The design tokens' contrast rules, which src/tokens.test.ts checks on the tokens and halogen::testing::assert_theme_conforms on a theme's, in light and dark mode and in every density: each pair's first token, drawn at the rule's opacity over the second, reaches the rule's WCAG 2.x contrast ratio against it. A rule with modes holds only in those.",
+    "rules": [
+        {
+            "description": "Text, and what reads as text such as icons beside it (WCAG 1.4.3).",
+            "ratio": 4.5,
+            "pairs": [
+                ["foreground", "background"],
+                ["muted-foreground", "background"],
+                ["primary-text", "background"],
+                ["destructive", "background"],
+                ["success-text", "background"],
+                ["warning-text", "background"],
+                ["info-text", "background"],
+                ["foreground", "card"],
+                ["muted-foreground", "card"],
+                ["primary-text", "card"],
+                ["destructive", "card"],
+                ["success-text", "card"],
+                ["warning-text", "card"],
+                ["info-text", "card"],
+                ["foreground", "popover"],
+                ["muted-foreground", "popover"],
+                ["primary-text", "popover"],
+                ["destructive", "popover"],
+                ["success-text", "popover"],
+                ["warning-text", "popover"],
+                ["info-text", "popover"],
+                ["foreground", "muted"],
+                ["muted-foreground", "muted"],
+                ["primary-text", "muted"],
+                ["destructive", "muted"],
+                ["success-text", "muted"],
+                ["warning-text", "muted"],
+                ["info-text", "muted"],
+                ["secondary-foreground", "secondary"],
+                ["accent-foreground", "accent"],
+                ["card-foreground", "card"],
+                ["popover-foreground", "popover"],
+                ["primary-foreground", "primary"],
+                ["success-foreground", "success"],
+                ["warning-foreground", "warning"],
+                ["info-foreground", "info"],
+                ["gray-foreground", "gray"],
+                ["gray-text", "background"],
+                ["gray-text", "card"],
+                ["gray-text", "popover"],
+                ["gray-text", "muted"],
+                ["gray-text", "sidebar"],
+                ["sidebar-foreground", "sidebar"],
+                ["sidebar-accent-foreground", "sidebar-accent"],
+                ["sidebar-primary-foreground", "sidebar-primary"],
+                ["destructive", "sidebar"],
+                ["success-text", "sidebar"],
+                ["warning-text", "sidebar"],
+                ["info-text", "sidebar"]
+            ]
+        },
+        {
+            "description": "Text that the registry draws at an opacity: an inactive tab's `text-foreground/60` on its list's `bg-muted`.",
+            "ratio": 4.5,
+            "opacity": 0.6,
+            "pairs": [["foreground", "muted"]]
+        },
+        {
+            "description": "A sidebar group's label (`text-sidebar-foreground/70`).",
+            "ratio": 4.5,
+            "opacity": 0.7,
+            "pairs": [["sidebar-foreground", "sidebar"]]
+        },
+        {
+            "description": "The focus's boundary, selected fills and chart marks (WCAG 1.4.11). `--border` is a soft hairline and `--input` a field's soft boundary, which `prefers-contrast: more` raises to `--control`, the boundary of an unchecked checkbox, radio or switch.",
+            "ratio": 3,
+            "pairs": [
+                ["ring", "background"],
+                ["ring", "card"],
+                ["ring", "popover"],
+                ["ring", "muted"],
+                ["sidebar-ring", "sidebar"],
+                ["control", "background"],
+                ["control", "card"],
+                ["control", "popover"],
+                ["control", "muted"],
+                ["control", "sidebar"],
+                ["primary", "card"],
+                ["gray", "card"],
+                ["success", "card"],
+                ["info", "card"],
+                ["chart-1", "card"],
+                ["chart-2", "card"],
+                ["chart-3", "card"],
+                ["chart-4", "card"],
+                ["chart-5", "card"]
+            ]
+        },
+        {
+            "description": "An unchecked switch's track in dark mode (`bg-input/80`).",
+            "ratio": 3,
+            "opacity": 0.8,
+            "modes": ["dark"],
+            "pairs": [
+                ["control", "background"],
+                ["control", "card"],
+                ["control", "popover"],
+                ["control", "muted"]
+            ]
+        },
+        {
+            "description": "A button's or a menu item's fill under the pointer and while it is open, set apart from the surface behind it.",
+            "ratio": 1.05,
+            "pairs": [
+                ["accent", "background"],
+                ["accent", "card"],
+                ["accent", "popover"]
+            ]
+        }
+    ]
+}

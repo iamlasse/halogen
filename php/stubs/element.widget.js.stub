@@ -1,0 +1,30 @@
+/**
+ * The `{{ name }}` widget, a custom element that every renderer hosts in the page's grid. The panel sets the widget's
+ * schema and what its `CustomWidget` shows, as `props`, as its properties, again on each render, and the element renders
+ * into its light DOM, where the panel's theme styles it.
+ *
+ * @typedef {import('@halogenhq/core').HalogenWidgetElement<import('{{ types }}').{{ props }}>} Widget
+ */
+class {{ name }} extends HTMLElement {
+    /** @type {Widget['props'] | undefined} */
+    #props;
+
+    /** @param {Widget['props']} props */
+    set props(props) {
+        this.#props = props;
+        this.#render();
+    }
+
+    connectedCallback() {
+        this.#render();
+    }
+
+    #render() {
+        if (!this.isConnected || !this.#props) return;
+        const text = this.querySelector('p') ?? this.appendChild(document.createElement('p'));
+        text.className = 'text-sm';
+        text.textContent = '{{ title }}';
+    }
+}
+
+customElements.define('{{ tag }}', {{ name }});

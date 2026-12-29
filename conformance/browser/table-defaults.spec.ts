@@ -1,11 +1,21 @@
-// The table defaults: "Create & create another" on the comment form, and Issues without it; the Comments queue's
+// The table defaults: "Create and add another" on the comment form, and Issues without it; the Comments queue's
 // default sort and its arrow; the posts' rows that link to their edit page and prefetch it with the record's cache
 // tags; a save that invalidates those tags; and a prefetch that runs no side effect, such as becoming the page a guest
 // returns to after logging in. It creates two approved comments from readers named for the run, and saves a seeded
 // post unchanged.
 import type { Page, Request } from '@playwright/test';
 
-import { columnIndex, expect, navigation, passChallenge, records, test, toast } from './support';
+import {
+    cellsOf,
+    CHALLENGE,
+    columnIndex,
+    enterRecoveryCode,
+    expect,
+    navigation,
+    records,
+    test,
+    toast,
+} from './support';
 
 const isPrefetch = (request: Request) => request.headers().purpose === 'prefetch';
 const editPath = /^\/admin\/forge\/posts\/\d+\/edit$/;
@@ -21,7 +31,7 @@ async function firstTitles(page: Page) {
     const column = await columnIndex(posts(page), 'Title');
     const rows = (await records(posts(page)).all()).slice(0, 2);
     return Promise.all(
-        rows.map(async (row) => (await row.getByRole('cell').nth(column).innerText()).split('\n')[0].trim()),
+        rows.map(async (row) => (await cellsOf(row).nth(column).innerText()).split('\n')[0].trim()),
     );
 }
 
@@ -32,12 +42,16 @@ function prefetchOfAnEditPage(page: Page, timeout = 2000) {
         .catch(() => null);
 }
 
-/** Logs in on the login page that the browser is on, with the second factor, without waiting for where it leads. */
+/**
+ * Logs the admin in on the login page that the browser is on, with one of her recovery codes, without waiting for where
+ * it leads.
+ */
 async function submitLogin(page: Page) {
     await page.getByLabel('Email address').fill('test@example.com');
     await page.getByLabel('Password', { exact: true }).fill('password');
-    await page.getByRole('button', { name: 'Log in' }).click();
-    await passChallenge(page);
+    await page.getByRole('button', { name: 'Log in', exact: true }).click();
+    await page.waitForURL(CHALLENGE);
+    await enterRecoveryCode(page, 'admin');
 }
 
 /** Fills the comment form for the reader `name`, on a seeded post, approved so that it skips the queue. */
@@ -53,15 +67,15 @@ async function fillComment(page: Page, name: string) {
     await page.getByRole('option', { name: 'Approved', exact: true }).click();
 }
 
-test('create another, default sorts and row prefetch', async ({ page, context, run }) => {
+test('create another, default sorts and row prefetch', async ({ page, context, run, errors }) => {
     await page.goto('/admin/login');
     await submitLogin(page);
     await page.waitForURL('/admin/forge');
 
-    // "Create & create another" returns to a blank create form, with the toast.
+    // "Create and add another" returns to a blank create form, with the toast.
     await page.goto('/admin/forge/comments/create');
     await fillComment(page, `First reader ${run}`);
-    await page.getByRole('button', { name: 'Create & create another' }).click();
+    await page.getByRole('button', { name: 'Create and add another' }).click();
     await toast(page, 'Comment created').waitFor();
     await page.waitForLoadState('networkidle');
     expect(new URL(page.url()).pathname, 'create another stays on the create page').toBe('/admin/forge/comments/create');
@@ -72,17 +86,19 @@ test('create another, default sorts and row prefetch', async ({ page, context, r
     await fillComment(page, `Second reader ${run}`);
     await page.getByRole('button', { name: 'Create', exact: true }).click();
     // Create still lands on the new record.
-    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
+    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit(\?|$)/);
 
     await page.goto('/admin/forge/issues/create');
     await page.getByLabel('Number', { exact: true }).waitFor();
     await expect(
-        page.getByRole('button', { name: 'Create & create another' }),
+        page.getByRole('button', { name: 'Create and add another' }),
         'Issues, numbered one at a time, offer no create another',
     ).toHaveCount(0);
 
     // The default sort shows its arrow, and sorts the newest first. The queue groups its comments by the day they
-    // arrived, in the order of their time, so the sort shows once the queue is ungrouped.
+    // arrived, in the order of their time, so the sort shows once the queue is ungrouped, in a list wide enough for the
+    // column.
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`/admin/forge/comments?tab=approved&search=${run}&group=`);
     const received = page.getByRole('columnheader', { name: 'Received' });
     await expect(received, 'the default sort shows a descending arrow').toHaveAttribute('aria-sort', 'descending');
@@ -93,6 +109,8 @@ test('create another, default sorts and row prefetch', async ({ page, context, r
     await expect(comments(page).first(), 'toggling the default sort sorts the oldest first').toContainText(
         `First reader ${run}`,
     );
+
+    await page.setViewportSize({ width: 1280, height: 720 });
 
     // Rows link to their edit page and prefetch it on mousedown, which a pointer sweeping across the rows never starts.
     await page.goto('/admin/forge/posts');
@@ -134,6 +152,8 @@ test('create another, default sorts and row prefetch', async ({ page, context, r
     await records(posts(page)).first().waitFor();
     // The sidebar's badges and the header widget would otherwise answer after the cookies go, with the session's again.
     await page.waitForLoadState('networkidle');
+    // The page's realtime connection may still ask for its channels, as a guest.
+    errors.allow(/status of 401/);
     await context.clearCookies();
     const guestPrefetch = page.waitForResponse((response) => isPrefetch(response.request()));
     await rowLink(page, second).dispatchEvent('mousedown');

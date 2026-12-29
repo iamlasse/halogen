@@ -8,9 +8,10 @@ use serde_json::Value;
 
 use super::radio::choice;
 use super::select::{labelled, options_problem};
-use crate::form::{Field, FormValue, List, SchemaError, field};
-use crate::i18n::{CatalogLabels, Label};
+use crate::form::{DefaultWith, Field, FormValue, List, SchemaError, field};
+use crate::i18n::{KeyLabels, Label};
 use crate::model_column::{Boolean, Marker, ModelColumn};
+use crate::options::{EnumColumn, HasColor, HasIcon, enum_options};
 use crate::schema::{self, ActionSize, Color, GridDirection, Icon, Responsive, SelectOption};
 
 /// A choice among options shown as buttons, each with its own color and icon, bound to a column of
@@ -34,8 +35,8 @@ pub struct ToggleButtons<M, V, Tip = Untipped> {
 struct ToggleButtonsSpec {
     field: Field,
     options: Vec<SelectOption>,
-    option_labels: CatalogLabels<String>,
-    // Whether `options` gave the options, which a query may leave empty.
+    option_labels: KeyLabels<String>,
+    // Whether `options` or `enum_options` gave the options, which a query may leave empty.
     fixed: bool,
     colors: BTreeMap<String, Color>,
     icons: BTreeMap<String, Icon>,
@@ -75,12 +76,14 @@ impl<M, V: FormValue> ToggleButtons<M, V> {
         field.set_json_schema(V::json_schema);
         if V::LIST {
             field.set_default(Value::Array(Vec::new()));
+        } else if !V::NULLABLE {
+            field.set_needs_choice();
         }
         let mut spec = ToggleButtonsSpec {
             field,
             options: Vec::new(),
             fixed: false,
-            option_labels: CatalogLabels::default(),
+            option_labels: KeyLabels::default(),
             colors: BTreeMap::new(),
             icons: BTreeMap::new(),
             boolean: false,
@@ -104,7 +107,7 @@ impl<M, V: FormValue> ToggleButtons<M, V> {
     /// Shows a tooltip on the buttons of some options, as `(value, text)` pairs, such as
     /// `[("wifi", "Wi-Fi for every guest")]`, which
     /// [`hidden_button_labels`](ToggleButtons::hidden_button_labels) needs, before or after the
-    /// options. A text is words or a catalog's key, which reads in the request's locale. The panel
+    /// options. A text reads in the request's locale. The panel
     /// fails to boot when a value isn't one of the options.
     ///
     /// # Panics
@@ -152,7 +155,7 @@ impl<M, V: FormValue, Tip> ToggleButtons<M, V, Tip> {
     /// and allows only their values. A value serializes to a string, a number or a boolean of the
     /// column's type, or of its items' type on a list column, as in `[(Status::Draft, "Draft")]`,
     /// `[(1, "Low"), (2, "High")]` or `[(true, "Open"), (false, "Closed")]`.
-    /// A label is words or a catalog's key, which reads in the request's locale.
+    /// A label reads in the request's locale.
     ///
     /// # Panics
     ///
@@ -196,6 +199,20 @@ impl<M, V: FormValue, Tip> ToggleButtons<M, V, Tip> {
         self
     }
 
+    /// Adds the options of a column whose type implements [`HasOptions`](crate::HasOptions), such as
+    /// an enum: each of its values, labelled by its [`HasLabel`](crate::HasLabel), in their order.
+    ///
+    /// # Panics
+    ///
+    /// As [`options`](Self::options) does.
+    #[track_caller]
+    pub fn enum_options(self) -> Self
+    where
+        V: EnumColumn,
+    {
+        self.options(enum_options::<V>())
+    }
+
     /// Chooses between `true` and `false` on a `bool` column, labelled with the panel's messages
     /// `values.true` and `values.false`, "Yes" and "No" in English. For other labels, write
     /// `options([(true, "Open"), (false, "Closed")])`.
@@ -235,11 +252,15 @@ impl<M, V: FormValue, Tip> ToggleButtons<M, V, Tip> {
     }
 
     /// Sets the value the create page starts with for the user who opens it, which `default` gives,
-    /// as in `default_with(|user: &User| user.visibility)`. A create also writes it when the input leaves
-    /// the field out, as with [`default`](Self::default).
+    /// as in `default_with(async |user: &User| Ok(user.visibility))`. A create also writes it when
+    /// the input leaves the field out, as with [`default`](Self::default).
     ///
-    /// A value that isn't one the column takes is a server error when the page opens.
-    pub fn default_with<U, O>(mut self, default: impl Fn(&U) -> O + Send + Sync + 'static) -> Self
+    /// A value that isn't one the column takes is a server error when the page opens. An error of
+    /// `default` answers the page.
+    pub fn default_with<U, O>(
+        mut self,
+        default: impl for<'a> DefaultWith<'a, U, Value = O> + Send + Sync + 'static,
+    ) -> Self
     where
         U: Send + Sync + 'static,
         O: Serialize,
@@ -279,6 +300,20 @@ impl<M, V, Tip> ToggleButtons<M, V, Tip> {
         self
     }
 
+    /// Colors each option's button by its enum's [`HasColor`](crate::HasColor), as [`colors`](Self::colors) does
+    /// with `Status::colors()`.
+    ///
+    /// # Panics
+    ///
+    /// As [`colors`](Self::colors) does.
+    #[track_caller]
+    pub fn enum_colors(self) -> Self
+    where
+        V: EnumColumn<Enum: HasColor>,
+    {
+        self.colors(V::Enum::colors())
+    }
+
     /// Shows an icon on the buttons of some options, as `(value, icon)` pairs, such as
     /// `[("draft", Icon::Pencil)]`, before or after the options. The panel fails to boot when a value
     /// isn't one of the options.
@@ -294,6 +329,20 @@ impl<M, V, Tip> ToggleButtons<M, V, Tip> {
         }
         self.spec.settle_details();
         self
+    }
+
+    /// Shows the icon that each option's enum gives it with [`HasIcon`](crate::HasIcon), as [`icons`](Self::icons)
+    /// does with `Status::icons()`.
+    ///
+    /// # Panics
+    ///
+    /// As [`icons`](Self::icons) does.
+    #[track_caller]
+    pub fn enum_icons(self) -> Self
+    where
+        V: EnumColumn<Enum: HasIcon>,
+    {
+        self.icons(V::Enum::icons())
     }
 
     /// Joins the buttons into one control, rather than spacing them apart.
@@ -375,7 +424,14 @@ impl ToggleButtonsSpec {
             ("a tooltip", self.tooltips.keys().collect()),
         ];
         let given = self.fixed || self.boolean;
-        let problem = options_problem(&self.field, given, "`options` or `boolean`", &values, details).or_else(|| {
+        let problem = options_problem(
+            &self.field,
+            given,
+            "`options`, `enum_options` or `boolean`",
+            &values,
+            details,
+        )
+        .or_else(|| {
             let bare = values
                 .iter()
                 .find(|value| !self.icons.contains_key(*value) || !self.tooltips.contains_key(*value))?;
@@ -442,9 +498,6 @@ fn option_value<V: FormValue>(value: impl Serialize, multiple: bool) -> Option<V
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use laravel::db::Json;
     use laravel::validation::{Rule, ValidationError};
     use serde_json::{Map, json};
@@ -452,6 +505,7 @@ mod tests {
     use super::*;
     use crate::form::{Form, FormComponentSpec, Operation, SchemaError};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
 
     fn status() -> ToggleButtons<Post, String> {
         ToggleButtons::new(Post::TITLE)
@@ -468,14 +522,6 @@ mod tests {
 
     fn schema<V: 'static>(buttons: ToggleButtons<Post, V>) -> Value {
         serde_json::to_value(buttons.spec.to_schema()).unwrap()
-    }
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
     }
 
     fn errors<V: 'static>(buttons: ToggleButtons<Post, V>, value: Value) -> Vec<String> {
@@ -577,7 +623,7 @@ mod tests {
             form.spec.check(&[]),
             Err(SchemaError::NoOptions {
                 field: ["title"],
-                sources: "`options` or `boolean`",
+                sources: "`options`, `enum_options` or `boolean`",
             })
         );
     }

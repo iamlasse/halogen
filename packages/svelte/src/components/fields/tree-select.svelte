@@ -1,0 +1,116 @@
+<script module lang="ts">
+    import type { SelectOption } from '@halogenhq/core';
+    import type { TreeItemData } from '@ui-sdk/svelte/tree';
+
+    function branches(items: TreeItemData[]): string[] {
+        return items.flatMap((item) => (item.children ? [item.value, ...branches(item.children)] : []));
+    }
+</script>
+
+<script lang="ts">
+    import { fieldUrl, type FieldProps, type TreeSelect } from '@halogenhq/core';
+    import { nestOptions, optionAncestors, toKey } from '@halogenhq/core/choices';
+    import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
+    import { Tree } from '@ui-sdk/svelte/tree';
+    import { ClearButton } from '@/components/fields/select-parts';
+    import SelectButton from '@/components/patterns/select.svelte';
+    import { FieldDescription } from '@/components/ui/field';
+    import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+    import { cn } from '@/lib/cn';
+    import { useJson } from '@/lib/http.svelte';
+    import { useTranslator } from '@/lib/i18n';
+    import TreeOptions from './tree-options.svelte';
+
+    // Loads the records as it mounts. A record whose parent the options leave out, such as the record being edited, is
+    // left out with everything under it.
+    let {
+        id,
+        component,
+        value,
+        error,
+        disabled,
+        onChange,
+        onBlur,
+        ariaDescribedBy,
+        optionsUrl,
+        optionLabel,
+        recordKey,
+    }: FieldProps<TreeSelect> & {
+        // The URL of the form's owner, under which the tree loads its records.
+        optionsUrl: string;
+        optionLabel?: string;
+        // The record that the form edits.
+        recordKey?: string;
+    } = $props();
+    const t = useTranslator();
+    let box: HTMLElement;
+    let open = $state(false);
+
+    const loaded = useJson<unknown>(() => fieldUrl(optionsUrl, component.name, 'options', recordKey));
+    const options = $derived(Array.isArray(loaded.data) ? (loaded.data as SelectOption[]) : []);
+    const failed = $derived(loaded.error !== undefined || (!loaded.loading && !Array.isArray(loaded.data)));
+    const items = $derived(nestOptions(options));
+
+    const chosen = $derived(toKey(value));
+    const label = $derived(
+        chosen === null
+            ? (component.placeholder ?? (disabled ? '—' : t('forms.fields.select.placeholder')))
+            : (options.find((option) => option.value === chosen)?.label ?? optionLabel ?? chosen),
+    );
+    const clearable = $derived(component.nullable && !component.required && chosen !== null && !disabled);
+
+    function choose(next: string | null | undefined) {
+        onChange(next ?? null);
+        open = false;
+    }
+
+    function clear() {
+        onChange(null);
+        box.querySelector<HTMLElement>('[aria-haspopup]')?.focus();
+    }
+</script>
+
+<div bind:this={box} class="relative">
+    <Popover bind:open>
+        <PopoverTrigger>
+            {#snippet render({ props })}
+                <SelectButton
+                    {...props}
+                    {id}
+                    type="button"
+                    {disabled}
+                    aria-invalid={!!error}
+                    aria-describedby={ariaDescribedBy}
+                    class="max-md:text-base"
+                    onblur={onBlur}
+                >
+                    <span class={cn('truncate', chosen === null && 'text-muted-foreground', clearable && 'pe-8')}>
+                        {label}
+                    </span>
+                    {#if !disabled}<ChevronDownIcon class="text-muted-foreground" />{/if}
+                </SelectButton>
+            {/snippet}
+        </PopoverTrigger>
+        <PopoverContent align="start" class="max-h-80 w-(--anchor-width) overflow-y-auto p-1">
+            {#if failed}
+                <p class="p-2 text-sm">{t('forms.fields.select.failed')}</p>
+            {:else if items.length === 0}
+                <p class="p-2 text-sm text-muted-foreground">
+                    {loaded.loading ? t('forms.fields.select.searching') : t('forms.fields.select.empty')}
+                </p>
+            {:else}
+                <Tree
+                    aria-label={component.label}
+                    {items}
+                    bind:value={() => chosen, choose}
+                    defaultExpanded={component.expanded ? branches(items) : optionAncestors(options, chosen)}
+                    expandOnPress={false}
+                >
+                    <TreeOptions {items} />
+                </Tree>
+            {/if}
+        </PopoverContent>
+    </Popover>
+    {#if clearable}<ClearButton onclick={clear} />{/if}
+</div>
+{#if failed}<FieldDescription role="alert">{t('forms.fields.select.failed')}</FieldDescription>{/if}

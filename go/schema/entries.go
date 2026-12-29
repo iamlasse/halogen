@@ -32,7 +32,8 @@ type EntryBase struct {
 	// OpenURLInNewTab is whether the entry's URL, when the record gives it one, opens in a new
 	// tab.
 	OpenURLInNewTab *bool `json:"openUrlInNewTab,omitzero"`
-	// SuffixAction is the action whose button follows the value.
+	// SuffixAction is the action whose button follows the value. Nil on a record that
+	// doesn't offer it to the user.
 	SuffixAction *EntryAction `json:"suffixAction,omitzero"`
 	// Tooltip is text shown on hover or focus of the value.
 	Tooltip *string `json:"tooltip,omitzero"`
@@ -51,6 +52,9 @@ type TextEntry struct {
 	IconColor Color `json:"iconColor,omitzero"`
 	// IconPosition is where the icon sits: before the value by default, or after it.
 	IconPosition IconPosition `json:"iconPosition,omitzero"`
+	// Icons is the icons of the values, which win over `icon`: in the value's badge, or before a single
+	// value shown as text.
+	Icons []ValueIcon `json:"icons,omitzero"`
 }
 
 // IconEntry is an entry that shows its value as an icon, as an [IconColumn] does: a check or a cross
@@ -104,6 +108,9 @@ type ImageEntry struct {
 	ImageWidth *uint16 `json:"imageWidth,omitzero"`
 	// Limit is how many images of a list show, followed by how many more there are.
 	Limit *int64 `json:"limit,omitzero"`
+	// Openable is whether an image opens over the page. The images whose bytes the server found to be
+	// one are then FileDetails in place of their URLs.
+	Openable *bool `json:"openable,omitzero"`
 	// Overlap is how far each stacked image overlaps the one before it, in CSS pixels.
 	Overlap *uint8 `json:"overlap,omitzero"`
 	// Ring is the width of the ring that sets stacked images apart, in CSS pixels.
@@ -116,6 +123,13 @@ type ImageEntry struct {
 	Stacked *bool `json:"stacked,omitzero"`
 	// Wrap is whether the images of a list wrap onto more lines, rather than staying on one.
 	Wrap *bool `json:"wrap,omitzero"`
+}
+
+// FileEntry is an entry that lists the files at its value's paths, each with its name, type and size.
+// The value is a list of FileDetails. A file with a viewer opens over the page, and any other one
+// downloads.
+type FileEntry struct {
+	EntryBase
 }
 
 // ColorEntry is an entry that shows its value, a CSS color such as `#2563eb`, as a swatch named by
@@ -140,7 +154,8 @@ type CodeEntry struct {
 	Language Language `json:"language,omitzero"`
 }
 
-// KeyValueEntry is an entry that shows a JSON object of text as a table, one row per key.
+// KeyValueEntry is an entry that shows a JSON object of text, or a list of [key, value] pairs in
+// their order, as a table, one row per pair.
 type KeyValueEntry struct {
 	EntryBase
 
@@ -148,6 +163,31 @@ type KeyValueEntry struct {
 	KeyLabel *string `json:"keyLabel,omitzero"`
 	// ValueLabel is the heading of the values' column. The renderer's default is the catalog's.
 	ValueLabel *string `json:"valueLabel,omitzero"`
+}
+
+// ProgressEntry is an entry that shows a number as a [ProgressColumn] does.
+type ProgressEntry struct {
+	EntryBase
+
+	// Color is the color of the bar, or with `thresholds`, of the bar below the lowest. Without either,
+	// the bar is `primary`, and `success` once it is full.
+	Color Color `json:"color,omitzero"`
+	// MaxValue is the value that fills the bar, when every record has the same. A maximum of the
+	// record's own arrives in its `$maxValues`, which wins. Without a maximum above zero, the entry
+	// shows its value and no bar.
+	MaxValue *float64 `json:"maxValue,omitzero"`
+	// Thresholds is the colors of the bar from a share of its maximum up, where the highest that the
+	// value reaches wins.
+	Thresholds []ProgressThreshold `json:"thresholds,omitzero"`
+}
+
+// SparklineEntry is an entry that draws the record's values, an array of numbers, as a
+// [SparklineColumn] does.
+type SparklineEntry struct {
+	EntryBase
+
+	// Color is the color of the line, `primary` unless set.
+	Color Color `json:"color,omitzero"`
 }
 
 // RepeatableEntry is an entry that repeats its `children`, entries and layouts of them, once for

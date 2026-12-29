@@ -1,6 +1,7 @@
 // One file, since each part walks the same items.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -17,14 +18,16 @@ use crate::action::{ClientAction, Input};
 use crate::dev_mcp::ComponentAbility;
 use crate::form::expr::FieldStates;
 use crate::form::json_schema::{array_of, schema};
+use crate::form::save_buttons_problem;
 use crate::form::with_attribute;
 use crate::form::{
-    Field, FieldAccess, Form, FormComponent, FormSpec, FormValue, Operation, Responsive, RuleKind, field,
+    Field, FieldAccess, Form, FormComponent, FormSpec, FormValue, OUTER, Operation, Responsive, RuleKind, field,
+    fields_of_page,
 };
 use crate::i18n::Label;
 use crate::model_column::ModelColumn;
 use crate::panel::AbilityList;
-use crate::resource::BoxFuture;
+use crate::resource::{BoxFuture, RecordOptions};
 use crate::schema::{self, Alignment, FormTransform};
 
 /// How many items a [`Repeater`] processes by default, as Filament's.
@@ -74,9 +77,8 @@ pub const MAX_ITEMS_FOR_PROCESSING: usize = 500;
 ///
 /// The items show as cards, one under another or in a [`grid`](Self::grid), as the rows of a
 /// [`table`](Self::table), or as their one field each with [`simple`](Self::simple). The user drags
-/// an item by its handle to move it, or moves it from the keyboard, as screen readers hear, and
-/// [`reorderable_with_buttons`](Self::reorderable_with_buttons) adds buttons that move it up and
-/// down. A form without a value, such as a create page's, starts with
+/// an item by its handle to move it, moves it from the keyboard, as screen readers hear, or presses
+/// the buttons that move it up and down. A form without a value, such as a create page's, starts with
 /// [`default_items`](Self::default_items), and at least [`min_items`](Self::min_items).
 pub struct Repeater<M, I> {
     pub(super) spec: RepeaterSpec,
@@ -84,22 +86,20 @@ pub struct Repeater<M, I> {
 }
 
 pub(super) struct RepeaterSpec {
-    field: Field,
+    pub(super) field: Field,
     form: Arc<FormSpec>,
-    max_items_for_processing: Option<usize>,
+    max_items_for_processing: usize,
     min_items: Option<u32>,
     default_items: Option<u32>,
     max_items: Option<u32>,
     item_label: Option<&'static str>,
     item_numbers: bool,
-    without_item_label_truncation: bool,
     add_action_label: Option<Label>,
-    add_action_alignment: Option<Alignment>,
     add_between: bool,
     without_adding: bool,
     without_deleting: bool,
     pub(super) without_reordering: bool,
-    reorderable_with_buttons: bool,
+    without_reordering_buttons: bool,
     requires_delete_confirmation: bool,
     cloneable: bool,
     collapsible: bool,
@@ -110,6 +110,17 @@ pub(super) struct RepeaterSpec {
     simple: bool,
     extra_item_actions: Vec<FormActionEntry>,
     pub(super) relation: Option<Relation>,
+    pub(super) links: Option<LinkedKey>,
+}
+
+// The select that heads each item of a repeater over join rows, which `schema` puts before the join row's fields.
+pub(super) struct LinkedKey {
+    pub(super) select: fn(&'static str, Option<Label>) -> Box<dyn crate::form::FormComponentSpec>,
+    pub(super) key: &'static str,
+    pub(super) title: &'static str,
+    pub(super) label: Option<Label>,
+    // Whether the host's `schema` laid the items out, after which their select keeps its label.
+    pub(super) laid_out: bool,
 }
 
 impl<M, I> std::fmt::Debug for Repeater<M, I> {
@@ -122,16 +133,12 @@ impl<M, I> std::fmt::Debug for Repeater<M, I> {
             .field("max_items", &self.spec.max_items)
             .field("item_label", &self.spec.item_label)
             .field("item_numbers", &self.spec.item_numbers)
-            .field(
-                "without_item_label_truncation",
-                &self.spec.without_item_label_truncation,
-            )
             .field("add_action_label", &self.spec.add_action_label)
             .field("add_between", &self.spec.add_between)
             .field("without_adding", &self.spec.without_adding)
             .field("without_deleting", &self.spec.without_deleting)
             .field("without_reordering", &self.spec.without_reordering)
-            .field("reorderable_with_buttons", &self.spec.reorderable_with_buttons)
+            .field("without_reordering_buttons", &self.spec.without_reordering_buttons)
             .field("requires_delete_confirmation", &self.spec.requires_delete_confirmation)
             .field("cloneable", &self.spec.cloneable)
             .field("collapsible", &self.spec.collapsible)
@@ -166,20 +173,18 @@ impl<M, I: 'static> Repeater<M, I> {
             spec: RepeaterSpec {
                 field,
                 form: Arc::new(Form::<I>::new().columns(1).into()),
-                max_items_for_processing: Some(MAX_ITEMS_FOR_PROCESSING),
+                max_items_for_processing: MAX_ITEMS_FOR_PROCESSING,
                 min_items: None,
                 default_items: None,
                 max_items: None,
                 item_label: None,
                 item_numbers: false,
-                without_item_label_truncation: false,
                 add_action_label: None,
-                add_action_alignment: None,
                 add_between: false,
                 without_adding: false,
                 without_deleting: false,
                 without_reordering: false,
-                reorderable_with_buttons: false,
+                without_reordering_buttons: false,
                 requires_delete_confirmation: false,
                 cloneable: false,
                 collapsible: false,
@@ -190,6 +195,7 @@ impl<M, I: 'static> Repeater<M, I> {
                 simple: false,
                 extra_item_actions: Vec::new(),
                 relation: None,
+                links: None,
             },
             model: PhantomData,
         };
@@ -203,8 +209,8 @@ impl<M, I: 'static> Repeater<M, I> {
     /// # Panics
     ///
     /// When a field of the item form is `unique`, which only a model's column can be, or shows a
-    /// form action, which runs on a form's own state, when it is a select with option forms or a
-    /// table, which only a form's own fields can be, or a has-many repeater in the items of a repeater that isn't
+    /// form action, which runs on a form's own state, when it is a select with a table to choose
+    /// from, which only a form's own fields can be, or a has-many repeater in the items of a repeater that isn't
     /// one itself, when a step of its wizard has an
     /// [`after_validation`](crate::form::Step::after_validation), which only a form's own wizard
     /// runs, or when its expressions read one another in a cycle, so that the panel fails to boot.
@@ -213,7 +219,12 @@ impl<M, I: 'static> Repeater<M, I> {
     /// that the form doesn't hold.
     #[track_caller]
     pub fn schema(mut self, build: impl FnOnce(Form<I>) -> Form<I>) -> Self {
-        let form = FormSpec::from(build(Form::new().columns(1)));
+        let mut form = FormSpec::from(build(Form::new().columns(1)));
+        if let Some(links) = &mut self.spec.links {
+            form.components
+                .insert(0, (links.select)(links.title, links.label.clone()));
+            links.laid_out = true;
+        }
         let items = format!("`{}` repeater's items", self.spec.field.name());
         let are = match self.spec.relation {
             Some(_) => ItemsAre::Records,
@@ -326,14 +337,7 @@ impl<M, I: 'static> Repeater<M, I> {
 
     /// Sets how many items the field processes, rather than [`MAX_ITEMS_FOR_PROCESSING`].
     pub fn max_items_for_processing(mut self, items: usize) -> Self {
-        self.spec.max_items_for_processing = Some(items);
-        self.spec.settle_items();
-        self
-    }
-
-    /// Processes every item, however many there are.
-    pub fn without_max_items_for_processing(mut self) -> Self {
-        self.spec.max_items_for_processing = None;
+        self.spec.max_items_for_processing = items;
         self.spec.settle_items();
         self
     }
@@ -350,21 +354,9 @@ impl<M, I: 'static> Repeater<M, I> {
         self
     }
 
-    /// Wraps a long heading of an item onto more lines, rather than cutting it to one.
-    pub fn without_item_label_truncation(mut self) -> Self {
-        self.spec.without_item_label_truncation = true;
-        self
-    }
-
     /// Labels the button that adds an item with `label`, rather than "Add to" and the field's label.
     pub fn add_action_label(mut self, label: impl Into<Label>) -> Self {
         self.spec.add_action_label = Some(label.into());
-        self
-    }
-
-    /// Places the button that adds an item under the list at `alignment`, rather than at its start.
-    pub fn add_action_alignment(mut self, alignment: Alignment) -> Self {
-        self.spec.add_action_alignment = Some(alignment);
         self
     }
 
@@ -389,17 +381,16 @@ impl<M, I: 'static> Repeater<M, I> {
     }
 
     /// Keeps the user from moving items, which they can by default: by dragging an item's handle,
-    /// or from the keyboard, with Space on the handle, the arrow keys and Space again.
+    /// from the keyboard, with Space on the handle, the arrow keys and Space again, or with the
+    /// buttons that move it up and down.
     pub fn without_reordering(mut self) -> Self {
         self.spec.without_reordering = true;
         self
     }
 
-    /// Adds buttons that move each item up and down, beside its handle, for a user who moves one
-    /// item by a step or two.
-    pub fn reorderable_with_buttons(mut self) -> Self {
-        self.spec.without_reordering = false;
-        self.spec.reorderable_with_buttons = true;
+    /// Leaves out the buttons that move each item up and down, so that its handle alone moves it.
+    pub fn without_reordering_buttons(mut self) -> Self {
+        self.spec.without_reordering_buttons = true;
         self
     }
 
@@ -450,13 +441,14 @@ impl RepeaterSpec {
     pub(super) fn settle_items(&mut self) {
         let has_many = self.relation.clone().map(|relation| HasMany {
             is_deletable: !self.without_deleting,
-            max_items_for_processing: self.max_items_for_processing,
+            max_items_for_processing: Some(self.max_items_for_processing),
             ..HasMany::of(relation, &self.form)
         });
         self.field.set_items(Items {
             form: Arc::new(ItemsOf(self.form.clone())),
-            max_items_for_processing: self.max_items_for_processing,
+            max_items_for_processing: Some(self.max_items_for_processing),
             has_many,
+            links: self.links.as_ref().map(|links| links.key),
         });
     }
 
@@ -522,14 +514,12 @@ impl RepeaterSpec {
             max_items: self.max_items,
             item_label: self.item_label.map(Into::into),
             item_numbers: self.item_numbers,
-            without_item_label_truncation: self.without_item_label_truncation,
             add_action_label: self.add_action_label.as_ref().map(Label::text),
-            add_action_alignment: self.add_action_alignment,
             add_between: self.add_between,
             without_adding: self.without_adding,
             without_deleting: self.without_deleting,
             without_reordering: self.without_reordering,
-            reorderable_with_buttons: self.reorderable_with_buttons,
+            without_reordering_buttons: self.without_reordering_buttons,
             requires_delete_confirmation: self.requires_delete_confirmation,
             cloneable: self.cloneable,
             collapsible: self.collapsible,
@@ -553,8 +543,7 @@ pub struct TableColumn {
 }
 
 impl TableColumn {
-    /// A column headed `label`, as words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog).
+    /// A column headed `label`.
     pub fn new(label: impl Into<Label>) -> Self {
         Self {
             label: label.into(),
@@ -640,7 +629,7 @@ pub(crate) enum ItemsAre {
     Record,
 }
 
-// Only a form's own fields can have option forms, a table to choose from, form actions or an `after_validation`, which
+// Only a form's own fields can have a table to choose from, form actions or an `after_validation`, which
 // run on the form's own state, and edit a related record in a layout. Only those and a related record's can be `unique`.
 #[track_caller]
 pub(crate) fn check_item_form(form: &FormSpec, items: &str, are: ItemsAre) {
@@ -658,10 +647,10 @@ pub(crate) fn check_item_form(form: &FormSpec, items: &str, are: ItemsAre) {
             Some("`distinct`, which compares the items of a list")
         } else if is_has_many(item) && are == ItemsAre::Values {
             Some("a has-many repeater: only a form's own fields or a has-many repeater's items can")
-        } else if item.relationship().is_some_and(|options| options.opens_modals()) {
-            Some("a select with option forms or a table, which only a form's own fields open")
-        } else if item.morph().is_some() {
-            Some("a `MorphToSelect`'s, which only a form's own fields are")
+        } else if item.record_options().any(RecordOptions::has_table_select) {
+            Some("a select with a table to choose from, which only a form's own fields open")
+        } else if item.morph().is_some() && are == ItemsAre::Record {
+            Some("a `MorphToSelect`'s, which only a form's own fields and a list's items are")
         } else {
             None
         };
@@ -680,6 +669,9 @@ pub(crate) fn check_item_form(form: &FormSpec, items: &str, are: ItemsAre) {
             "the {items} can't run the `after_validation` of the step `{}`: only a form's own wizard runs it",
             step.label()
         );
+    }
+    if let Some(problem) = save_buttons_problem(form, &format!("the {items}")) {
+        panic!("{problem}");
     }
     if let Err(error) = form.check_item_form() {
         panic!("the {items}: {error}");
@@ -719,6 +711,8 @@ pub(crate) struct Items {
     form: Arc<dyn ItemForm>,
     max_items_for_processing: Option<usize>,
     has_many: Option<HasMany>,
+    // What an item over a join row holds its record's key under.
+    links: Option<&'static str>,
 }
 
 pub(crate) struct ItemKind<'a> {
@@ -734,11 +728,12 @@ pub(crate) struct ItemAt<'a> {
 }
 
 impl Items {
-    pub(super) fn new(form: Arc<dyn ItemForm>, max_items_for_processing: Option<usize>) -> Self {
+    pub(super) fn new(form: Arc<dyn ItemForm>, max_items_for_processing: usize) -> Self {
         Self {
             form,
-            max_items_for_processing,
+            max_items_for_processing: Some(max_items_for_processing),
             has_many: None,
+            links: None,
         }
     }
 
@@ -751,11 +746,29 @@ impl Items {
             }),
             form: Arc::new(ItemsOf(form)),
             max_items_for_processing: None,
+            links: None,
         }
     }
 
     pub(crate) fn has_many(&self) -> Option<&HasMany> {
         self.has_many.as_ref()
+    }
+
+    /// What each item of a list of related records holds its record's key under: `None` for a list that a column holds
+    /// and for the one record of a layout.
+    pub(crate) fn key(&self) -> Option<&'static str> {
+        match &self.has_many {
+            Some(has_many) => (!has_many.is_one()).then_some(has_many.key()),
+            None => self.links,
+        }
+    }
+
+    /// The item of `values`, of the type `block` in a builder's.
+    pub(crate) fn item_of(&self, block: Option<&str>, values: Map<String, Value>) -> Value {
+        match (self.form.values_key(), block) {
+            (Some(key), Some(block)) => json!({ "type": block, key: values }),
+            _ => Value::Object(values),
+        }
     }
 
     // Whether the value is the one record of a related record's layout, rather than a list of items.
@@ -825,6 +838,18 @@ impl Items {
         Some((kind, values))
     }
 
+    /// The names that the items read of the form around them, by that form's own.
+    pub(crate) fn names_read_around(&self) -> BTreeSet<&str> {
+        self.kinds()
+            .into_iter()
+            .flat_map(|kind| {
+                let own = kind.form.fields().flat_map(Field::names_read);
+                own.chain(kind.form.names_read_by_items())
+            })
+            .filter_map(|name| name.strip_prefix(OUTER))
+            .collect()
+    }
+
     pub(crate) fn item_path(&self, list: &str, index: usize) -> String {
         if self.is_one() {
             return list.to_owned();
@@ -862,7 +887,14 @@ impl Items {
         Some((item, rest))
     }
 
-    fn field<'a>(&'a self, list: &str, path: &str, access: &'a FieldAccess) -> Option<(&'a Field, bool)> {
+    fn field<'a>(
+        &'a self,
+        list: &str,
+        path: &str,
+        access: &'a FieldAccess,
+        operation: Operation,
+        answers: &dyn Fn(&Field) -> bool,
+    ) -> Option<(&'a Field, bool)> {
         let (kind, rest) = match self.form.values_key() {
             Some(_) => {
                 let (block, rest) = path.split_once('.')?;
@@ -870,7 +902,13 @@ impl Items {
             }
             None => (self.kinds().into_iter().next()?, path),
         };
-        located(kind.form.fields(), access.items(&item_key(list, kind.block)), rest)
+        located(
+            kind.form.fields(),
+            access.items(&item_key(list, kind.block)),
+            rest,
+            operation,
+            answers,
+        )
     }
 
     // A JSON list is written whole, so a user who may not see or change one of its items' fields may not change the
@@ -878,12 +916,16 @@ impl Items {
     pub(crate) async fn access(
         &self,
         field: &Field,
-        user: &(dyn Any + Send + Sync),
+        user: Option<&(dyn Any + Send + Sync)>,
         access: &mut FieldAccess,
     ) -> laravel::Result<()> {
         let mut restricted = false;
         for kind in self.kinds() {
-            let items = kind.form.access_of(user).await?;
+            let mut items = kind.form.access_of(user).await?;
+            // A save finds an item's record by its key.
+            if let Some(has_many) = &self.has_many {
+                items.keep_value(has_many.key());
+            }
             if items == FieldAccess::default() {
                 continue;
             }
@@ -892,6 +934,23 @@ impl Items {
         }
         if restricted && self.has_many.is_none() && !access.read_only.contains(&field.name()) {
             access.read_only.push(field.name());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn start_for(
+        &self,
+        field: &Field,
+        user: &(dyn Any + Send + Sync),
+        access: &mut FieldAccess,
+    ) -> laravel::Result<()> {
+        for kind in self.kinds() {
+            let key = item_key(field.name(), kind.block);
+            let mut items = access.items.remove(&key).unwrap_or_default();
+            kind.form.start_for(user, &mut items).await?;
+            if items != FieldAccess::default() {
+                access.items.insert(key, items);
+            }
         }
         Ok(())
     }
@@ -958,6 +1017,7 @@ impl Items {
         field: &Field,
         operation: Operation,
         value: &mut Value,
+        around: &Map<String, Value>,
         access: &FieldAccess,
         errors: &mut InvalidInput,
     ) -> laravel::Result<()> {
@@ -973,6 +1033,7 @@ impl Items {
             };
             let values = match item.take() {
                 Value::Object(values) => {
+                    let values = with_around(values, self.form.values_key(), around);
                     let access = self.item_access(field.name(), &values, access);
                     self.form.validate(operation, values, &path, access, errors).await?
                 }
@@ -1047,7 +1108,7 @@ impl fmt::Debug for Items {
     }
 }
 
-fn item_key(list: &str, block: Option<&str>) -> String {
+pub(crate) fn item_key(list: &str, block: Option<&str>) -> String {
     match block {
         Some(block) => format!("{list}.{block}"),
         None => list.to_owned(),
@@ -1058,21 +1119,31 @@ fn is_restricted(access: &FieldAccess) -> bool {
     !access.hidden.is_empty() || !access.read_only.is_empty() || access.items.values().any(is_restricted)
 }
 
+/// The field at `path` that `answers`, such as `members.photo`, and whether the user may not write it: of two, the one
+/// that `operation`'s page shows.
 pub(crate) fn located<'a>(
     fields: impl IntoIterator<Item = &'a Field>,
     access: &'a FieldAccess,
     path: &str,
+    operation: Operation,
+    answers: &dyn Fn(&Field) -> bool,
 ) -> Option<(&'a Field, bool)> {
     let (name, rest) = match path.split_once('.') {
         Some((name, rest)) => (name, Some(rest)),
         None => (path, None),
     };
-    let field = fields.into_iter().find(|field| field.name() == name)?;
+    let mut named: Vec<&'a Field> = fields.into_iter().filter(|field| field.name() == name).collect();
+    named.sort_by_key(|field| field.is_hidden_on(operation));
     let locked = access.is_locked(name);
     match rest {
-        None => Some((field, locked)),
+        None => named
+            .into_iter()
+            .find(|field| answers(field))
+            .map(|field| (field, locked)),
         Some(rest) => {
-            let (found, item_locked) = field.items()?.field(name, rest, access)?;
+            let (found, item_locked) = named
+                .into_iter()
+                .find_map(|field| field.items()?.field(name, rest, access, operation, answers))?;
             Some((found, locked || item_locked))
         }
     }
@@ -1148,14 +1219,17 @@ impl FormSpec {
         let wording = crate::form::Wording::current().await;
         let item = match self.resolve(operation, item, None, access, &[], &wording) {
             Ok((states, mut item)) => {
-                if let Err(invalid) = item_rules(self, operation, &states, &wording).validate(&item).await {
+                if let Err(invalid) = item_rules(self, operation, &item, &states, &wording)
+                    .validate(&item)
+                    .await
+                {
                     match invalid {
                         ValidationError::Invalid(invalid) => item_errors = invalid,
                         ValidationError::Failed(error) => return Err(error),
                     }
                 }
                 self.check_disabled_options(&item, access, &mut item_errors, &wording);
-                self.resolve_items(operation, &mut item, access, &mut item_errors)
+                self.resolve_items(operation, &states, &mut item, access, &mut item_errors)
                     .await?;
                 item
             }
@@ -1179,17 +1253,52 @@ impl FormSpec {
     pub(crate) async fn resolve_items(
         &self,
         operation: Operation,
+        states: &FieldStates,
         input: &mut Map<String, Value>,
         access: &FieldAccess,
         errors: &mut InvalidInput,
     ) -> laravel::Result<()> {
         for field in self.fields() {
             if let (Some(items), Some(value)) = (field.items(), input.get_mut(field.name())) {
-                items.resolve(field, operation, value, access, errors).await?;
+                items
+                    .resolve(field, operation, value, &states.around, access, errors)
+                    .await?;
             }
         }
         Ok(())
     }
+
+    /// The names that the items of the form's lists read of it, by the form's own.
+    pub(crate) fn names_read_by_items(&self) -> BTreeSet<&str> {
+        self.fields()
+            .filter_map(Field::items)
+            .flat_map(Items::names_read_around)
+            .collect()
+    }
+}
+
+// `item` with what it reads of the form around it, whatever a client sent under those names.
+fn with_around(
+    mut item: Map<String, Value>,
+    values_key: Option<&str>,
+    around: &Map<String, Value>,
+) -> Map<String, Value> {
+    let values = match values_key {
+        // A block without values has them all empty.
+        Some(key) => match item.entry(key).or_insert(Value::Null) {
+            data @ Value::Null => {
+                *data = Value::Object(Map::new());
+                data.as_object_mut()
+            }
+            data => data.as_object_mut(),
+        },
+        None => Some(&mut item),
+    };
+    if let Some(values) = values {
+        values.retain(|name, _| !name.starts_with(OUTER));
+        values.extend(around.iter().map(|(name, value)| (name.clone(), value.clone())));
+    }
+    item
 }
 
 fn check_counts<'a>(
@@ -1214,8 +1323,14 @@ fn check_counts<'a>(
 }
 
 // Only the fields of a layout's related record can be `unique`, which the save checks once the form is valid.
-fn item_rules(form: &FormSpec, operation: Operation, states: &FieldStates, wording: &crate::form::Wording) -> Rules {
-    form.extend_rules(Rules::new(), operation, states, |_| None::<Rule>, wording)
+fn item_rules(
+    form: &FormSpec,
+    operation: Operation,
+    item: &Map<String, Value>,
+    states: &FieldStates,
+    wording: &crate::form::Wording,
+) -> Rules {
+    form.extend_rules(Rules::new(), operation, item, states, |_| None::<Rule>, wording)
 }
 
 pub(crate) fn format_items(field: &Field, value: Value) -> laravel::Result<Value> {
@@ -1253,6 +1368,35 @@ pub(crate) struct ItemField<'a> {
     pub(crate) path: String,
     pub(crate) item: String,
     pub(crate) values: &'a Map<String, Value>,
+    // The item whose list holds this one: none in a list of the form's own.
+    around: Option<Arc<ItemAround<'a>>>,
+}
+
+struct ItemAround<'a> {
+    item: String,
+    values: &'a Map<String, Value>,
+    around: Option<Arc<ItemAround<'a>>>,
+}
+
+impl<'a> ItemField<'a> {
+    /// The value that the item reads under `name`: its own, or with `../` that of the item around it or of the form,
+    /// which `form` gives. A value that an item leaves out is that of its related record, which `stored` finds.
+    pub(crate) fn read(
+        &self,
+        name: &str,
+        form: impl Fn(&str) -> Option<&'a Value>,
+        stored: impl Fn(&str) -> Option<&'a Map<String, Value>>,
+    ) -> Option<&'a Value> {
+        let (mut name, mut item, mut values, mut around) = (name, self.item.as_str(), self.values, &self.around);
+        while let Some(outer) = name.strip_prefix(OUTER) {
+            name = outer;
+            let Some(level) = around else {
+                return form(name);
+            };
+            (item, values, around) = (&level.item, level.values, &level.around);
+        }
+        values.get(name).or_else(|| stored(item)?.get(name))
+    }
 }
 
 pub(crate) fn item_fields<'a>(
@@ -1260,18 +1404,58 @@ pub(crate) fn item_fields<'a>(
     values: &'a Map<String, Value>,
 ) -> Vec<ItemField<'a>> {
     let mut found = Vec::new();
-    collect_item_fields(fields, values, "", "", &mut found);
+    collect_item_fields(fields, values, &|fields| fields, "", None, &mut found);
+    found
+}
+
+/// Those that `operation`'s page shows, of the lists that it shows.
+pub(crate) fn shown_item_fields<'a>(
+    fields: impl IntoIterator<Item = &'a Field>,
+    values: &'a Map<String, Value>,
+    operation: Operation,
+) -> Vec<ItemField<'a>> {
+    let mut found = Vec::new();
+    collect_item_fields(
+        fields,
+        values,
+        &|mut fields| {
+            fields.retain(|field| !field.is_hidden_on(operation));
+            fields
+        },
+        "",
+        None,
+        &mut found,
+    );
+    found
+}
+
+/// Those that a write of `operation`'s page fills: one for each column, as [`fields_of_page`] chooses it.
+pub(crate) fn item_fields_of_page<'a>(
+    fields: impl IntoIterator<Item = &'a Field>,
+    values: &'a Map<String, Value>,
+    operation: Operation,
+) -> Vec<ItemField<'a>> {
+    let mut found = Vec::new();
+    collect_item_fields(
+        fields,
+        values,
+        &|fields| fields_of_page(fields, operation),
+        "",
+        None,
+        &mut found,
+    );
     found
 }
 
 fn collect_item_fields<'a>(
     fields: impl IntoIterator<Item = &'a Field>,
     values: &'a Map<String, Value>,
+    keep: &dyn Fn(Vec<&'a Field>) -> Vec<&'a Field>,
     path: &str,
-    item: &str,
+    around: Option<&Arc<ItemAround<'a>>>,
     found: &mut Vec<ItemField<'a>>,
 ) {
-    for field in fields {
+    for field in keep(fields.into_iter().collect()) {
         let (Some(items), Some(list)) = (field.items(), values.get(field.name())) else {
             continue;
         };
@@ -1284,46 +1468,43 @@ fn collect_item_fields<'a>(
                 Some(block) => format!("{list_path}.{block}."),
                 None => format!("{list_path}."),
             };
-            let item_path = items.item_path(&format!("{item}{}", field.name()), index);
-            for item_field in kind.form.fields() {
+            let list = match around {
+                Some(around) => format!("{}.{}", around.item, field.name()),
+                None => field.name().to_owned(),
+            };
+            let item = Arc::new(ItemAround {
+                item: items.item_path(&list, index),
+                values: item_values,
+                around: around.cloned(),
+            });
+            for item_field in keep(kind.form.fields().collect()) {
                 found.push(ItemField {
                     field: item_field,
                     path: format!("{kind_path}{}", item_field.name()),
-                    item: item_path.clone(),
+                    item: item.item.clone(),
                     values: item_values,
+                    around: around.cloned(),
                 });
             }
-            collect_item_fields(
-                kind.form.fields(),
-                item_values,
-                &kind_path,
-                &format!("{item_path}."),
-                found,
-            );
+            collect_item_fields(kind.form.fields(), item_values, keep, &kind_path, Some(&item), found);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use serde::{Deserialize, Serialize};
     use serde_json::json;
 
     use super::*;
     use crate::action::InputField;
-    use crate::form::{FileUpload, FormComponentSpec, FormState, Select, Step, TextInput, Toggle, Wizard, field};
-    use crate::model_column::fixtures::Post;
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
-    }
+    use crate::entries::TextEntry;
+    use crate::form::{
+        Callout, FileUpload, FormComponentSpec, FormState, Section, Select, Step, TextInput, Toggle, Wizard, field,
+        outer_field,
+    };
+    use crate::model_column::fixtures::{Comment, Post};
+    use crate::ready::ready;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Member {
@@ -1482,6 +1663,131 @@ mod tests {
     }
 
     #[test]
+    fn an_item_reads_what_the_form_around_it_submits() {
+        let form = Form::<Post>::new().components((
+            TextInput::new(Post::TITLE),
+            Toggle::new(Post::PUBLISHED).visible_when(field(Post::TITLE).filled()),
+            Repeater::new(Members).schema(|item| {
+                item.components((
+                    TextInput::new(Member::NAME),
+                    Select::new(Member::ROLE)
+                        .options([("member", "Member"), ("owner", "Owner")])
+                        .visible_when(outer_field(Post::TITLE).filled()),
+                    TextInput::new(Member::EMAIL).required_when(outer_field(Post::PUBLISHED).is_true()),
+                ))
+            }),
+        ));
+        assert_eq!(form.spec.check(&[]), Ok(()));
+        let schema = serde_json::to_value(form.spec.components[2].to_schema()).unwrap();
+        assert_eq!(
+            schema["children"][2]["requiredWhen"],
+            json!({ "op": "isTrue", "field": "../published" })
+        );
+        assert_eq!(
+            errors(validate(
+                &form,
+                json!({ "title": "Hello", "published": true, "members": [member("Ann")] })
+            )),
+            [(
+                "members.0.email".to_owned(),
+                vec!["The email field is required.".to_owned()]
+            )]
+        );
+        // A field that a condition hides reads as null, and nothing that a client sends stands in for it.
+        let forged = json!({ "name": "Ann", "role": "owner", "../published": true, "../title": "Hello" });
+        let written = validate(&form, json!({ "published": true, "members": [forged] })).unwrap();
+        assert_eq!(Value::Object(written), json!({ "members": [{ "name": "Ann" }] }));
+    }
+
+    #[test]
+    fn an_edit_reads_the_records_value_that_it_leaves_out() {
+        let form = Form::<Post>::new().components((
+            Toggle::new(Post::PUBLISHED),
+            Repeater::new(Members).schema(|item| {
+                item.components((
+                    TextInput::new(Member::NAME),
+                    TextInput::new(Member::EMAIL).required_when(outer_field(Post::PUBLISHED).is_true()),
+                ))
+            }),
+        ));
+        let record = input(json!({ "published": true, "members": [] }));
+        let result = ready(form.spec.validate(
+            Operation::Edit,
+            input(json!({ "members": [{ "name": "Ann" }] })),
+            Some(&record),
+            |_| -> Rule { unreachable!("no field is unique") },
+        ));
+        assert_eq!(errors(result)[0].0, "members.0.email");
+    }
+
+    #[test]
+    fn a_nested_item_reads_the_forms_further_out() {
+        let form = Form::<Post>::new().components((
+            Toggle::new(Post::PUBLISHED),
+            Repeater::has_many(Post::comments).schema(|comment| {
+                comment.components((
+                    TextInput::new(Comment::VOTES),
+                    Repeater::has_many(Comment::replies).schema(|reply| {
+                        reply.components((
+                            TextInput::new(Post::TITLE).required_when(outer_field(Post::PUBLISHED).outer().is_true()),
+                            TextInput::new(Post::BODY).required_when(outer_field(Comment::VOTES).gt(1)),
+                        ))
+                    }),
+                ))
+            }),
+        ));
+        assert_eq!(form.spec.check(&[]), Ok(()));
+        let fields = |published: bool, votes: i32| -> Vec<String> {
+            let reply = json!({ "title": null, "body": null });
+            let input = json!({ "published": published, "comments": [{ "votes": votes, "replies": [reply] }] });
+            match validate(&form, input) {
+                Ok(_) => Vec::new(),
+                error => errors(error).into_iter().map(|(field, _)| field).collect(),
+            }
+        };
+        let (title, body) = ("comments.0.replies.0.title", "comments.0.replies.0.body");
+        assert_eq!(fields(false, 1), Vec::<String>::new());
+        assert_eq!(fields(true, 1), [title]);
+        assert_eq!(fields(false, 2), [body]);
+        assert_eq!(fields(true, 2), [title, body]);
+    }
+
+    #[test]
+    fn an_item_reads_a_field_that_the_form_around_it_has() {
+        let problem = |form: Form<Post>| form.spec.check(&[]).unwrap_err().to_string();
+        let with = |name: TextInput<Member, String>| Repeater::new(Members).schema(|item| item.components((name,)));
+        let name = || TextInput::new(Member::NAME);
+        assert_eq!(
+            problem(Form::new().components((with(name().visible_when(outer_field(Post::PUBLISHED).is_true())),))),
+            "`name` reads `../published` with `outer_field`, but the form around it has no such field: read a field \
+             of the form that holds the item's list, and call `outer()` once for each form further out"
+        );
+        let far = name().visible_when(outer_field(Post::PUBLISHED).outer().is_true());
+        assert!(
+            problem(Form::new().components((Toggle::new(Post::PUBLISHED), with(far))))
+                .contains("`../../published` with `outer_field`, but no form is that far around it")
+        );
+        let own = name().visible_when(outer_field(Members).count_gt(1));
+        assert!(
+            problem(Form::new().components((with(own),)))
+                .contains("`../members` with `outer_field`, but that field holds")
+        );
+        assert!(
+            problem(
+                Form::new().components((Toggle::new(Post::PUBLISHED).visible_when(outer_field(Post::TITLE).filled()),))
+            )
+            .contains("no form is that far around it")
+        );
+        let callout = Repeater::new(Members).schema(|item| {
+            item.components((
+                name(),
+                Callout::new("Online").visible_when(outer_field(Post::PUBLISHED).is_true()),
+            ))
+        });
+        assert!(problem(Form::new().components((callout,))).starts_with("`members` reads `../published`"));
+    }
+
+    #[test]
     fn an_item_keeps_only_the_values_of_its_fields() {
         let form = Form::<Post>::new().components((members(),));
         let written = validate(
@@ -1533,9 +1839,6 @@ mod tests {
             413,
             "nor does the edit page load them"
         );
-
-        let form = Form::<Post>::new().components((members().without_max_items_for_processing(),));
-        assert!(validate(&form, json!({ "members": vec![member("Ann"); 600] })).is_ok());
     }
 
     #[test]
@@ -1604,8 +1907,50 @@ mod tests {
         assert_eq!(schema["components"][0]["readOnly"], json!(true));
 
         let mut record = input(json!({ "members": [{ "name": "Ann", "email": "ann@example.com" }] }));
-        editor.hide_in(&mut record);
+        editor.unseen().leave_out_of(&mut record);
         assert_eq!(Value::Object(record), json!({ "members": [{ "name": "Ann" }] }));
+    }
+
+    #[test]
+    fn a_layout_that_denies_the_user_takes_its_entries_out_of_the_items() {
+        let form = Form::<Post>::new().components((Repeater::new(Members).schema(|item| {
+            item.components((
+                TextInput::new(Member::NAME),
+                Section::new("Contact")
+                    .visible_for(is_admin)
+                    .schema((TextEntry::new(Member::EMAIL), TextEntry::new(Member::NAME))),
+            ))
+        }),));
+        let sees = |admin: bool| {
+            let access = ready(form.spec.access(&Editor { admin })).unwrap();
+            assert!(
+                !access.is_locked("members"),
+                "the items' fields are all the user's to change"
+            );
+            let mut record = input(json!({ "members": [{ "name": "Ann", "email": "ann@example.com" }] }));
+            access.unseen().leave_out_of(&mut record);
+            Value::Object(record)
+        };
+        assert_eq!(
+            sees(true),
+            json!({ "members": [{ "name": "Ann", "email": "ann@example.com" }] })
+        );
+        assert_eq!(sees(false), json!({ "members": [{ "name": "Ann" }] }));
+    }
+
+    #[test]
+    fn each_page_finds_its_own_field_of_two_on_one_column() {
+        let form = Form::<Post>::new().components((
+            TextInput::new(Post::TITLE).label("Draft").hidden_on(Operation::Edit),
+            TextInput::new(Post::TITLE)
+                .label("Headline")
+                .hidden_on(Operation::Create),
+        ));
+        let access = FieldAccess::default();
+        for (operation, shown) in [(Operation::Create, "Draft"), (Operation::Edit, "Headline")] {
+            let (field, _) = located(form.fields(), &access, "title", operation, &|_| true).unwrap();
+            assert_eq!(field.label(), shown);
+        }
     }
 
     #[test]
@@ -1619,22 +1964,22 @@ mod tests {
                 ))
             }),
         ));
-        let fields: Vec<&Field> = form.fields().collect();
         let admin = ready(form.spec.access(&Editor { admin: true })).unwrap();
-        let (photo, locked) = located(fields.iter().copied(), &admin, "members.photo").unwrap();
+        let at = |access, path| located(form.fields(), access, path, Operation::Create, &|_| true);
+        let (photo, locked) = at(&admin, "members.photo").unwrap();
         assert!(photo.upload().is_some() && !locked);
         let editor = ready(form.spec.access(&Editor { admin: false })).unwrap();
-        assert!(located(fields.iter().copied(), &editor, "members.photo").unwrap().1);
-        assert!(!located(fields.iter().copied(), &admin, "title").unwrap().1);
+        assert!(at(&editor, "members.photo").unwrap().1);
+        assert!(!at(&admin, "title").unwrap().1);
         for missing in ["members.missing", "title.name", "members", "gallery.photo"] {
             assert!(
-                located(fields.iter().copied(), &admin, missing).is_none_or(|(field, _)| field.items().is_some()),
+                at(&admin, missing).is_none_or(|(field, _)| field.items().is_some()),
                 "{missing}"
             );
         }
 
         let values = input(json!({ "members": [member("Ann"), { "name": "Bo", "photo": "a.png" }] }));
-        let found: Vec<(String, String)> = item_fields(fields.iter().copied(), &values)
+        let found: Vec<(String, String)> = item_fields(form.fields(), &values)
             .into_iter()
             .map(|item| (item.path, item.item))
             .collect();
@@ -1662,10 +2007,8 @@ mod tests {
             .default_items(2)
             .max_items(3)
             .item_numbers()
-            .without_item_label_truncation()
-            .add_action_alignment(Alignment::End)
             .add_between()
-            .reorderable_with_buttons()
+            .without_reordering_buttons()
             .requires_delete_confirmation()
             .extra_item_actions([ClientAction::copy("Copy email", Member::EMAIL)]);
         let schema = serde_json::to_value(repeater.spec.to_schema()).unwrap();
@@ -1682,15 +2025,14 @@ mod tests {
             (&json!(true), &json!({ "default": 1, "md": 2 }), &json!(2))
         );
         assert_eq!(
-            (&schema["itemNumbers"], &schema["withoutItemLabelTruncation"]),
+            (&schema["itemNumbers"], &schema["addBetween"]),
             (&json!(true), &json!(true))
         );
         assert_eq!(
-            (&schema["addActionAlignment"], &schema["addBetween"]),
-            (&json!("end"), &json!(true))
-        );
-        assert_eq!(
-            (&schema["reorderableWithButtons"], &schema["requiresDeleteConfirmation"]),
+            (
+                &schema["withoutReorderingButtons"],
+                &schema["requiresDeleteConfirmation"]
+            ),
             (&json!(true), &json!(true))
         );
         assert_eq!(
@@ -1816,7 +2158,14 @@ mod tests {
             ))
         }),));
         let access = FieldAccess::default();
-        let (select, locked) = located(form.fields(), &access, "members.role").expect("the items' select");
+        let (select, locked) = located(
+            form.fields(),
+            &access,
+            "members.role",
+            Operation::Create,
+            &Field::loads_options,
+        )
+        .expect("the items' select");
         assert!(!locked);
         let found = ready(search_results(select, "own")).unwrap().unwrap();
         let values: Vec<_> = found.iter().map(|option| option.value.as_str()).collect();
@@ -1827,7 +2176,7 @@ mod tests {
             { "name": "Bob", "role": "member" },
         ] }));
         assert_eq!(
-            ready(item_search_result_labels(form.fields(), &members)).unwrap(),
+            ready(item_search_result_labels(form.fields(), &members, Operation::Edit)).unwrap(),
             [(
                 "members.role".to_owned(),
                 json!([{ "value": "owner", "label": "OWNER" }, { "value": "member", "label": "MEMBER" }]),
@@ -1844,5 +2193,43 @@ mod tests {
         assert_eq!(invalid.errors().keys().collect::<Vec<_>>(), ["members.1.role"]);
         // An item that the record holds as it is keeps its role.
         assert!(ready(form.spec.check_search_results(Operation::Edit, &chosen, Some(&chosen))).is_ok());
+    }
+
+    #[test]
+    fn an_items_choice_is_found_and_checked_by_the_pages_own_select() {
+        let of = |role: &'static str| {
+            Select::new(Member::ROLE)
+                .search_results_with(move |_search: String| async move { Ok([(role, role)]) })
+                .option_label_with(move |chosen: String| async move { Ok((chosen == role).then_some(role)) })
+        };
+        let form = Form::<Post>::new().components((Repeater::new(Members).schema(|item| {
+            item.components((
+                of("member").hidden_on(Operation::Edit),
+                of("owner").hidden_on(Operation::Create),
+            ))
+        }),));
+        for (operation, own, other) in [
+            (Operation::Create, "member", "owner"),
+            (Operation::Edit, "owner", "member"),
+        ] {
+            let chosen = |role: &str| input(json!({ "members": [{ "role": role }] }));
+            assert!(ready(form.spec.check_search_results(operation, &chosen(own), None)).is_ok());
+            assert!(ready(form.spec.check_search_results(operation, &chosen(other), None)).is_err());
+        }
+
+        let form = Form::<Post>::new().components((Repeater::new(Members).schema(|item| {
+            item.components((
+                Select::new(Member::ROLE)
+                    .options([("member", "Member")])
+                    .hidden_on(Operation::Edit),
+                of("owner").hidden_on(Operation::Create),
+            ))
+        }),));
+        for operation in [Operation::Create, Operation::Edit] {
+            let access = FieldAccess::default();
+            let (select, _) = located(form.fields(), &access, "members.role", operation, &Field::loads_options)
+                .expect("the one select that finds its options");
+            assert!(select.search_options().is_some());
+        }
     }
 }

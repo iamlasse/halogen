@@ -17,7 +17,9 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/numeric"
 
+	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/dialect"
+	"halogenhq.dev/halogen/internal/localize"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -77,6 +79,16 @@ func IsMoment(t reflect.Type) bool {
 	}
 
 	return t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[date.Date]()
+}
+
+// IsDay reports whether a column of Go type t is a date.Date, or a pointer to
+// one, which no time zone shifts.
+func IsDay(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+
+	return t == reflect.TypeFor[date.Date]()
 }
 
 // IsBoolean reports whether a column of Go type t is a bool, or a pointer to
@@ -220,22 +232,24 @@ func DecimalAverage(sum *numeric.Decimal, count int64) *numeric.Decimal {
 	return &average
 }
 
-// Compared returns the aggregate over the rows of the last days days that
-// within gives, as Value does, and how it compares with the days before
-// them: the change from those, none when either has no value or the earlier
-// one is 0.
-func Compared(ctx context.Context, a Aggregate, days int, within func(from, to time.Time) Source) (jsontext.Value, *schema.StatComparison, error) {
-	now := date.Now(ctx).UTC()
-	window := time.Duration(days) * 24 * time.Hour
-	value, current, err := Value(ctx, a, within(now.Add(-window), now))
+// Compared returns the aggregate over the rows within period that within
+// gives, as Value does, and how it compares with the span before it: the
+// change from that one, none when either has no value or the earlier one is
+// 0.
+func Compared(ctx context.Context, a Aggregate, period schema.StatRange, within func(from, to time.Time) Source) (jsontext.Value, *schema.StatComparison, error) {
+	spans, err := Spans(period, date.Now(ctx).In(i18n.Timezone(ctx)))
 	if err != nil {
 		return nil, nil, err
 	}
-	_, previous, err := Value(ctx, a, within(now.Add(-2*window), now.Add(-window)))
+	value, current, err := Value(ctx, a, within(spans.Current[0], spans.Current[1]))
 	if err != nil {
 		return nil, nil, err
 	}
-	comparison := &schema.StatComparison{Days: int64(days)}
+	_, previous, err := Value(ctx, a, within(spans.Previous[0], spans.Previous[1]))
+	if err != nil {
+		return nil, nil, err
+	}
+	comparison := &schema.StatComparison{Days: int64(spans.Days)}
 	if current != nil && previous != nil && *previous != 0 {
 		comparison.Change = new((*current - *previous) / math.Abs(*previous))
 	}
@@ -243,8 +257,50 @@ func Compared(ctx context.Context, a Aggregate, days int, within func(from, to t
 	return value, comparison, nil
 }
 
-// Calendar buckets moments by an interval, in UTC, its weeks starting on
-// WeekStart.
+// StatSpans is what a stat's range covers up to now, from its first moment
+// to the moment after its last, and the span that it compares with: the days
+// before its last days, or the same stretch of the month, the quarter or the
+// year before, which ends on the same day of it, or on its last day when that
+// is earlier, as March 31's ends on February 28.
+type StatSpans struct {
+	Current, Previous [2]time.Time
+	// Days is how many days each span covers, or the days of the month, the
+	// quarter or the year so far, today's included.
+	Days int
+}
+
+// Spans returns what period covers up to now, in UTC. A month, a quarter and
+// a year start at a midnight of now's location.
+func Spans(period schema.StatRange, now time.Time) (StatSpans, error) {
+	today, wall := date.Of(now), localize.Wall(now, now.Location())
+	at := func(wall time.Time) time.Time { return localize.At(wall, now.Location()).UTC() }
+	toDate := func(first date.Date, months int) (StatSpans, error) {
+		return StatSpans{
+			Current:  [2]time.Time{at(first.In(time.UTC)), now.UTC()},
+			Previous: [2]time.Time{at(first.AddMonths(-months).In(time.UTC)), at(date.AddMonths(wall, -months))},
+			Days:     first.DaysUntil(today) + 1,
+		}, nil
+	}
+	switch period {
+	case schema.StatRangeMonthToDate:
+		return toDate(date.Date{Year: today.Year, Month: today.Month, Day: 1}, 1)
+	case schema.StatRangeQuarterToDate:
+		return toDate(date.Date{Year: today.Year, Month: today.Month - (today.Month-1)%3, Day: 1}, 3)
+	case schema.StatRangeYearToDate:
+		return toDate(date.Date{Year: today.Year, Month: time.January, Day: 1}, 12)
+	}
+	days, ok := period.Days()
+	if !ok {
+		return StatSpans{}, fmt.Errorf("%q isn't a stat's range, such as 30d, mtd, qtd or ytd", period)
+	}
+	window := time.Duration(days) * 24 * time.Hour
+	end := now.UTC()
+	start := end.Add(-window)
+
+	return StatSpans{Current: [2]time.Time{start, end}, Previous: [2]time.Time{start.Add(-window), start}, Days: days}, nil
+}
+
+// Calendar buckets moments by an interval, its weeks starting on WeekStart.
 type Calendar struct {
 	Interval  schema.Interval
 	WeekStart time.Weekday
@@ -255,8 +311,8 @@ func (c Calendar) IsValid() bool {
 	return slices.Contains([]schema.Interval{schema.IntervalMinute, schema.IntervalHour, schema.IntervalDay, schema.IntervalWeek, schema.IntervalMonth, schema.IntervalYear}, c.Interval)
 }
 
-// Start returns the first moment of the bucket that holds at.
-func (c Calendar) Start(at time.Time) time.Time {
+// The start of the bucket that holds at, a time on the span's clock.
+func (c Calendar) start(at time.Time) time.Time {
 	year, month, day := at.Date()
 	switch c.Interval {
 	case schema.IntervalMinute:
@@ -275,9 +331,7 @@ func (c Calendar) Start(at time.Time) time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }
 
-// Next returns the first moment of the bucket after the one that starts at
-// start.
-func (c Calendar) Next(start time.Time) time.Time {
+func (c Calendar) next(start time.Time) time.Time {
 	switch c.Interval {
 	case schema.IntervalMinute:
 		return start.Add(time.Minute)
@@ -294,34 +348,117 @@ func (c Calendar) Next(start time.Time) time.Time {
 	return start.AddDate(0, 0, 1)
 }
 
-// Last returns the first moment of the last count buckets up to the one that
-// holds now, and the moment after them, which no row of theirs reaches.
-func (c Calendar) Last(now time.Time, count int) (time.Time, time.Time) {
-	current := c.Start(now)
+// clock returns the clock that shows midnight where a day of zone starts. An
+// hour starts where zone shows a whole one by its offset at a moment, so the
+// hour that a change of the clocks repeats is two.
+func (c Calendar) clock(zone *time.Location, at time.Time) *time.Location {
+	length := map[schema.Interval]int{schema.IntervalMinute: 60, schema.IntervalHour: 3600}[c.Interval]
+	if length == 0 {
+		return zone
+	}
+	_, offset := at.In(zone).Zone()
+
+	return time.FixedZone("", ((offset%length)+length)%length)
+}
+
+// Span is a trend's range by its calendar, for a reader in a time zone.
+type Span struct {
+	calendar    Calendar
+	zone, clock *time.Location
+	// Times on clock, in UTC: the starts of the first bucket and of the one
+	// after the last, and the current time.
+	from, to, now time.Time
+}
+
+// Last returns the span of the last count buckets up to the one that holds
+// now, in now's location.
+func (c Calendar) Last(now time.Time, count int) Span {
+	clock := c.clock(now.Location(), now)
+	wall := localize.Wall(now, clock)
+	current := c.start(wall)
 	first := current
 	for range count - 1 {
-		first = c.Start(first.Add(-time.Nanosecond))
+		first = c.start(first.Add(-time.Nanosecond))
 	}
 
-	return first, c.Next(current)
+	return Span{calendar: c, zone: now.Location(), clock: clock, from: first, to: c.next(current), now: wall}
 }
 
-// Between returns the first moment of the bucket of from, and the moment
-// after to's day.
-func (c Calendar) Between(from, to date.Date) (time.Time, time.Time) {
-	start := time.Date(from.Year, from.Month, from.Day, 0, 0, 0, 0, time.UTC)
-	end := time.Date(to.Year, to.Month, to.Day+1, 0, 0, 0, 0, time.UTC)
+// Between returns the span from the bucket of from to the end of to's day, in
+// now's location.
+func (c Calendar) Between(from, to date.Date, now time.Time) Span {
+	first, end := localize.At(from.In(time.UTC), now.Location()), localize.At(to.AddDays(1).In(time.UTC), now.Location())
+	span := Span{calendar: c, zone: now.Location(), clock: c.clock(now.Location(), first)}
+	span.now = localize.Wall(now, span.clock)
+	if span.clock == span.zone {
+		// A midnight that the clocks skip is still where the day starts.
+		span.from, span.to = c.start(from.In(time.UTC)), to.AddDays(1).In(time.UTC)
+	} else {
+		span.from, span.to = localize.Wall(first, span.clock), localize.Wall(end, span.clock)
+	}
 
-	return c.Start(start), end
+	return span
 }
 
-// Point is a bucket of a trend: its first moment, the aggregate over its
-// rows, 0 for a bucket without any, and whether it holds now, so that it is
+// Bounds returns the moment that the span starts at and the moment after its
+// last, as a column of moments compares them, or with ofDays, as a column of
+// dates does.
+func (s Span) Bounds(ofDays bool) (any, any) {
+	from, to := localize.At(s.from, s.clock).UTC(), localize.At(s.to, s.clock).UTC()
+	if ofDays {
+		return FirstDay(from, s.zone), FirstDay(to, s.zone)
+	}
+
+	return from, to
+}
+
+// FirstDay returns the first day of zone that starts at a moment or later.
+func FirstDay(at time.Time, zone *time.Location) date.Date {
+	day := date.Of(at.In(zone))
+	if localize.At(day.In(time.UTC), zone).Before(at) {
+		return day.AddDays(1)
+	}
+
+	return day
+}
+
+// stretches returns the parts of the span over each of which its clock keeps
+// its offset, none for a clock that keeps to UTC.
+func (s Span) stretches() []dialect.Stretch {
+	var stretches []dialect.Stretch
+	shifts := false
+	start, to := localize.At(s.from, s.clock), localize.At(s.to, s.clock)
+	for start.Before(to) {
+		_, until := start.ZoneBounds()
+		if until.IsZero() || until.After(to) {
+			until = to
+		}
+		_, offset := start.Zone()
+		shifts = shifts || offset != 0
+		if last := len(stretches) - 1; last >= 0 && stretches[last].Offset == offset {
+			stretches[last].Until = until.UTC()
+		} else {
+			stretches = append(stretches, dialect.Stretch{Until: until.UTC(), Offset: offset})
+		}
+		start = until.In(s.clock)
+	}
+	if !shifts {
+		return nil
+	}
+
+	return stretches
+}
+
+// Point is a bucket of a trend: its first moment, in the reader's location,
+// the aggregate over its rows, 0 for a bucket without any, and whether it holds now, so that it is
 // still filling.
 type Point struct {
 	Start     time.Time
 	Aggregate float64
 	Partial   bool
+	// Filter is what a date filter takes to keep the bucket's rows: its first
+	// and last day, or for a minute or an hour, its first and last minute.
+	Filter string
 }
 
 type bucketRow struct {
@@ -336,15 +473,19 @@ type bucket struct {
 	count int64
 }
 
-// Trend returns the aggregate over the rows in each bucket of c from from to
-// to by the date column, with the one that holds now marked partial. within
-// gives the rows whose date falls in a range, so that an index finds them.
-func Trend(ctx context.Context, a Aggregate, c Calendar, within func(from, to time.Time) Source, date string, from, to, now time.Time) ([]Point, error) {
-	// A week's rows come by day, which the points add up into the week that holds the day.
-	grain := c.Interval
-	if grain == schema.IntervalWeek {
-		grain = schema.IntervalDay
-	}
+// Dated is the rows that a trend buckets by their column Date, which holds
+// days when OfDays is set. Within gives those whose date falls in a range, so
+// that an index finds them.
+type Dated struct {
+	Within func(from, to any) Source
+	Date   string
+	OfDays bool
+}
+
+// Trend returns the aggregate over the rows in each bucket of span, with the
+// one that holds the current moment marked partial.
+func Trend(ctx context.Context, a Aggregate, span Span, dated Dated) ([]Point, error) {
+	grain, date := span.calendar.grain(), dated.Date
 	columns := []string{date}
 	if a.Column != "" && a.Column != date {
 		columns = append(columns, a.Column)
@@ -354,9 +495,10 @@ func Trend(ctx context.Context, a Aggregate, c Calendar, within func(from, to ti
 	if a.Column != "" {
 		value = d.Quote(a.Column)
 	}
-	rows := within(from, to).Select(columns...)
-	dated := db.TableSub(rows, "halogen_rows").SelectRaw(dialect.Bucket(d, grain, d.Quote(date)) + " as bucket, " + value + " as value")
-	read, err := db.TableSub(dated, "halogen_buckets").
+	rows := dated.Within(span.Bounds(dated.OfDays)).Select(columns...)
+	key, args := dialect.Bucket(d, grain, d.Quote(date), span.shifts(dated.OfDays))
+	bucketed := db.TableSub(rows, "halogen_rows").SelectRaw(key+" as bucket, "+value+" as value", args...)
+	read, err := db.TableSub(bucketed, "halogen_buckets").
 		SelectRaw("bucket, " + a.SQL("value") + " as aggregate, count(value) as counted").
 		GroupBy("bucket").
 		Get[bucketRow](ctx)
@@ -365,41 +507,153 @@ func Trend(ctx context.Context, a Aggregate, c Calendar, within func(from, to ti
 	}
 	buckets := make([]bucket, 0, len(read))
 	for _, row := range read {
-		start, err := dialect.ParseBucket(grain, row.Bucket)
+		parsed, err := row.parse(grain)
 		if err != nil {
-			return nil, fmt.Errorf("a trend's bucket %q: %w", row.Bucket, err)
+			return nil, err
 		}
-		value := numeric.FromInt(0)
-		if row.Value != nil {
-			value = *row.Value
-		}
-		buckets = append(buckets, bucket{start: start, value: value, count: row.Count})
+		buckets = append(buckets, parsed)
 	}
 
-	return fill(a, c, from, to, now, buckets), nil
+	return span.fill(a, buckets, dated.OfDays), nil
 }
 
-func fill(a Aggregate, c Calendar, from, to, now time.Time, rows []bucket) []Point {
+// A week's rows come by day, which the points add up into the week that holds the day.
+func (c Calendar) grain() schema.Interval {
+	if c.Interval == schema.IntervalWeek {
+		return schema.IntervalDay
+	}
+
+	return c.Interval
+}
+
+func (r bucketRow) parse(grain schema.Interval) (bucket, error) {
+	start, err := dialect.ParseBucket(grain, r.Bucket)
+	if err != nil {
+		return bucket{}, fmt.Errorf("a trend's bucket %q: %w", r.Bucket, err)
+	}
+	value := numeric.FromInt(0)
+	if r.Value != nil {
+		value = *r.Value
+	}
+
+	return bucket{start: start, value: value, count: r.Count}, nil
+}
+
+// Owned is the rows that several records own: a query of them, and its
+// qualified columns of the owner's key, of the date that buckets them, which
+// holds days when OfDays is set, and of the value that an aggregate reads, ""
+// for a count.
+type Owned struct {
+	Query              *db.Query
+	Owner, Date, Value string
+	OfDays             bool
+}
+
+type ownedBucketRow struct {
+	Owner string `db:"owner"`
+	bucketRow
+}
+
+// OwnedTrends returns, for each of keys in their order, the aggregate over
+// the rows that it owns in each bucket of span, as one GROUP BY.
+func OwnedTrends(ctx context.Context, a Aggregate, span Span, owned Owned, keys []any) ([][]float64, error) {
+	d := db.From(ctx).Dialect()
+	from, to := span.Bounds(owned.OfDays)
+	value := "1"
+	if owned.Value != "" {
+		value = d.Quote(owned.Value)
+	}
+	grain := span.calendar.grain()
+	key, args := dialect.Bucket(d, grain, d.Quote(owned.Date), span.shifts(owned.OfDays))
+	dated := owned.Query.
+		SelectRaw(d.Quote(owned.Owner)+" as owner, "+key+" as bucket, "+value+" as value", args...).
+		WhereIn(owned.Owner, keys).
+		WhereGe(owned.Date, from).
+		WhereLt(owned.Date, to)
+	read, err := db.TableSub(dated, "halogen_buckets").
+		SelectRaw("owner, bucket, "+a.SQL("value")+" as aggregate, count(value) as counted").
+		GroupBy("owner", "bucket").
+		Get[ownedBucketRow](ctx)
+	if err != nil {
+		return nil, err
+	}
+	byOwner := map[string][]bucket{}
+	for _, row := range read {
+		parsed, err := row.parse(grain)
+		if err != nil {
+			return nil, err
+		}
+		byOwner[row.Owner] = append(byOwner[row.Owner], parsed)
+	}
+	lines := make([][]float64, len(keys))
+	for i, key := range keys {
+		points := span.fill(a, byOwner[fmt.Sprint(key)], owned.OfDays)
+		lines[i] = make([]float64, len(points))
+		for at, point := range points {
+			lines[i][at] = point.Aggregate
+		}
+	}
+
+	return lines, nil
+}
+
+// The stretches that shift a column of moments to the clock. A column of days is on it already.
+func (s Span) shifts(ofDays bool) []dialect.Stretch {
+	if ofDays {
+		return nil
+	}
+
+	return s.stretches()
+}
+
+func (s Span) fill(a Aggregate, rows []bucket, ofDays bool) []Point {
+	starts := make([]time.Time, len(rows))
+	for i, row := range rows {
+		at := row.start
+		if ofDays {
+			at = localize.Wall(localize.At(at, s.zone), s.clock)
+		}
+		starts[i] = s.calendar.start(at)
+	}
 	var points []Point
-	for start := from; start.Before(to); start = c.Next(start) {
+	for start := s.from; start.Before(s.to); start = s.calendar.next(start) {
+		next := s.calendar.next(start)
 		var own []bucket
-		for _, row := range rows {
-			if c.Start(row.start).Equal(start) {
+		for i, row := range rows {
+			if starts[i].Equal(start) {
 				own = append(own, row)
 			}
 		}
 		points = append(points, Point{
-			Start:     start,
+			Start:     localize.At(start, s.clock).In(s.zone),
 			Aggregate: combine(a, own),
-			Partial:   !now.Before(start) && now.Before(c.Next(start)),
+			Partial:   !s.now.Before(start) && s.now.Before(next),
+			Filter:    s.filter(start, next),
 		})
 	}
 
 	return points
 }
 
+func (s Span) filter(start, next time.Time) string {
+	until := next
+	if until.After(s.to) {
+		until = s.to
+	}
+	if s.clock == s.zone {
+		return start.Format(time.DateOnly) + ".." + until.AddDate(0, 0, -1).Format(time.DateOnly)
+	}
+	shown := func(at time.Time) string { return localize.At(at, s.clock).In(s.zone).Format("2006-01-02T15:04") }
+
+	return shown(start) + ".." + shown(until.Add(-time.Minute))
+}
+
 // An exact average divides its parts' sums by their counts, rather than averaging their averages.
 func combine(a Aggregate, rows []bucket) float64 {
+	if a.Function == FunctionMin || a.Function == FunctionMax {
+		// The least of no value is NULL, which isn't the least of all.
+		rows = slices.DeleteFunc(slices.Clone(rows), func(row bucket) bool { return row.count == 0 })
+	}
 	if len(rows) == 0 {
 		return 0
 	}

@@ -1,7 +1,7 @@
 // The panel's strict CSP (D30, P46 T46.6): a nonce of its own on every response, which the page's scripts and style
 // elements carry, no `'unsafe-eval'`, no `'unsafe-inline'` but on `style` attributes, and reports to the panel. The panel
 // runs with no violation through every kind of page: the login and password reset, the dashboard's charts, the lists
-// with their widgets, a post's View page and rich editor, a comment's Markdown preview, the asset module's Calendar and
+// with their widgets, a post's View page and rich editor, a comment's Markdown preview, the meetups' calendar and
 // the venue's map, the Redirects plugin's list and page, its banner, a custom element of the plugin's module, the
 // Issue wizard, Settings, a 404 and a viewer's 403 inside the layout, the bell's drawer, an action's modal, the import
 // dialog, the collapsed sidebar's menus, a toast and dark mode.
@@ -9,7 +9,7 @@
 // its View page. It creates a category under the run's name.
 import type { BrowserContext, Page } from '@playwright/test';
 
-import { cards, expect, navigation, openDashboard, records, signIn, test, toast } from './support';
+import { cards, expect, navigation, openDashboard, records, runRowAction, signIn, test, toast } from './support';
 
 type Violation = { directive: string; blocked: string; source: string; page: string };
 
@@ -93,8 +93,8 @@ test('the panel runs with no violation', async ({ browser, page, context, run, e
         '/admin/forge/issues/create',
         '/admin/forge/staff',
         '/admin/forge/website/settings',
-        '/admin/forge/calendar',
         '/admin/forge/meetups',
+        '/admin/forge/meetups?layout=calendar',
         '/admin/forge/website/redirects',
         '/admin/forge/website/check-link',
     ]) {
@@ -103,7 +103,7 @@ test('the panel runs with no violation', async ({ browser, page, context, run, e
     // The Redirects plugin's banner on a post's edit page, which its module defines as a custom element and loads like
     // any asset module.
     await visit(page, '/admin/forge/posts/1/edit');
-    await expect(page.getByText('Renamed posts keep their old /posts/ links.')).toBeVisible();
+    await expect(page.getByText('Renamed posts keep their old /read/ links.')).toBeVisible();
 
     // A post's View page, and the error page of a post that isn't there, inside the layout.
     const posts = (page: Page) => records(page.getByRole('table', { name: 'Posts', exact: true }));
@@ -119,10 +119,10 @@ test('the panel runs with no violation', async ({ browser, page, context, run, e
     await page.getByRole('button', { name: 'Import', exact: true }).click();
     await expect(page.getByRole('dialog', { name: 'Import Posts' })).toBeVisible();
     await page.keyboard.press('Escape');
-    await posts(page).getByRole('button', { name: 'Publish', exact: true }).first().click();
+    await runRowAction(posts(page).filter({ has: page.getByText('Draft', { exact: true }) }).first(), 'Publish');
     await expect(page.getByRole('dialog', { name: 'Publish' })).toBeVisible();
     await page.keyboard.press('Escape');
-    const toggle = page.getByRole('main').getByRole('button', { name: 'Toggle Sidebar' });
+    const toggle = page.getByRole('main').getByRole('button', { name: 'Toggle sidebar' });
     await toggle.click();
     await navigation(page).getByRole('button', { name: 'Newsroom', exact: true }).click();
     await expect(page.getByRole('menuitem', { name: 'Posts', exact: true })).toBeVisible();
@@ -197,7 +197,10 @@ test("an article's script never runs on its View page", async ({ page, context }
         .getAttribute('href');
     await visit(page, new URL(href!, page.url()).pathname.replace(/\/edit$/, ''));
 
-    await expect(page.getByText('Article', { exact: true }), 'the View page shows the article').toBeVisible();
+    await expect(
+        page.getByRole('heading', { name: 'Article', exact: true }),
+        'the View page shows the article',
+    ).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Where to start' }), 'with its markup').toBeVisible();
     const embedded = await page.evaluate(() => ({
         ran: (window as { planExplorer?: boolean }).planExplorer ?? false,

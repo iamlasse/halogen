@@ -2,13 +2,11 @@ package action
 
 import (
 	"context"
-	"encoding/json/jsontext"
 	"fmt"
 
 	"go.laravel.com/auth"
 
 	"halogenhq.dev/halogen/internal/bind"
-	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -76,6 +74,7 @@ type PanelBulk[U, I any] interface {
 // PanelResourceAction is a PanelResource that a panel adds to its
 // resources' headers.
 type PanelResourceAction[U, I any] struct {
+	actionBinding
 	trigger[*PanelResourceAction[U, I]]
 	modal[*PanelResourceAction[U, I]]
 
@@ -88,7 +87,7 @@ type PanelResourceAction[U, I any] struct {
 // unless Ability names another.
 func NewPanelResourceAction[U, I any](action PanelResource[U, I]) *PanelResourceAction[U, I] {
 	a := &PanelResourceAction[U, I]{action: action, ability: ResourceAbilityViewAny}
-	a.trigger.self, a.modal.self = a, a
+	a.trigger.self, a.modal.self, a.actionBinding = a, a, bind.PlacedAction(a.bindAction)
 
 	return a
 }
@@ -101,8 +100,7 @@ func (a *PanelResourceAction[U, I]) Ability(ability ResourceAbility) *PanelResou
 	return a
 }
 
-// BindAction binds the action over the resource that the panel adds it to.
-func (a *PanelResourceAction[U, I]) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+func (a *PanelResourceAction[U, I]) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	resource, err := panelTarget(target)
 	if err != nil {
 		return bind.ActionItem{}, err
@@ -125,7 +123,7 @@ func (a *PanelResourceAction[U, I]) BindAction(target bind.ActionTarget) (bind.A
 	}
 	bound.Handle = func(ctx context.Context, _ any, input any) (*bind.Result, error) {
 		result, err := a.action.Handle(ctx, auth.User[U](ctx), resource.Slug, input.(I))
-		return result.bound(), err
+		return result.bound(ctx), err
 	}
 
 	return bind.ActionItem{Action: bound}, nil
@@ -134,6 +132,7 @@ func (a *PanelResourceAction[U, I]) BindAction(target bind.ActionTarget) (bind.A
 // PanelRecordAction is a PanelRecord that a panel adds to its resources'
 // rows or record pages' headers.
 type PanelRecordAction[U, I any] struct {
+	actionBinding
 	trigger[*PanelRecordAction[U, I]]
 	modal[*PanelRecordAction[U, I]]
 
@@ -146,7 +145,7 @@ type PanelRecordAction[U, I any] struct {
 // lets them update unless Ability names another ability.
 func NewPanelRecordAction[U, I any](action PanelRecord[U, I]) *PanelRecordAction[U, I] {
 	a := &PanelRecordAction[U, I]{action: action, ability: schema.RecordAbilityUpdate}
-	a.trigger.self, a.modal.self = a, a
+	a.trigger.self, a.modal.self, a.actionBinding = a, a, bind.PlacedAction(a.bindAction)
 
 	return a
 }
@@ -159,8 +158,7 @@ func (a *PanelRecordAction[U, I]) Ability(ability schema.RecordAbility) *PanelRe
 	return a
 }
 
-// BindAction binds the action over the resource that the panel adds it to.
-func (a *PanelRecordAction[U, I]) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+func (a *PanelRecordAction[U, I]) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	resource, err := panelTarget(target)
 	if err != nil {
 		return bind.ActionItem{}, err
@@ -180,7 +178,7 @@ func (a *PanelRecordAction[U, I]) BindAction(target bind.ActionTarget) (bind.Act
 			return nil, err
 		}
 		result, err := a.action.Handle(ctx, auth.User[U](ctx), resource.Slug, key, input.(I))
-		return result.bound(), err
+		return result.bound(ctx), err
 	}
 
 	return bind.ActionItem{Action: bound}, nil
@@ -189,6 +187,7 @@ func (a *PanelRecordAction[U, I]) BindAction(target bind.ActionTarget) (bind.Act
 // PanelBulkAction is a PanelBulk that a panel adds to its resources'
 // toolbars.
 type PanelBulkAction[U, I any] struct {
+	actionBinding
 	trigger[*PanelBulkAction[U, I]]
 	modal[*PanelBulkAction[U, I]]
 
@@ -201,7 +200,7 @@ type PanelBulkAction[U, I any] struct {
 // update unless Ability names another ability.
 func NewPanelBulkAction[U, I any](action PanelBulk[U, I]) *PanelBulkAction[U, I] {
 	a := &PanelBulkAction[U, I]{action: action, ability: schema.RecordAbilityUpdate}
-	a.trigger.self, a.modal.self = a, a
+	a.trigger.self, a.modal.self, a.actionBinding = a, a, bind.PlacedAction(a.bindAction)
 
 	return a
 }
@@ -214,8 +213,7 @@ func (a *PanelBulkAction[U, I]) Ability(ability schema.RecordAbility) *PanelBulk
 	return a
 }
 
-// BindAction binds the action over the resource that the panel adds it to.
-func (a *PanelBulkAction[U, I]) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+func (a *PanelBulkAction[U, I]) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	resource, err := panelTarget(target)
 	if err != nil {
 		return bind.ActionItem{}, err
@@ -230,14 +228,7 @@ func (a *PanelBulkAction[U, I]) BindAction(target bind.ActionTarget) (bind.Actio
 	bound.Kind = bind.ActionBulk
 	bound.Schema.DeselectRecordsAfterCompletion = new(true)
 	bound.Ability = string(a.ability)
-	inputs := bound.Inputs
-	bound.Prepare = func(ctx context.Context, values map[string]jsontext.Value) (any, error) {
-		if len(inputs) == 0 {
-			return *new(I), nil
-		}
-
-		return validate.Input[I](ctx, values, inputs)
-	}
+	bound.NewInput = func() any { return new(I) }
 	bound.Handle = func(ctx context.Context, record, input any) (*bind.Result, error) {
 		key, err := resource.RouteKey(record)
 		if err != nil {

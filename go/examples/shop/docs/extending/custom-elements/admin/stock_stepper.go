@@ -1,6 +1,4 @@
-// Package admin holds the stock stepper drawn as a custom element, of the Go
-// edition's page "Integrate custom elements"
-// (docs/go/extending/custom-elements.md).
+// Package admin contains the examples for docs/customization/custom-elements.md.
 package admin
 
 //#region extending/custom-elements/2

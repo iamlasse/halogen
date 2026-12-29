@@ -10,7 +10,7 @@ use laravel::time::{ToSpan, civil};
 use serde_json::{Value, json};
 
 use super::at;
-use crate::models::{AgendaItem, Amenity, Audience, Level, Location, Meetup, MeetupKind, Post, Speaker, Venue};
+use crate::models::{AgendaItem, Amenity, Audience, Level, Meetup, MeetupKind, Post, Speaker, Venue};
 
 struct Place {
     name: &'static str,
@@ -23,7 +23,8 @@ struct Place {
     amenities: &'static [Amenity],
     details: &'static [(&'static str, &'static str)],
     photos: [(&'static str, &'static [u8]); 2],
-    location: Location,
+    latitude: f64,
+    longitude: f64,
 }
 
 const VENUES: [Place; 4] = [
@@ -33,18 +34,22 @@ const VENUES: [Place; 4] = [
         city: "Hanoi",
         country_code: "VN",
         postal_code: "100000",
-        phone: "+84 24 3826 0100",
+        phone: "+842438260100",
         capacity: 80,
         amenities: &[Amenity::Wifi, Amenity::Projector, Amenity::StepFreeAccess],
-        details: &[("Wi-Fi", "Forge-Guest"), ("Door code", "2468#"), ("Contact", "Chi Vo")],
+        details: &[("Door code", "2468#"), ("Wi-Fi", "Forge-Guest"), ("Contact", "Chi Vo")],
         photos: [
-            ("venues/hanoi-1.jpg", include_bytes!("media/venues/hanoi-1.jpg")),
-            ("venues/hanoi-2.jpg", include_bytes!("media/venues/hanoi-2.jpg")),
+            (
+                "venues/hanoi-1.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/hanoi-1.jpg"),
+            ),
+            (
+                "venues/hanoi-2.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/hanoi-2.jpg"),
+            ),
         ],
-        location: Location {
-            lat: 21.0245,
-            lng: 105.8532,
-        },
+        latitude: 21.0245,
+        longitude: 105.8532,
     },
     Place {
         name: "Saigon Assembly Hall",
@@ -52,7 +57,7 @@ const VENUES: [Place; 4] = [
         city: "Ho Chi Minh City",
         country_code: "VN",
         postal_code: "700000",
-        phone: "+84 28 3822 0200",
+        phone: "+842838220200",
         capacity: 150,
         amenities: &[
             Amenity::Wifi,
@@ -60,15 +65,19 @@ const VENUES: [Place; 4] = [
             Amenity::Parking,
             Amenity::StepFreeAccess,
         ],
-        details: &[("Wi-Fi", "Assembly-Events"), ("Contact", "Front desk, ground floor")],
+        details: &[("Contact", "Front desk, ground floor"), ("Wi-Fi", "Assembly-Events")],
         photos: [
-            ("venues/saigon-1.jpg", include_bytes!("media/venues/saigon-1.jpg")),
-            ("venues/saigon-2.jpg", include_bytes!("media/venues/saigon-2.jpg")),
+            (
+                "venues/saigon-1.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/saigon-1.jpg"),
+            ),
+            (
+                "venues/saigon-2.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/saigon-2.jpg"),
+            ),
         ],
-        location: Location {
-            lat: 10.7731,
-            lng: 106.7009,
-        },
+        latitude: 10.7731,
+        longitude: 106.7009,
     },
     Place {
         name: "Han River Studio",
@@ -76,18 +85,22 @@ const VENUES: [Place; 4] = [
         city: "Da Nang",
         country_code: "VN",
         postal_code: "550000",
-        phone: "+84 236 382 0300",
+        phone: "+842363820300",
         capacity: 40,
         amenities: &[Amenity::Wifi, Amenity::Parking],
-        details: &[("Wi-Fi", "HanRiver"), ("Door code", "1357")],
+        details: &[("Door code", "1357"), ("Wi-Fi", "HanRiver")],
         photos: [
-            ("venues/da-nang-1.jpg", include_bytes!("media/venues/da-nang-1.jpg")),
-            ("venues/da-nang-2.jpg", include_bytes!("media/venues/da-nang-2.jpg")),
+            (
+                "venues/da-nang-1.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/da-nang-1.jpg"),
+            ),
+            (
+                "venues/da-nang-2.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/da-nang-2.jpg"),
+            ),
         ],
-        location: Location {
-            lat: 16.0678,
-            lng: 108.2244,
-        },
+        latitude: 16.0678,
+        longitude: 108.2244,
     },
     Place {
         name: "Marina Commons",
@@ -95,18 +108,22 @@ const VENUES: [Place; 4] = [
         city: "Singapore",
         country_code: "SG",
         postal_code: "018989",
-        phone: "+65 6800 0400",
+        phone: "+6568000400",
         capacity: 120,
         amenities: &[Amenity::Wifi, Amenity::Projector, Amenity::StepFreeAccess],
-        details: &[("Wi-Fi", "Commons-Guest"), ("Contact", "Level 3 reception")],
+        details: &[("Contact", "Level 3 reception"), ("Wi-Fi", "Commons-Guest")],
         photos: [
-            ("venues/singapore-1.jpg", include_bytes!("media/venues/singapore-1.jpg")),
-            ("venues/singapore-2.jpg", include_bytes!("media/venues/singapore-2.jpg")),
+            (
+                "venues/singapore-1.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/singapore-1.jpg"),
+            ),
+            (
+                "venues/singapore-2.jpg",
+                include_bytes!("../../../../../examples/forge/media/venues/singapore-2.jpg"),
+            ),
         ],
-        location: Location {
-            lat: 1.2789,
-            lng: 103.8536,
-        },
+        latitude: 1.2789,
+        longitude: 103.8536,
     },
 ];
 
@@ -143,7 +160,7 @@ struct Event {
 
 const SLIDES: (&str, &[u8]) = (
     "slides/shipping-rust.pdf",
-    include_bytes!("media/slides/shipping-rust.pdf"),
+    include_bytes!("../../../../../examples/forge/media/slides/shipping-rust.pdf"),
 );
 
 /// The name that the first meetup's deck had on its speaker's computer.
@@ -160,12 +177,12 @@ const PHOTOS: [(usize, &[Photo]); 2] = [
             (
                 "Lan Phan on stage",
                 "stage.jpg",
-                include_bytes!("media/meetups/stage.jpg"),
+                include_bytes!("../../../../../examples/forge/media/meetups/stage.jpg"),
             ),
             (
                 "A full house",
                 "audience.jpg",
-                include_bytes!("media/meetups/audience.jpg"),
+                include_bytes!("../../../../../examples/forge/media/meetups/audience.jpg"),
             ),
         ],
     ),
@@ -174,7 +191,7 @@ const PHOTOS: [(usize, &[Photo]); 2] = [
         &[(
             "Tuning at the tables",
             "workshop.jpg",
-            include_bytes!("media/meetups/workshop.jpg"),
+            include_bytes!("../../../../../examples/forge/media/meetups/workshop.jpg"),
         )],
     ),
 ];
@@ -426,7 +443,7 @@ pub async fn events() -> laravel::Result<()> {
         for (path, bytes) in place.photos {
             public.put(path, bytes).await?;
         }
-        let details: BTreeMap<String, String> = place
+        let details: Vec<(String, String)> = place
             .details
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -450,7 +467,8 @@ pub async fn events() -> laravel::Result<()> {
                 .iter()
                 .map(|(path, _)| path.to_string())
                 .collect::<Vec<_>>(),
-            location: place.location,
+            latitude: place.latitude,
+            longitude: place.longitude,
         })
         .await?;
         venues.push(venue);

@@ -1,46 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { listOf, withList, withParameter } from './record-navigation';
+import { listOf, withList } from './record-navigation';
 
 describe('listOf', () => {
-    it('reads the list that the page was opened from', () => {
-        expect(listOf('/admin/posts/1?list=/admin/posts%3Fpage%3D2')).toBe('/admin/posts?page=2');
-    });
-
-    it('answers none for a page opened from elsewhere', () => {
-        expect(listOf('/admin/posts/1')).toBeUndefined();
+    it("reads the list's query from the page's address, and tells the bare list from none", () => {
+        expect(listOf('/admin/comments/7/edit?list=tab%3Dpending%26sort%3D-id')).toBe('tab=pending&sort=-id');
+        expect(listOf('/admin/comments/7/edit?list=')).toBe('');
+        expect(listOf('/admin/comments/7/edit?locale=vi')).toBeUndefined();
     });
 });
 
 describe('withList', () => {
-    it('carries the list to the record pages alone', () => {
-        expect(withList('/admin/posts/1/edit', '/admin/posts/1', '/admin/posts')).toBe(
-            '/admin/posts/1/edit?list=%2Fadmin%2Fposts',
-        );
-        expect(withList('/admin/posts/1', '/admin/posts/1', '/admin/posts')).toBe(
-            '/admin/posts/1?list=%2Fadmin%2Fposts',
-        );
-    });
+    const record = '/admin/comments/7';
 
-    it('leaves a page off the record alone', () => {
-        expect(withList('/admin/users/1', '/admin/posts/1', '/admin/posts')).toBe('/admin/users/1');
-    });
-
-    it('leaves an address with a query of its own alone', () => {
-        expect(withList('/admin/posts/1?signature=abc', '/admin/posts/1', '/admin/posts')).toBe(
-            '/admin/posts/1?signature=abc',
+    it("keeps the list on the record's own pages", () => {
+        expect(withList(record, record, 'tab=pending&sort=-id')).toBe(
+            '/admin/comments/7?list=tab%3Dpending%26sort%3D-id',
+        );
+        expect(withList(`${record}/edit`, record, '')).toBe('/admin/comments/7/edit?list=');
+        expect(withList('http://localhost/admin/comments/7/edit', record, '')).toBe(
+            'http://localhost/admin/comments/7/edit?list=',
         );
     });
 
-    it('leaves the address alone without a list', () => {
-        expect(withList('/admin/posts/1', '/admin/posts/1', undefined)).toBe('/admin/posts/1');
-    });
-});
-
-describe('withParameter', () => {
-    it('joins a parameter beside the ones the address has', () => {
-        expect(withParameter('/admin/posts/1', 'tab=meta')).toBe('/admin/posts/1?tab=meta');
-        expect(withParameter('/admin/posts/1?list=/admin/posts', 'tab=meta')).toBe(
-            '/admin/posts/1?list=/admin/posts&tab=meta',
-        );
+    it('leaves every other address as it is', () => {
+        for (const url of [
+            '/admin/comments',
+            '/admin/comments/70',
+            '/admin/comments/7/receipt?signature=a1',
+            '/admin/comments/7#replies',
+            'https://example.com/admin/comments/7',
+            'mailto:lan@example.com',
+        ])
+            expect(withList(url, record, 'tab=pending')).toBe(url);
+        expect(withList(record, record, undefined)).toBe(record);
     });
 });

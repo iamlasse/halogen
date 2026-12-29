@@ -1,11 +1,13 @@
 package form
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/schema"
 )
@@ -20,9 +22,10 @@ import (
 type CustomLayout struct {
 	layout[*CustomLayout]
 
-	component  string
-	hostProps  any
-	components []Component
+	component     string
+	hostProps     any
+	hostPropsFunc func(ctx context.Context) (any, error)
+	components    []Component
 }
 
 // NewCustomLayout returns a layout that the component registered as
@@ -31,7 +34,7 @@ type CustomLayout struct {
 //	form.NewCustomLayout("Postcard", form.NewTextInput(&m.Title)).Props(PostcardProps{Stamp: "Hà Nội"})
 func NewCustomLayout(component string, components ...Component) *CustomLayout {
 	l := &CustomLayout{component: component, components: components}
-	l.self = l
+	l.self, l.site = l, callsite.Here()
 
 	return l
 }
@@ -44,10 +47,19 @@ func (l *CustomLayout) Props(props any) *CustomLayout {
 	return l
 }
 
+// PropsFunc computes the host's own props for the request on ctx, in place of
+// Props, such as from what [halogenhq.dev/halogen.PluginOf] gives. Its error
+// fails the request.
+func (l *CustomLayout) PropsFunc(props func(ctx context.Context) (any, error)) *CustomLayout {
+	l.hostPropsFunc = props
+
+	return l
+}
+
 func (l *CustomLayout) bindWithin(probe *bind.Probe, outer visibility) (schema.Component, []bind.Input, error) {
 	shown, err := l.visibility(probe, outer, "a custom layout")
-	children, inputs, childErr := bindChildren(probe, shown, "a custom layout", l.components)
-	encodedProps, requestProps, propsErr := messages.Props(l.hostProps)
+	children, inputs, childErr := bindChildren(probe, shown, l.components)
+	encodedProps, requestProps, propsErr := messages.Props(l.hostProps, l.hostPropsFunc)
 	if propsErr != nil {
 		propsErr = fmt.Errorf("the %s layout's props: %w", l.component, propsErr)
 	}

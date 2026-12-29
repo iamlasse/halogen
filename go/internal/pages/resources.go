@@ -34,6 +34,7 @@ type ResourcesEdit struct {
 	Discussion               *inertia.Prop               `json:"discussion,omitzero"`
 	DownloadURLs             *inertia.Prop               `json:"downloadUrls,omitzero"`
 	EntryURLs                map[string]string           `json:"entryUrls"`
+	FileDetails              *inertia.Prop               `json:"fileDetails,omitzero"`
 	FileURLs                 *inertia.Prop               `json:"fileUrls,omitzero"`
 	FooterWidgets            []schema.Widget             `json:"footerWidgets"`
 	FormActions              *inertia.Prop               `json:"formActions,omitzero"`
@@ -44,6 +45,7 @@ type ResourcesEdit struct {
 	OptionLabels             *inertia.Prop               `json:"optionLabels,omitzero"`
 	Presence                 schema.Nullable[string]     `json:"presence,omitzero"`
 	Record                   *inertia.Prop               `json:"record,omitzero"`
+	RecordNavigation         *inertia.Prop               `json:"recordNavigation,omitzero"`
 	RelationManagerBadges    *inertia.Prop               `json:"relationManagerBadges,omitzero"`
 	RelationManagers         []schema.RelationManagerTab `json:"relationManagers"`
 	RelationManagersCombined *bool                       `json:"relationManagersCombined,omitzero"`
@@ -61,9 +63,11 @@ type ResourcesIndex struct {
 	ActionBadges        *inertia.Prop                       `json:"actionBadges,omitzero"`
 	ActionStates        map[string]schema.RecordActionState `json:"actionStates"`
 	AllSummaries        *inertia.Prop                       `json:"allSummaries,omitzero"`
+	BoardColumns        *inertia.Prop                       `json:"boardColumns,omitzero"`
 	BulkActions         *inertia.Prop                       `json:"bulkActions,omitzero"`
 	Can                 *inertia.Prop                       `json:"can,omitzero"`
 	CanCreate           *inertia.Prop                       `json:"canCreate,omitzero"`
+	FilterForms         *inertia.Prop                       `json:"filterForms,omitzero"`
 	FilterIndicators    *inertia.Prop                       `json:"filterIndicators,omitzero"`
 	Filters             *inertia.Prop                       `json:"filters,omitzero"`
 	FooterWidgets       []schema.Widget                     `json:"footerWidgets"`
@@ -78,6 +82,7 @@ type ResourcesIndex struct {
 	RecordActions       *inertia.Prop                       `json:"recordActions,omitzero"`
 	RecordIconNodes     *inertia.Prop                       `json:"recordIconNodes,omitzero"`
 	RecordModal         *inertia.Prop                       `json:"recordModal,omitzero"`
+	RecordParents       *inertia.Prop                       `json:"recordParents,omitzero"`
 	RecordURLs          *inertia.Prop                       `json:"recordUrls,omitzero"`
 	RecordVersions      *inertia.Prop                       `json:"recordVersions,omitzero"`
 	Records             *inertia.Prop                       `json:"records,omitzero"`
@@ -115,15 +120,18 @@ func (ResourcesRelated) Component() string { return string(schema.PageComponentR
 // tables are keyed props. LazyEntries holds an optional prop per lazy
 // section of the infolist, by the section's key.
 type ResourcesView struct {
-	ActionBadges             *inertia.Prop               `json:"actionBadges,omitzero"`
-	ActionStates             *inertia.Prop               `json:"actionStates,omitzero"`
-	Activity                 *inertia.Prop               `json:"activity,omitzero"`
-	ActivityURL              schema.Nullable[string]     `json:"activityUrl,omitzero"`
-	AIAccess                 *inertia.Prop               `json:"aiAccess,omitzero"`
-	CanView                  bool                        `json:"canView"`
-	Discussion               *inertia.Prop               `json:"discussion,omitzero"`
-	DownloadURLs             *inertia.Prop               `json:"downloadUrls,omitzero"`
+	ActionBadges *inertia.Prop           `json:"actionBadges,omitzero"`
+	ActionStates *inertia.Prop           `json:"actionStates,omitzero"`
+	Activity     *inertia.Prop           `json:"activity,omitzero"`
+	ActivityURL  schema.Nullable[string] `json:"activityUrl,omitzero"`
+	AIAccess     *inertia.Prop           `json:"aiAccess,omitzero"`
+	CanView      bool                    `json:"canView"`
+	Discussion   *inertia.Prop           `json:"discussion,omitzero"`
+	DownloadURLs *inertia.Prop           `json:"downloadUrls,omitzero"`
+	// EntryIcons are the drawings of the icons that the record's values name, for IconNodes.
+	EntryIcons               schema.IconNodes            `json:"-"`
 	EntryURLs                map[string]string           `json:"entryUrls"`
+	FileDetails              *inertia.Prop               `json:"fileDetails,omitzero"`
 	FileURLs                 *inertia.Prop               `json:"fileUrls,omitzero"`
 	FooterWidgets            []schema.Widget             `json:"footerWidgets"`
 	HasActivity              *bool                       `json:"hasActivity,omitzero"`
@@ -134,6 +142,7 @@ type ResourcesView struct {
 	LazyEntries              inertia.Props               `json:"lazyEntries,omitzero"`
 	OptionLabels             *inertia.Prop               `json:"optionLabels,omitzero"`
 	Record                   schema.ResourceRecord       `json:"record"`
+	RecordNavigation         *inertia.Prop               `json:"recordNavigation,omitzero"`
 	RelationManagerBadges    *inertia.Prop               `json:"relationManagerBadges,omitzero"`
 	RelationManagers         []schema.RelationManagerTab `json:"relationManagers"`
 	RelationManagersCombined *bool                       `json:"relationManagersCombined,omitzero"`

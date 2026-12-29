@@ -7,8 +7,9 @@ use serde_json::{Map, Value};
 
 use super::{RelationManagerProp, ResourceRecord, SharedProps, WidgetData, WidgetProp};
 use crate::{
-    ActionItem, ActivityPage, Breadcrumb, Discussion, EntryStates, Filter, FilterIndicator, Form, Icon, IconNodes,
-    NavigationBadge, PageHeading, RecordActionState, Resource, SelectOption, SubNavigationItem, TableDensity, Widget,
+    ActionItem, ActivityPage, Breadcrumb, Discussion, EntryStates, Filter, FilterForm, FilterIndicator, Form, Icon,
+    IconNodes, Infolist, NavigationBadge, PageHeading, RecordActionState, Resource, SelectOption, SubNavigationItem,
+    TableDensity, Widget,
 };
 
 /// The props of a resource's list, `Halogen/Resources/Index`.
@@ -73,6 +74,15 @@ pub struct ResourcesIndexProps {
         with = "serde_with::rust::double_option"
     )]
     pub record_versions: Option<Option<RecordVersions>>,
+    /// Which record each record of the page is under, when the table has a `tree` and the query shows it as
+    /// one. Null when the records stand in flat rows: a search, a filter, a tab, another sort or more
+    /// records than the page holds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub record_parents: Option<Option<RecordParents>>,
     /// The groups of the page's records, in order, when the query groups them.
     #[serde(
         default,
@@ -80,6 +90,14 @@ pub struct ResourcesIndexProps {
         with = "serde_with::rust::double_option"
     )]
     pub groups: Option<Option<Vec<RecordGroup>>>,
+    /// The columns of the table's board, in order, when the query lays the list out as one, whose
+    /// `records` hold the first ones of each column.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub board_columns: Option<Option<Vec<BoardColumnRecords>>>,
     /// The summaries of the page's records, for the columns that summarize their values: none for a table
     /// without any, and for a list with one page or one that scrolls on without pages.
     #[serde(
@@ -113,12 +131,16 @@ pub struct ResourcesIndexProps {
     /// should be refined.
     #[serde(default, skip_serializing_if = "crate::components::is_false")]
     pub search_capped: bool,
+    /// The values of the filters with a form that the query sets, by filter name, with the labels of
+    /// the records that they choose. A value that the form's rules refuse has none. None for a table
+    /// without such a filter.
+    pub filter_forms: Option<BTreeMap<String, FilterForm>>,
     /// What the custom filters that the query sets keep, by filter name, as their `indicators`
     /// say: none for a filter without them, whose chip shows its label.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub filter_indicators: BTreeMap<String, Vec<FilterIndicator>>,
     /// How many records each tab with a badge keeps, by name, which load after the page: none
-    /// when no tab counts.
+    /// when no tab counts, or when the counting fails.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -136,7 +158,7 @@ pub struct ResourcesIndexProps {
     /// Whether the user may create a record.
     #[serde(default)]
     pub can_create: bool,
-    /// The header's actions, such as the import, which run on no record.
+    /// The header's actions that the user sees, such as the import, which run on no record.
     #[serde(default)]
     pub header_actions: Vec<ActionItem>,
     /// What each action of the header and the table's toolbar that runs on no record is for the
@@ -200,7 +222,7 @@ pub struct ResourcesCreateProps {
     /// What each of the form's actions that run on the server is for the user, by name.
     #[serde(default)]
     pub form_actions: BTreeMap<String, RecordActionState>,
-    /// The header's actions, which run on no record.
+    /// The header's actions that the user sees, which run on no record.
     #[serde(default)]
     pub header_actions: Vec<ActionItem>,
     /// What each of the header's actions is for the user, by name.
@@ -246,10 +268,14 @@ pub struct ResourcesEditProps {
     /// original names where the field keeps them.
     #[serde(default)]
     pub download_urls: FileUrls,
+    /// The files of the record's `openable` fields that the user may open, for the renderer to show
+    /// over the page. Absent where no field is `openable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_details: Option<FileDetailsByPath>,
     /// The URLs that the record's entries link to, by name.
     #[serde(default)]
     pub entry_urls: BTreeMap<String, String>,
-    /// The header's actions, by default the built-in View and Delete.
+    /// The header's actions that the user sees on the record, by default the built-in View and Delete.
     #[serde(default)]
     pub header_actions: Vec<ActionItem>,
     /// What each of the header's actions is on the record, by name.
@@ -268,6 +294,15 @@ pub struct ResourcesEditProps {
     /// The tabs of the record's relation managers, under the form.
     #[serde(default)]
     pub relation_managers: Vec<RelationManagerTab>,
+    /// The record's neighbours in the list that the page's `list` query holds, which the page asks for
+    /// after it shows. `null` for a list that the user can't open. A page without a `list` query has none, as
+    /// has a resource `without_record_navigation`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub record_navigation: Option<Option<RecordNavigation>>,
     /// The badges of the managers' tabs, by relation, which the page loads after it shows.
     #[serde(
         default,
@@ -355,6 +390,10 @@ pub struct ResourcesViewProps {
         with = "serde_with::rust::double_option"
     )]
     pub download_urls: Option<Option<FileUrls>>,
+    /// The files of the form's `openable` fields that the user may open, for the renderer to show
+    /// over the page. Absent where no field is `openable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_details: Option<FileDetailsByPath>,
     /// The URLs that the record's entries link to, by name.
     #[serde(default)]
     pub entry_urls: BTreeMap<String, String>,
@@ -365,7 +404,7 @@ pub struct ResourcesViewProps {
         with = "serde_with::rust::double_option"
     )]
     pub lazy_entries: Option<Option<BTreeMap<String, EntryStates>>>,
-    /// The header's actions, by default the built-in Edit.
+    /// The header's actions that the user sees on the record, by default the built-in Edit.
     #[serde(default)]
     pub header_actions: Vec<ActionItem>,
     /// What each of the header's actions is on the record, by name.
@@ -381,6 +420,15 @@ pub struct ResourcesViewProps {
     /// The tabs of the record's relation managers, which only show the related records here.
     #[serde(default)]
     pub relation_managers: Vec<RelationManagerTab>,
+    /// The record's neighbours in the list that the page's `list` query holds, which the page asks for
+    /// after it shows. `null` for a list that the user can't open. A page without a `list` query has none, as
+    /// has a resource `without_record_navigation`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub record_navigation: Option<Option<RecordNavigation>>,
     /// The badges of the managers' tabs, by relation, which the page loads after it shows.
     #[serde(
         default,
@@ -449,8 +497,8 @@ pub struct ResourcesViewProps {
 }
 
 /// The props of the panel's activity log, `Halogen/Activity/Index`: its entries in a table, newest
-/// first, which filters them by actor, resource, event and date, searches them by record key, and
-/// expands each to its changes.
+/// first, which filters them by actor, resource, event and date, leaves out the logins until a filter asks
+/// for them, searches them by the record's title or key, and expands each to its changes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityIndexProps {
@@ -470,6 +518,9 @@ pub struct ActivityIndexProps {
     /// Where each entry's row leads: its record's View page, or nowhere.
     #[serde(default)]
     pub record_urls: RecordUrls,
+    /// The drawings of the icons that the fields of the entries' changes name.
+    #[serde(default, skip_serializing_if = "IconNodes::is_empty")]
+    pub record_icon_nodes: IconNodes,
     /// The table's search, sort, filters and page.
     #[serde(default)]
     pub query: TableQuery,
@@ -593,12 +644,24 @@ pub struct RelationManagerTable {
     pub records: Value,
     /// What the user may do to each record of the page.
     pub can: RecordAbilities,
+    /// The values of the filters with a form that the query sets, by filter name, with the labels of
+    /// the records that they choose. A value that the form's rules refuse has none. None for a table
+    /// without such a filter.
+    pub filter_forms: Option<BTreeMap<String, FilterForm>>,
+    /// What the custom filters that the query sets keep, by filter name, as their `indicators`
+    /// say: none for a filter without them, whose chip shows its label. Absent when no filter has any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filter_indicators: BTreeMap<String, Vec<FilterIndicator>>,
     /// What each record action is on each record of the page.
     pub record_actions: RecordActionStates,
     /// The drawings of the icons that the records' cells and record actions name, from the closures of
     /// the columns and the actions.
     #[serde(default, skip_serializing_if = "IconNodes::is_empty")]
     pub record_icon_nodes: IconNodes,
+    /// Where the table's `record_url` leads the rows. None for a table without one, whose rows open
+    /// the Edit action that they allow, else their View action, over the page, and lead nowhere without
+    /// either.
+    pub record_urls: Option<RecordUrls>,
     /// The toolbar actions that each record of the page allows, which make it selectable.
     pub bulk_actions: BulkActionNames,
     /// The version of each record that a toolbar action requiring versions may select.
@@ -642,6 +705,23 @@ pub struct TableQuery {
     /// The content locale that a table with translatable columns shows, the page's `?locale=..`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// The layout in place of the rows, `?layout=board` or `?layout=calendar`, which the table must
+    /// offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<ListLayout>,
+    /// How many records each column of the board shows, by its value, `?limits[draft]=50`: one page
+    /// of the table's page size for a column without one. The column of the records without a value
+    /// has the empty key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, u64>,
+    /// What the calendar shows, `?calendar=week`, or else its default view. The other layouts have
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarView>,
+    /// The date that the calendar shows, `?date=2026-12-24`, or else today in the panel's time zone.
+    /// The other layouts have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
 }
 
 /// The views of a list that a user may apply: their own, then those that others share with the
@@ -672,6 +752,26 @@ pub struct SavedView {
     pub is_default: bool,
     /// Whether the view is the user's own, which only they change.
     pub is_own: bool,
+}
+
+/// A view that the command palette opens, of any list that the user may open.
+/// `GET {panel}/saved-views` answers them all: the user's own, then those that others share, each in
+/// name order. A list under one record, such as a relation manager's, has none here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SavedViewLink {
+    /// The view's key, a ULID.
+    pub id: String,
+    /// The view's name.
+    pub name: String,
+    /// What the menu calls the list.
+    pub list_label: String,
+    /// The path of the list, without a query.
+    pub list_url: String,
+    /// Whether the view is the user's own.
+    pub is_own: bool,
+    /// What the view applies, through the table's whitelist as it stands.
+    pub state: TableState,
 }
 
 /// The state of a list that a saved view keeps: its query and the layout of its columns.
@@ -716,6 +816,45 @@ pub struct SortLevel {
     pub descending: bool,
 }
 
+/// A column of a board as the list's query fills it.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoardColumnRecords {
+    /// The column's value as text, or none for the records without a value.
+    #[serialize_always]
+    pub value: Option<String>,
+    /// The title of the related record that a board by a relation has as the column.
+    pub label: Option<String>,
+    /// How many of the matching records the column holds, of which the page has the first ones.
+    pub total: u64,
+}
+
+/// A layout of a list's records in place of its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ListLayout {
+    /// The columns of the table's [`Board`](crate::Board).
+    Board,
+    /// The table's [`Calendar`](crate::Calendar).
+    Calendar,
+}
+
+/// What a calendar shows around its date.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CalendarView {
+    /// The date's month, in whole weeks.
+    #[default]
+    Month,
+    /// The date's week.
+    Week,
+    /// The date alone.
+    Day,
+    /// The date's month as a list, by day.
+    Agenda,
+}
+
 /// The records of one group on a page of a grouped list: they follow each other from `start`, and a
 /// group goes on to the next page when the page ends inside it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -736,6 +875,24 @@ pub struct RecordGroup {
     pub summaries: BTreeMap<String, Value>,
 }
 
+/// The neighbours of a record page's record in the list that the page's `list` query holds: the nearest
+/// before and after it in the list's order whose same page the user may open, and its place among the
+/// records that the list matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordNavigation {
+    /// The route key of the record before it, or none for the first.
+    pub previous: Option<String>,
+    /// The route key of the record after it, or none for the last.
+    pub next: Option<String>,
+    /// The record's place in the list, from 1, or none for a record that the list doesn't match and one past
+    /// the records that the backend counts.
+    pub position: Option<u64>,
+    /// How many records the list matches, or none for more than the backend counts: the table's count
+    /// limit, and 10,000 at most.
+    pub total: Option<u64>,
+}
+
 /// The values of a table's summaries, by column name and then by the summarizer's kind: a sum, an
 /// average or a count as a number, or as text for a `Decimal` or a whole number past what a
 /// JavaScript number holds, and a range as its `min` and `max`. A summary of no values is `null`.
@@ -750,8 +907,10 @@ pub struct TableSummaries {
     /// The summaries of the page's records, which a list with one page, or one that scrolls on
     /// without pages, has none of.
     pub page: Option<ColumnSummaries>,
-    /// The summaries of all the records that the list's search, filters and tab match.
-    pub all: ColumnSummaries,
+    /// The summaries of all the records that the list's search, filters and tab match: none for a
+    /// table over a source whose page holds only some of them.
+    #[serialize_always]
+    pub all: Option<ColumnSummaries>,
 }
 
 /// A filter's value in the query string: one for `filter[name]`, a list for a repeated
@@ -789,6 +948,12 @@ pub struct RecordAbilities(pub BTreeMap<String, Vec<RecordAbility>>);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordUrls(pub BTreeMap<String, Option<String>>);
 
+/// The route key of each record's parent in a list that shows as a tree, by the record's own route key. A
+/// record without a parent isn't here. One whose parent the list doesn't hold, such as one in the
+/// trash, is null.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordParents(pub BTreeMap<String, Option<String>>);
+
 /// What each record action is on each record of a table's page, by route key, then by action
 /// name. A record doesn't show an action that it has no state for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -818,7 +983,9 @@ impl OptionLabels {
 }
 
 /// What a relationship field has chosen: a record's label, or as options, a `belongs_to_many`
-/// field's records, or the records that a select in a list's items chose across the items.
+/// field's records, or the records that a select in a list's items chose across the items, those of a
+/// polymorphic relation with their type as `parent`. For an icon picker, the drawings of the icons
+/// that it holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OptionLabel {
@@ -826,6 +993,8 @@ pub enum OptionLabel {
     Label(String),
     /// The chosen records, as options.
     Options(Vec<SelectOption>),
+    /// The drawings of the icons that an icon picker holds.
+    Icons(IconNodes),
 }
 
 /// What the modal of a simple resource's list starts from: blank, for a create, with the labels of
@@ -848,6 +1017,10 @@ pub struct RecordModal {
     /// original names where the field keeps them.
     #[serde(default)]
     pub download_urls: FileUrls,
+    /// The files of the record's `openable` fields that the user may open, for the renderer to show
+    /// over the page. Absent where no field is `openable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_details: Option<FileDetailsByPath>,
     /// The form of a record that the resource's `form_locked` locks, every field read-only.
     pub locked_form: Option<Form>,
 }
@@ -856,6 +1029,81 @@ pub struct RecordModal {
 /// download them. A signed URL expires.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileUrls(pub BTreeMap<String, BTreeMap<String, String>>);
+
+/// The files that a record's `openable` file fields hold, by field and then by path, as [`FileUrls`]
+/// keys its URLs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDetailsByPath(pub BTreeMap<String, BTreeMap<String, FileDetails>>);
+
+/// A stored file as an entry, a column or a file field shows it. The server tells an image, a PDF,
+/// audio and video by the file's first bytes, never by its name or the type that its disk reports,
+/// and only such a file has a `viewer`. HTML, SVG and XML are none of them, so a renderer offers every
+/// other file as a download. A file that its disk no longer has carries its `name` alone.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileDetails {
+    /// The name that the file had on the computer it came from, where the record keeps it, or the last
+    /// segment of its path.
+    pub name: String,
+    /// The file's size, in bytes.
+    pub size: Option<u64>,
+    /// The MIME type that the file's first bytes show, such as `application/pdf`, which `url` serves
+    /// it as.
+    #[serde(rename = "type")]
+    pub mime_type: Option<String>,
+    /// How a renderer shows the file over the page. Absent for one that it only downloads.
+    pub viewer: Option<FileViewer>,
+    /// The URL that shows the file in the page: signed, for an image, audio and video, or the panel's
+    /// own for a PDF, which it serves without the sandbox that keeps some browsers from drawing one.
+    pub url: Option<String>,
+    /// The signed URL that downloads the file under its name.
+    pub download_url: Option<String>,
+    /// When `url` and `download_url` expire, in seconds since the Unix epoch. A renderer asks for the
+    /// prop that holds the file again rather than use them past it.
+    pub expires_at: Option<i64>,
+}
+
+/// An image that an [`ImageColumn`](crate::ImageColumn) or an [`ImageEntry`](crate::ImageEntry) shows
+/// by its own name, such as one of a record's media.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NamedImage {
+    /// The image's text alternative.
+    pub name: String,
+    /// The URL that shows the image. Absent for a file that has no picture, which shows as an icon.
+    pub url: Option<String>,
+}
+
+/// How a renderer shows a file over the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileViewer {
+    /// An image, which zooms.
+    Image,
+    /// A PDF, in the browser's own reader.
+    Pdf,
+    /// Audio.
+    Audio,
+    /// Video.
+    Video,
+}
+
+/// What a cell or an entry of a relationship shows of its related record in a card, `GET
+/// {resource}/{key}/peek`, under the policy's `view`: the infolist of the record's View page with the
+/// entries that `entries[]` names, in their order, or else with every entry outside a lazy section.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordPeek {
+    /// The entries, as the user may see them on the record, without an action.
+    pub infolist: Infolist,
+    /// What the entries show.
+    pub states: EntryStates,
+    /// The drawings of the icons that the infolist names.
+    #[serde(default, skip_serializing_if = "IconNodes::is_empty")]
+    pub icon_nodes: IconNodes,
+}
 
 /// What a record's View page shows of it in a modal, `GET {resource}/{key}/record-view`, under the
 /// policy's `view`: the record's infolist with every lazy section's entries, or else its form
@@ -876,6 +1124,9 @@ pub struct RecordView {
     /// The signed URLs that download the files of the form's `downloadable` fields, under their
     /// original names where the field keeps them, which only the form needs.
     pub download_urls: Option<FileUrls>,
+    /// The files of the form's `openable` fields that the user may open, for the renderer to show
+    /// over the page. Absent where no field is `openable`.
+    pub file_details: Option<FileDetailsByPath>,
     /// The URLs that the record's entries link to, by name.
     pub entry_urls: BTreeMap<String, String>,
     /// The states of the entries of the infolist's lazy sections, by section key.
@@ -899,8 +1150,9 @@ pub enum BulkSelection {
     All {
         /// Always `true`.
         all: bool,
-        /// The route keys of the records deselected since.
-        except: Vec<String>,
+        /// The route keys of the records deselected since. Without it, none was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        except: Option<Vec<String>>,
     },
 }
 
@@ -979,7 +1231,7 @@ mod tests {
             "unknown field `canEdit`, expected `relationManager:{relation}` or `widget:{name}`"
         );
         let mut renamed = page;
-        renamed["relationManager:posts"]["recordUrls"] = json!({});
+        renamed["relationManager:posts"]["recordUrl"] = json!({});
         assert!(serde_json::from_value::<ResourcesEditProps>(renamed).is_err());
     }
 

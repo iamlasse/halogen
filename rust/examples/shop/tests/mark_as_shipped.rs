@@ -1,7 +1,7 @@
 //! The team ships the open orders from the list, one at a time or a selection at
 //! once, and an order that has left the warehouse never ships twice.
 
-//#region tutorial/tests/3
+//#region getting-started/tutorial-ship/tests-3
 use app::admin::actions::{MarkAsShipped, MarkSelectedAsShipped};
 use app::admin::resources::OrderResource;
 use app::models::{Order, OrderStatus, User};
@@ -64,7 +64,7 @@ async fn a_selection_ships_its_open_orders(app: Application) -> laravel::Result<
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Warning, "Mark as shipped: done for 1, skipped 1.");
+        .assert_notified(Status::Warning, "Mark as shipped: done for 1, skipped 1");
 
     assert_eq!(
         Order::find_or_fail(pending.id).await?.status,
@@ -72,4 +72,4 @@ async fn a_selection_ships_its_open_orders(app: Application) -> laravel::Result<
     );
     Ok(())
 }
-//#endregion tutorial/tests/3
+//#endregion getting-started/tutorial-ship/tests-3

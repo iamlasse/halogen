@@ -2,7 +2,7 @@
 import { http, HttpResponseError } from '@inertiajs/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { endSession } from './session-ended';
-import { createUploadQueue, storedFileName, uploadError, uploadFile } from './upload';
+import { createUploadQueue, holdFileFocus, storedFileName, uploadError, uploadFile } from './upload';
 
 vi.mock('./session-ended', () => ({ endSession: vi.fn() }));
 
@@ -69,9 +69,7 @@ describe('uploadError', () => {
         expect(
             uploadError(answer(422, { message: 'Too big.', errors: { file: ['The cover may be 2 MB at most.'] } })),
         ).toBe('The cover may be 2 MB at most.');
-        expect(uploadError(answer(403, { message: 'You may not change the cover.' }))).toBe(
-            'You may not change the cover.',
-        );
+        expect(uploadError(answer(403, { message: "You can't change the cover" }))).toBe("You can't change the cover");
         expect(uploadError(new Error('offline'))).toBeUndefined();
     });
 });
@@ -130,4 +128,33 @@ describe('createUploadQueue', () => {
         await expect(failed).rejects.toThrow('rejected');
         await expect(next).resolves.toBe('next');
     });
+});
+
+it("gives the focus that a field's files take away to the next Remove, the one before it, or the browse button", () => {
+    const remove = (name: string) => `<li><button id="${name}" data-file-remove></button></li>`;
+    document.body.innerHTML = `<div data-slot="field">${remove('a')}${remove('b')}${remove('c')}<button id="cover"></button></div>`;
+    const without = (id: string) => {
+        const button = document.getElementById(id)!;
+        button.focus();
+        const giveBack = holdFileFocus('cover');
+        (button.closest('li') ?? button).remove();
+        giveBack();
+        return document.activeElement!.id;
+    };
+    expect(without('b')).toBe('c');
+    expect(without('c')).toBe('a');
+    expect(without('cover')).toBe('a');
+    document.querySelector('[data-slot=field]')!.insertAdjacentHTML('beforeend', '<button id="cover"></button>');
+    expect(without('a')).toBe('cover');
+});
+
+it('gives the focus that the image editor takes away to the field that opened it', () => {
+    document.body.innerHTML = `
+        <div data-slot="field"><label data-field-control="cover"></label><button id="cover"></button></div>
+        <div role="dialog"><button id="crop"></button></div>`;
+    document.getElementById('crop')!.focus();
+    const giveBack = holdFileFocus('cover');
+    document.querySelector('[role=dialog]')!.remove();
+    giveBack();
+    expect(document.activeElement!.id).toBe('cover');
 });

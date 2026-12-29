@@ -4,18 +4,21 @@ use std::sync::Arc;
 
 use laravel::notification::{self, Receives, ToChannel};
 use laravel::queue::{Queueable, job};
+use laravel::str::Str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::context;
+use super::answers::{self, AskedQuestion};
+use super::context::{self, Context};
 use super::store::UserDiscussions;
-use crate::PanelUser;
 use crate::database_notifications::NotifiableKey;
-use crate::mail::DiscussionEmail;
+use crate::i18n;
+use crate::mail::{DiscussionEmail, Reader};
 use crate::panel::{AnyPanel, Panels};
 use crate::resource::BoxFuture;
 use crate::schema;
 use crate::workplace::Workplace;
+use crate::{Notification, NotificationAction, PanelUser};
 
 /// The channel of the discussions' notifications. It stores each in the user's database
 /// notifications, as [`Database`](crate::Database) does, once it has checked, as the queue
@@ -39,10 +42,12 @@ impl DiscussionChannel {
 }
 
 /// A discussion's notification to one user, which the queue keeps until it is delivered: the panel
-/// that delivers it, the discussion as the table keys it, why the message notifies the user, and the
-/// notification itself, whose Open action the delivery points at the page that the user reaches the
-/// record through, its View page or else its edit page.
+/// that delivers it, the discussion as the table keys it, why the message notifies the user, who wrote it,
+/// and the notification itself. The delivery words the notification's title and its Open action in the
+/// user's language, and points the action at the page that the user reaches the record through, its View
+/// page or else its edit page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DiscussionDelivery {
     /// The panel that the message was posted in, which delivers it, by its user type and its ID type.
     pub panel: String,
@@ -55,6 +60,8 @@ pub struct DiscussionDelivery {
     pub tenant: Option<String>,
     /// Why the message notifies the user.
     pub reason: DiscussionReason,
+    /// The name of the message's author.
+    pub author: String,
     /// The notification that the user's notifications store.
     pub notification: schema::Notification,
 }
@@ -62,6 +69,7 @@ pub struct DiscussionDelivery {
 /// Why a message notifies a user, which [`Panel::discussion_mail`](crate::Panel::discussion_mail) mails for those it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DiscussionReason {
     /// The message mentions them.
     Mention,
@@ -91,6 +99,7 @@ impl<N> ToChannel<DiscussionChannel, N> for DiscussionNotification {
 /// is dropped, so the email, like the notification, never shows a discussion its user may no longer
 /// read.
 #[derive(Debug, Clone, Queueable)]
+#[non_exhaustive]
 pub struct SendDiscussionEmail {
     /// The user, as the panel's users' table keys them.
     pub user: NotifiableKey,
@@ -108,10 +117,14 @@ impl SendDiscussionEmail {
     }
 }
 
-trait Deliver: Send + Sync {
+pub(super) trait Deliver: Send + Sync {
     fn deliver(&self, user: NotifiableKey, delivery: DiscussionDelivery) -> BoxFuture<'static, ()>;
 
     fn mail(&self, user: NotifiableKey, delivery: DiscussionDelivery) -> BoxFuture<'static, ()>;
+
+    fn answer(&self, user: NotifiableKey, question: AskedQuestion) -> BoxFuture<'static, ()>;
+
+    fn fail_answer(&self, question: AskedQuestion) -> BoxFuture<'static, ()>;
 }
 
 #[derive(Clone)]
@@ -137,7 +150,7 @@ impl PanelDiscussions {
     }
 }
 
-async fn deliverer(name: &str) -> laravel::Result<Arc<dyn Deliver>> {
+pub(super) async fn deliverer(name: &str) -> laravel::Result<Arc<dyn Deliver>> {
     laravel::resolve::<Panels>()
         .await?
         .discussions(name)
@@ -158,7 +171,7 @@ impl<U: PanelUser> Deliver for PanelDelivery<U> {
     fn deliver(&self, user: NotifiableKey, delivery: DiscussionDelivery) -> BoxFuture<'static, ()> {
         let (panel, store) = (self.panel.clone(), Arc::clone(&self.store));
         Box::pin(async move {
-            let Some((_, notification)) = reached(&panel, store.as_ref(), &user, &delivery).await? else {
+            let Some(Reached { notification, .. }) = reached(&panel, store.as_ref(), &user, &delivery).await? else {
                 return Ok(());
             };
             crate::database_notifications::store::store(user.clone(), notification).await?;
@@ -175,14 +188,26 @@ impl<U: PanelUser> Deliver for PanelDelivery<U> {
             let Some(address) = mailed(&panel, delivery.reason).map(|mail| Arc::clone(&mail.address)) else {
                 return Ok(());
             };
-            let Some((recipient, notification)) = reached(&panel, store.as_ref(), &user, &delivery).await? else {
+            let Some(reached) = reached(&panel, store.as_ref(), &user, &delivery).await? else {
                 return Ok(());
             };
-            laravel::mail::to(address(&recipient))
-                .send(email(&notification))
+            let reader = Reader::new(reached.locale, Arc::clone(&panel.localization.translator));
+            laravel::mail::to(address(&reached.recipient))
+                .locale(&reader.locale)
+                .send(email(&reader, &reached.notification))
                 .await?;
             Ok(())
         })
+    }
+
+    fn answer(&self, user: NotifiableKey, question: AskedQuestion) -> BoxFuture<'static, ()> {
+        let panel = Arc::clone(&self.panel);
+        Box::pin(async move { answers::answer(&panel, &user, &question).await })
+    }
+
+    fn fail_answer(&self, question: AskedQuestion) -> BoxFuture<'static, ()> {
+        let panel = Arc::clone(&self.panel);
+        Box::pin(async move { answers::fail(&panel, &question).await })
     }
 }
 
@@ -195,26 +220,32 @@ fn mailed<U>(panel: &AnyPanel<U>, reason: DiscussionReason) -> Option<&super::Di
         .filter(|mail| mail.reasons.contains(&reason))
 }
 
+struct Reached<U> {
+    recipient: U,
+    locale: String,
+    notification: schema::Notification,
+}
+
 // Checked again as it is delivered: the user may have lost the panel, the tenant or the discussion since.
 async fn reached<U: PanelUser>(
     panel: &AnyPanel<U>,
     store: &dyn UserDiscussions<U>,
     key: &NotifiableKey,
     delivery: &DiscussionDelivery,
-) -> laravel::Result<Option<(U, schema::Notification)>> {
+) -> laravel::Result<Option<Reached<U>>> {
     let key = key.decode::<Value>()?;
     let Some(recipient) = store.users(std::slice::from_ref(&key)).await?.into_iter().next() else {
         return Ok(None);
     };
+    let locale = reading_locale(panel, &recipient);
     let reach = reachable(
         panel,
         &recipient,
         &delivery.context_type,
         &delivery.context_key,
         delivery.tenant.as_deref(),
-    )
-    .await?;
-    let Some((context, segment)) = reach else {
+    );
+    let Some((context, segment)) = i18n::within_locale(&locale, reach).await? else {
         return Ok(None);
     };
     // The queue may run the delivery outside the request's tenant, whose segment the membership gave.
@@ -223,27 +254,92 @@ async fn reached<U: PanelUser>(
         .unwrap_or_else(|| context.link(panel));
     // The author reaches the record through their page, and the recipient perhaps through another.
     let mut notification = delivery.notification.clone();
-    for action in &mut notification.actions {
-        action.url = Some(link.clone());
-    }
-    Ok(Some((recipient, notification)))
+    i18n::in_locale(&locale, || {
+        notification.title = title(panel, delivery.reason, &delivery.author, &context.title);
+        for action in &mut notification.actions {
+            action.label = panel.trans("discussions.notifications.open", &[]);
+            action.url = Some(link.clone());
+        }
+    });
+    Ok(Some(Reached {
+        recipient,
+        locale,
+        notification,
+    }))
 }
 
-fn email(notification: &schema::Notification) -> DiscussionEmail {
+// The reader's preferred locale, or else the panel's: the author's, which the queue carries, is never theirs.
+fn reading_locale<U>(panel: &AnyPanel<U>, reader: &U) -> String {
+    let localization = &panel.localization;
+    let own = panel.features.discussions.as_ref().and_then(|discussions| {
+        (discussions.preferred_locale)(reader).or_else(|| {
+            let address = (discussions.mail.as_ref()?.address)(reader);
+            address.locale().map(str::to_owned)
+        })
+    });
+    localization.preferred_locale(reader, own).unwrap_or_else(|| {
+        let locale = localization.translator.negotiate(&localization.locale);
+        locale.unwrap_or(i18n::FALLBACK).to_owned()
+    })
+}
+
+pub(crate) fn title<U>(panel: &AnyPanel<U>, reason: DiscussionReason, author: &str, title: &str) -> String {
+    let key = match reason {
+        DiscussionReason::Mention => "discussions.notifications.mentioned",
+        DiscussionReason::Reply => "discussions.notifications.replied",
+    };
+    panel.trans(key, &[("name", &author), ("title", &title)])
+}
+
+/// Queues to `users` the notification of the message `body` of `author`, by their name.
+pub(crate) async fn notify<U: PanelUser>(
+    panel: &AnyPanel<U>,
+    author: String,
+    context: &Context,
+    users: Vec<U>,
+    reason: DiscussionReason,
+    body: &str,
+) -> laravel::Result<()> {
+    let Some(discussions) = panel.features.discussions.as_ref().filter(|_| !users.is_empty()) else {
+        return Ok(());
+    };
+    let notification = Notification::new(title(panel, reason, &author, &context.title))
+        .body(excerpt(body))
+        .icon(schema::Icon::MessageCircle)
+        .actions([
+            NotificationAction::new(panel.trans("discussions.notifications.open", &[])).url(context.link(panel)),
+        ]);
+    let delivery = DiscussionDelivery {
+        panel: panel.name(),
+        context_type: context.context_type.clone(),
+        context_key: context.key.clone(),
+        tenant: context.tenant.clone(),
+        reason,
+        author,
+        notification: notification.into(),
+    };
+    (discussions.notify)(users, delivery).await
+}
+
+const EXCERPT: usize = 140;
+
+fn excerpt(body: &str) -> String {
+    body.squish().limit_with(EXCERPT, "…")
+}
+
+fn email(reader: &Reader, notification: &schema::Notification) -> DiscussionEmail {
     let action = notification.actions.first();
     DiscussionEmail {
         title: notification.title.clone(),
         excerpt: notification.body.clone(),
         action: action.map(|action| action.label.clone()).unwrap_or_default(),
         url: action.and_then(|action| action.url.clone()).unwrap_or_default(),
+        reason: reader.text("mail.discussion.reason", &[]),
+        link_hint: reader.text("mail.link", &[]),
     }
 }
 
-pub(crate) async fn may_read<U: PanelUser>(
-    panel: &AnyPanel<U>,
-    user: &U,
-    context: &context::Context,
-) -> laravel::Result<bool> {
+pub(crate) async fn may_read<U: PanelUser>(panel: &AnyPanel<U>, user: &U, context: &Context) -> laravel::Result<bool> {
     let reach = reachable(
         panel,
         user,
@@ -261,7 +357,7 @@ async fn reachable<U: PanelUser>(
     context_type: &str,
     key: &str,
     tenant: Option<&str>,
-) -> laravel::Result<Option<(context::Context, Option<String>)>> {
+) -> laravel::Result<Option<(Context, Option<String>)>> {
     if !panel.access.rule.check(user).await?.allowed() {
         return Ok(None);
     }
@@ -294,7 +390,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{Notification, NotificationAction};
+    use crate::ready::ready;
 
     fn delivery(url: &str) -> DiscussionDelivery {
         DiscussionDelivery {
@@ -303,10 +399,20 @@ mod tests {
             context_key: "1".into(),
             tenant: None,
             reason: DiscussionReason::Mention,
+            author: "Ann".into(),
             notification: Notification::new("Ann mentioned you")
                 .actions([NotificationAction::new("Open").url(url)])
                 .into(),
         }
+    }
+
+    #[test]
+    fn an_excerpt_is_one_line_cut_at_its_length() {
+        assert_eq!(excerpt("Cut the\n\nintro?"), "Cut the intro?");
+        let long = "word ".repeat(60);
+        let cut = excerpt(&long);
+        assert!(cut.ends_with('…'));
+        assert!(cut.chars().count() <= EXCERPT + 1);
     }
 
     #[test]
@@ -376,6 +482,26 @@ mod tests {
             unreachable!("a delivery deletes no message")
         }
 
+        async fn forget_message(_: &str) -> laravel::Result<()> {
+            unreachable!("a delivery deletes no message")
+        }
+
+        async fn start_answer(_: crate::discussions::NewAnswer) -> laravel::Result<String> {
+            unreachable!("a delivery asks nothing")
+        }
+
+        async fn complete_answer(_: &str, _: String, _: schema::DiscussionAnswerRead) -> laravel::Result<bool> {
+            unreachable!("a delivery answers nothing")
+        }
+
+        async fn fail_answer(_: &str) -> laravel::Result<bool> {
+            unreachable!("a delivery answers nothing")
+        }
+
+        async fn is_answering(_: crate::discussions::ContextRef<'_>) -> laravel::Result<bool> {
+            Ok(false)
+        }
+
         async fn latest(_: crate::discussions::ContextRef<'_>) -> laravel::Result<Option<String>> {
             Ok(None)
         }
@@ -414,14 +540,6 @@ mod tests {
         }
     }
 
-    fn block_on<T>(future: impl Future<Output = T>) -> T {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match std::pin::pin!(future).poll(&mut context) {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future isn't ready"),
-        }
-    }
-
     fn is_staff(member: &Member) -> bool {
         member.0 == 1
     }
@@ -434,7 +552,7 @@ mod tests {
             panel: panel.erased(),
             store,
         };
-        block_on(delivery.deliver(NotifiableKey::new(key), super::tests::delivery("/admin/posts/1")))
+        ready(delivery.deliver(NotifiableKey::new(key), super::tests::delivery("/admin/posts/1")))
     }
 
     #[test]
@@ -474,7 +592,7 @@ mod tests {
             panel: panel.erased(),
             store,
         };
-        block_on(delivery.mail(NotifiableKey::new(key), super::tests::delivery("/admin/posts/1")))
+        ready(delivery.mail(NotifiableKey::new(key), super::tests::delivery("/admin/posts/1")))
     }
 
     #[test]
@@ -492,11 +610,11 @@ mod tests {
         assert!(mail(99).is_ok());
     }
 
-    #[test]
-    fn the_email_leads_to_the_page_the_user_reaches_the_discussion_through() {
+    #[laravel::test(app = crate::i18n::tests::localized)]
+    fn the_email_leads_to_the_page_the_user_reaches_the_discussion_through(_app: laravel::Application) {
         let mut notification = delivery("/admin/posts/1").notification;
         notification.actions[0].url = Some("/admin/posts/1/edit".into());
-        let email = email(&notification);
+        let email = email(&Reader::new("en".to_owned(), Arc::default()), &notification);
         assert_eq!(
             (email.title.as_str(), email.action.as_str(), email.url.as_str()),
             ("Ann mentioned you", "Open", "/admin/posts/1/edit")
@@ -504,15 +622,24 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_without_a_preference_reads_the_panels_language() {
+        let panel = Panel::new(is_staff).locale("vi");
+        assert_eq!(reading_locale(&panel, &Member(1)), "vi");
+        let chosen = panel.preferred_locale_with(|member: &Member| (member.0 == 1).then(|| "en-GB".to_owned()));
+        assert_eq!(reading_locale(&chosen, &Member(1)), "en");
+        assert_eq!(reading_locale(&chosen, &Member(2)), "vi");
+    }
+
+    #[test]
     fn nobody_reads_a_context_that_the_panel_lacks_nor_a_user_who_lost_the_panel() {
         let panel = Panel::new(is_staff);
         assert!(
-            block_on(reachable(&panel, &Member(2), "posts", "1", None))
+            ready(reachable(&panel, &Member(2), "posts", "1", None))
                 .unwrap()
                 .is_none()
         );
         assert!(
-            block_on(reachable(&panel, &Member(1), "posts", "1", None))
+            ready(reachable(&panel, &Member(1), "posts", "1", None))
                 .unwrap()
                 .is_none()
         );

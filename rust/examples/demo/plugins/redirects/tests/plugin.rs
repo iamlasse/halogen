@@ -23,6 +23,7 @@ use laravel::auth::Authenticatable;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::model::{create, model};
+use laravel::str::Str;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use serde::Serialize;
@@ -136,11 +137,11 @@ impl PostPolicy {
 #[halogen::resource(model = Post, policy = PostPolicy)]
 impl<U: RedirectsUser> halogen::ResourceHooks for PostResource<U> {
     fn form(form: Form<Post>) -> Form<Post> {
-        form.components((TextInput::new(Post::title).required(),))
+        form.components([TextInput::new(Post::title).required()])
     }
 
     fn table(table: Table<Post>) -> Table<Post> {
-        table.columns((TextColumn::new(Post::title),))
+        table.columns([TextColumn::new(Post::title)])
     }
 
     fn record_actions(actions: Actions<Self>) -> Actions<Self> {
@@ -151,7 +152,11 @@ impl<U: RedirectsUser> halogen::ResourceHooks for PostResource<U> {
 impl<U: RedirectsUser> PostLinks for PostResource<U> {
     const TITLE_FIELD: &'static str = "title";
 
-    async fn slugs() -> laravel::Result<Vec<String>> {
+    async fn link_ending(_id: i64, title: &str) -> laravel::Result<String> {
+        Ok(title.slug())
+    }
+
+    async fn link_endings() -> laravel::Result<Vec<String>> {
         Post::query().pluck(Post::slug).await
     }
 
@@ -173,7 +178,9 @@ fn panel() -> Panel<Staff> {
 }
 
 fn configure() -> ApplicationBuilder {
-    let app = plugin_app(env!("CARGO_MANIFEST_DIR"), panel()).with_migrations(fixture_migrations());
+    let app = plugin_app(env!("CARGO_MANIFEST_DIR"), panel())
+        .with_migrations(fixture_migrations())
+        .with_env("REDIRECTS_POST_PATH", "/posts/");
     match std::env::var("DATABASE_URL") {
         Ok(url) => app.with_env("DATABASE_URL", url),
         Err(_) => app,
@@ -256,8 +263,8 @@ async fn the_banner_of_a_posts_edit_page_lists_its_own_old_links(app: Applicatio
         .find(|hook| hook["component"] == "RedirectsNotice")
         .expect("the writer gets the banner");
     let key = banner["propsKey"].as_str().expect("its props' key").to_owned();
-    edit.reload_only(&["renderHookProps"]).await.equals(
-        &format!("renderHookProps.{key}"),
+    edit.equals(
+        &format!("pageHookProps.{key}"),
         json!({
             "postPath": "/posts/",
             "oldLinks": ["/posts/rust-in-2026"],

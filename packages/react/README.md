@@ -1,10 +1,10 @@
 # @halogenhq/react
 
-[![npm](https://img.shields.io/npm/v/@halogenhq/react)](https://www.npmjs.com/package/@halogenhq/react) [![Docs](https://img.shields.io/badge/docs-halogenhq.dev-blue)](https://halogenhq.dev/docs/0.x/shared/javascript-react)
+[![npm](https://img.shields.io/npm/v/@halogenhq/react)](https://www.npmjs.com/package/@halogenhq/react)
 
-Open-source admin panels for Laravel Rust and Laravel Go, declared in typed code and guarded by your policies.
+The React components of [Halogen](https://halogenhq.dev), open-source admin panels for Laravel.
 
-This package draws Halogen's Inertia pages, forms, tables, actions and widgets with React. Each backend's renderer package embeds its prebuilt bundle. Install the npm package to build an application theme, or components that use the panel's own patterns.
+You don't need this package to run a panel. Install it to write your own columns, fields and widgets with the panel's components, or to build a theme.
 
 ## Install
 
@@ -12,11 +12,11 @@ This package draws Halogen's Inertia pages, forms, tables, actions and widgets w
 npm install --save-dev @halogenhq/core @halogenhq/react
 ```
 
-Keep both packages on the same Halogen release as your backend.
+Use the same version as your Halogen package.
 
-## Example
+## A custom column
 
-Draw a custom column that shows the stock with the panel's status badge:
+This column shows a product's stock with the panel's badge:
 
 ```tsx
 import type { CustomColumnProps } from '@halogenhq/core';
@@ -28,8 +28,14 @@ export default function StockLevel({ value }: CustomColumnProps<unknown, number>
 }
 ```
 
-Read the [package reference](https://halogenhq.dev/docs/0.x/shared/javascript-react), the [custom component guide](https://halogenhq.dev/docs/0.x/shared/custom-components) and the [theme guide](https://halogenhq.dev/docs/0.x/shared/themes).
+## Documentation
+
+|                          | PHP                                                                       | Rust                                                                        | Go                                                                      |
+| ------------------------ | ------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Write a component        | [PHP](https://halogenhq.dev/php/docs/0.x/customization/custom-components) | [Rust](https://halogenhq.dev/rust/docs/0.x/customization/custom-components) | [Go](https://halogenhq.dev/go/docs/0.x/customization/custom-components) |
+| Use the panel's controls | [PHP](https://halogenhq.dev/php/docs/0.x/customization/panel-controls)    | [Rust](https://halogenhq.dev/rust/docs/0.x/customization/panel-controls)    | [Go](https://halogenhq.dev/go/docs/0.x/customization/panel-controls)    |
+| Build a theme            | [PHP](https://halogenhq.dev/php/docs/0.x/customization/themes)            | [Rust](https://halogenhq.dev/rust/docs/0.x/customization/themes)            | [Go](https://halogenhq.dev/go/docs/0.x/customization/themes)            |
 
 ## License
 
-[MIT](https://github.com/halogenhq/halogen/blob/main/LICENSE.md).
+[MIT](https://github.com/halogenhq/halogen/blob/main/LICENSE.md)

@@ -3,6 +3,7 @@ package halogen
 import (
 	"cmp"
 	"context"
+	"errors"
 
 	"go.laravel.com/auth"
 
@@ -10,6 +11,7 @@ import (
 	"halogenhq.dev/halogen/internal/names"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/users"
+	"halogenhq.dev/halogen/schema"
 )
 
 // The record is nil for an ability that takes none, and the user for a guest.
@@ -24,7 +26,7 @@ type resourcePolicy struct {
 
 	viewAny, create, export, imports, shareViews, reorder                                 policyAbility
 	view, update, delete, restore, forceDelete, viewActivity, discuss, moderateDiscussion policyAbility
-	revokeAIAccess                                                                        policyAbility
+	replicate, revokeAIAccess                                                             policyAbility
 
 	// The host's functions by their abilities' names, which halogen:doctor lists when they are set.
 	functions map[string]any
@@ -49,6 +51,7 @@ func policyOf[M any, U auth.Authenticatable](policy Policy[M, U]) resourcePolicy
 		delete:             recordAbilityOver(policy.Delete),
 		restore:            recordAbilityOver(policy.Restore),
 		forceDelete:        recordAbilityOver(policy.ForceDelete),
+		replicate:          recordAbilityOver(policy.Replicate),
 		viewActivity:       recordAbilityOver(policy.ViewActivity),
 		discuss:            recordAbilityOver(policy.Discuss),
 		moderateDiscussion: recordAbilityOver(policy.ModerateDiscussion),
@@ -86,19 +89,63 @@ func (r *resource) asks(ctx context.Context, name string, ability policyAbility,
 	if ability == nil {
 		return nil
 	}
-	user := r.users.Current(ctx)
-	if user == nil {
+	if r.users.Current(ctx) == nil {
 		return auth.Allow(false)
 	}
 
+	return r.asksAnyone(ctx, name, ability, record)
+}
+
+// asksAnyone asks an ability that decides for a guest too, as GuestViewAny does. The panel's hooks answer for a user.
+func (r *resource) asksAnyone(ctx context.Context, name string, ability policyAbility, record any) error {
+	user := r.users.Current(ctx)
 	ask := func() error {
 		return users.Granted(ctx, user, r.abilityName(name), record != nil, func() error { return ability(ctx, user, record) })
 	}
 	if record != nil {
-		return ask()
+		return r.refused(name, ask())
 	}
 
-	return decidedOnce(ctx, r.policy.declared, user, name, ask)
+	// Another resource may share the answer with the policy, and is the one that it then refuses.
+	return r.refused(name, decidedOnce(ctx, r.policy.declared, user, name, ask))
+}
+
+// A denial of a resource's ability, by its policy or by a hook of the panel's before that, which the error page names in
+// debug.
+type refusal struct {
+	error
+	resource *resource
+	ability  string
+}
+
+func (r *refusal) Unwrap() error { return r.error }
+
+func (r *refusal) denial(ctx context.Context) schema.ErrorDenial {
+	var denial schema.ErrorDenial
+	if r.ability == "view_any" {
+		denial.Label = new(r.resource.labels.In(ctx).NavigationLabel)
+	}
+	denial.PolicyMethod = r.resource.policyMethod(r.ability)
+
+	return denial
+}
+
+// The policy's method to check once ability has refused, for the error page and the default home in debug.
+func (r *resource) policyMethod(ability string) *string {
+	name := r.abilityName(ability)
+	if name == "" {
+		return nil
+	}
+
+	return &name
+}
+
+func (r *resource) refused(ability string, err error) error {
+	if _, ok := errors.AsType[*auth.Denial](err); !ok {
+		return err
+	}
+
+	return &refusal{error: err, resource: r, ability: ability}
 }
 
 // A resource's abilities are named for its Policy's Owner, as Rust's are for its policy type, whatever function decides
@@ -137,21 +184,26 @@ func (r *resource) listPolicy(list *abilityList) {
 			list.add(users.NamedRecord(named(name), nil))
 		}
 	}
-	asked("view_any", r.policy.viewAny)
+	user("view_any", r.policy.viewAny != nil || r.policy.guestViewAny != nil, r.authorizeViewAny)
 	asked("create", r.policy.create)
-	record("view", r.policy.view)
+	view := r.policy.view
+	if r.policy.guestView != nil {
+		view = r.policy.guestView
+	}
+	record("view", view)
 	record("update", r.policy.update)
 	record("delete", r.policy.delete)
 	if r.hasSoftDeletes() {
 		record("restore", r.policy.restore)
 		record("force_delete", r.policy.forceDelete)
 	}
-	user("export", r.export != nil, r.authorizeExport)
-	user("import", r.imports != nil, r.authorizeImport)
-	if r.list.Reorder != nil {
+	user("export", r.resolved.export != nil, r.authorizeExport)
+	user("import", r.resolved.imports != nil, r.authorizeImport)
+	if r.resolved.list.Reorder != nil {
 		asked("reorder", r.policy.reorder)
 	}
 	asked("share_views", r.policy.shareViews)
+	record("replicate", r.policy.replicate)
 	record("view_activity", r.policy.viewActivity)
 	record("discuss", r.policy.discuss)
 	record("moderate_discussion", r.policy.moderateDiscussion)

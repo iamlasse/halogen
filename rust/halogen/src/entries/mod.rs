@@ -9,27 +9,37 @@ pub use crate::schema::Alignment;
 
 mod code_entry;
 mod color_entry;
+mod file_entry;
 mod icon_entry;
 mod image_entry;
 pub(crate) mod infolist;
 mod key_value_entry;
+mod peek;
+mod progress_entry;
 pub(crate) mod relation;
 mod repeatable_entry;
+mod sparkline_entry;
 mod spec;
 mod text_entry;
 
 pub use code_entry::CodeEntry;
 pub use color_entry::ColorEntry;
+pub use file_entry::FileEntry;
 pub use icon_entry::IconEntry;
 pub use image_entry::ImageEntry;
 pub use infolist::{Infolist, InfolistAccess, InfolistComponent};
 pub(crate) use infolist::{InfolistComponentSpec, InfolistEntry, InfolistLayout, InfolistSpec};
 pub use key_value_entry::KeyValueEntry;
+pub use peek::Peek;
+pub use peek::PeekSpec;
+pub use progress_entry::ProgressEntry;
 pub use relation::EntryRelation;
 pub(crate) use relation::EntryRelationSpec;
 pub use repeatable_entry::{EntryItems, MAX_ITEMS_FOR_PROCESSING, RepeatableEntry, TableColumn};
+pub use sparkline_entry::SparklineEntry;
 pub(crate) use spec::{
-    EntryBase, EntrySpec, ShownAction, SuffixAction, entry_states, resolve_states, translate_states,
+    EntryBase, EntryPeek, EntrySpec, PrivateFiles, ShownAction, SuffixAction, entry_states, reading_paths,
+    resolve_states, translate_states,
 };
 pub use text_entry::{EntryList, TextEntry};
 
@@ -100,8 +110,7 @@ impl<M> InfolistActions<M> {
 macro_rules! entry {
     ([$($param:ident),*] $ty:ty) => {
         impl<M: 'static, $($param),*> $ty {
-            /// Sets the label, as words or a key of the application's
-            /// [`Catalog`]($crate::i18n::Catalog). It defaults to the name, as in "Created at".
+            /// Sets the label. It defaults to the name, as in "Created at".
             pub fn label(mut self, label: impl Into<$crate::i18n::Label>) -> Self {
                 self.spec.entry.set_label(label.into());
                 self
@@ -290,20 +299,10 @@ pub(crate) use {entry, entry_component, form_entry};
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use crate::model_column::fixtures::Post;
     use crate::resource::ErasedRecord;
 
     pub(crate) fn record(post: &Post) -> ErasedRecord<'_> {
         ErasedRecord::new("posts", post)
-    }
-
-    pub(crate) fn ready<T>(future: impl Future<Output = T>) -> T {
-        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waits"),
-        }
     }
 }

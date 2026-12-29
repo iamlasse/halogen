@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
@@ -15,12 +16,16 @@ import (
 	"unicode/utf8"
 
 	"go.laravel.com/date"
+	"go.laravel.com/numeric"
 
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
+	"halogenhq.dev/halogen/internal/codes"
 	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/internal/messages"
+	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -58,7 +63,7 @@ type QueryBuilder struct {
 // NewQueryBuilder returns a query builder without constraints, which reads
 // ?filter[builder].
 func NewQueryBuilder() *QueryBuilder {
-	return &QueryBuilder{filter: filter{name: "builder"}, maxRules: MaxRules, maxDepth: MaxDepth}
+	return &QueryBuilder{filter: newFilter("builder"), maxRules: MaxRules, maxDepth: MaxDepth}
 }
 
 // Name sets the filter's key in the query string, ?filter[name]=, in place
@@ -77,8 +82,15 @@ func (b *QueryBuilder) AlwaysVisible() *QueryBuilder {
 	return b
 }
 
-// Label sets the builder's label: words, or a catalog's label, which reads
-// in the request's locale.
+// Promoted shows the filter as a button of its own beside the list's search,
+// as a select filter's Promoted does.
+func (b *QueryBuilder) Promoted() *QueryBuilder {
+	b.promoted = true
+
+	return b
+}
+
+// Label sets the builder's label.
 func (b *QueryBuilder) Label[T i18n.Words](label T) *QueryBuilder {
 	b.label, b.labelKey = messages.WordsOf(label)
 
@@ -132,7 +144,7 @@ func (b *QueryBuilder) bind(probe *bind.Probe) (schema.Filter, bind.Filter, erro
 	for _, declared := range b.constraints {
 		shown, constraint, err := declared.bindConstraint(probe)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("the %s query builder: %w", b.name, err))
+			problems = append(problems, declared.declaredAt().At(callsite.Within("the "+b.name+" query builder", err)))
 			continue
 		}
 		if slices.ContainsFunc(bound, func(other boundConstraint) bool { return other.name == constraint.name }) {
@@ -290,6 +302,8 @@ func invert(constraint bind.Constraint) bind.Constraint {
 		bind.ConstraintLike:    bind.ConstraintNotLike,
 		bind.ConstraintBetween: bind.ConstraintNotBetween,
 		bind.ConstraintHas:     bind.ConstraintDoesntHave,
+		bind.ConstraintNever:   bind.ConstraintHeld,
+		bind.ConstraintHeld:    bind.ConstraintNever,
 	}
 	if constraint.Op == bind.ConstraintEq {
 		if held, ok := constraint.Values[0].(bool); ok {
@@ -306,6 +320,7 @@ func invert(constraint bind.Constraint) bind.Constraint {
 // table's model, such as a [TextConstraint], or a relationship.
 type Constraint interface {
 	bindConstraint(probe *bind.Probe) (schema.QueryConstraint, boundConstraint, error)
+	declaredAt() callsite.Site
 	requestLabel() *i18n.Label
 	// labelled reports whether the constraint sets a label of its own.
 	labelled() bool
@@ -321,6 +336,7 @@ type boundConstraint struct {
 }
 
 type constraintBase struct {
+	site      callsite.Site
 	ptr       any
 	label     string
 	labelKey  *i18n.Label
@@ -328,6 +344,10 @@ type constraintBase struct {
 	nullable  bool
 	problems  []error
 }
+
+func newConstraint(ptr any) constraintBase { return constraintBase{site: callsite.Here(), ptr: ptr} }
+
+func (c *constraintBase) declaredAt() callsite.Site { return c.site }
 
 func (c *constraintBase) requestLabel() *i18n.Label { return c.labelKey }
 
@@ -379,7 +399,7 @@ type TextConstraint struct{ constraintBase }
 // NewTextConstraint returns a constraint on the column of field, a pointer
 // to a string field of the probe.
 func NewTextConstraint[V any](field *V) *TextConstraint {
-	return &TextConstraint{constraintBase{ptr: field}}
+	return &TextConstraint{newConstraint(field)}
 }
 
 // Label sets what the builder calls the constraint, its column's name in
@@ -434,7 +454,7 @@ type NumberConstraint struct{ constraintBase }
 // NewNumberConstraint returns a constraint on the column of field, a
 // pointer to a number field of the probe.
 func NewNumberConstraint[V any](field *V) *NumberConstraint {
-	return &NumberConstraint{constraintBase{ptr: field}}
+	return &NumberConstraint{newConstraint(field)}
 }
 
 // Label sets what the builder calls the constraint.
@@ -458,10 +478,20 @@ func (c *NumberConstraint) Nullable() *NumberConstraint {
 	return c
 }
 
+func isDecimal(t reflect.Type) bool {
+	kind, ok := rows.KindOf(t)
+
+	return ok && kind == rows.KindDecimal
+}
+
 func (c *NumberConstraint) bindConstraint(probe *bind.Probe) (schema.QueryConstraint, boundConstraint, error) {
+	var whole, unsigned bool
 	field, shown, operators, err := c.resolve(probe, schema.QueryConstraintKindNumber,
 		[]schema.QueryOperator{schema.QueryOperatorIsMin, schema.QueryOperatorIsMax, schema.QueryOperatorEquals},
-		func(t reflect.Type) bool { return t.Kind() >= reflect.Int && t.Kind() <= reflect.Float64 })
+		func(t reflect.Type) bool {
+			whole, unsigned = t.Kind() <= reflect.Uintptr, t.Kind() >= reflect.Uint && t.Kind() <= reflect.Uintptr
+			return isNumber(t)
+		})
 	ops := map[schema.QueryOperator]bind.ConstraintOp{
 		schema.QueryOperatorIsMin: bind.ConstraintGe, schema.QueryOperatorIsMax: bind.ConstraintLe, schema.QueryOperatorEquals: bind.ConstraintEq,
 	}
@@ -470,17 +500,59 @@ func (c *NumberConstraint) bindConstraint(probe *bind.Probe) (schema.QueryConstr
 		if operator == schema.QueryOperatorIsFilled {
 			return bind.Constraint{Column: field.Column, Op: bind.ConstraintNotNull}, true
 		}
-		number, err := strconv.ParseFloat(strings.TrimSpace(value.Value), 64)
+		text := strings.TrimSpace(value.Value)
+		number, err := strconv.ParseFloat(text, 64)
 		op, ok := ops[operator]
 		if err != nil || !ok || math.IsInf(number, 0) || math.IsNaN(number) {
 			return bind.Constraint{}, false
 		}
+		if whole {
+			return wholeConstraint(field.Column, unsigned, op, text, number), true
+		}
 		compared := any(number)
-		if number == math.Trunc(number) && math.Abs(number) < 1<<53 {
+		if exact, err := numeric.Parse(strings.TrimSpace(value.Value)); err == nil && isDecimal(field.Type) {
+			compared = exact
+		} else if number == math.Trunc(number) && math.Abs(number) < 1<<53 {
 			compared = int64(number)
 		}
 		return bind.Constraint{Column: field.Column, Op: op, Values: []any{compared}}, true
 	}}, err
+}
+
+// wholeConstraint compares an integer column with text, which reads as number: a bound with a fraction moves to the
+// integer inside it, and one past an integer's range leaves every record that holds a value, or none, by its side.
+func wholeConstraint(column string, unsigned bool, op bind.ConstraintOp, text string, number float64) bind.Constraint {
+	never, always := bind.Constraint{Op: bind.ConstraintNever, Column: column}, bind.Constraint{Op: bind.ConstraintHeld, Column: column}
+	exact := new(big.Rat)
+	// A float rounds an integer past 2^53. Its exponent also tells a bound out of range without its digits.
+	if math.Abs(number) < 1<<64 && number != 0 {
+		if _, ok := exact.SetString(text); !ok {
+			exact.SetFloat64(number)
+		}
+	} else if number != 0 {
+		exact.SetFloat64(number)
+	}
+	// Div rounds down, since a Rat's denominator is positive.
+	bound := new(big.Int).Div(exact.Num(), exact.Denom())
+	if !exact.IsInt() {
+		if op == bind.ConstraintEq {
+			return never
+		}
+		if op == bind.ConstraintGe {
+			bound.Add(bound, big.NewInt(1))
+		}
+	}
+	if unsigned && bound.IsUint64() && !bound.IsInt64() {
+		return bind.Constraint{Column: column, Op: op, Values: []any{bind.UnsignedWhole(bound.Uint64())}}
+	}
+	if !bound.IsInt64() {
+		if op == bind.ConstraintGe && bound.Sign() < 0 || op == bind.ConstraintLe && bound.Sign() > 0 {
+			return always
+		}
+		return never
+	}
+
+	return bind.Constraint{Column: column, Op: op, Values: []any{bind.Whole(bound.Int64())}}
 }
 
 // DateConstraint compares a date or an instant column by days, in the
@@ -491,7 +563,7 @@ type DateConstraint struct{ constraintBase }
 // NewDateConstraint returns a constraint on the column of field, a pointer
 // to a time.Time or a date.Date field of the probe.
 func NewDateConstraint[V any](field *V) *DateConstraint {
-	return &DateConstraint{constraintBase{ptr: field}}
+	return &DateConstraint{newConstraint(field)}
 }
 
 // Label sets what the builder calls the constraint.
@@ -511,7 +583,7 @@ func (c *DateConstraint) Operators(operators ...schema.QueryOperator) *DateConst
 func (c *DateConstraint) bindConstraint(probe *bind.Probe) (schema.QueryConstraint, boundConstraint, error) {
 	var days bool
 	field, shown, operators, err := c.resolve(probe, schema.QueryConstraintKindDate,
-		[]schema.QueryOperator{schema.QueryOperatorIsAfter, schema.QueryOperatorIsBefore, schema.QueryOperatorIsDate, schema.QueryOperatorIsMonth, schema.QueryOperatorIsYear},
+		[]schema.QueryOperator{schema.QueryOperatorIsAfter, schema.QueryOperatorIsBefore, schema.QueryOperatorIsDate, schema.QueryOperatorIsMonth, schema.QueryOperatorIsYear, schema.QueryOperatorIsRange},
 		func(t reflect.Type) bool {
 			days = t == reflect.TypeFor[date.Date]()
 			return days || t == reflect.TypeFor[time.Time]()
@@ -554,6 +626,12 @@ func (c *DateConstraint) bindConstraint(probe *bind.Probe) (schema.QueryConstrai
 			}
 			first := date.Date{Year: year, Month: time.January, Day: 1}
 			return between(first, first.AddYears(1).AddDays(-1))
+		case schema.QueryOperatorIsRange:
+			if !isDateRange(text) {
+				return bind.Constraint{}, false
+			}
+			first, last := rangeEnds(schema.DateRange(text), date.TodayIn(ctx, zone), codes.WeekStart(i18n.FormattingLocale(ctx)))
+			return betweenEnds(column, first, last, days, zone)
 		}
 		return bind.Constraint{}, false
 	}}, err
@@ -566,7 +644,7 @@ type BooleanConstraint struct{ constraintBase }
 // NewBooleanConstraint returns a constraint on the column of field, a
 // pointer to a bool field of the probe.
 func NewBooleanConstraint[V any](field *V) *BooleanConstraint {
-	return &BooleanConstraint{constraintBase{ptr: field}}
+	return &BooleanConstraint{newConstraint(field)}
 }
 
 // Label sets what the builder calls the constraint.
@@ -599,7 +677,7 @@ type SelectConstraint struct {
 // NewSelectConstraint returns a constraint on the column of field, a
 // pointer to a field of the probe.
 func NewSelectConstraint[V any](field *V) *SelectConstraint {
-	return &SelectConstraint{constraintBase: constraintBase{ptr: field}}
+	return &SelectConstraint{constraintBase: newConstraint(field)}
 }
 
 // Label sets what the builder calls the constraint.
@@ -619,9 +697,8 @@ func (c *SelectConstraint) Options(options ...form.SelectOption) *SelectConstrai
 }
 
 // EnumOptions sets the choices to values, such as constants of an enum type,
-// labelled by their Label method: words, or a catalog's label, which reads
-// in the request's locale, as a select filter's EnumOptions does.
-func (c *SelectConstraint) EnumOptions[E form.Labeled[T], T i18n.Words](values ...E) *SelectConstraint {
+// labelled by their Label method, as a select filter's EnumOptions does.
+func (c *SelectConstraint) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *SelectConstraint {
 	return c.Options(enumOptions[E, T](values)...)
 }
 
@@ -667,10 +744,13 @@ func (c *SelectConstraint) bindConstraint(probe *bind.Probe) (schema.QueryConstr
 // RelationshipConstraint keeps the records that a relationship relates a
 // record to, or with its inverse, none.
 type RelationshipConstraint struct {
+	site     callsite.Site
 	relation func(probe *bind.Probe) (bind.Relation, error)
 	label    string
 	labelKey *i18n.Label
 }
+
+func (c *RelationshipConstraint) declaredAt() callsite.Site { return c.site }
 
 func (c *RelationshipConstraint) requestLabel() *i18n.Label { return c.labelKey }
 
@@ -681,7 +761,7 @@ func (c *RelationshipConstraint) requestOptions() messages.Labels { return nil }
 // NewRelationshipConstraint returns a constraint on relation, a pointer to
 // a relationship's field of the probe, such as &p.Comments.
 func NewRelationshipConstraint[R any](relation *R) *RelationshipConstraint {
-	return &RelationshipConstraint{relation: func(probe *bind.Probe) (bind.Relation, error) { return probe.Relation(relation) }}
+	return &RelationshipConstraint{site: callsite.Here(), relation: func(probe *bind.Probe) (bind.Relation, error) { return probe.Relation(relation) }}
 }
 
 // Label sets what the builder calls the constraint, its relationship's name
@@ -706,8 +786,14 @@ func (c *RelationshipConstraint) bindConstraint(probe *bind.Probe) (schema.Query
 	if relation.Kind == "belongs_to" {
 		foreignKey = relation.ForeignKey
 	}
+	constraint := bind.Constraint{Column: relation.Name, Op: bind.ConstraintHas}
+	// A morph-to relates records of several tables, which the constraint counts whole.
+	if related, err := probe.RelatedColumnOf(relation, ""); err == nil {
+		related.Scope = relation.Scope
+		constraint.Related = &related
+	}
 
 	return shown, boundConstraint{name: relation.Name, foreignKey: foreignKey, operators: operators, apply: func(_ context.Context, operator schema.QueryOperator, _ schema.FilterValue) (bind.Constraint, bool) {
-		return bind.Constraint{Column: relation.Name, Op: bind.ConstraintHas}, operator == schema.QueryOperatorIsFilled
+		return constraint, operator == schema.QueryOperatorIsFilled
 	}}, nil
 }

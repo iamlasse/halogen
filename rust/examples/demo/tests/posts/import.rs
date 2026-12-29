@@ -5,16 +5,78 @@
 use std::sync::Mutex;
 
 use app::admin::resources::PostResource;
-use app::models::{Category, Post, Role, User};
+use app::models::{Category, Post, PostTagPolicy, Role, Tag, User};
 use halogen::events::{ImportEnd, ImportEnded, ImportStarted};
+use halogen::form::{Form, TextInput};
+use halogen::import::{ImportAction, ImportColumn};
+use halogen::table::{Table, TextColumn};
 use halogen::testing::prelude::*;
 use halogen::testing::{ImportMapping, ImportOutcome, assert_security_event};
 use halogen::{Notification, Status};
+use laravel::foundation::Providers;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::{event, notification, task};
 
 use crate::support::{forge, staff};
+
+// Tags as a sheet names them, where a dash stands for no handle. The Forge imports none.
+#[halogen::resource(model = Tag, policy = PostTagPolicy, without_tenant_scope, user = User, slug = "sheet-tags")]
+impl halogen::ResourceHooks for SheetTagResource {
+    fn form(form: Form<Tag>) -> Form<Tag> {
+        form.components((
+            TextInput::new(Tag::name).required(),
+            TextInput::new(Tag::handle).strip_characters(["-"]).default("none"),
+        ))
+    }
+
+    fn table(table: Table<Tag>) -> Table<Tag> {
+        table.columns((TextColumn::new(Tag::name),))
+    }
+
+    fn import(action: ImportAction<Tag>) -> ImportAction<Tag> {
+        action
+            .columns([ImportColumn::new(Tag::name), ImportColumn::new(Tag::handle)])
+            .resolve_record(Tag::handle)
+            .update_only()
+    }
+}
+
+fn with_sheet_tags() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            *providers = Providers::default();
+            providers.add(app::admin::panel().resource::<SheetTagResource>());
+            providers.add(app::write::panel());
+        })
+        .create()
+}
+
+#[laravel::test(app = with_sheet_tags)]
+async fn a_row_whose_key_is_an_empty_text_names_no_record(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let blank = create!(Tag {
+        publication: &forge,
+        name: "Untitled",
+        handle: ""
+    })
+    .await?;
+    let mapping = ImportMapping::new()
+        .column(Tag::name, "Name")
+        .column(Tag::handle, "Handle");
+    let row = [("Name", "Overwritten"), ("Handle", "-")];
+
+    let imported = app
+        .halogen()
+        .tenant(&forge)
+        .import_row::<SheetTagResource>(&editor, row, mapping)
+        .await?;
+
+    assert_ne!(imported, ImportOutcome::Imported);
+    assert_eq!(Tag::find_or_fail(blank.id).await?.name, "Untitled");
+    Ok(())
+}
 
 async fn syndicated(url: &str) -> laravel::Result<Vec<Post>> {
     Post::query().filter(Post::canonical_url.eq(url)).get().await
@@ -46,15 +108,15 @@ async fn syndicated_posts_are_filed_under_their_original_url_which_a_second_impo
                 .column(Post::category_id, "Section"),
         )
         .acting_as_past_challenge(&editor)
+        .from("/admin/forge/posts")
         .follow_redirects()
         .await
         .assert_halogen()
-        .flash("toasts.0.title", "Import started")
-        .flash(
-            "toasts.0.body",
-            "2 rows are being imported. You'll get a notification once they're done.",
-        )
-        .flash("toasts.0.status", "info");
+        .assert_not_notified()
+        .equals("queuedRuns.0.label", "Import Posts")
+        .equals("queuedRuns.0.records", 2)
+        .equals("queuedRuns.0.progress", 100)
+        .equals("queuedRuns.0.notification.title", "Import finished");
 
     // The start is on the security trail, whatever its rows become.
     assert_security_event::<ImportStarted>(&events, |event| {
@@ -185,7 +247,7 @@ async fn a_row_the_form_refuses_comes_back_with_why_and_the_others_are_written(
     assert_eq!(
         lines[2],
         "\"'=HYPERLINK(\"\"https://evil.example\"\")\",https://partner.example/formula,Gardening,\
-         \"No record matches \"\"Gardening\"\" in the Category column.\"",
+         \"No record matches \"\"Gardening\"\" in the Category column\"",
         "a cell that a spreadsheet would run stays text"
     );
     assert_eq!(lines.len(), 3);
@@ -216,7 +278,7 @@ async fn a_file_without_a_column_that_the_import_requires_is_refused(app: Applic
     response.assert_unprocessable();
     assert_eq!(
         response.json()["errors"]["mapping.canonical_url"][0],
-        "Choose the file's column for Original URL."
+        "Choose the file's column for Original URL"
     );
     assert!(syndicated("https://partner.example/orphan").await?.is_empty());
     Ok(())

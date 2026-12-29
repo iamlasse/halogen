@@ -10,6 +10,8 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -21,14 +23,13 @@ import (
 
 // makeResourceCommand is make:halogen-resource, which writes a resource over a
 // model of the application's models package, or with --all over each model
-// that has none: with --generate, its form's fields and its table's columns
-// from the model's fields and its table's columns and unique indexes in the
-// database, with a relation manager of each has_many and belongs_to_many
-// relation, and otherwise an empty form and the key's column. Beside it, it
-// writes the resource's smoke and snapshot tests.
+// that has none: its form's fields, its table's columns and its filters from
+// the model's fields and its table's columns and unique indexes in the
+// database, with a relation manager of each relation whose records it lists.
+// Beside it, it writes the functions of the model's policy that the policies
+// package lacks, once it has asked who may manage the records, and the resource's smoke test.
 type makeResourceCommand struct {
 	dir                  string
-	generate             bool
 	simple               bool
 	view                 bool
 	all                  bool
@@ -46,11 +47,10 @@ func (*makeResourceCommand) Arguments() []laravel.Argument {
 	return []laravel.Argument{{Name: "MODEL", Description: "The model's type in the models package, such as Post"}}
 }
 
-// Flags declares --dir, the panel's package directory, --generate,
-// --simple, --view, --record-title-attribute and --all.
+// Flags declares --dir, the panel's package directory, --simple, --view,
+// --record-title-attribute and --all.
 func (m *makeResourceCommand) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&m.dir, "dir", panelDir, "The panel's package directory")
-	flags.BoolVar(&m.generate, "generate", false, "Write the form's fields and the table's columns from the model and its table in the database, and a relation manager of each has_many and belongs_to_many relation")
 	flags.BoolVar(&m.simple, "simple", false, "Make a simple resource, whose list creates and edits the records in modals, with no create or edit page")
 	flags.BoolVar(&m.view, "view", false, "Authorize the View page with a View ability of its own, rather than with Update")
 	flags.BoolVar(&m.all, "all", false, "Create a resource for each model of the models package that has none yet")
@@ -69,34 +69,56 @@ func (m *makeResourceCommand) Run(ctx context.Context, c *console.Console) error
 	case !m.all && len(c.Args) == 0:
 		return console.Usagef("name the model, such as make:halogen-resource Post, or pass --all")
 	case !m.all:
-		return m.make(ctx, c, base, c.Args[0])
+		panel, err := readResources(base, m.dir, c.Args[0])
+		if err != nil {
+			return err
+		}
+
+		return m.make(ctx, c, base, c.Args[0], panel, func() (bool, error) { return asksWho(ctx, c, names.LabelsOf(c.Args[0]).Plural) })
 	}
 	models, err := readModels(filepath.Join(base, "models"))
 	if err != nil {
 		return err
 	}
-	written := 0
+	isOpen := sync.OnceValues(func() (bool, error) { return asksWho(ctx, c, "the records") })
+	var lacking []string
 	for _, name := range slices.Sorted(maps.Keys(models)) {
 		if !isModel(models[name]) || declaresFunction(filepath.Join(base, m.dir), str.Plural(name)) {
 			continue
 		}
-		if err := m.make(ctx, c, base, name); err != nil {
+		lacking = append(lacking, name)
+	}
+	panel, err := readResources(base, m.dir, lacking...)
+	if err != nil {
+		return err
+	}
+	for _, name := range lacking {
+		if err := m.make(ctx, c, base, name, panel, isOpen); err != nil {
 			return fmt.Errorf("the %s resource: %w", name, err)
 		}
-		written++
 	}
-	if written == 0 {
+	if len(lacking) == 0 {
 		c.Success("Every model has a resource already.")
 	}
 
 	return nil
 }
 
+// asksWho reports whether the policy that the command writes lets every
+// panel user manage records, rather than nobody, as it does without an
+// answer.
+func asksWho(ctx context.Context, c *console.Console, records string) (bool, error) {
+	return c.Select(ctx, "Who may view, create, update and delete "+records+"?", []console.Item[bool]{
+		{Value: false, Label: "Nobody, until you write the policy"},
+		{Value: true, Label: "Everyone who may open the panel"},
+	}, console.Default(false))
+}
+
 func isModel(model modelStruct) bool {
 	return slices.ContainsFunc(model.fields, func(field modelField) bool { return field.name == "ID" })
 }
 
-func (m *makeResourceCommand) make(ctx context.Context, c *console.Console, base, modelName string) error {
+func (m *makeResourceCommand) make(ctx context.Context, c *console.Console, base, modelName string, panel resources, asksOpen func() (bool, error)) error {
 	if !token.IsExported(modelName) || !token.IsIdentifier(modelName) {
 		return console.Usagef("%q isn't an exported Go type, such as Post", modelName)
 	}
@@ -111,65 +133,112 @@ func (m *makeResourceCommand) make(ctx context.Context, c *console.Console, base
 		"Module":   module,
 		"Model":    modelName,
 		"Function": function,
+		"Var":      str.Camel(modelName),
 		"Label":    labels.Model,
 		"Plural":   labels.Plural,
-		"Slug":     labels.Slug,
-		"Fields":   []string{},
-		"Columns":  []string{`table.NewTextColumn(&p.ID).Label("ID").Sortable()`},
 		"Simple":   m.simple,
 		"View":     m.view,
-		"Managers": []string{},
 	}
-	// A models package that doesn't parse leaves the record's title to the
-	// panel, unless the command names one.
 	models, err := readModels(filepath.Join(base, "models"))
-	if err != nil && (m.generate || m.recordTitleAttribute != "") {
+	if err != nil {
 		return err
 	}
+	model, ok := models[modelName]
+	if !ok {
+		return fmt.Errorf("the models package declares no %s struct", modelName)
+	}
 	if title, ok := recordTitle(models, modelName, m.recordTitleAttribute); ok {
-		data["Title"] = title
+		data["Title"] = fmt.Sprintf("func(p *models.%s) *%s { return &p.%s }", modelName, title.goType, title.name)
+		if strings.TrimPrefix(title.goType, "*") == "string" && !title.hidden {
+			data["Searched"] = title.name
+		}
 	} else if m.recordTitleAttribute != "" {
 		return console.Usagef("%s has no column %s to label its records by", modelName, m.recordTitleAttribute)
 	}
-	if m.generate {
-		generated, err := generate(ctx, filepath.Join(base, "models"), modelName)
+	stem := filepath.Join(m.dir, fileStem(function, "resource"))
+	display := filepath.ToSlash(stem + ".go")
+	if missing(base, stem+".go") != nil {
+		return fmt.Errorf("a resource is at `%s` already", display)
+	}
+	var managers []*relationManagerStub
+	var unmanaged []modelField
+	var lists []string
+	for _, field := range model.fields {
+		if !field.isManaged() {
+			continue
+		}
+		if !panel.have(field.goType) {
+			unmanaged = append(unmanaged, field)
+			continue
+		}
+		manager, err := newRelationManager(models, modelName, field.name, panel)
 		if err != nil {
 			return err
 		}
-		data["Fields"], data["Columns"] = generated.fields, generated.columns
-		for _, skipped := range generated.skipped {
-			c.Warnf("The %s column is left out: %s.", skipped.column, skipped.reason)
-		}
-		var managers []string
-		for _, relation := range generated.relations {
-			manager, err := writeRelationManager(c, base, module, m.dir, models, modelName, relation)
-			if err != nil {
-				return err
-			}
-			managers = append(managers, manager+"()")
-		}
-		data["Managers"] = managers
+		manager.fill(ctx, c, models)
+		managers = append(managers, manager)
+		lists = append(lists, manager.function+"()")
 	}
-	source, err := render(base, "resource.go.stub", data)
+	body := generate(models, model, modelTable(ctx, c, modelName, model), panel, "p")
+	data["Fields"], data["Columns"], data["Filters"], data["Managers"] = body.fields, body.columns, body.filters, lists
+	resource, err := drafted(base, stem+".go", "resource.go.stub", data)
 	if err != nil {
 		return err
 	}
-	file := str.Snake(function) + ".go"
-	display := filepath.ToSlash(filepath.Join(m.dir, file))
-	err = create(filepath.Join(base, m.dir, file), source)
-	if exists(err) {
-		return fmt.Errorf("a resource is at `%s` already", display)
-	}
+	abilities := policyAbilities(modelName, m.view)
+	policy, err := draftPolicy(base, module, modelName, abilities, true)
 	if err != nil {
+		return err
+	}
+	if policy.functions != "" {
+		isOpen, err := asksOpen()
+		if err != nil {
+			return err
+		}
+		if isOpen {
+			if policy, err = draftPolicy(base, module, modelName, abilities, false); err != nil {
+				return err
+			}
+		}
+	}
+	data["Denies"] = policy.denies && policy.functions != ""
+	tested, err := drafted(base, stem+"_test.go", "resource_test.go.stub", data)
+	if err != nil {
+		return err
+	}
+	files := make([]draft, len(managers))
+	for i, manager := range managers {
+		if files[i], err = manager.draft(base, module, m.dir); err != nil {
+			return err
+		}
+		if err := missing(base, files[i].file); err != nil {
+			return err
+		}
+	}
+	for i, manager := range managers {
+		if err := manager.create(c, base, files[i]); err != nil {
+			return err
+		}
+	}
+	body.report(c, modelName, panel)
+	for _, field := range unmanaged {
+		c.Warnf("The panel has no resource of %s, so the resource has no manager of %s. Run `%s`, then `%s`.", field.goType, field.name, panel.command("halogen-resource", field.goType), panel.command("halogen-relation-manager", modelName, field.name))
+	}
+	if err := resource.create(base); err != nil {
 		return err
 	}
 	c.Successf("Resource created at `%s`.", display)
-	c.Warnf("Its policy lets every panel user view, create, edit and delete every %s: narrow it to the application's rules before you deploy.", data["Label"])
-	test := filepath.Join(m.dir, str.Snake(function)+"_test.go")
-	err = write(base, test, "resource_test.go.stub", data)
+	if err := policy.write(c, base); err != nil {
+		return err
+	}
+	test := tested.file
+	err = tested.create(base)
 	switch {
 	case err == nil:
-		c.Successf("Created `%s`, whose first run writes the schema's snapshot for you to review and commit.", filepath.ToSlash(test))
+		c.Successf("Created `%s`.", filepath.ToSlash(test))
+		if data["Denies"] == true {
+			c.Warn("It is skipped while the policy refuses everyone: write the policy, then remove `t.Skip`.")
+		}
 		for _, factory := range slices.Compact([]string{"User", modelName}) {
 			if !declares(filepath.Join(base, "database", "factories"), factory) {
 				c.Warnf("`%s` creates its %s records with `factories.%s`: give %s a factory before you run it.", filepath.ToSlash(test), factory, factory, factory)
@@ -180,22 +249,31 @@ func (m *makeResourceCommand) make(ctx context.Context, c *console.Console, base
 	default:
 		return err
 	}
-	c.Infof("List it with `.Resources(%s())` on the panel.", function)
+	listed, err := registerOnPanel(base, m.dir, "Resources", function)
+	if err != nil {
+		return err
+	}
+	if !listed {
+		c.Infof("List it with `.Resources(%s())` on the panel.", function)
+		return nil
+	}
+	c.Successf("Listed it in the panel's Resources in `%s`.", filepath.ToSlash(filepath.Join(m.dir, "panel.go")))
 
 	return nil
 }
 
-func recordTitle(models map[string]modelStruct, name, column string) (string, bool) {
+func recordTitle(models map[string]modelStruct, name, column string) (modelField, bool) {
 	if column == "" {
-		column = titleColumn(models[name])
+		title, _ := models[name].titleField()
+		column = title.column
 	}
 	for _, field := range models[name].fields {
 		if field.column == column && column != "" && field.relation == "" {
-			return fmt.Sprintf("func(p *models.%s) *%s { return &p.%s }", name, field.goType, field.name), true
+			return field, true
 		}
 	}
 
-	return "", false
+	return modelField{}, false
 }
 
 func declaresFunction(dir, name string) bool {

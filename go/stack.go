@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"time"
 
@@ -25,8 +26,11 @@ import (
 	"halogenhq.dev/halogen/internal/accountflows"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/compression"
+	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/panelsession"
+	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/internal/tenant"
+	"halogenhq.dev/halogen/internal/turn"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
@@ -51,13 +55,15 @@ import (
 // option then changes in place, and the panel reads the stack when the router
 // asks for its routes, after both. A change that the application makes to its
 // session's parts, such as ValidateCSRFToken's Except, so reaches the panel
-// too.
+// too. A web stack without a CSRF check leaves the panel the framework's own:
+// no application turns it off for the panel by turning it off for its pages.
 
 const errorPage = "Halogen/Error"
 
 // The parts come from the application's final web stack, as it configured them.
 func (p *panel) sessionStack() (session web.Stack, csrf web.Middleware) {
-	writes := panelsession.Write{Reads: func(r *web.Request) bool { return isDiscussion(r) || isModalState(r) }}
+	csrf = middleware.ValidateCSRFToken{}
+	writes := panelsession.Write{Reads: func(r *web.Request) bool { return isDiscussion(r) || isPartOfPage(r) }}
 	if !p.sessionLock.without {
 		writes.Lock = p.sessionLock.block
 	}
@@ -69,9 +75,9 @@ func (p *panel) sessionStack() (session web.Stack, csrf web.Middleware) {
 		case *middleware.EncryptCookies:
 			session = append(session, middleware.EncryptCookies{Except: slices.Concat(part.Except, plainCookies)})
 		case middleware.StartSession:
-			session = append(session, writes, panelsession.Start{Session: part})
+			session = append(session, web.MiddlewareFunc(p.holdForMaintenance), writes, panelsession.Start{Session: part}, middleware.PreventStaleDatabaseReads{})
 		case *middleware.StartSession:
-			session = append(session, writes, panelsession.Start{Session: *part})
+			session = append(session, web.MiddlewareFunc(p.holdForMaintenance), writes, panelsession.Start{Session: *part}, middleware.PreventStaleDatabaseReads{})
 		case middleware.ValidateCSRFToken, *middleware.ValidateCSRFToken:
 			csrf = part
 		}
@@ -123,6 +129,8 @@ func (p *panel) stack() web.Stack {
 	stack := append(web.Stack{web.WrapMiddleware(compression.Handler), web.MiddlewareFunc(p.sendContentSecurityPolicy)}, session...)
 	stack = append(stack,
 		p.users.Session(p.loginField, p.web.Web),
+		web.MiddlewareFunc(p.checkImpersonator),
+		web.MiddlewareFunc(p.endIdleLogin),
 		web.MiddlewareFunc(panelsession.Loaded),
 		panelsession.Ended{Opens: p.accounts.IsGuestRead},
 		web.MiddlewareFunc(p.localize),
@@ -138,12 +146,33 @@ func (p *panel) stack() web.Stack {
 		web.MiddlewareFunc(p.rootView),
 		web.MiddlewareFunc(collectToasts),
 		web.MiddlewareFunc(p.accounts.Scope),
+		web.MiddlewareFunc(p.answerMaintenance),
 	)
-	if csrf != nil {
-		stack = append(stack, web.MiddlewareFunc(p.expirePage(csrf)))
-	}
+	stack = append(stack, web.MiddlewareFunc(p.expirePage(csrf)))
 
 	return append(stack, p.serving.middleware...)
+}
+
+// The panel's access rule may read the panel, which rootView puts on the context further in.
+func (p *panel) checkImpersonator(r *web.Request, next web.Next) *web.Response {
+	if err := p.accounts.CheckImpersonator(r.WithContext(context.WithValue(r.Context(), panelKey{}, p))); err != nil {
+		return web.Fail(err)
+	}
+
+	return next(r)
+}
+
+// Whether the panel at path, where an impersonation started, is still one to start it from for the user on ctx. It may
+// go on in another of the application's panels of the same users, p.
+func (p *panel) impersonatesFrom(ctx context.Context, path string) (bool, error) {
+	// Panels on hosts of their own may share the path.
+	for _, registered := range append([]registry.Panel{p}, registry.From(ctx).All()...) {
+		if origin, ok := registered.(*panel); ok && origin.path == path && origin.accounts.Impersonation && origin.users.Type() == p.users.Type() {
+			return users.Check(origin.access.Check).Allows(context.WithValue(ctx, panelKey{}, origin))
+		}
+	}
+
+	return false, nil
 }
 
 // Laravel's guard logs the user of a remember cookie in on one request, which Inertia's middleware or the CSRF check,
@@ -176,11 +205,16 @@ func (p *panel) caughtTenant(r *web.Request, next web.Next) *web.Response {
 func (p *panel) rootView(r *web.Request, next web.Next) *web.Response {
 	p.rootViewData(r)
 	// INERTIA_SSR is the application's, whose server may render its own pages alone.
-	if !p.ssr {
+	if len(p.ssr) == 0 {
 		inertia.WithoutSSR(r)
 	}
 
-	return askForScheme(next(r.WithContext(p.serves(r.Context()))))
+	res := next(r.WithContext(p.serves(r.Context())))
+	if res.Cause() != nil && res.Status >= http.StatusInternalServerError {
+		inertia.Share(r, "requestId", r.ID())
+	}
+
+	return askForScheme(res)
 }
 
 // What a write and a URL read of the panel that serves the request, and the jobs that the request dispatches carry.
@@ -188,6 +222,7 @@ func (p *panel) serves(ctx context.Context) context.Context {
 	ctx = validate.WithChosen(context.WithValue(ctx, panelKey{}, p), chosenIn)
 	ctx = validate.WithOffers(ctx, p.offers)
 	ctx = log.WithHidden(ctx, dispatchedPanel, p.id)
+	ctx = files.WithPDFs(ctx, p.basePath())
 	ctx = bind.WithTenantUnique(ctx, p.tenantUnique)
 	if p.tenancy != nil {
 		ctx = tenant.WithRouting(ctx, p.tenantRouting())
@@ -251,7 +286,7 @@ func (p *panel) authenticate(r *web.Request, next web.Next) *web.Response {
 	return panelsession.Detour(r, p.intendedKey(), p.redirectAcross(p.ownURL(r, p.loginPath())))
 }
 
-// The panel's own key until Laravel for Go lets middleware set its intended URL (LG13).
+// The panel's own key until Laravel Go lets middleware set its intended URL (LG13).
 func (p *panel) intendedKey() string {
 	return "halogen." + p.id + ".intended"
 }
@@ -272,6 +307,16 @@ func (p *panel) authorizeAccess(r *web.Request) error {
 	return err
 }
 
+// Admits reports whether the panel's access ability lets user in, as at a
+// login, for halogen's commands. A panel of other users lets none in.
+func (p *panel) Admits(ctx context.Context, user auth.Authenticatable) (bool, error) {
+	if reflect.TypeOf(user) != reflect.PointerTo(p.users.Type()) {
+		return false, nil
+	}
+
+	return p.access.Allows(p.users.With(ctx, user))
+}
+
 // AuthorizationDenied is dispatched for a denial that a route answers with a toast too, which noteDenial marks.
 func (p *panel) admit(r *web.Request, next web.Next) *web.Response {
 	denied := func() {
@@ -287,6 +332,9 @@ func (p *panel) admit(r *web.Request, next web.Next) *web.Response {
 	res := next(r.WithContext(context.WithValue(r.Context(), denialKey{}, noted)))
 	if res.Status == http.StatusForbidden || *noted {
 		denied()
+	}
+	if refused, ok := errors.AsType[*refusal](res.Cause()); ok && res.Status == http.StatusForbidden && config.From(r).App.Debug {
+		inertia.Share(r, "denial", refused.denial(r))
 	}
 
 	return res
@@ -361,9 +409,9 @@ func (l sessionLock) block(r *web.Request, next web.Next) *web.Response {
 	}
 	sum := sha256.Sum256([]byte(id.Value))
 	// The ID is hashed, so that the cache never holds it.
-	lock := cache.Lock("halogen.session:"+hex.EncodeToString(sum[:]), *cmp.Or(l.lock, new(sessionLockDefault)))
+	name := "halogen.session:" + hex.EncodeToString(sum[:])
 	var res *web.Response
-	err = lock.BlockRun(r, *cmp.Or(l.wait, new(sessionLockDefault)), func(context.Context) error {
+	err = turn.Run(r, name, *cmp.Or(l.lock, new(sessionLockDefault)), *cmp.Or(l.wait, new(sessionLockDefault)), func(context.Context) error {
 		res = next(r)
 		return nil
 	})

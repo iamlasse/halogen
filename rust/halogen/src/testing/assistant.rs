@@ -4,9 +4,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::Application;
-use laravel::ai::{
-    FinishReason, StepEvent, StepRequest, StepResponse, StepStream, TextProvider, ToolCall, Usage, custom_provider,
-};
 use laravel::http::StatusCode;
 use laravel::testing::{MakesHttpRequests, TestRequest, TestResponse};
 use serde::Serialize;
@@ -15,9 +12,13 @@ use tokio::sync::Notify;
 
 use super::{PassesMultiFactorChallenges, TestPanel};
 use crate::ai::Tool;
+use crate::assistant::provider::ProviderError;
 use crate::assistant::transcript::Transcript;
-use crate::assistant::{Answering, Provider};
-use crate::resource::key_segment;
+use crate::assistant::{
+    Answering, BoxTextProvider, FinishReason, StepEvent, StepRequest, StepResponse, StepStream, TextProvider, ToolCall,
+    Usage,
+};
+use crate::resource::{BoxFuture, key_segment};
 use crate::schema::{
     ConversationPart, MessageChunk, MessageStatus, SharedContext, SharedForm, SharedList, SharedRecord,
     SharedSelection, ToolApproval, ToolCallState, ToolMessagePart, props::BulkSelection,
@@ -26,7 +27,7 @@ use crate::{PanelUser, Resource};
 
 /// Answers for every panel's assistant with a script, in place of a provider: no network and no
 /// key. `app.fake_assistant()` swaps it in.
-pub trait FakesAssistant {
+pub trait FakesAssistant: super::sealed::Sealed {
     /// A fake provider that answers each step with the next [`Reply`] of its
     /// [`script`](FakeAssistant::script). A step that no reply answers fails its answer, and the
     /// test once the fake goes, so that nothing is prompted that the test didn't write.
@@ -36,9 +37,7 @@ pub trait FakesAssistant {
 impl FakesAssistant for Application {
     fn fake_assistant(&self) -> FakeAssistant {
         let script = Arc::new(Script::default());
-        self.swap(Answering(Some(Provider::new(custom_provider(Scripted(Arc::clone(
-            &script,
-        )))))));
+        self.swap(Answering(Some(BoxTextProvider::new(Scripted(Arc::clone(&script))))));
         FakeAssistant {
             script: Arc::clone(&script),
             _strays: Arc::new(Strays(script)),
@@ -181,8 +180,20 @@ pub struct Reply {
     calls: Vec<(String, Value)>,
     usage: Usage,
     held: bool,
+    during: Option<Meanwhile>,
+    cut: bool,
     failure: Option<String>,
     status: Option<u16>,
+}
+
+/// What happens while a step is open, which the clones of a reply share and one step runs.
+#[derive(Clone)]
+struct Meanwhile(Arc<Mutex<Option<BoxFuture<'static, ()>>>>);
+
+impl std::fmt::Debug for Meanwhile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Meanwhile")
+    }
 }
 
 impl Reply {
@@ -208,6 +219,8 @@ impl Reply {
             calls: calls.into_iter().map(|(tool, input)| (tool.into(), input)).collect(),
             usage: Usage::default(),
             held: false,
+            during: None,
+            cut: false,
             failure: None,
             status: None,
         }
@@ -230,7 +243,8 @@ impl Reply {
         }
     }
 
-    /// The tokens that the step read and wrote, for the budget, which count once it ends.
+    /// The tokens that the step read and wrote, for the budget, which the step counts before its calls, as a provider
+    /// counts them while it writes.
     #[must_use]
     pub fn usage(mut self, input: u64, output: u64) -> Self {
         self.usage = Usage {
@@ -248,6 +262,21 @@ impl Reply {
         self.held = true;
         self
     }
+
+    /// Runs `then` after the step's words and before it ends, as what happens while a model writes: a user who
+    /// loses their access, or a message that is deleted. The step fails with `then`.
+    #[must_use]
+    pub fn during(mut self, then: impl Future<Output = laravel::Result<()>> + Send + 'static) -> Self {
+        self.during = Some(Meanwhile(Arc::new(Mutex::new(Some(Box::pin(then))))));
+        self
+    }
+
+    /// Ends the reply at the most tokens that a step writes, in the middle of its words.
+    #[must_use]
+    pub fn cut_short(mut self) -> Self {
+        self.cut = true;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -263,7 +292,7 @@ impl TextProvider for Scripted {
         };
         if let Some(failure) = reply.failure {
             return Err(match reply.status {
-                Some(status) => laravel::ai::ProviderError::new("fake", Some(status), failure, false).into(),
+                Some(status) => ProviderError::new(Some(status), failure).into(),
                 None => laravel::Error::msg(failure),
             });
         }
@@ -276,30 +305,37 @@ impl TextProvider for Scripted {
                 id: format!("call_{index}"),
                 name,
                 arguments,
-                result_id: None,
             })
             .collect();
         let response = StepResponse {
             text: reply.text.clone(),
             tool_calls: calls.clone(),
-            finish_reason: if calls.is_empty() {
+            finish_reason: if reply.cut {
+                FinishReason::Length
+            } else if calls.is_empty() {
                 FinishReason::Stop
             } else {
                 FinishReason::ToolCalls
             },
             usage: reply.usage,
-            provider: request.provider.clone(),
-            model: request.model.clone(),
             ..StepResponse::default()
         };
         let held = reply.held;
+        let during = reply.during.and_then(|during| lock(&during.0).take());
         let text = reply.text;
+        let usage = reply.usage;
         Ok(Box::pin(laravel::stream::stream! {
             if !text.is_empty() {
-                yield laravel::Result::Ok(StepEvent::TextDelta { id: "text".to_owned(), delta: text });
+                yield laravel::Result::Ok(StepEvent::TextDelta { delta: text });
+            }
+            if usage != Usage::default() {
+                yield laravel::Result::Ok(StepEvent::Usage(usage));
             }
             if held {
                 script.released.notified().await;
+            }
+            if let Some(during) = during {
+                during.await?;
             }
             for call in calls {
                 yield laravel::Result::Ok(StepEvent::ToolCall(call));

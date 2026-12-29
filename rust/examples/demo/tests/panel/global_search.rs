@@ -8,6 +8,7 @@ use app::admin::resources::{
 use app::models::{AgendaItem, Category, Meetup, Post, Role, Subscriber, User, Venue};
 use halogen::ResourcePage;
 use halogen::testing::prelude::*;
+use laravel::foundation::Providers;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 
@@ -43,9 +44,8 @@ async fn an_editor_finds_the_magazine_s_records_posts_first(app: Application) ->
     assert_eq!(headings, ["Posts", "Meetups", "Venues"]);
     // The excerpt matched: the post is found whatever its title says.
     search
-        .assert_global_search_result_url::<PostResource, _>(post.id, ResourcePage::View(&post.id))
-        .assert_global_search_result_url::<VenueResource, _>(loft.id, ResourcePage::View(&loft.id))
-        // Meetups have no View page, so the result opens the meetup to edit.
+        .assert_global_search_result_url::<PostResource, _>(post.id, ResourcePage::Edit(&post.id))
+        .assert_global_search_result_url::<VenueResource, _>(loft.id, ResourcePage::Edit(&loft.id))
         .assert_global_search_result_url::<MeetupResource, _>(meetup.id, ResourcePage::Edit(&meetup.id));
     let details = |slug: &str| -> Vec<(String, String)> {
         let group = search
@@ -90,7 +90,7 @@ async fn a_writer_finds_only_their_own_posts(app: Application) -> laravel::Resul
         .acting_as_past_challenge(&ann)
         .await
         .assert_global_search()
-        .assert_global_search_result_url::<PostResource, _>(mine.id, ResourcePage::View(&mine.id))
+        .assert_global_search_result_url::<PostResource, _>(mine.id, ResourcePage::Edit(&mine.id))
         .assert_global_search_result_missing::<PostResource>(theirs.id);
     Ok(())
 }
@@ -169,7 +169,7 @@ async fn subscribers_are_searched_only_for_the_community_team(app: Application) 
         .acting_as_past_challenge(&masthead.moderator)
         .await
         .assert_global_search()
-        .assert_global_search_result_url::<SubscriberResource, _>(reader.id, ResourcePage::View(&reader.id))
+        .assert_global_search_result_url::<SubscriberResource, _>(reader.id, ResourcePage::Edit(&reader.id))
         // Moderators have no staff list.
         .assert_global_search_group_missing::<StaffResource>();
     Ok(())
@@ -189,7 +189,7 @@ async fn an_editor_finds_a_slot_of_a_programme_under_its_meetup(app: Application
         .acting_as_past_challenge(&masthead.editor)
         .await
         .assert_global_search();
-    // A slot has no View page, so the result opens it to edit, under its meetup's path.
+    // The slot opens under its meetup's path.
     search.assert_global_search_result_url::<AgendaItemResource, _>(slot.id, ResourcePage::Edit(&slot.id));
     let group = search
         .groups()
@@ -235,7 +235,7 @@ async fn staff_are_found_by_name_or_email(app: Application) -> laravel::Result<(
             .acting_as_past_challenge(&admin)
             .await
             .assert_global_search()
-            .assert_global_search_result_url::<StaffResource, _>(dana.id, ResourcePage::View(&dana.id));
+            .assert_global_search_result_url::<StaffResource, _>(dana.id, ResourcePage::Edit(&dana.id));
     }
     Ok(())
 }
@@ -290,5 +290,34 @@ async fn the_sixty_first_search_in_a_minute_is_throttled(app: Application) -> la
         .acting_as_past_challenge(&colleague)
         .await
         .assert_ok();
+    Ok(())
+}
+
+fn searching_for_phrases() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            *providers = Providers::default();
+            providers.add(app::admin::panel().without_split_global_search_terms());
+            providers.add(app::write::panel());
+        })
+        .create()
+}
+
+#[laravel::test(app = searching_for_phrases)]
+async fn a_panel_may_search_for_the_whole_phrase(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    create!(Venue::factory() { name: "Release Loft", city: "Hanoi" }).await?;
+
+    for (typed, found) in [("release loft", 1), ("loft release", 0)] {
+        let search = app
+            .halogen::<User>()
+            .tenant(&forge)
+            .global_search(typed)
+            .acting_as_past_challenge(&editor)
+            .await
+            .assert_global_search();
+        assert_eq!(search.resources().len(), found, "{typed}");
+    }
     Ok(())
 }

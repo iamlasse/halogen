@@ -1,0 +1,39 @@
+package admin
+
+import (
+	"go.laravel.com/model"
+
+	"halogenhq.dev/halogen/table"
+
+	"shop/models"
+)
+
+//#region tables/search/sort-3
+
+// WaitingFirst lists the orders still to ship before the shipped ones,
+// newest first when descending.
+func WaitingFirst(o *models.Order) *table.Table {
+	return table.New(
+		table.NewTextColumn(&o.Number),
+		table.NewTextColumn(&o.ShippedAt).DateTime(),
+	).DefaultSortBy(
+		table.NewNamedSort("waiting_first", table.SortDirectionDesc).OrderFunc(waitingFirst),
+	)
+}
+
+func waitingFirst(query *model.Builder[models.Order], direction table.SortDirection) *model.Builder[models.Order] {
+	if direction == table.SortDirectionDesc {
+		return query.OrderByRaw("shipped_at is null desc").OrderByDesc("placed_at")
+	}
+
+	return query.OrderByRaw("shipped_at is null").OrderBy("placed_at")
+}
+
+//#endregion tables/search/sort-3
+
+// Unordered declares the named sort without the function that orders by it,
+// which the panel refuses at boot.
+func Unordered(o *models.Order) *table.Table {
+	return table.New(table.NewTextColumn(&o.Number)).
+		DefaultSortBy(table.NewNamedSort("waiting_first", table.SortDirectionDesc))
+}

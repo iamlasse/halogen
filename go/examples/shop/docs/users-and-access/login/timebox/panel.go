@@ -1,12 +1,11 @@
-// Package admin holds the panel whose logins take 800 milliseconds, of the
-// Go edition's page "Configure login" (docs/go/users-and-access/login.md).
+// Package admin holds the samples for docs/users/login.md.
 package admin
 
-//#region users-and-access/login/2
 import (
 	"time"
 
 	"halogenhq.dev/halogen"
+	"halogenhq.dev/halogen/react"
 
 	"shop/models"
 	"shop/policies"
@@ -14,7 +13,9 @@ import (
 
 // Panel holds every login and reset request for 800 milliseconds.
 func Panel() *halogen.Panel[models.User] {
-	return halogen.NewPanel("admin", policies.ViewPanel).Timebox(800 * time.Millisecond)
+	return halogen.NewPanel("admin", policies.ViewPanel).
+		Renderer(react.New()).
+		//#region users-and-access/login/2
+		Timebox(800 * time.Millisecond)
+	//#endregion users-and-access/login/2
 }
-
-//#endregion users-and-access/login/2

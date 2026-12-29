@@ -16,6 +16,8 @@ import (
 	"go.laravel.com/middleware"
 	"go.laravel.com/session"
 	"go.laravel.com/web"
+
+	"halogenhq.dev/halogen/internal/maintenance"
 )
 
 // The renderer sends it with a write and with a visit that the user starts on
@@ -23,6 +25,9 @@ import (
 // page that its redirect leads to, which shows the write's toast and so takes
 // it out of the session.
 const saveSessionHeader = "X-Halogen-Save-Session"
+
+// Where the framework's PreventStaleDatabaseReads keeps the time of a write.
+const databaseWrittenAt = "_laravel_database_written_at"
 
 type writeKey struct{}
 
@@ -167,7 +172,11 @@ func Loaded(r *web.Request, next web.Next) *web.Response {
 	s.AgeFlash()
 	before := contents(s)
 	response := next(r)
-	written := changes(before, contents(s))
+	after := contents(s)
+	// The mark of a panel's own PreventStaleDatabaseReads, which a request that only reads doesn't leave.
+	delete(before, databaseWrittenAt)
+	delete(after, databaseWrittenAt)
+	written := changes(before, after)
 	if len(written) == 0 {
 		return response
 	}
@@ -195,16 +204,31 @@ type Ended struct {
 func (m Ended) Handle(r *web.Request, next web.Next) *web.Response {
 	isWrite := r.Method != http.MethodGet && r.Method != http.MethodHead
 	keepsPage := r.ExpectsJSON() || isVisit(r) && (isWrite || IsReadOnly(r))
-	if !keepsPage || auth.Check(r) || m.Opens != nil && m.Opens(r) {
+	_, held := maintenance.Held(r)
+	if !keepsPage || held || auth.Check(r) || m.Opens != nil && m.Opens(r) {
 		return next(r)
 	}
 
-	return Unauthenticated()
+	return Unauthenticated(r)
 }
 
-// Unauthenticated is the 401 of a request whose page stays.
-func Unauthenticated() *web.Response {
-	return web.JSON(map[string]string{"message": "Unauthenticated."}).WithStatus(http.StatusUnauthorized)
+type idleLogoutKey struct{}
+
+// WithIdleLogout marks ctx as that of a request which came too late for its
+// idle login.
+func WithIdleLogout(ctx context.Context) context.Context {
+	return context.WithValue(ctx, idleLogoutKey{}, true)
+}
+
+// Unauthenticated is the 401 of a request whose page stays, with the reason
+// where the login was idle for too long.
+func Unauthenticated(ctx context.Context) *web.Response {
+	message := map[string]string{"message": "Unauthenticated."}
+	if ctx.Value(idleLogoutKey{}) != nil {
+		message["reason"] = "idle"
+	}
+
+	return web.JSON(message).WithStatus(http.StatusUnauthorized)
 }
 
 // A prefetched page may never show, so what it would flash waits for the

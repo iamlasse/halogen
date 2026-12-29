@@ -65,10 +65,7 @@ impl halogen::ResourceHooks for BookResource {
     fn form(form: Form<Book>) -> Form<Book> {
         form.components((
             TextInput::new(Book::isbn).required(),
-            TextInput::new(Book::title)
-                .label(BookWords::Title)
-                .required()
-                .max_length(200),
+            TextInput::new(Book::title).required().max_length(200),
         ))
     }
 
@@ -79,13 +76,6 @@ impl halogen::ResourceHooks for BookResource {
     fn api() -> ApiAccess<Self> {
         ApiAccess::read().create().update().description("The catalog's books.")
     }
-}
-
-/// The words of a book's fields, which a Vietnamese reader reads in Vietnamese.
-#[derive(Clone, Copy, halogen::i18n::Catalog)]
-#[catalog(en = r#"{ "title": "Title" }"#, vi = r#"{ "title": "Tiêu đề" }"#)]
-enum BookWords {
-    Title,
 }
 
 /// The catalog's search, whose slug the API's own path takes.
@@ -268,8 +258,7 @@ fn api_only_app() -> Application {
 fn api_in_vietnamese_app() -> Application {
     support::create(
         api_only()
-            .translations("vi", "{}")
-            .catalog::<BookWords>()
+            .translations("vi", r#"{ "validation.attributes.title": "Tiêu đề" }"#)
             .locale_with(|_, _: Option<&User>| Some("vi".to_owned())),
     )
 }
@@ -303,7 +292,7 @@ fn a_panel_without_ui_refuses_what_only_a_browser_opens() {
     let report = boot_report(
         &api_only()
             .renderer::<Fixture>()
-            .login::<halogen::auth::PanelLogin<User>>()
+            .login::<halogen::accounts::PanelLogin<User>>()
             .navigation_item(halogen::NavigationItem::new("Catalog").url("/catalog")),
     );
     for problem in [
@@ -390,15 +379,6 @@ fn an_assistant_refuses_limits_that_no_run_fits_and_a_share_of_screens_that_the_
 }
 
 #[test]
-fn an_assistant_offers_four_questions_at_most() {
-    let report = boot_report(&api_only().assistant(Assistant::new().suggestions(["1?", "2?", "3?", "4?", "5?"])));
-    assert!(
-        report.contains("its assistant offers 5 suggestions, and an empty conversation shows 4 at most"),
-        "{report}"
-    );
-}
-
-#[test]
 fn a_panel_s_action_that_relates_to_a_model_without_a_resource_fails_to_boot() {
     let panel = Panel::new(any_user::<User>)
         .without_ui()
@@ -408,7 +388,8 @@ fn a_panel_s_action_that_relates_to_a_model_without_a_resource_fails_to_boot() {
     let report = boot_report(&panel);
     assert!(
         report.contains(
-            "the panel's action `lend-book` relates its `book_id` to a model that the panel has no resource for"
+            "the panel's action `lend-book` relates its `book_id` to `Book`, which the panel has no resource for: take it out, run `laravel \
+             make:halogen-resource Book` and put it back"
         ),
         "{report}"
     );
@@ -504,6 +485,21 @@ async fn the_openapi_document_reads_in_the_fallback_locale_whoever_asks_first(ap
         document.contains(r#""title":"Title""#) && !document.contains("Tiêu đề"),
         "every user shares the document, so its words are the fallback locale's: {document}"
     );
+}
+
+#[laravel::test(app = api_only_app)]
+async fn the_openapi_document_names_the_applications_host_whichever_host_asks_first(
+    app: Application,
+) -> laravel::Result<()> {
+    let token = app.halogen::<User>().access_token(&EDITOR).create().await?;
+    for host in ["http://other.example.com", "http://localhost"] {
+        app.get(format!("{host}/admin/api/openapi.json").as_str())
+            .token(&token)
+            .await
+            .assert_ok()
+            .assert_json_path("servers.0.url", "http://localhost/admin/api");
+    }
+    Ok(())
 }
 
 #[laravel::test(app = api_only_app)]

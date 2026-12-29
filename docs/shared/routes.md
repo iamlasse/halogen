@@ -1,304 +1,345 @@
 ---
-title: "HTTP routes and endpoint behavior"
-description: Panel route families, HTTP methods, response modes, authorization gates and request limits.
-type: reference
-related:
-  - shared/query
-  - shared/flash-and-errors
-  - shared/uploads
-  - shared/http-api
-  - shared/ai-tools
+title: Routes
+description: Find the endpoints of a panel, what each one answers, how it reports an error and how often you may call it.
 ---
 
-Panel routes start at the panel's path, `/admin` in Shop. A feature's routes exist when the panel turns that feature on, and a tenant or a cluster adds path segments.
+## Introduction
 
-`{resource}` is a resource slug, `{key}` its record's route key, `{page}` a page slug, `{field}` a field's path and `{action}` an action's name. URL segments follow the [identifier rules](schema.md#identifiers). Encode each route key as a segment of its own rather than joining unescaped values.
+This page lists the endpoints that a panel uses in the browser. If you want to read or change records from another system, use the [HTTP API](../ai-and-api/http-api.md) instead. It has a stable address and its own tokens.
 
-## Responses and gates
+Every path here starts at the panel, so `global-search` means `/admin/global-search` in a panel at `/admin`. A path that starts with a slash starts at the domain. Read the panel's address from `panel.path`, because it also holds the tenant. The [OAuth endpoints](#ai-clients-and-screens) are the exception and never have a tenant. A resource in a cluster has the cluster in front of its slug, and a nested resource has its parent record.
 
-A browser GET answers HTML on the first visit and Inertia page JSON on later visits. A browser write redirects to an Inertia page, with flash data or validation errors. A JSON endpoint answers its own contract definition.
+Requests use the session cookie. Each request that writes also needs the CSRF token, which Inertia sends for you. Ask for `application/json` when you want data and not a page.
 
-The browser stack supplies encrypted cookies, the session, the locale, the appearance, Inertia props and the CSRF check. Authentication, panel access, email verification, second-factor setup and password confirmation gate the routes that need them. Tenant routes add tenant identification, membership and subscription checks.
+A record that this user can't reach answers `404`, as if it didn't exist. If they reach the record but may not do what the request asks, the answer is `403`.
 
-A write that takes Precognition authorizes and validates its input and writes nothing when the request carries `Precognition: true`. It answers `204` with `Precognition-Success: true` when the input is valid, and otherwise what the save would answer, such as a `403`, or a `422` with its errors. `Precognition-Validate-Only` narrows the check to the fields that it names. Resource stores and updates, record page and schema page saves, and action runs take it.
+## Panel
 
-A denied operation answers `403`, and a missing or out-of-scope record `404`. Invalid JSON input answers `422`, and a throttle `429`. A stale browser save redirects with a conflict flash. [Flash and errors](flash-and-errors.md) tells these apart from the bearer API's preconditions.
+These endpoints belong to the whole panel:
 
-## Assets and probes
+| Request | Does |
+|---|---|
+| `GET` the panel's path | Shows the dashboard. |
+| `GET global-search?search=…` | Finds records for the command palette. |
+| `GET saved-views` | Lists the [saved views](../tables/tabs-and-saved-views.md) that the command palette finds. |
+| `GET idle` | Answers `secondsLeft`, the time before an [idle login](renderer-contract.md#when-the-user-is-idle) ends. `404` if the panel has no limit. |
+| `POST idle` | Counts as the user's activity. Answers `204`, or `404` if no panel of the application has a limit. |
+| `GET activity` | Shows the activity log. |
+| `PUT locale` | Changes the language of the user. |
+| `POST uploads` | [Takes a file](#uploads). |
+| `POST broadcasting/auth` | Lets the page listen to a [channel](broadcasts.md). |
+| `PATCH database-notifications`, `PATCH database-notifications/{id}` | Marks all notifications, or one, as read. |
+| `DELETE database-notifications`, `DELETE database-notifications/{id}` | Deletes them. |
+| `DELETE queued-runs/{id}` | Cancels a queued action. |
+| `POST user-menu/actions/{action}`, `POST tenant-menu/actions/{action}` | Runs an action of a menu. |
 
-| Method | Path | Response |
-|---|---|---|
-| GET | `/vendor/halogen-{renderer}/{path}` | The renderer's assets, compressed |
-| GET | `{panel}/lang/{locale}.js` | The [module of a locale's messages](catalog.md#the-catalogs-module), compressed, or `404` for a locale without any |
-| GET | `/{path}` | A file of the application's public directory that the panel loads: its theme, a stylesheet or an asset module's file, compressed |
-| POST | `{panel}/csp-reports` | A Content Security Policy report, when the panel collects them |
-| GET | `{panel}/ready` | `204` when ready, `503` when a check fails |
-| GET | `{panel}/manifest.webmanifest` | The manifest when the panel has one, otherwise `404` |
+These don't need a user:
 
-Assets, messages, reports and readiness probes start no session. The manifest uses the browser stack.
+| Request | Answers |
+|---|---|
+| `GET lang/{locale}.js` | The [translated messages](catalog-and-icons.md#the-catalogs-module). |
+| `GET manifest.webmanifest` | The manifest of the panel, if users may install it. |
+| `GET ready` | `204` if the panel can work, or `503` if a table, a column or the disk is missing. |
+| `POST csp-reports` | Takes the browser's reports about the security policy. |
+| `GET /vendor/halogen-{renderer}/{path}` | A file of the renderer. |
 
-## Login and accounts
+## Accounts
 
-The authentication slugs below are the defaults, which configured slugs replace.
+A panel only has the endpoints of the features that it turns on:
 
-| Method | Path | Result |
-|---|---|---|
-| GET, POST | `{panel}/login` | Login form and submission |
-| GET, POST | `{panel}/forgot-password` | Password-reset request |
-| GET | `{panel}/reset-password/{token}` | Reset form |
-| POST | `{panel}/reset-password` | Reset submission |
-| GET, POST | `{panel}/register` | Registration |
-| GET | `{panel}/auth/{provider}/redirect`, `…/callback` | Social sign-in |
-| POST | `{panel}/logout` | End the session |
-| PUT | `{panel}/locale` | Switch the user's language, on the login page too |
-| GET, POST | `{panel}/verify-email` | Verification prompt or resend |
-| GET | `{panel}/email-change/verify`, `…/revert` | Confirm or revert an email change |
-| PUT | `{panel}/password` | Profile password change |
-| GET | `{panel}/impersonation/{user}` | Signed start of impersonation |
-| DELETE | `{panel}/impersonation` | Stop impersonation |
-| GET, POST | `{panel}/confirm-password` | Confirmation with a password, a second factor or a recovery code |
-| POST | `{panel}/confirm-password/codes` | Send a confirmation code |
-| POST | `{panel}/access-tokens` | Create a personal access token, whose secret shows once |
-| DELETE | `{panel}/access-tokens/{id}`, `{panel}/ai-clients/{id}` | Revoke the user's own token or AI client |
+| Request | Does |
+|---|---|
+| `GET`, `POST login` | Shows the login page, and logs in. A panel without a password login has no `POST`. |
+| `GET`, `POST login/passkey` | Answers what the browser needs for a passkey, and logs in with it. |
+| `POST logout` | Logs out. |
+| `GET`, `POST register` | Creates an account. |
+| `GET`, `POST forgot-password` | Sends a link to reset the password. |
+| `GET reset-password/{token}`, `POST reset-password` | Sets another password with the link. |
+| `GET`, `POST verify-email` | Asks the user to verify their address, and sends the link again. |
+| `GET verify-email/verify` | Verifies the address, from the link in the email. |
+| `GET`, `POST confirm-password` | Asks who the user is before an important action. A `GET` that asks for JSON gets the props of the page, and a right answer that asks for JSON gets `201`. |
+| `GET confirm-password/status` | Says whether the user confirmed recently, as `{ "confirmed": true }`. |
+| `POST confirm-password/codes` | Sends another code for that page. |
+| `GET auth/{provider}/redirect`, `GET auth/{provider}/callback` | Logs in with another service, such as GitHub. |
+| `GET email-change/verify`, `GET email-change/revert` | Confirms or cancels a change of address, from a link in an email. |
+| `GET impersonation/{user}`, `DELETE impersonation` | Starts and stops using the panel as another user. The first one needs a signed link. |
 
-An admin revokes another user's at `{panel}/{resource}/{key}/access-tokens/{id}` and `…/ai-clients/{id}`, under the resource's policy.
+The profile adds a few more. `PUT password` changes the password, and a `DELETE` to the profile's own path deletes the account. `POST access-tokens` and `DELETE access-tokens/{id}` manage the tokens for AI clients, and `DELETE ai-clients/{id}` disconnects one.
 
-## Second factors
+### Two-factor authentication
 
-Every path in this table starts with `{panel}/multi-factor-authentication`. `{provider}` is the ID of a provider of the application's or a plugin's own.
+These paths start with `multi-factor-authentication/`:
 
-| Method | Suffix | Result |
-|---|---|---|
-| GET, POST | `/challenge` | Login challenge and answer |
-| POST | `/challenge/codes` | Send a sign-in code |
-| GET | `/set-up` | Required setup page |
-| GET | `/app/create` | Prepare an authenticator secret |
-| POST, DELETE | `/app` | Turn on or remove the authenticator |
-| POST | `/app/recovery-codes` | Replace the recovery codes |
-| POST, DELETE | `/email` | Turn on or remove the email factor |
-| POST | `/email/codes` | Send a setup code |
-| GET | `/passkeys/create` | Prepare a passkey's registration |
-| POST | `/passkeys` | Register a passkey |
-| DELETE | `/passkeys/{id}` | Remove a passkey |
-| POST | `/{provider}/actions/{action}` | Run a provider's management action, such as its setup |
+| Request | Does |
+|---|---|
+| `GET`, `POST challenge` | Asks for the second factor at login. |
+| `POST challenge/codes` | Sends another code. |
+| `GET set-up` | Asks a user to turn on a second factor when the panel requires it. |
+| `GET app/create`, `POST app`, `DELETE app` | Sets up an authenticator app, turns it on, and turns it off. |
+| `POST app/recovery-codes` | Replaces the recovery codes. |
+| `POST email/codes`, `POST email`, `DELETE email` | Sends a code by email, turns email on, and turns it off. |
+| `GET passkeys/create`, `POST passkeys`, `DELETE passkeys/{id}` | Adds and removes a passkey. |
+| `POST {provider}/actions/{action}` | Runs an action of a provider that the application wrote. |
 
-The challenge and the setup page aside, every route of this table needs a recent confirmation. Without one it answers `423`, or redirects an Inertia visit to `{panel}/confirm-password`.
-
-A provider's management action runs for the logged-in user with its modal's input as the JSON body. An unknown provider or action answers `404`, a denied one `403` and invalid input `422`.
-
-## Panel routes
-
-| Method | Path | Result |
-|---|---|---|
-| GET | `{panel}` | Home dashboard |
-| GET | `{panel}/activity` | Activity page |
-| GET | `{panel}/global-search?search=…` | Authorized result groups: each resource's, then each search provider's |
-| POST | `{panel}/uploads?resource=…&field=…` | Upload token |
-| DELETE | `{panel}/queued-runs/{id}` | Cancel a queued run |
-| POST | `{panel}/user-menu/actions/{action}` | Run a user-menu action |
-| PATCH, DELETE | `{panel}/database-notifications`, `…/{id}` | Mark notifications read or remove them |
-| POST | `{panel}/broadcasting/auth` | Private-channel authorization |
-| GET | `{panel}/{cluster}` | Redirect to the cluster's first member |
-
-An upload names what it is for in its query string: a resource's form or action, a schema page's form or header action, or a record page by its path on the record, such as `products/12/shelf`. Its multipart form holds the file alone. [Upload requests, tokens and values](uploads.md) describes the request and the token that a save sends.
-
-## Pages and dashboards
-
-A schema page answers at its slug. A page that submits also takes its save, its form's state, its form actions and its select options:
-
-| Method | Path | Result |
-|---|---|---|
-| GET | `{panel}/{page}` | Schema page |
-| PATCH | `{panel}/{page}` | Save the page's form, for a page that submits |
-| POST | `{panel}/{page}/actions/{action}` | Header action |
-| POST | `{panel}/{page}/form-actions/{action}` | Form action, for a page that submits |
-| POST | `{panel}/{page}/form-state` | Live field-state round trip, for a page that submits |
-| GET | `{panel}/{page}/fields/{field}/options` | Relationship options, for a page that submits |
-
-A custom page answers GET `{panel}/{page}`, runs its header actions at POST `{panel}/{page}/actions/{action}`, and runs its declared handlers at POST `{panel}/{page}/{handler}`.
-
-A dashboard other than the home dashboard answers GET `{panel}/{dashboard}`. Each dashboard serves its filters' options at GET `…/fields/{field}/options` and runs its header actions at POST `…/actions/{action}`. The home dashboard's are `{panel}/fields/{field}/options` and `{panel}/actions/{action}`.
+`GET /.well-known/passkey-endpoints` tells password managers where users manage their passkeys.
 
 ## Resources
 
-| Method | Suffix after `{panel}/{resource}` | Result |
-|---|---|---|
-| GET | Empty | List page |
-| GET | `/create` | Create page |
-| POST | Empty | Store a record |
-| GET | `/{key}` | View page |
-| GET | `/{key}/edit` | Edit page |
-| PATCH | `/{key}` | Update the record |
-| PATCH | `/{key}/columns/{column}` | Save an editable cell |
-| GET | `/columns/{column}/options` | Options of an editable select column |
-| POST | `/{key}/actions/{action}` | Record action, the built-in delete included |
-| GET | [`/{key}/action-modal`](#record-reads) | What a record action's modal shows |
-| GET | [`/{key}/expansion`](#record-reads) | Entries of a list row's expansion |
-| GET | [`/{key}/record-view`](#record-reads) | What the View page shows, for a modal |
-| POST | `/actions/{action}` | Resource action |
-| POST | `/bulk-actions/{action}` | Action on the selected records |
-| POST | `/reorderings` | Save the order of the dragged records |
-| POST, DELETE | `/undo/{id}` | Run or release an undo |
-| POST | `/form-state` | Live field-state round trip |
-| POST | `/form-actions/{action}` | Form action on unsaved input |
-| GET | `/fields/{field}/options` | Relationship options |
-| GET | `/fields/{field}/table` | The related resource's table, for a select that opens it |
-| GET, POST | `/fields/{field}/option-form` | An option's create form and its save |
-| GET, PATCH | `/fields/{field}/option-form/{key}` | An option's edit form and its save |
-| GET | `/fields/{field}/mentions` | An editor's mention candidates |
-| GET, POST | `/fields/{field}/blocks/{block}` | A block's form and its submitted preview |
-| POST | `/fields/{field}/blocks/{block}/preview` | A stored block's preview |
-| GET | `/filters/{filter}/options` | Filter options |
-| POST | `/exports` | Start an export |
-| GET | `/exports/{file}`, `/exports/streams/{token}` | A queued export's file, or the signed stream of a streamed format |
-| POST | `/imports` | Start an import |
-| GET | `/imports/example`, `/imports/{import}/failures` | The example CSV, or an import's failed rows |
-| POST | `/imports/retry/{import}` | Run a failed import again, its **Try again** |
-| GET | `/action-downloads/{token}` | Signed download of an action's file |
-| POST | `/saved-views` | Create a saved view |
-| PATCH, DELETE | `/saved-views/{id}` | Change or remove a view that the user owns |
-| GET, POST | `/{key}/fields/{field}/collaboration` | Synchronize a collaborative draft |
+These paths start at a resource, such as `orders`. A [lens](../resources/lenses.md) has the same endpoints for its list, under `lenses/{lens}`.
 
-A delete through the browser is an action's POST. The bearer API's DELETE belongs to its own protocol. An export's file carries the media type of the format that wrote it.
+| Request | Does |
+|---|---|
+| `GET` the resource's path | Shows the list. |
+| `GET create`, `POST` the resource's path | Shows the form for a record, and creates it. |
+| `GET {key}`, `GET {key}/edit` | Shows a record, or its form. |
+| `PATCH {key}` | Saves a record. |
+| `PATCH {key}/columns/{column}` | Saves one cell of the table. |
+| `POST reorderings` | Saves the order of the rows. `keys` lists the key of every row in its place. A tree sends one move: `key`, `parent`, `before` and the `version` of the row, where the page has one. Without a parent, the row is at the top, and without `before`, it is the last under its parent. |
+| `GET columns/{column}/options`, `GET filters/{filter}/options` | Finds options for a select in a cell or a filter. |
+| `GET filters/{filter}/fields/{field}/options` | Finds options for a select in the form of a filter. |
+| `POST saved-views`, `PATCH saved-views/{id}`, `DELETE saved-views/{id}` | Saves, changes or deletes a view of the list. |
 
-### A lens's list
+A view takes `name`, `query`, `layout`, `shared` and `isDefault`. The name is required when you save a view. When you change one, a key that you leave out stays as it is.
 
-A lens's page is `{panel}/{resource}/lenses/{lens}`. What its list asks for goes under that path, with the same suffixes: an empty one, `/{key}/expansion`, `/{key}/columns/{column}`, `/columns/{column}/options`, `/filters/{filter}/options`, `/bulk-actions/{action}` with its modal's fields, `/exports` and `/saved-views`. Everything else of a record stays under `{panel}/{resource}`.
+### Actions
 
-### What a modal's fields ask
+A button on the page runs an action with one of these:
 
-The fields of an action's modal ask at the URL that the action's run posts to, wherever the action stands: a record, a list, a selection, a relation manager, a page, a dashboard, the user menu, the tenant menu or a multi-factor provider. The dialog of an export or an import asks at `/exports` or `/imports` the same way.
+| Request | Runs |
+|---|---|
+| `POST actions/{action}` | An action of the header or the toolbar. |
+| `POST {key}/actions/{action}` | An action on one record. `delete` is one of them. |
+| `POST bulk-actions/{action}` | An action on several records. |
+| `POST form-actions/{action}` | An action of the form. |
+| `POST undo/{id}` | Undoes the last action. |
+| `DELETE undo/{id}` | Gives up the chance to undo it. |
 
-| Method | Suffix after the action's URL | Result |
-|---|---|---|
-| POST | `/form-state` | Live field-state round trip |
-| GET | `/fields/{field}/options` | Options of a dependent, searched or relationship select |
+A bulk action takes the form of its modal in `input`, and the rows in one of two ways. Name them in `keys`, with their `versions` if you have them. Or send `all: true` for every row that matches the list, with the ones to leave out in `except`, if there are any. If you send both, the answer is `400`. The user sees one toast for all the rows.
 
-So the customer select of Change customer loads from `{panel}/orders/{key}/actions/change-customer/fields/customer_id/options`. Each request needs the access that the run needs, and runs nothing. A bulk action's request names no record, so it needs the list's access alone. Attach and Associate find the records to link the same way.
+An action may make a file. The answer then sends the browser to a signed link that works once. Follow the address that the server gives, and don't build it yourself.
 
-### Request bodies
+The first three endpoints have two more under them, for the form in the modal. `POST form-state` works out the form after a change, and `GET fields/{field}/options` finds options for a select. `form-actions` has neither, because its action uses the form of the page.
 
-Each body is JSON with its own contract definition.
+### Imports and exports
 
-| Request | Definition | Holds |
-|---|---|---|
-| A bulk action's run | `BulkActionRun` | The modal's `input` beside a `BulkSelection`: either `keys` with optional `versions`, or `all` with optional `except` |
-| A saved view | `SavedViewWrite` | `name`, `query`, `layout`, `shared` and `isDefault`. A POST needs `name`, and a PATCH keeps what it leaves out. |
-| A discussion's message | `DiscussionMessageWrite` | `body`, `mentions` and an optional `parentId`. An edit sends no `parentId`. |
+These endpoints move records in and out of a file:
 
-A bulk run selects some records or every record that matches. A body that mixes the two, such as `keys` beside `all`, answers `400` and runs on none.
+| Request | Does |
+|---|---|
+| `POST exports` | Starts an export. |
+| `GET exports/{file}`, `GET exports/streams/{token}` | Downloads the file. The second one needs a signed link. |
+| `POST imports` | Starts an import. |
+| `GET imports/example` | Downloads an example file. |
+| `GET imports/{import}/failures` | Downloads the rows that failed. |
+| `POST imports/retry/{import}` | Imports again what is left of a file. |
 
-### Record reads
+### The data of a record [#record-reads]
 
-The browser reads these endpoints as a modal opens or a row expands. Each sits under its record's route key.
+Some parts of a page load on their own, as JSON. Each one checks the user's access again, and the browser never stores it:
 
-| Suffix after `{panel}/{resource}/{key}` | Query string | Answer | Who may read it |
-|---|---|---|---|
-| `/action-modal` | `action` and, for a footer action, `input` | `ActionModal` | A user who may run the action on the record |
-| `/expansion` | None | `EntryStates` | A user who may list the resource |
-| `/record-view` | None | `RecordView` | A user who may view the record |
+| Request | Answers |
+|---|---|
+| `GET {key}/action-modal?action=…` | What the modal of an action starts with, for this record. |
+| `GET {key}/expansion` | The content below a row that the user opened. |
+| `GET {key}/record-view` | The record for the side panel. |
+| `GET {key}/peek?entries[]=…` | A few entries of the record for the card beside a related value. Without names, those outside the lazy sections. The answer is a `RecordPeek`. |
+| `GET {key}/activity/{entry}/restore` | What restoring an earlier value would change. A `POST` restores it. |
 
-A footer action's name follows its parent's, as `publish.schedule-post`. `input` holds the parent modal's input as a JSON object, which the parent's rules validate first.
+An action may open another one from its modal. Name both with a dot, as in `publish.schedule-post`, and send the values of the first modal as a JSON object in `input`. If the JSON is broken the answer is `400`, and if a value is refused it is `422`.
+
+### Fields
+
+A field of a form may need the server while the user types. These paths start with `fields/{field}/`:
+
+| Request | Does |
+|---|---|
+| `GET options` | Finds options for a select. |
+| `GET table` | Shows the table to choose a record from. |
+| `GET mentions` | Finds people to mention in a rich text. |
+| `GET`, `POST option-form` | Shows the form that creates an option, and creates it. |
+| `GET`, `PATCH option-form/{key}` | Shows the form that edits an option, and saves it. |
+| `GET`, `POST blocks/{block}` | Shows the form of a block in a rich text, and draws its preview. |
+| `POST blocks/{block}/preview` | Draws a block that is already in the text. |
+
+On an edit page, add the key of the record to the query, as in `fields/customer_id/options?record=42`. The panel then answers for the field that the edit page shows. Without `record`, it answers for the create page.
+
+`POST form-state` works out the whole form after a change, for fields that depend on each other.
+
+### Related records
+
+A table of related records lives under `{key}/relations/{relation}`. `POST` creates a related record there. `GET {related}` reads one for its modal, and `PATCH {related}` saves it. Actions, bulk actions, fields, filters, imports and exports work as they do above.
+
+### Discussions and shared editing
+
+A record or a page may have a discussion:
+
+| Request | Does |
+|---|---|
+| `GET discussion` | Reads the messages. |
+| `POST discussion` | Adds a message, with `body`, `mentions` and, for a reply, `parentId`. With `asksAssistant`, the assistant answers it. |
+| `GET discussion/mentions` | Finds people to mention. |
+| `PATCH discussion/{message}`, `DELETE discussion/{message}` | Changes or deletes a message. Deleting an answer that runs stops it. |
+| `POST discussion/{message}/answer` | Asks the assistant again, where its answer failed. |
+
+The `answer` of a message says that the assistant wrote it: its `status` and, once it is done, what it `read`. Only one answer runs at a time in a discussion. Until it ends, another question gets a `409`.
+
+A field that several people edit at once uses `{key}/fields/{field}/collaboration`. [Broadcasts](broadcasts.md#collaboration) explains it.
+
+## Pages
+
+A custom page or a dashboard has its own path. The page of a record is under `{key}/`.
+
+| Request | Does |
+|---|---|
+| `GET` the page's path | Shows the page. |
+| `PATCH` the page's path | Saves its form. |
+| `POST {page}/{handler}` | Calls a function that the developer wrote for the page. |
+| `POST {page}/actions/{action}`, `POST {page}/form-actions/{action}` | Runs an action of the header or the form. |
+| `POST {page}/form-state`, `GET {page}/fields/{field}/options` | Works out the form, and finds options. |
+
+On a dashboard, `fields/{field}/options` finds options for its filters. A dashboard that [users arrange](../widgets/dashboards.md#layouts) has two more:
+
+| Request | Does |
+|---|---|
+| `PUT {page}/layout` | Saves the user's layout. |
+| `DELETE {page}/layout` | Goes back to the declared layout. |
+
+A layout has `widgets`, the shown ones in their order, each with a `name` and a `columnSpan` if the user chose one, and `hidden`, the names of the others. Both are required. The home dashboard's path is `layout`, under the panel's.
+
+## AI clients and screens
+
+An AI client talks to `POST mcp`, under the panel or under a tenant. To ask the user for access, it uses these endpoints. They are always under the panel, also when the client works in one tenant:
+
+| Request | Does |
+|---|---|
+| `GET oauth/authorize`, `POST oauth/authorize` | Shows the [consent page](page-props.md#oauth-authorize), and sends the user's answer. |
+| `POST oauth/token` | Gives the client a token, or another one when the first runs out. |
+| `POST oauth/revoke` | Ends the access of a token. |
+| `POST oauth/register` | Registers a client. It only exists if the panel [lets clients register themselves](../ai-and-api/oauth.md). |
+
+[MCP Server](../ai-and-api/mcp-server.md) and [OAuth](../ai-and-api/oauth.md) explain both.
+
+The [screens](../ai-and-api/assistant-screens.md) that a user saved have these endpoints:
+
+| Request | Does |
+|---|---|
+| `GET screens`, `GET screens/{id}` | Shows the list, or one screen. |
+| `GET screens/{id}/{part}` | Reads the data of one part of it. |
+| `POST screens` | Saves a screen, from a `source` or as a `copy` of another. Send one of the two. |
+| `PATCH screens/{id}` | Changes its `title`, `source`, `shared` or `pinned`. |
+| `DELETE screens/{id}` | Deletes it. |
+
+A screen always shows the data of the person who looks at it. Only its owner may change it. The assistant's conversations have [a page of their own](assistant-protocol.md).
+
+## Messages after a save [#flash-and-errors]
+
+Most requests that write answer with a redirect, and Inertia loads the page again. A few answer with JSON, such as an upload, a discussion message or a shared text. After a redirect, the page may carry a message in Inertia's `flash`. Show it once:
+
+| Key | Holds |
+|---|---|
+| `toasts` | The messages to show, in their order. |
+| `iconNodes` | The drawings of the icons in those messages. |
+| `openUrl` | A URL to open in another tab. |
+| `option` | The option that a user just created or edited, for its select. |
+| `recoveryCodes` | The codes for two-factor authentication. The user sees them only this once. |
+| `conflict` | What another user saved in the meantime. |
+| `undone` | The [run of the assistant](assistant-protocol.md#undoing-a-run) that the user undid. |
+
+A toast has a `title` and a `status`, which is `success`, `warning`, `danger` or `info`. `body` is plain text. `bodyHtml` is HTML that the server has cleaned. `duration` is in milliseconds, or `persistent` for a toast that stays. Without one, a `danger` toast stays and any other closes after five seconds.
+
+### A save that comes too late
+
+If someone else saved the record while the user was typing, nothing is written. `conflict.theirs` holds the current values, and `conflict.version` the current version. Show the user both, and send that version when they save again.
+
+The conflict comes first. If a value was refused too, its error comes with the next save.
+
+## Errors
+
+These are the answers that you may receive in place of the usual one:
+
+| Status | Meaning |
+|---|---|
+| `400` | The request makes no sense, such as a bulk action with both `keys` and `all`. |
+| `401` | The session has ended. Ask the user to log in again. If the JSON has `reason: "idle"`, the user was idle for too long. |
+| `403` | The user may not do this. With the header `X-CSRF-Error: token-mismatch`, the page is too old. An Inertia visit then returns to the page with a toast. |
+| `404` | It doesn't exist, or the user can't reach it. |
+| `422` | A value was refused. |
+| `423` | The user must confirm who they are first. If the answer has `Retry-After`, another request is using the session, so try again. |
+| `429` | Too many requests. `Retry-After` says how many seconds to wait. |
+
+When a visit fails, the server answers with the page `Halogen/Error`. From `500` on, the page and the toast of a failed save have a `requestId`, the ID that the server's log has of the request. Show it, so a user can send it to the people who run the panel. For a `429`, stay on the page and show the toasts of the answer, so the user loses nothing. `refusalToast` in core returns a toast for the other refusals that shouldn't replace the page, or nothing when the error page should show. The HTTP API uses another format, [problem details](https://github.com/halogenhq/halogen/blob/main/contract/v1/errors.schema.json).
+
+### Validation errors
+
+If a value is refused, keep what the user typed. On a page, the `errors` prop has the first message of each field. In a JSON answer, you receive all of them:
+
+```json
+{
+  "message": "The quantity must be at least 1.",
+  "errors": { "items.0.quantity": ["The quantity must be at least 1."] }
+}
+```
+
+The path leads to the field. This one is the quantity of the first line of an order.
+
+### Validating while the user types
+
+You may check a form without saving it. Send it to the endpoint that saves it, with the header `Precognition: true`. To check only a few fields, name them in `Precognition-Validate-Only`, separated by commas. The name of a repeater also covers the fields inside it.
+
+If the values are fine, the answer is `204` with `Precognition-Success: true`. Otherwise it is what the save would answer.
+
+## Uploads [#uploads]
+
+A file goes to the server as soon as the user chooses it. The form then sends a token in its place. This request uploads the manual of a product:
 
 ```http
-GET /admin/orders/12/action-modal?action=change-customer
+POST /admin/uploads?resource=products&field=manual
 Accept: application/json
 ```
 
-A refusal is a `403` with its message. A missing `action`, a record outside the user's query scope, or a table without an expansion is a `404`. Invalid parent input is a `422` with its fields' errors, and an `input` that isn't a JSON object a `400`. Every answer carries `Cache-Control: no-store`. On a panel that lets guests in, a guest reads an expansion and a record view as the list and the View page show them.
+The body is multipart data with one part, named `file`. The query says where the file goes, so that the server can check the user's access before it reads the body:
 
-## Record pages and relations
-
-A record's own pages sit under its key. The panel finds the record within its resource's scope and the current tenant before the page's policy runs, so a key that the user can't reach answers `404`:
-
-| Method | Suffix after `{panel}/{resource}/{key}` | Result |
-|---|---|---|
-| GET | `/{page}` | Record page, relation page or nested resource's list |
-| PATCH | `/{page}` | Save a record page's form |
-| GET | `/{page}/fields/{field}/options` | A record page's relationship options |
-
-A record page's save carries the record's version, as the edit page's does. A relation page shows a relation manager's table on a page of the record's sub-navigation. None of these pages may take the slug of a [record read](#record-reads), which the panel refuses at boot.
-
-A relation manager's routes sit under `{panel}/{resource}/{key}/relations/{relation}`:
-
-| Method | Suffix | Result |
-|---|---|---|
-| POST | Empty | Create a related record |
-| GET, PATCH | `/{related}` | Load or save a related record |
-| POST | `/{related}/actions/{action}` | Row action |
-| GET | `/{related}/action-modal` | What a row action's modal shows, as a [record read](#record-reads) |
-| POST | `/bulk-actions/{action}` | Bulk action |
-| POST | `/actions/{action}` | Attach, associate or another table action |
-| POST | `/form-state` | Live field-state round trip |
-| GET | `/fields/{field}/options` | Options of a select of the form |
-| GET | `/fields/{field}/table`, `/actions/{action}/fields/{field}/table` | The related resource's table, for a select of the form or an action's picker that opens it |
-| POST | `/exports`, `/imports` | Start an export or an import |
-| GET | `/exports/{file}`, `/imports/example`, `/imports/{import}/failures` | A queued export's file, the example CSV or an import's failed rows |
-| POST | `/imports/retry/{import}` | Run a failed import again |
-
-## Nested resources
-
-A nested resource's list is a page of its parent record, `{panel}/{parent}/{parent_key}/{resource}`, and POST on that path stores a record. Every other route of a resource follows beneath that prefix: `/create`, `/{key}`, `/{key}/edit`, `/{key}/actions/{action}`, `/{key}/columns/{column}`, the record reads `/{key}/action-modal`, `/{key}/expansion` and `/{key}/record-view`, `/bulk-actions/{action}`, `/reorderings`, `/exports`, `/imports`, `/saved-views`, `/form-state`, `/form-actions/{action}`, the select and filter options, and the record pages and relation managers of its own records. The panel checks the parent record within its resource's scope before it exposes a child record, and the nested resource's slug alone, without a parent record, answers `404`.
-
-## Discussions
-
-A record, or a schema page with discussions, adds `/discussion` to its path: GET reads its messages and POST posts one. `/discussion/mentions` searches the people to mention, and PATCH or DELETE `/discussion/{message}` edits or deletes a message. The messages, and the operations that each answer allows, follow the viewer's policy.
-
-## Tenants and clusters
-
-Tenant pages and resources sit under `{panel}/{tenant}`, unless a tenant domain supplies the tenant. Tenant-menu actions use `/tenant-menu/actions/{action}`, and billing uses the configured billing slug. Login and tenant registration stay outside any tenant, and the account routes answer under the tenant's path too.
-
-A cluster prefixes its members' paths, as `/admin/catalog/products`. Signed export streams and action downloads stay directly below the panel's or the tenant's prefix, and encode a clustered resource as one segment, such as `catalog%2Fproducts`.
-
-## Client protocols
-
-POST `{panel}/mcp` serves MCP, and in a panel with tenants POST `{panel}/{tenant}/mcp` too. OAuth metadata answers at the well-known endpoints. Consent is `{panel}/oauth/authorize`, and the token, registration and revocation endpoints are `/oauth/token`, `/oauth/register` and `/oauth/revoke`. GET and POST of the consent page are browser operations, and the bearer routes authenticate on their own.
-
-The [HTTP API](http-api.md) lives under `{panel}/api`.
-
-## Assistant and screens
-
-A panel with an assistant answers under `{panel}/assistant/conversations`, as the [assistant protocol](assistant-protocol.md) describes: the user's conversations, a message and its stream, the answers to proposals, following and stopping a run, and a call with its screen. Each route reads the user's own conversations in the panel and tenant, and another user's is `404`. Every route answers `404` without a provider, to a user whom the assistant doesn't admit, and while an admin acts as someone else.
-
-A panel that keeps screens adds `{panel}/screens`. Each route reads the screens of the panel and tenant that the user saved or that the team shares, with a provider or without one. It answers `404` to a user whom the assistant doesn't admit and while an admin acts as someone else. A write's body is the contract's `SavedScreenWrite`.
-
-| Method | Path | Answers |
-|---|---|---|
-| GET | `/screens` | The page `Halogen/Screens/Index`, the user's screens first, then the shared ones, each in title order |
-| POST | `/screens` | A save as the user's own, private and unpinned, from `source`, a call's screen, or `copy`, a screen that the user may open, with an optional `title`. A `302` to its page, or a `422` for a body with both or neither |
-| GET | `/screens/{id}` | The page `Halogen/Screens/Show`, each part read again as the viewer |
-| PATCH | `/screens/{id}` | A change of its `title`, `shared` or `pinned`, or its queries replaced from a call's `source`, by its owner alone, then a redirect to its page. A `403` to another user, and to a share by a user who may not share screens |
-| DELETE | `/screens/{id}` | Its deletion, by its owner alone, then a redirect to `/screens` |
-| GET | `/screens/{id}/{part}` | The part's `ScreenPartData`, under the table widget's query string for a table, or a `404` for a part that the viewer can't read |
-
-## Limits
-
-| Request | Per-minute default |
+| Key | Holds |
 |---|---|
-| Login and social login | 5 |
-| Password reset | 2 per address |
-| Registration | 2 per address and 2 per login |
-| Verification email and emailed sign-in code | 2 |
-| Email change and impersonation start | 6 |
-| Second-factor challenge and password confirmation | 5 |
-| Uploads, global search and live field validation | 60 |
-| Export start | 10 |
-| Import start | 5 |
-| Discussion posts | 30 |
-| Assistant messages, per user | 10, unless the panel sets another |
-| Readiness | 6 |
-| CSP reports | 60, at most 64 KB a report |
-| MCP | 600, at most 4 MB a body |
-| OAuth metadata, token and revocation | 60 |
-| Dynamic client registration | 10 |
+| `resource` | The slug of the resource, for a form of a resource. |
+| `record` | The key of the record that the form edits or the action runs on. |
+| `page` | The whole path of the page under the panel, for a form of a page. A page of a record includes the record, as in `orders/10320/invoice`. It is empty for the dashboard. Send it in place of `resource`. |
+| `action` | The name of the action, for a form in a modal. For an action in the footer of another modal, put the first action in front, as in `publish.schedule-post`. |
+| `field` | The name of the field. Inside a repeater or a block, use the path without the numbers, as in `speakers.headshot`. |
 
-An OAuth body holds 64 KB at most. Actions and the login configuration apply their own declared limits. An upload and an import's start count the attempt and check the user's access before they read the body, so a refused user sends no file. A `429` is a refusal, never a completed operation.
+The answer is a token:
 
-## See also
+```json
+{ "token": "opaque-upload-token" }
+```
 
-- Reference: [Query strings and saved-view state](query.md)
-- Reference: [Flash data, validation and errors](flash-and-errors.md)
-- Reference: [Upload requests, tokens and values](uploads.md)
-- Reference: [HTTP API requests and responses](http-api.md)
-- Reference: [Assistant protocol](assistant-protocol.md)
-- Explanation: [How a panel handles a request](../rust/concepts/request-lifecycle.md)
+Put the token in the field's value and save the form. The server checks the file again and moves it to its place. The value of a file field may be a token, the path of a file that is already stored, a list of both, or `null` for none.
+
+A token works for 24 hours. It only works in this session, for this form and this field.
+
+If the file itself is refused, for example because it is too large, the answer is `422` with the reason in `errors.file`. If the user may not upload to this field, it is `403`. If they can't reach the record, it is `404`. The `uploadError` function of `@halogenhq/core/upload` reads the reason.
+
+## Rate limits
+
+The server limits how often a user or a network may call some endpoints. A network is one IPv4 address, or a block of IPv6 addresses (`/64`). These are the defaults for one minute:
+
+| Request | Limit |
+|---|---|
+| Uploads, the global search, checking a form while the user types | 60 for each user. A guest shares the limit of the network. |
+| Posting and editing discussion messages | 30 for each user, in all discussions of the same kind, such as those of orders |
+| Starting an export, starting an import | 10 and 5 for each user |
+| Failed logins | 5 for the user, and a separate limit for the network. A login with a passkey only has the second one. |
+| Failed confirmations and second factors | 5 |
+| Asking for a link to reset the password | 2 for the network |
+| Registration, setting the password with the link | 2 for the network, and 2 for the account |
+| Asking for a verification email, a change of address or a code by email | 2 for each user |
+| Opening a link that verifies an address | 6 for each user |
+| Links that change an address, starting an impersonation | 6 for the user, and 6 for the network |
+| `ready` | 6 for the network |
+| `GET login/passkey` and `/.well-known/passkey-endpoints` | 60 for the network |
+| Security policy reports | 60 for the network. A report may have 64 KiB. |
+| `mcp` | 600 for the network. A request may have 4 MiB. |
+| `oauth/token`, `oauth/revoke` and the details about the server | 60 for the network, and 60 for each client that asks for a token. A request may have 64 KiB. |
+| `oauth/register` | 10 for the network |
+
+The HTTP API has [limits of its own](../ai-and-api/http-api.md). So has the [assistant](assistant-protocol.md#limits).

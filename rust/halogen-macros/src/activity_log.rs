@@ -1,27 +1,32 @@
 use darling::FromDeriveInput;
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, Fields, GenericArgument, ItemStruct, Path, PathArguments, Type};
+use syn::{DeriveInput, Fields, GenericArgument, Ident, ItemStruct, Path, PathArguments, Type};
 
-const COLUMNS: [&str; 11] = [
+use crate::resource::nesting::{UnderParents, under_parents};
+
+const COLUMNS: [&str; 13] = [
     "id",
     "user_id",
     "panel",
     "resource",
     "record_key",
+    "record_title",
     "event",
     "batch",
     "tenant",
     "origin",
     "changes",
+    "restored_from",
     "created_at",
 ];
 
 const FIELDS: &str = "`id: Ulid`, `user_id: Option<..>` of the user's key type, `panel: String`, \
-                      `resource: Option<String>`, `record_key: Option<String>`, `event: String`, \
-                      `batch: Option<String>`, `tenant: Option<String>`, \
+                      `resource: Option<String>`, `record_key: Option<String>`, \
+                      `record_title: Option<String>`, `event: String`, `batch: Option<String>`, `tenant: Option<String>`, \
                       `origin: Option<Json<halogen::events::Origin>>`, \
-                      `changes: Json<Vec<halogen::events::FieldChange>>` and `created_at: Timestamp`";
+                      `changes: Json<Vec<halogen::events::FieldChange>>`, `restored_from: Option<String>` and \
+                      `created_at: Timestamp`";
 
 #[derive(FromDeriveInput)]
 #[darling(attributes(activity_log), supports(struct_named))]
@@ -43,12 +48,12 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
     Ok(quote! {
         impl ::halogen::store::ActivityLogStore<#user> for #ident {
             async fn record(activity: #store::NewActivity) -> ::laravel::Result<()> {
-                let #store::NewActivity { user, origin, panel, resource, record_key, event, batch, tenant, changes } = activity;
+                let #store::NewActivity { user, origin, panel, resource, record_key, record_title, event, batch, tenant, changes, restored_from, .. } = activity;
                 let user_id: ::core::option::Option<#user_key> = ::halogen::json::from_value(user)?;
                 // The panel's own writes, most of them, leave the column empty.
                 let origin = (origin != ::halogen::events::Origin::Panel).then_some(::laravel::db::Json(origin));
                 let changes = ::laravel::db::Json(changes);
-                ::laravel::model::create!(#ident { user_id, panel, resource, record_key, event, batch, tenant, origin, changes }).await?;
+                ::laravel::model::create!(#ident { user_id, panel, resource, record_key, record_title, event, batch, tenant, origin, changes, restored_from }).await?;
                 ::core::result::Result::Ok(())
             }
 
@@ -67,7 +72,7 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                     .await?;
                 let scroll = ::laravel::inertia::ProvidesScrollMetadata::scroll_metadata(&page);
                 let entries = stored(page.into_items()).await?;
-                ::core::result::Result::Ok(#store::ActivityTimelinePage { entries, scroll })
+                ::core::result::Result::Ok(#store::ActivityTimelinePage::new(entries, scroll))
             }
 
             async fn list(
@@ -81,6 +86,14 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                     (true, false) => return ::core::result::Result::Ok(::std::vec::Vec::new()),
                 };
                 let mut entries = #ident::query().filter(#ident::panel.eq(query.panel.as_str())).filter(kept);
+                if let ::core::option::Option::Some(tenant) = &query.tenant {
+                    let own = #ident::tenant.eq(tenant.as_str()) | #ident::tenant.is_null();
+                    entries = entries.filter(if query.shared_resources.is_empty() {
+                        own
+                    } else {
+                        own | #ident::resource.is_in(query.shared_resources.iter().map(::std::string::String::as_str))
+                    });
+                }
                 if !query.actors.is_empty() {
                     let actors: ::std::vec::Vec<#user_key> = query
                         .actors
@@ -95,8 +108,16 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                 if !query.events.is_empty() {
                     entries = entries.filter(#ident::event.is_in(query.events.iter().map(::std::string::String::as_str)));
                 }
+                if !query.without_events.is_empty() {
+                    entries = entries
+                        .filter(#ident::event.is_not_in(query.without_events.iter().map(::std::string::String::as_str)));
+                }
                 if let ::core::option::Option::Some(key) = &query.record_key {
                     entries = entries.filter(#ident::record_key.eq(key.as_str()));
+                }
+                if let ::core::option::Option::Some(search) = &query.search {
+                    entries = entries
+                        .filter(#ident::record_key.eq(search.as_str()) | #ident::record_title.contains(search));
                 }
                 if let ::core::option::Option::Some(from) = &query.from {
                     let from: #created_at = ::halogen::json::from_value(::halogen::json::to_value(from)?)?;
@@ -111,6 +132,18 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
                     entries = entries.filter(#ident::id.lt(before));
                 }
                 stored(entries.order_by(#ident::id.desc()).limit(query.limit).get().await?).await
+            }
+
+            async fn find(
+                panel: &str,
+                ids: &[::std::string::String],
+            ) -> ::laravel::Result<::std::vec::Vec<#store::StoredActivity<#user>>> {
+                let ids: ::std::vec::Vec<#model_key> =
+                    ids.iter().filter_map(|id| ::halogen::macro_support::parse_key(id).ok()).collect();
+                if ids.is_empty() {
+                    return ::core::result::Result::Ok(::std::vec::Vec::new());
+                }
+                stored(#ident::query().filter(#ident::panel.eq(panel)).filter(#ident::id.is_in(ids)).get().await?).await
             }
 
             async fn actors(panel: &str) -> ::laravel::Result<::std::vec::Vec<#user>> {
@@ -156,21 +189,26 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
             ::core::result::Result::Ok(
                 entries
                     .into_iter()
-                    .map(|entry| #store::StoredActivity {
-                        id: ::std::string::ToString::to_string(&entry.id),
-                        actor: users
+                    .map(|entry| {
+                        let mut stored = #store::StoredActivity::new(
+                            ::std::string::ToString::to_string(&entry.id),
+                            entry.event,
+                            ::std::string::ToString::to_string(&entry.created_at),
+                        );
+                        stored.actor = users
                             .iter()
                             .find(|user| ::core::option::Option::Some(#user_meta.key.get(user)) == entry.user_id.as_ref())
-                            .cloned(),
-                        batch_size: sizes.get(&entry.batch).and_then(|size| u64::try_from(*size).ok()),
-                        origin: entry.origin.map(|origin| origin.0).unwrap_or_default(),
-                        resource: entry.resource,
-                        record_key: entry.record_key,
-                        event: entry.event,
-                        batch: entry.batch,
-                        tenant: entry.tenant,
-                        changes: entry.changes.0,
-                        created_at: ::std::string::ToString::to_string(&entry.created_at),
+                            .cloned();
+                        stored.batch_size = sizes.get(&entry.batch).and_then(|size| u64::try_from(*size).ok());
+                        stored.origin = entry.origin.map(|origin| origin.0).unwrap_or_default();
+                        stored.resource = entry.resource;
+                        stored.record_key = entry.record_key;
+                        stored.record_title = entry.record_title;
+                        stored.batch = entry.batch;
+                        stored.tenant = entry.tenant;
+                        stored.changes = entry.changes.0;
+                        stored.restored_from = entry.restored_from;
+                        stored
                     })
                     .collect(),
             )
@@ -178,34 +216,54 @@ pub(crate) fn expand(item: TokenStream) -> syn::Result<TokenStream> {
     })
 }
 
-pub(crate) fn activity_reach(user: &Path) -> TokenStream {
+pub(crate) fn activity_reach(user: &Path, parent_relationship: Option<&Ident>) -> TokenStream {
+    let (records, parent_check) = match parent_relationship.map(under_parents) {
+        Some(UnderParents { records, load, check }) => (
+            quote! {
+                let ::core::option::Option::Some(parent) = parent else {
+                    return ::core::result::Result::Ok(::std::vec![ActivityReach::Hidden; keys.len()]);
+                };
+                let records = #records.#load;
+            },
+            Some(check),
+        ),
+        None => (
+            quote! {
+                let _ = parent;
+                let records = scoped(user, self.current_scope());
+            },
+            None,
+        ),
+    };
     quote! {
         fn activity_reach<'a>(
             &'a self,
             resource: ::halogen::macro_support::Declared<'a, #user>,
             user: &'a #user,
             keys: &'a [::std::string::String],
+            parent: ::core::option::Option<&'a dyn ::halogen::Resource<#user>>,
         ) -> ::halogen::macro_support::BoxFuture<'a, ::std::vec::Vec<::halogen::macro_support::ActivityReach>> {
             ::std::boxed::Box::pin(async move {
                 use ::halogen::macro_support::{ActivityReach, key_text};
-                let scope = self.current_scope();
+                #records
                 let meta = <ResourceModel as ::laravel::model::Model>::META;
                 let parsed: ::std::vec::Vec<<ResourceModel as ::laravel::model::Model>::Key> = keys
                     .iter()
                     .filter_map(|key| ::halogen::macro_support::parse_key(key).ok())
                     .collect();
                 let mut reach = ::std::collections::BTreeMap::new();
-                for model in scoped(user, scope).filter(meta.key.is_in(parsed.clone())).get().await? {
-                    let state = if allows(scope, user, &model, ::halogen::RecordAbility::View).await?.allowed() {
-                        let record = ::halogen::ErasedRecord::new(::halogen::Resource::identity(resource).slug(), &model);
+                for model in &records.filter(meta.key.is_in(parsed.clone())).get().await? {
+                    #parent_check
+                    let record = ::halogen::ErasedRecord::new(::halogen::Resource::identity(resource).slug(), model);
+                    let state = if resource.reads_activity(user, &record).await? {
                         ActivityReach::Viewable {
-                            route_key: ::core::option::Option::Some(route_key_of(&model)?),
+                            route_key: resource.facts.record_pages.view.then(|| route_key_of(model)).transpose()?,
                             pages: ::halogen::macro_support::opened_pages(resource, user, &record).await?,
                         }
                     } else {
                         ActivityReach::Hidden
                     };
-                    reach.insert(key_text(&key_value(&model)?), state);
+                    reach.insert(key_text(&key_value(model)?), state);
                 }
                 // A record outside the user's scope still exists: only a record that no row holds is gone.
                 for key in ResourceModel::query().filter(meta.key.is_in(parsed)).pluck(meta.key).await? {
@@ -288,11 +346,13 @@ mod tests {
                 pub panel: String,
                 pub resource: Option<String>,
                 pub record_key: Option<String>,
+                pub record_title: Option<String>,
                 pub event: String,
                 pub batch: Option<String>,
                 pub tenant: Option<String>,
                 pub origin: Option<Json<halogen::events::Origin>>,
                 pub changes: Json<Vec<halogen::events::FieldChange>>,
+                pub restored_from: Option<String>,
                 pub created_at: Timestamp,
             }
         )

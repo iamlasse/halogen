@@ -1,5 +1,5 @@
-// Package admin holds the Shelf page of the Go edition's page "Add pages
-// under a record" (docs/go/resources/record-pages.md).
+// Package admin holds the Shelf page of the page "Record Pages"
+// (docs/resources/record-pages.md).
 package admin
 
 //#region resources/record-pages/2
@@ -36,7 +36,7 @@ func ShelfPage() *halogen.RecordPage[Shelf, models.Product, models.User] {
 					Required().
 					MaxLength(32).
 					UniqueIn(func(p *models.Product) *string { return &p.SKU }),
-				form.NewSelect(&s.CategoryID).Relationship(&s.Category, "name").Required(),
+				form.NewSelect(&s.CategoryID).Relationship(&s.Category, &s.Category.Name).Label("Category").Required(),
 				form.NewFileUpload(&s.Manual).
 					Disk("public").
 					Directory("manuals").

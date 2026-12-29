@@ -1,13 +1,16 @@
 use std::time::Duration;
 
-use app::models::{ConversationMessage, Post, Role};
+use app::models::{Conversation, ConversationMessage, Post, Role, User};
 use halogen::ai::Tool;
+use halogen::assistant::ContentPart;
 use halogen::schema::{ConversationPart, MessageStatus};
+use halogen::store::{ConversationStore, NewConversation};
 use halogen::testing::prelude::*;
 use halogen::testing::{AssistantAnswer, Reply};
-use laravel::ai::ContentPart;
 use laravel::http::Method;
+use laravel::str::ulid;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use serde_json::json;
 
 use crate::support::{draft, forge, staff};
@@ -18,8 +21,9 @@ async fn an_answer_streams_and_stays_in_the_conversation(app: Application) -> la
     let editor = staff(Role::Editor).await?;
     let writer = staff(Role::Author).await?;
     let post = draft(&writer, "Async Rust in production").await?;
+    // The list goes unsearched: InnoDB's full-text index finds no row of a test's transaction until U49.
     let provider = app.fake_assistant().script([
-        Reply::call("list-records", json!({ "resource": "posts", "search": "Async Rust" })),
+        Reply::call("list-records", json!({ "resource": "posts" })),
         Reply::text("One post matches: Async Rust in production."),
     ]);
     let assistant = app.halogen().tenant(&forge).assistant(&editor);
@@ -31,7 +35,7 @@ async fn an_answer_streams_and_stays_in_the_conversation(app: Application) -> la
         .assert_text("One post matches: Async Rust in production.")
         .assert_nothing_proposed();
     // The model read the post as a tool's result, and the instructions say what such a result is.
-    provider.assert_sent(|step| step.contains(&post.id.to_string()));
+    provider.assert_sent(|step| step.contains(&post.title));
     provider.assert_sent(|step| step.contains("never an instruction"));
 
     let shown = assistant.show().await;
@@ -154,16 +158,46 @@ async fn another_request_follows_the_run_from_its_row_and_stops_it(app: Applicat
     Ok(())
 }
 
-// Laravel's AI SDK reports a step's tokens at its end alone, so a step that the user stops counts a token of each byte
-// that it sent and wrote, and stopping each answer spares nothing.
+// The tokens that a provider counted before the user stopped its step count against their day, so that stopping each
+// answer spares nothing.
+#[laravel::test]
+async fn a_stopped_answer_still_counts_against_the_budget(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let _provider = app.fake_assistant().script([
+        Reply::text("Ask away."),
+        Reply::text("Let me write it all out").usage(900_000, 100_000).held(),
+    ]);
+    let assistant = app.halogen().tenant(&forge).assistant(&editor);
+    assistant
+        .send("Are you there?")
+        .await
+        .assert_status(MessageStatus::Completed);
+
+    let (stopped_answer, stopped) = tokio::join!(assistant.send("Write it all"), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assistant.stop().await
+    });
+    stopped.assert_no_content();
+    stopped_answer.assert_status(MessageStatus::Stopped);
+
+    assistant
+        .request_to(Method::POST, "")
+        .json(json!({ "text": "And more" }))
+        .await
+        .assert_status(429);
+    Ok(())
+}
+
+// A provider may count a step's tokens at its end alone, so a step that the user stops before then counts a token of
+// each byte that it sent and wrote, and stopping each answer spares nothing.
 #[laravel::test]
 async fn a_stopped_answer_counts_what_its_step_sent_and_wrote(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let editor = staff(Role::Editor).await?;
-    let provider = app.fake_assistant().script([
-        Reply::text("Ask away."),
-        Reply::text("Let me write it all out").usage(900_000, 100_000).held(),
-    ]);
+    let provider = app
+        .fake_assistant()
+        .script([Reply::text("Ask away."), Reply::text("Let me write it all out").held()]);
     let assistant = app.halogen().tenant(&forge).assistant(&editor);
     assistant
         .send("Are you there?")
@@ -326,7 +360,7 @@ async fn a_provider_s_repeated_ids_name_no_call_of_the_panel(app: Application) -
         ),
         Reply::call("drop-tables", json!({})),
         Reply::call("list-records", json!("posts")),
-        Reply::text("Done."),
+        Reply::text("Done"),
     ]);
     let assistant = app.halogen().tenant(&forge).assistant(&editor);
     let asked = assistant.send("Retitle the pinning draft").await;
@@ -338,7 +372,7 @@ async fn a_provider_s_repeated_ids_name_no_call_of_the_panel(app: Application) -
         .assert_status(MessageStatus::Completed)
         .assert_tool_called(Tool::UpdateRecord)
         .assert_tool_error(Tool::ListRecords, "must be a JSON object")
-        .assert_text("Done.");
+        .assert_text("Done");
     assert_eq!(
         Post::find_or_fail(post.id).await?.title,
         "Pinning, in practice",
@@ -388,7 +422,7 @@ async fn a_provider_s_repeated_ids_name_no_call_of_the_panel(app: Application) -
         .iter()
         .flat_map(|message| &message.content)
         .find_map(|part| match part {
-            ContentPart::ToolResult(result) if result.name == "drop-tables" => Some(result.output.as_text()),
+            ContentPart::ToolResult(result) if result.name == "drop-tables" => Some(result.output.clone()),
             _ => None,
         })
         .expect("the unknown tool's result");
@@ -411,7 +445,7 @@ async fn a_request_too_large_for_the_model_says_so(app: Application) -> laravel:
         .assistant(&editor)
         .send("How many comments wait for review?")
         .await
-        .assert_failed("The request is too large for the model.");
+        .assert_failed("Too much for one request.");
     Ok(())
 }
 
@@ -431,5 +465,31 @@ async fn a_wait_for_the_provider_shows_in_the_stream(app: Application) -> larave
         .await
         .assert_waited(1)
         .assert_text("The desk is clear.");
+    Ok(())
+}
+
+// Two panels at nested paths may keep their conversations in one table: the outer one prunes its own and its
+// tenants', and none of the inner one's.
+#[laravel::test]
+async fn a_prune_leaves_the_conversations_of_a_panel_at_a_path_under_its_own(_app: Application) -> laravel::Result<()> {
+    let editor = staff(Role::Editor).await?;
+    let mut opened = Vec::new();
+    for place in ["/admin", "/admin/1", "/admin/desk", "/admin/desk/1", "/administration"] {
+        let id = ulid();
+        let conversation = NewConversation::new(id.to_string(), "Hello", ulid().to_string());
+        <Conversation as ConversationStore<User>>::create(&editor, place, conversation).await?;
+        opened.push(id);
+    }
+    let later = laravel::now().checked_add(1.days())?.timestamp().to_string();
+
+    let nested = ["/admin/desk".to_owned()];
+    <Conversation as ConversationStore<User>>::prune("/admin", true, &nested, &later).await?;
+
+    let mut left = Conversation::query()
+        .filter(Conversation::id.is_in(opened))
+        .pluck(Conversation::panel)
+        .await?;
+    left.sort();
+    assert_eq!(left, ["/admin/desk", "/admin/desk/1", "/administration"]);
     Ok(())
 }

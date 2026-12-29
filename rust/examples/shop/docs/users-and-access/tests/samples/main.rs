@@ -1,5 +1,5 @@
-//! The samples of docs/rust/users-and-access that run as tests or declare items that
-//! Laravel for Rust discovers, which the pages include by region.
+//! The samples of docs/users-and-access that run as tests or declare items that
+//! Laravel Rust discovers, which the pages include by region.
 
 // The samples keep the reader's private items, which no test calls.
 #![allow(dead_code)]
@@ -8,11 +8,11 @@
 // root.
 use app::models;
 
-mod email_change;
-mod email_verification;
-mod guest_access;
+mod authorization;
+mod company_login;
 mod impersonation;
+mod index;
 mod mfa;
-mod panel_access;
-mod password_confirmation;
+mod profile;
 mod registration;
+mod social_login;

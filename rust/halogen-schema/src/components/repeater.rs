@@ -27,13 +27,8 @@ pub struct Repeater {
     /// Whether each item's heading starts with its position in the list.
     #[serde(default, skip_serializing_if = "is_false")]
     pub item_numbers: bool,
-    /// Lets long item headings wrap.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub without_item_label_truncation: bool,
     /// The label of the button that adds an item. The renderer's default is the catalog's.
     pub add_action_label: Option<String>,
-    /// Where the button that adds an item sits under the list: at its start unless set.
-    pub add_action_alignment: Option<Alignment>,
     /// Whether a button between two items adds one there.
     #[serde(default, skip_serializing_if = "is_false")]
     pub add_between: bool,
@@ -46,9 +41,9 @@ pub struct Repeater {
     /// Keeps the list in its original order.
     #[serde(default, skip_serializing_if = "is_false")]
     pub without_reordering: bool,
-    /// Whether each item also has buttons that move it up and down.
+    /// Whether the handle alone moves an item, without the buttons that move it up and down.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub reorderable_with_buttons: bool,
+    pub without_reordering_buttons: bool,
     /// Whether deleting an item asks the user to confirm first.
     #[serde(default, skip_serializing_if = "is_false")]
     pub requires_delete_confirmation: bool,
@@ -161,14 +156,12 @@ mod tests {
             "withoutAdding",
             "withoutDeleting",
             "withoutReordering",
-            "reorderableWithButtons",
+            "withoutReorderingButtons",
             "cloneable",
             "collapsed",
             "minItems",
             "defaultItems",
             "itemNumbers",
-            "withoutItemLabelTruncation",
-            "addActionAlignment",
             "addBetween",
             "requiresDeleteConfirmation",
             "compact",
@@ -187,10 +180,8 @@ mod tests {
             field: field("lines"),
             default_items: Some(2),
             item_numbers: true,
-            without_item_label_truncation: true,
-            add_action_alignment: Some(Alignment::End),
             add_between: true,
-            reorderable_with_buttons: true,
+            without_reordering_buttons: true,
             requires_delete_confirmation: true,
             compact: true,
             table: vec![RepeaterColumn {
@@ -202,20 +193,12 @@ mod tests {
             ..Repeater::default()
         }));
         assert_eq!(
-            (
-                &lines["defaultItems"],
-                &lines["itemNumbers"],
-                &lines["withoutItemLabelTruncation"]
-            ),
-            (&json!(2), &json!(true), &json!(true))
+            (&lines["defaultItems"], &lines["itemNumbers"]),
+            (&json!(2), &json!(true))
         );
         assert_eq!(
-            (
-                &lines["addActionAlignment"],
-                &lines["addBetween"],
-                &lines["reorderableWithButtons"]
-            ),
-            (&json!("end"), &json!(true), &json!(true))
+            (&lines["addBetween"], &lines["withoutReorderingButtons"]),
+            (&json!(true), &json!(true))
         );
         assert_eq!(
             (&lines["requiresDeleteConfirmation"], &lines["compact"]),

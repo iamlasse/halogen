@@ -1,0 +1,28 @@
+{
+    "name": "halogen-media-library",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "build": "vite build && tailwindcss -i css/media-library.css -o dist/media-library.css --minify",
+        "check": "stylelint css/media-library.css dist/media-library.css",
+        "test": "vitest run"
+    },
+    "devDependencies": {
+        "@halogenhq/conformance": "0.10.0-dev.0",
+        "@halogenhq/core": "0.10.0-dev.0",
+        "@inertiajs/core": "^3.12.0",
+        "@tailwindcss/cli": "^4.3.5",
+        "@testing-library/dom": "^10.4.2",
+        "axe-core": "^4.14.1",
+        "jsdom": "^31.3.0",
+        "lit": "^3.3.3",
+        "lucide-static": "1.89.0",
+        "stylelint": "^18.2.0",
+        "tailwindcss": "^4.3.5",
+        "vite": "^8.4.4",
+        "vitest": "^5.1.2"
+    },
+    "engines": {
+        "node": ">=26"
+    }
+}

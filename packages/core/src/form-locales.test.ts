@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { Component, FormLocales } from './contract.gen';
+import type { FormField } from './components';
+import type { Component, FormAction, FormLocales } from './contract.gen';
 import { addressInLocale, fallbackLocale } from './content-locales';
-import { localeMarks, startingLocale } from './form-locales';
+import type { FieldState } from './expr';
+import { inShownLocale, localeMarks, requiredLocales, startingLocale } from './form-locales';
 import { createFormSession } from './form-session';
 import { translator } from './i18n';
 
@@ -92,6 +94,70 @@ describe('a translatable field', () => {
     });
 });
 
+describe('a form in two locales', () => {
+    const both = () => {
+        const form = session({ title: { en: 'Meetup', vi: 'Gặp mặt' } });
+        form.setSecondLocale('vi');
+        return { form, beside: form.inLocale('vi') };
+    };
+
+    it('reads and writes each locale by itself, as one form', () => {
+        const { form, beside } = both();
+        expect(form.inLocale('vi')).toBe(beside);
+        beside.setValue('title', 'Buổi gặp mặt');
+        expect([form.getField('title').value, beside.getField('title').value]).toEqual(['Meetup', 'Buổi gặp mặt']);
+        expect(form.getSnapshot().values.title).toEqual({ en: 'Meetup', vi: 'Buổi gặp mặt' });
+    });
+
+    it('clears the error of the locale that changed alone', () => {
+        const { form, beside } = both();
+        form.setErrors({ 'title.en': 'Too long.', 'title.vi': 'Quá dài.' });
+        expect([form.getField('title').error, beside.getField('title').error]).toEqual(['Too long.', 'Quá dài.']);
+        beside.setValue('title', 'Gặp');
+        expect([form.getField('title').error, beside.getField('title').error]).toEqual(['Too long.', undefined]);
+    });
+
+    it("runs a field's action in the locale that it stands beside", () => {
+        const { form, beside } = both();
+        const action = {
+            name: 'copy_status',
+            transform: { type: 'set', field: 'title', from: 'status', using: 'copy' },
+        } as unknown as FormAction;
+        form.setValue('status', 'Open');
+        beside.runAction(action);
+        expect(form.getSnapshot().values.title).toEqual({ en: 'Meetup', vi: 'Open' });
+    });
+
+    it('trades the two as the first becomes the second, and never shows one twice', () => {
+        const { form } = both();
+        const shown = () => [form.getSnapshot().locale, form.getSnapshot().secondLocale];
+        form.setLocale('vi');
+        expect(shown()).toEqual(['vi', 'en']);
+        form.setSecondLocale('vi');
+        expect(shown()).toEqual(['vi', 'en']);
+        form.setSecondLocale(null);
+        expect(shown()).toEqual(['vi', null]);
+    });
+});
+
+describe('inShownLocale', () => {
+    const t = translator({});
+    const shown = (locale: string, second: string | null, more: object = {}) => {
+        const { label, required } = inShownLocale(
+            { ...title, ...more } as unknown as FormField,
+            [locales, locale, second],
+            t,
+        );
+        return [label, required];
+    };
+
+    it('marks the field as required in the locales that need a value alone', () => {
+        expect(shown('en', null)).toEqual(['Title', true]);
+        expect(shown('vi', null)).toEqual(['Title', false]);
+        expect(shown('vi', null, { requiredLocales: ['en', 'vi'] })).toEqual(['Title', true]);
+    });
+});
+
 describe("a translatable field's suggestion", () => {
     it('is for the locale that shows as it comes, which Accept writes whichever locale shows then', () => {
         const form = session({ title: { en: 'Meetup', vi: 'Gặp mặt' } });
@@ -102,6 +168,17 @@ describe("a translatable field's suggestion", () => {
         expect(form.getField('title').suggestion).toBeUndefined();
         form.acceptSuggestion('title.vi');
         expect(form.getSnapshot().values.title).toEqual({ en: 'Meetup', vi: 'Buổi gặp mặt' });
+    });
+
+    it('is accepted and dismissed by the name of its field, in the locale that the form shows', () => {
+        const form = session({ title: { en: 'Meetup', vi: 'Gặp mặt' } });
+        const suggest = (field: string, value: string) => form.suggest([{ field, label: 'Title', value }]);
+        suggest('title', 'Meetups');
+        suggest('title.vi', 'Buổi gặp mặt');
+        form.acceptSuggestion('title');
+        form.inLocale('vi').dismissSuggestion('title');
+        expect(form.getSnapshot().values.title).toEqual({ en: 'Meetups', vi: 'Gặp mặt' });
+        expect(form.getSnapshot().suggestions).toEqual({});
     });
 
     it('keeps a path that names its locale as it is', () => {
@@ -147,5 +224,26 @@ describe('localeMarks', () => {
             en: { errors: true, missing: false },
             vi: { errors: false, missing: true },
         });
+    });
+});
+
+describe('requiredLocales', () => {
+    const states = new Map<string, FieldState>();
+    const field = (more: object) => ({ ...title, ...more }) as unknown as FormField;
+    const needed = (...fields: FormField[]) => requiredLocales(fields, states, 'edit', locales);
+
+    it("names the locales that the shown fields require, or the form's first, in the form's order", () => {
+        expect(needed(field({}))).toEqual(['en']);
+        expect(needed(field({ requiredLocales: ['vi'] }))).toEqual(['vi']);
+        expect(needed(field({ requiredLocales: ['vi'] }), field({ name: 'body' }))).toEqual(['en', 'vi']);
+        expect(needed(field({ required: false, requiredOn: ['edit'] }))).toEqual(['en']);
+    });
+
+    it('names none for a field that is optional here, hidden, unmarked or in one language', () => {
+        expect(needed(field({ required: false, requiredOn: ['create'] }))).toEqual([]);
+        expect(needed(field({ withoutRequiredMark: true }))).toEqual([]);
+        expect(needed(field({ translatable: false }))).toEqual([]);
+        const hidden = new Map([['title', { hidden: true, required: false, disabled: false }]]);
+        expect(requiredLocales([field({})], hidden, 'edit', locales)).toEqual([]);
     });
 });

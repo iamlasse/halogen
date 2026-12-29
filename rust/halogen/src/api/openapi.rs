@@ -16,20 +16,27 @@ use crate::records::DescribedRecords;
 use crate::resource::{Exposure, Resource};
 use crate::{Panel, PanelId, PanelUser};
 
+const CREATED: &str = "The record, created. A credential or a user who may not read it gets no body and no `ETag`.";
+
 const BEARER: &str = "accessToken";
 
 pub(crate) async fn show<U: PanelUser, I: PanelId>(panel: Inject<Panel<U, I>>) -> laravel::Result<Response> {
     let json = match panel.ai.openapi.get() {
         Some(json) => json.clone(),
         None => {
-            let json = serde_json::to_string(&crate::i18n::in_fallback_locale(|| document(&panel))?)?;
+            let json = serde_json::to_string(&document(&panel)?)?;
             panel.ai.openapi.get_or_init(|| json).clone()
         }
     };
     Ok(([(header::CONTENT_TYPE, "application/json")], json).into_response())
 }
 
+/// The API's document, in English whatever the reader's locale, as it answers every client.
 pub(crate) fn document<U: PanelUser>(panel: &AnyPanel<U>) -> laravel::Result<OpenApi> {
+    crate::i18n::in_locale(crate::i18n::FALLBACK, || describe(panel))
+}
+
+fn describe<U: PanelUser>(panel: &AnyPanel<U>) -> laravel::Result<OpenApi> {
     let mut components = Components::default();
     components.security_schemes.insert(
         BEARER.to_owned(),
@@ -90,16 +97,18 @@ pub(crate) fn document<U: PanelUser>(panel: &AnyPanel<U>) -> laravel::Result<Ope
             record: &record,
             input: input.as_ref(),
             is_nested: resource.identity().parent_model().is_some(),
+            is_versioned: resource.schema().has_version_check(),
         };
-        described.add(&**resource, access, &mut paths);
+        described.add(panel, &**resource, access, &mut paths);
     }
     if let Some(api) = &panel.ai.api {
         if api.has_search {
             insert(&mut paths, "/search".to_owned(), |item| item.get = Some(search()));
         }
         for &name in &api.actions {
+            let is_gated = panel.open_action(name).is_some_and(|action| panel.gates(&action));
             insert(&mut paths, format!("/actions/{name}"), |item| {
-                item.post = Some(panel_action(name));
+                item.post = Some(gated(panel_action(name), is_gated));
             });
         }
     }
@@ -134,26 +143,30 @@ pub(crate) fn is_first<U>(panel: &AnyPanel<U>, resource: &dyn Resource<U>) -> bo
 }
 
 fn server<U: PanelUser>(panel: &AnyPanel<U>) -> Server {
+    // One document answers every host, so its URLs are the application's own and not the request's.
+    let app = laravel::config().app.url.trim_end_matches('/').to_owned();
+    let scheme = app.split_once("://").map_or("https", |(scheme, _)| scheme);
+    let path = panel.path.trim_end_matches('/');
+    let root = match panel.domain.as_deref() {
+        Some(domain) => format!("{scheme}://{domain}{path}"),
+        None => format!("{app}{path}"),
+    };
     let tenancy = &panel.tenancy;
     if !tenancy.is_enabled() {
         return Server {
-            url: panel.root_url("/api"),
+            url: format!("{root}/api"),
             ..Default::default()
         };
     }
     let url = match tenancy.domain.as_deref() {
-        Some(domain) => {
-            let app = laravel::config().app.url.clone();
-            let scheme = app.split_once("://").map_or("https", |(scheme, _)| scheme).to_owned();
-            format!("{scheme}://{domain}{}/api", panel.path.trim_end_matches('/'))
-        }
+        Some(domain) => format!("{scheme}://{domain}{path}/api"),
         None => {
             let prefix = tenancy
                 .route_prefix
                 .as_deref()
                 .map(|prefix| format!("/{prefix}"))
                 .unwrap_or_default();
-            panel.root_url(&format!("{prefix}/{{tenant}}/api"))
+            format!("{root}{prefix}/{{tenant}}/api")
         }
     };
     Server {
@@ -172,6 +185,12 @@ fn server<U: PanelUser>(panel: &AnyPanel<U>) -> Server {
     }
 }
 
+const IF_MATCH_WRITE: &str = "The `ETag` of the version that the client read: without it the write is a `428`, and with \
+                              an older one a `412` that carries the record as it is now.";
+const IF_MATCH_RUN: &str = "For an action that requires the records' versions, the `ETag` of each selected record: \
+                            without it the run is a `428`, and an action of one record with an older one a `412` that \
+                            carries the record as it is now.";
+
 struct Described<'a> {
     slug: &'a str,
     base: &'a str,
@@ -179,15 +198,24 @@ struct Described<'a> {
     record: &'a Schema,
     input: Option<&'a Schema>,
     is_nested: bool,
+    // Whether an answer carries the record's `ETag`, which a write sends back.
+    is_versioned: bool,
 }
 
 impl Described<'_> {
-    fn add<U>(&self, resource: &dyn Resource<U>, access: &Exposure, paths: &mut Paths) {
+    fn add<U: PanelUser>(&self, panel: &AnyPanel<U>, resource: &dyn Resource<U>, access: &Exposure, paths: &mut Paths) {
         let base = self.base;
         let record = format!("{base}/{{key}}");
+        let mut reached = vec![resource];
+        reached.extend(panel.parent_of(resource).map(|parent| &**parent));
+        let is_gated = panel.needs_subscription(&reached);
         if access.reads {
-            insert(paths, base.to_owned(), |item| item.get = Some(self.list()));
-            insert(paths, record.clone(), |item| item.get = Some(self.read()));
+            insert(paths, base.to_owned(), |item| {
+                item.get = Some(gated(self.list(), is_gated))
+            });
+            insert(paths, record.clone(), |item| {
+                item.get = Some(gated(self.read(), is_gated))
+            });
         }
         // A field that the API keeps out is no input of its writes either.
         let fields = || {
@@ -204,27 +232,38 @@ impl Described<'_> {
         };
         if access.creates {
             let body = input(Write::Create);
-            insert(paths, base.to_owned(), |item| item.post = Some(self.create(body)));
+            insert(paths, base.to_owned(), |item| {
+                item.post = Some(gated(self.create(body), is_gated))
+            });
         }
         if access.updates {
-            // An update saves the fields that it sends alone, so none is required.
+            // An update saves the form's fields that it sends alone, so none is required. An input of its own is
+            // decoded whole.
             let mut body = input(Write::Edit);
-            body.remove("required");
-            insert(paths, record.clone(), |item| item.patch = Some(self.update(body)));
+            if self.input.is_none() {
+                body.remove("required");
+            }
+            insert(paths, record.clone(), |item| {
+                item.patch = Some(gated(self.update(body), is_gated))
+            });
         }
         if access.deletes {
-            insert(paths, record.clone(), |item| item.delete = Some(self.delete()));
+            insert(paths, record.clone(), |item| {
+                item.delete = Some(gated(self.delete(), is_gated))
+            });
         }
         for &name in access.actions().iter().chain(access.bulk_actions()) {
             let is_bulk = access.bulk_actions().contains(&name);
             insert(paths, format!("{base}/actions/{name}"), |item| {
-                item.post = Some(self.action(name, is_bulk));
+                item.post = Some(gated(self.action(name, is_bulk), is_gated));
             });
         }
         for &relation in access.relation_managers() {
+            let related = panel.related_by(resource, relation);
+            let is_gated = is_gated || related.is_some_and(|related| panel.needs_subscription(&[&**related]));
             insert(paths, format!("{record}/relationships/{relation}"), |item| {
-                item.post = Some(self.relationship(relation, "attach"));
-                item.delete = Some(self.relationship(relation, "detach"));
+                item.post = Some(gated(self.relationship(relation, "attach"), is_gated));
+                item.delete = Some(gated(self.relationship(relation, "detach"), is_gated));
             });
         }
     }
@@ -241,6 +280,18 @@ impl Described<'_> {
             parameters,
             ..Default::default()
         }
+    }
+
+    // Gives `operation` the `If-Match` that `description` describes, and answers the statuses that refuse it, with those
+    // of a version that is missing or old. A resource without its version check asks for neither.
+    fn over_version(&self, operation: &mut Operation, description: &str, statuses: &[u16]) -> Vec<u16> {
+        let mut statuses = statuses.to_vec();
+        if self.is_versioned {
+            operation.parameters.push(header_parameter("If-Match", description));
+            statuses.extend([412, 428]);
+            statuses.sort_unstable();
+        }
+        statuses
     }
 
     fn list(&self) -> Operation {
@@ -277,9 +328,15 @@ impl Described<'_> {
                 "`true` for the summaries of the columns that the list sums up.",
                 json!({ "type": "boolean" }),
             ),
+            ("tab", "One of the list's tabs, by name.", json!({ "type": "string" })),
             (
-                "read",
-                "One of the list's tabs or lenses, by name.",
+                "lens",
+                "One of the resource's lenses, by name, in place of a tab.",
+                json!({ "type": "string" }),
+            ),
+            (
+                "locale",
+                "The content locale that translatable columns show, as in `vi`.",
                 json!({ "type": "string" }),
             ),
         ] {
@@ -309,20 +366,21 @@ impl Described<'_> {
     fn read(&self) -> Operation {
         let mut operation = self.operation("read", format!("Read one of the {}", self.slug));
         operation.parameters.push(path_parameter("key", "The record's key."));
-        operation.parameters.push(header_parameter(
-            "If-None-Match",
-            "The `ETag` of the version that the client holds, which answers `304` when it is still the record's.",
-        ));
-        operation.responses = Some(responses(
-            [
-                (200, json_response("The record.", self.record.clone().to_value(), true)),
-                (
-                    304,
-                    plain_response("The record hasn't changed since the version that `If-None-Match` names."),
-                ),
-            ],
-            &[401, 403, 404, 429],
-        ));
+        let mut answers = vec![(
+            200,
+            json_response("The record.", self.record.clone().to_value(), self.is_versioned),
+        )];
+        if self.is_versioned {
+            operation.parameters.push(header_parameter(
+                "If-None-Match",
+                "The `ETag` of the version that the client holds, which answers `304` when it is still the record's.",
+            ));
+            answers.push((
+                304,
+                plain_response("The record hasn't changed since the version that `If-None-Match` names."),
+            ));
+        }
+        operation.responses = Some(responses(answers, &[401, 403, 404, 429]));
         operation
     }
 
@@ -332,9 +390,9 @@ impl Described<'_> {
         operation.responses = Some(responses(
             [(
                 201,
-                json_response("The record, created.", self.record.clone().to_value(), true),
+                json_response(CREATED, self.record.clone().to_value(), self.is_versioned),
             )],
-            &[401, 403, 404, 422, 429],
+            &[401, 403, 404, 409, 422, 429],
         ));
         operation
     }
@@ -342,20 +400,24 @@ impl Described<'_> {
     fn update(&self, body: Schema) -> Operation {
         let mut operation = self.operation("update", format!("Update one of the {}", self.slug));
         operation.parameters.push(path_parameter("key", "The record's key."));
-        operation.parameters.push(if_match());
+        let refusals = self.over_version(&mut operation, IF_MATCH_WRITE, &[401, 403, 404, 409, 422, 429]);
         operation.request_body = Some(request_body(body.to_value()));
         operation.responses = Some(responses(
             [
                 (
                     200,
-                    json_response("The record, updated.", self.record.clone().to_value(), true),
+                    json_response(
+                        "The record, updated.",
+                        self.record.clone().to_value(),
+                        self.is_versioned,
+                    ),
                 ),
                 (
                     204,
-                    plain_response("The record is updated, and out of what the user may read."),
+                    plain_response("The record is updated, and out of what the user or the credential may read."),
                 ),
             ],
-            &[401, 403, 404, 412, 422, 428, 429],
+            &refusals,
         ));
         operation
     }
@@ -363,11 +425,8 @@ impl Described<'_> {
     fn delete(&self) -> Operation {
         let mut operation = self.operation("delete", format!("Delete one of the {}", self.slug));
         operation.parameters.push(path_parameter("key", "The record's key."));
-        operation.parameters.push(if_match());
-        operation.responses = Some(responses(
-            [(204, plain_response("The record is deleted."))],
-            &[401, 403, 404, 412, 428, 429],
-        ));
+        let refusals = self.over_version(&mut operation, IF_MATCH_WRITE, &[401, 403, 404, 409, 429]);
+        operation.responses = Some(responses([(204, plain_response("The record is deleted."))], &refusals));
         operation
     }
 
@@ -390,7 +449,11 @@ impl Described<'_> {
                             "all": { "const": true },
                             "filters": { "type": "object" },
                             "search": { "type": "string" },
-                            "read": { "type": "string", "description": "One of the list's tabs or lenses, by name." },
+                            "tab": { "type": "string", "description": "One of the list's tabs, by name." },
+                            "lens": {
+                                "type": "string",
+                                "description": "One of the resource's lenses, by name, in place of a tab.",
+                            },
                             "except": { "type": "array", "items": { "type": "string" } },
                         },
                         "required": ["all"],
@@ -406,21 +469,19 @@ impl Described<'_> {
                 "additionalProperties": false,
             })
         };
-        operation.request_body = Some(request_body(json!({
+        let mut body = json!({
             "type": "object",
             "properties": {
                 "selection": selection,
                 "input": { "type": "object", "description": "The action's input, as its modal takes it." },
             },
             "additionalProperties": false,
-        })));
-        let mut parameters = vec![header_parameter(
-            "If-Match",
-            "For an action that requires the records' versions, the `ETag` of each selected record: without it the \
-             run is a `428`, and an action of one record with an older one a `412` that carries the record as it is \
-             now.",
-        )];
-        operation.parameters.append(&mut parameters);
+        });
+        if is_bulk {
+            body["required"] = json!(["selection"]);
+        }
+        operation.request_body = Some(request_body(body));
+        let refusals = self.over_version(&mut operation, IF_MATCH_RUN, &[401, 403, 404, 406, 409, 422, 423, 429]);
         operation.responses = Some(responses(
             [
                 (
@@ -433,7 +494,7 @@ impl Described<'_> {
                 ),
                 (202, accepted()),
             ],
-            &[401, 403, 404, 406, 412, 422, 423, 428, 429],
+            &refusals,
         ));
         operation
     }
@@ -441,7 +502,7 @@ impl Described<'_> {
     fn relationship(&self, relation: &str, verb: &str) -> Operation {
         let mut operation = self.operation(
             &format!("relationships.{relation}.{verb}"),
-            format!("{} records of `{relation}`", capitalized(verb)),
+            format!("{} records of `{relation}`", verb.upper_first()),
         );
         operation.parameters.push(path_parameter("key", "The record's key."));
         operation.request_body = Some(request_body(match verb {
@@ -745,14 +806,6 @@ fn header_parameter(name: &str, description: &str) -> ReferenceOr<Parameter> {
     })
 }
 
-fn if_match() -> ReferenceOr<Parameter> {
-    header_parameter(
-        "If-Match",
-        "The `ETag` of the version that the client read: without it the write is a `428`, and with an older one \
-         a `412` that carries the record as it is now.",
-    )
-}
-
 fn request_body(schema: Value) -> ReferenceOr<RequestBody> {
     ReferenceOr::Item(RequestBody {
         content: [(
@@ -821,7 +874,7 @@ fn header_of(description: &str) -> Header {
     }
 }
 
-fn responses<const N: usize>(own: [(u16, Answer); N], problems: &[u16]) -> Responses {
+fn responses(own: impl IntoIterator<Item = (u16, Answer)>, problems: &[u16]) -> Responses {
     let mut responses = Responses::default();
     for (status, response) in own {
         responses
@@ -837,12 +890,13 @@ fn responses<const N: usize>(own: [(u16, Answer); N], problems: &[u16]) -> Respo
     responses
 }
 
-fn capitalized(word: &str) -> String {
-    let mut chars = word.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+// An operation that a tenant without a subscription gets a `402` from.
+fn gated(mut operation: Operation, is_gated: bool) -> Operation {
+    if let (true, Some(responses)) = (is_gated, &mut operation.responses) {
+        let problem = ReferenceOr::ref_("#/components/responses/Problem");
+        responses.responses.insert(StatusCode::Code(402), problem);
+    }
+    operation
 }
 
 #[cfg(test)]

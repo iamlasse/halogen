@@ -1,8 +1,8 @@
 // How the renderer's bundle reaches the browser on the posts list and the post form: every script and the stylesheet
 // arrive compressed and `immutable`, the locale's messages included, each the same file in every encoding. Then the
-// Calendar, the demo's asset module's page: the entry and each shared module load once, at their content hashes, no
-// chunk imports them, and the module's registry is the panel's own. On React, the module's imports resolve to the
-// panel's own React and Inertia router. It changes nothing on the server.
+// dashboard, whose next meetup the demo's asset module registers: the entry and each shared module load once, at their
+// content hashes, no chunk imports them, and the module's registry is the panel's own, as are the framework and the
+// Inertia router that its imports resolve to. It changes nothing on the server.
 import type { Page, Response } from '@playwright/test';
 
 import { expect, openDashboard, staff, test } from './support';
@@ -35,13 +35,13 @@ async function expectCompressedAndImmutable(responses: Response[]): Promise<void
     }
 }
 
-// The Calendar opens once the dashboard's components have loaded, so that only its own document counts.
-async function calendarScripts(page: Page, renderer: string): Promise<URL[]> {
+// The dashboard opens again once its components have loaded, so that only its own document counts.
+async function dashboardScripts(page: Page, renderer: string): Promise<URL[]> {
     await openDashboard(page);
     await page.waitForLoadState('networkidle');
     const responses = bundle(page, renderer);
-    await page.goto('/admin/forge/calendar');
-    await page.getByRole('table', { name: /^Posts and meetups in / }).waitFor();
+    await page.goto('/admin/forge');
+    await page.locator('[data-next-meetup]').waitFor();
     await page.waitForLoadState('networkidle');
     return responses.map((response) => new URL(response.url())).filter((url) => url.pathname.endsWith('.js'));
 }
@@ -84,7 +84,7 @@ test("the bundle's delivery", async ({ page, renderer }) => {
 });
 
 test("the host's asset module shares the panel's modules and registry", async ({ page, renderer }) => {
-    const scripts = await calendarScripts(page, renderer);
+    const scripts = await dashboardScripts(page, renderer);
 
     // The entry and each module of the import map load once, at their content hashes, and no chunk imports one of
     // them, which would load a second instance of it at the URL without its hash.
@@ -108,23 +108,52 @@ test("the host's asset module shares the panel's modules and registry", async ({
         ).not.toMatch(/["'](?:\.{1,2}\/)+(?:app|runtime\/[\w-]+)\.js["']/);
     }
 
-    // `@halogenhq/core/registry` resolves to the registry where the asset module registered the Calendar.
+    // `@halogenhq/core/registry` resolves to the registry where the asset module registered the next meetup.
     const registered = await page.evaluate(async () => {
         const specifier = '@halogenhq/core/registry';
         const registry = await import(specifier);
         try {
-            registry.registerHalogenPage('Calendar', () => Promise.resolve({ default: () => null }));
+            registry.registerHalogenComponent('NextMeetup', () => Promise.resolve({ default: () => null }));
             return '';
         } catch (error) {
             return String(error);
         }
     });
     expect(registered, "the host's registry is the one where the asset module registered").toContain(
-        'Another module already registered Calendar',
+        'Another module already registered NextMeetup',
     );
 });
 
-test("the host's asset module shares the panel's React and router", { tag: '@react' }, async ({ page, renderer }) => {
+// What the import map gives a host's module of each renderer's framework: its entry in the bundle, and the adapter whose
+// router makes the panel's visits.
+const FRAMEWORKS: Record<string, { entry: string; adapter: string }> = {
+    react: { entry: 'react-jsx-runtime', adapter: '@inertiajs/react' },
+    vue: { entry: 'vue', adapter: '@inertiajs/vue3' },
+    svelte: { entry: 'svelte-internal-client', adapter: '@inertiajs/svelte' },
+};
+
+test("the host's asset module shares the panel's framework and router", async ({ page, renderer }) => {
+    const { entry, adapter } = FRAMEWORKS[renderer];
+    const scripts = await dashboardScripts(page, renderer);
+    expect(
+        entries(scripts, renderer).map((url) => url.pathname),
+        "the module's imports load the import map's modules",
+    ).toContain(`/vendor/halogen-${renderer}/runtime/${entry}.js`);
+
+    await page.evaluate(async (specifier) => {
+        const { router } = await import(specifier);
+        window.e2eDocument = 'kept';
+        router.visit('/admin/forge/posts');
+    }, adapter);
+    await page.waitForURL('/admin/forge/posts');
+    await expect(page.getByRole('table', { name: 'Posts', exact: true })).toBeVisible();
+    expect(
+        await page.evaluate(() => window.e2eDocument),
+        "the host's router makes the panel's visit, with no document swap",
+    ).toBe('kept');
+});
+
+test("the host's React is the one that the panel renders with", { tag: '@react' }, async ({ page, renderer }) => {
     await page.addInitScript(() => {
         const renderers: { currentDispatcherRef: unknown }[] = [];
         Object.assign(window, {
@@ -140,25 +169,11 @@ test("the host's asset module shares the panel's React and router", { tag: '@rea
             },
         });
     });
-    const scripts = await calendarScripts(page, renderer);
-    expect(
-        entries(scripts, renderer).map((url) => url.pathname),
-        "the Calendar's imports load the import map's modules",
-    ).toEqual(
-        expect.arrayContaining([
-            `/vendor/halogen-${renderer}/runtime/react.js`,
-            `/vendor/halogen-${renderer}/runtime/inertia-react.js`,
-        ]),
-    );
-
-    // `react` and `@inertiajs/react` resolve to the panel's own instances: the React that the panel's one React DOM
-    // renders with, and the router of its visits.
+    await dashboardScripts(page, renderer);
     const shared = await page.evaluate(async () => {
-        const specifiers = ['react', '@inertiajs/react'];
-        const [react, inertia] = await Promise.all(specifiers.map((specifier) => import(specifier)));
+        const specifier = 'react';
+        const react = await import(specifier);
         const renderers = window.__REACT_DEVTOOLS_GLOBAL_HOOK__?.renderers ?? [];
-        window.e2eDocument = 'kept';
-        inertia.router.visit('/admin/forge/posts');
         return {
             renderers: renderers.length,
             react:
@@ -167,11 +182,5 @@ test("the host's asset module shares the panel's React and router", { tag: '@rea
         };
     });
     expect(shared.renderers, 'one React DOM renders the panel').toBe(1);
-    expect(shared.react, "the host's React is the one the panel renders with").toBe(true);
-    await page.waitForURL('/admin/forge/posts');
-    await expect(page.getByRole('table', { name: 'Posts', exact: true })).toBeVisible();
-    expect(
-        await page.evaluate(() => window.e2eDocument),
-        "the host's router makes the panel's visit, with no document swap",
-    ).toBe('kept');
+    expect(shared.react).toBe(true);
 });

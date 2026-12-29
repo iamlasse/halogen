@@ -17,6 +17,24 @@ type SavedView struct {
 	State TableState `json:"state"`
 }
 
+// SavedViewLink is a view that the command palette opens, of any list that the user may open. `GET
+// {panel}/saved-views` answers them all: the user's own, then those that others share, each in name
+// order. A list under one record, such as a relation manager's, has none here.
+type SavedViewLink struct {
+	// ID is the view's key, a ULID.
+	ID string `json:"id"`
+	// IsOwn is whether the view is the user's own.
+	IsOwn bool `json:"isOwn"`
+	// ListLabel is what the menu calls the list.
+	ListLabel string `json:"listLabel"`
+	// ListURL is the path of the list, without a query.
+	ListURL string `json:"listUrl"`
+	// Name is the view's name.
+	Name string `json:"name"`
+	// State is what the view applies, through the table's whitelist as it stands.
+	State TableState `json:"state"`
+}
+
 // SavedViewWrite is the JSON body that saves a list's state as a view, `POST
 // {resource}/saved-views`, which needs a Name, or changes one of the user's views, `PATCH
 // {resource}/saved-views/{id}`, which keeps what it leaves out.
@@ -50,6 +68,32 @@ type SortLevel struct {
 	// Name is the column or the group.
 	Name string `json:"name"`
 }
+
+// ListLayout is a layout of a list's records in place of its rows.
+type ListLayout string
+
+// The values of ListLayout.
+const (
+	// The columns of the table's Board.
+	ListLayoutBoard ListLayout = "board"
+	// The table's Calendar.
+	ListLayoutCalendar ListLayout = "calendar"
+)
+
+// CalendarView is what a calendar shows around its date.
+type CalendarView string
+
+// The values of CalendarView.
+const (
+	// The date's month, in whole weeks.
+	CalendarViewMonth CalendarView = "month"
+	// The date's week.
+	CalendarViewWeek CalendarView = "week"
+	// The date alone.
+	CalendarViewDay CalendarView = "day"
+	// The date's month as a list, by day.
+	CalendarViewAgenda CalendarView = "agenda"
+)
 
 // TableDensity is how much room a table's rows take.
 type TableDensity string
@@ -89,12 +133,27 @@ type TableQuery struct {
 	// Group is the group that keeps the records together, which orders them before the sort,
 	// `?group=stage` or `?group=-stage` for the groups from the highest value down.
 	Group *SortLevel `json:"group"`
+	// Calendar is what the calendar shows, `?calendar=week`, or else its default view. The other
+	// layouts have none.
+	Calendar CalendarView `json:"calendar,omitzero"`
+	// Date is the date that the calendar shows, `?date=2026-12-24`, or else today in the panel's time
+	// zone. The other layouts have none.
+	Date string `json:"date,omitzero"`
+	// Layout is the layout in place of the rows, `?layout=board` or `?layout=calendar`, which the
+	// table must offer.
+	Layout ListLayout `json:"layout,omitzero"`
+	// Limits is how many records each column of the board shows, by its value, `?limits[draft]=50`:
+	// one page of the table's page size for a column without one. The column of the records without a
+	// value has the empty key.
+	Limits map[string]int64 `json:"limits,omitempty"`
 	// Locale is the content locale that the table's translatable columns show, `?locale=..`: one of
 	// the table's `locales`, or else their `active`. A table without translatable columns has none.
 	Locale string `json:"locale,omitzero"`
-	// Page is the page, `?page=..`.
+	// Page is the page that the query string asks for, `?page=..`, or nil when it asks for none: the
+	// paginator holds the one shown.
 	Page *int64 `json:"page"`
-	// PerPage is the page size, `?per_page=..`.
+	// PerPage is the page size that the query string asks for, `?per_page=..`, or the table's default
+	// for one that it doesn't offer; nil when it asks for none.
 	PerPage *int64 `json:"perPage"`
 	// Search is the search, `?search=..`.
 	Search *string `json:"search"`
@@ -197,6 +256,8 @@ const (
 	QueryOperatorIsMonth QueryOperator = "is_month"
 	// The date is in the rule's year.
 	QueryOperatorIsYear QueryOperator = "is_year"
+	// The date is in the days that the rule's DateRange names.
+	QueryOperatorIsRange QueryOperator = "is_range"
 	// The boolean is true.
 	QueryOperatorIsTrue QueryOperator = "is_true"
 	// The value is one of the rule's choices.

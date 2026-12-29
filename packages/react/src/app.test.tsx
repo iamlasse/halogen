@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { visitOptions, type Action, type AssetModule, type RenderHookProps } from '@halogenhq/core';
-import { registerHalogenComponent, registerHalogenPage } from '@halogenhq/core/registry';
+import { registerHalogenComponent, registerHalogenElement, registerHalogenPage } from '@halogenhq/core/registry';
 import type { Page, SharedPageProps } from '@inertiajs/core';
 import { createInertiaApp, router, usePage } from '@inertiajs/react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import AppLayout from '@/layouts/app-layout';
 import AuthLayout from '@/layouts/auth-layout';
 import { pages } from '@/lib/pages';
+import { PanelProvider } from '@/lib/panel-context';
 import type { CustomPage } from '@/lib/registry';
 import { english } from '@/test/catalog';
 import type { PageLayout } from '@/types';
@@ -32,6 +33,10 @@ vi.mock('@halogenhq/core', async (original) => {
         followSession: (toasts: Parameters<typeof core.followSession>[0]) => (
             boot.push('followSession'),
             core.followSession(toasts)
+        ),
+        followVersion: (show: Parameters<typeof core.followVersion>[0]) => (
+            boot.push('followVersion'),
+            core.followVersion(show)
         ),
     };
 });
@@ -112,7 +117,7 @@ afterEach(() => {
 
 describe('the app', () => {
     it('counts the visits and follows the page and the session before Inertia starts', () => {
-        expect(boot).toEqual(['trackVisits', 'followPage', 'followSession', 'createInertiaApp']);
+        expect(boot).toEqual(['trackVisits', 'followPage', 'followSession', 'followVersion', 'createInertiaApp']);
     });
 
     it("sends core's headers with each visit", () => {
@@ -162,7 +167,7 @@ describe("a page's layout", () => {
     it("is the panel's on a member's error page, and none on anyone else's", async () => {
         const error = { status: 404, message: '' };
         const { own, fallback } = await visit('Halogen/Error', { error, auth: { user: { name: 'Ada' } } });
-        expect(own).toMatchObject({ title: 'Not found' });
+        expect(own).toMatchObject({ title: 'Page not found' });
         expect(fallback).toBe(AppLayout);
 
         expect((await visit('Halogen/Error', { error, auth: { user: null } })).fallback).toBeNull();
@@ -236,36 +241,63 @@ describe("a host's page that doesn't render", () => {
         return panelLayout(Component.layout(props));
     }
 
-    it('is the panel’s error page, which names the page and the asset module that failed to load', async () => {
-        vi.spyOn(console, 'error').mockImplementation(() => {});
+    it('is the panel’s error page, which offers to reload a page whose asset module failed to load', async () => {
+        vi.spyOn(window, 'reportError').mockImplementation(() => {});
         const layout = await missingPage('ReportsPage', [{ url: '/build/missing-extensions.js' }]);
 
-        expect(layout.title).toBe('Not found');
-        expect(layout.description).toBe(
-            "ReportsPage can't show, since the asset module /build/missing-extensions.js failed to load.",
-        );
+        expect(layout.title).toBe("This page didn't load");
+        expect(layout.description).toBe("This part didn't load. Reload the page.");
+        expect(screen.getByRole('button', { name: 'Reload page' })).toBeTruthy();
+    });
+
+    it('is not found for a page that no asset module registers', async () => {
+        vi.spyOn(window, 'reportError').mockImplementation(() => {});
+        const layout = await missingPage('ReportsPage', []);
+
+        expect(layout.title).toBe('Page not found');
+        expect(layout.description).toBe("This part didn't load. Reload the page.");
         expect(screen.getByRole('link', { name: 'Go to Dashboard' })).toBeTruthy();
     });
 
-    it('names the page that no asset module registers', async () => {
-        const layout = await missingPage('ReportsPage', []);
-
-        expect(layout.description).toBe('No asset module registers ReportsPage, since the panel loads none.');
-    });
-
     it('says when the code of a registered page fails to load, and offers to load it again', async () => {
-        vi.spyOn(console, 'error').mockImplementation(() => {});
+        vi.spyOn(window, 'reportError').mockImplementation(() => {});
         registerHalogenPage('BrokenPage', () => Promise.reject(new Error('404')));
         const layout = await missingPage('BrokenPage', []);
 
         expect(layout.title).toBe("This page didn't load");
-        expect(layout.description).toBe('The code of BrokenPage failed to load. Reload the page to try again.');
+        expect(layout.description).toBe("This part didn't load. Check your connection and try again.");
         expect(screen.queryByRole('link', { name: 'Go to Dashboard' })).toBeNull();
         const reload = vi.fn();
         vi.spyOn(window, 'location', 'get').mockReturnValue({ ...window.location, reload });
-        fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Reload page' }));
         expect(reload).toHaveBeenCalledOnce();
     });
+});
+
+it("loads the code of a page's custom element again on request", async () => {
+    vi.spyOn(window, 'reportError').mockImplementation(() => {});
+    const load = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockImplementation(async () => customElements.define('forge-map', class extends HTMLElement {}));
+    registerHalogenElement('MapPage', 'forge-map', load);
+    const props = { title: 'Map', props: {}, panel: { path: '/admin', locale: 'en', catalogUrl: english } };
+    vi.mocked(usePage).mockReturnValue({ url: '/admin/map', props } as unknown as ReturnType<typeof usePage>);
+    const MapPage: ComponentType<object> = await resolve('MapPage', {
+        component: 'MapPage',
+        props,
+        url: '/admin/map',
+    } as unknown as Page<SharedPageProps>);
+    const { container } = await act(async () =>
+        render(
+            <PanelProvider>
+                <MapPage {...props} />
+            </PanelProvider>,
+        ),
+    );
+    expect(screen.getByRole('alert').textContent).toContain("This part didn't load.");
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Try again' })));
+    expect(container.querySelector('forge-map')).not.toBeNull();
 });
 
 describe("a page's render hooks", () => {

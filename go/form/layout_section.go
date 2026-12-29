@@ -9,6 +9,7 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/names"
@@ -41,15 +42,14 @@ type Section struct {
 	components       []Component
 }
 
-// NewSection returns a section headed by heading, words or a catalog's
-// label, which reads in the request's locale:
+// NewSection returns a section headed by heading:
 //
 //	form.NewSection("Publishing").Schema(form.NewToggle(&p.Published))
 func NewSection[T i18n.Words](heading T) *Section {
 	words, key := messages.WordsOf(heading)
 	s := &Section{heading: words}
 	s.texts.set("heading", key)
-	s.self = s
+	s.self, s.site = s, callsite.Here()
 
 	return s
 }
@@ -61,8 +61,7 @@ func (s *Section) Schema(components ...Component) *Section {
 	return s
 }
 
-// Description sets the text under the heading: words, or a catalog's
-// label, which reads in the request's locale.
+// Description sets the text under the heading.
 func (s *Section) Description[T i18n.Words](description T) *Section {
 	var key *i18n.Label
 	s.description, key = messages.WordsOf(description)
@@ -95,7 +94,7 @@ func (s *Section) ResponsiveColumns(columns schema.Responsive[int]) *Section {
 }
 
 // Aside puts the heading and the description beside the components, from the
-// md container size up, rather than above them.
+// 3xl container size up, rather than above them.
 func (s *Section) Aside() *Section {
 	s.aside = true
 
@@ -195,30 +194,30 @@ func (s *Section) bindWithin(probe *bind.Probe, outer visibility) (schema.Compon
 		shown.lazy = names.Kebab(s.heading)
 		lazy = &shown.lazy
 	}
-	children, inputs, childErr := bindChildren(probe, shown, what, s.components)
+	children, inputs, childErr := bindChildren(probe, shown, s.components)
 	var formHeader []Action
 	var recordHeader []bind.HeaderAction
 	var problems []error
-	for i, action := range s.headerActions {
+	for _, action := range s.headerActions {
 		record, ok := action.(RecordHeaderAction)
 		if !ok {
 			formHeader = append(formHeader, action)
 			continue
 		}
 		if !outer.infolist {
-			problems = append(problems, fmt.Errorf("%s's header action %d is a record action, which only an infolist's section shows: add a form action", what, i+1))
+			problems = append(problems, fmt.Errorf("%s's header has a record action, which only an infolist's section shows: add a form action", what))
 			continue
 		}
 		bound, err := record.BindHeaderAction(probe)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("%s's header action %d: %w", what, i+1, err))
+			problems = append(problems, callsite.Within(what+"'s header action", err))
 			continue
 		}
 		recordHeader = append(recordHeader, bound)
 	}
 	formActions, words, headerErr := bindActions(probe, "", formHeader)
 	if headerErr != nil {
-		problems = append(problems, fmt.Errorf("%s's header actions: %w", what, headerErr))
+		problems = append(problems, callsite.Within(what+"'s header actions", headerErr))
 	}
 	var headerActions []schema.SectionHeaderAction
 	for _, action := range formActions {
@@ -226,7 +225,7 @@ func (s *Section) bindWithin(probe *bind.Probe, outer visibility) (schema.Compon
 	}
 	footerActions, footerWords, footerErr := s.bindFooter(probe)
 	if footerErr != nil {
-		problems = append(problems, fmt.Errorf("%s's footer actions: %w", what, footerErr))
+		problems = append(problems, callsite.Within(what+"'s footer actions", footerErr))
 	}
 
 	component, _, err := builtin(schema.BuiltinComponent{Section: &schema.Section{
@@ -259,8 +258,9 @@ func (s *Section) bindWithin(probe *bind.Probe, outer visibility) (schema.Compon
 		words = actionWords{}
 	}
 	maps.Copy(words, footerWords)
-	words.mark(&component, outer, map[string]func(ctx context.Context) any{
-		"headerActions": func(ctx context.Context) any {
+	props := map[string]func(ctx context.Context) any{}
+	if len(headerActions) > 0 {
+		props["headerActions"] = func(ctx context.Context) any {
 			worded := slices.Clone(headerActions)
 			for i, action := range worded {
 				if action.Form != nil {
@@ -268,8 +268,10 @@ func (s *Section) bindWithin(probe *bind.Probe, outer visibility) (schema.Compon
 				}
 			}
 			return worded
-		},
-		"footerActions": func(ctx context.Context) any {
+		}
+	}
+	if len(footerActions) > 0 {
+		props["footerActions"] = func(ctx context.Context) any {
 			worded := slices.Clone(footerActions)
 			for i, action := range worded {
 				if action.Form != nil {
@@ -277,8 +279,9 @@ func (s *Section) bindWithin(probe *bind.Probe, outer visibility) (schema.Compon
 				}
 			}
 			return worded
-		},
-	})
+		}
+	}
+	words.mark(&component, outer, props)
 
 	return component, inputs, err
 }
@@ -289,17 +292,20 @@ func (s *Section) bindWithin(probe *bind.Probe, outer visibility) (schema.Compon
 // own.
 type RecordHeaderAction interface {
 	Action
-	BindHeaderAction(probe *bind.Probe) (bind.HeaderAction, error)
+	headerActionBinder
 }
+
+// Its own name keeps the binder's type out of the documentation.
+type headerActionBinder = bind.HeaderActionBinder
 
 func (s *Section) bindFooter(probe *bind.Probe) ([]schema.SectionFooterAction, actionWords, error) {
 	var footer []schema.SectionFooterAction
 	var words actionWords
 	var problems []error
-	for i, action := range s.footerActions {
-		bound, err := action.BindFormAction(probe)
+	for _, action := range s.footerActions {
+		bound, err := action.BindFormAction(probe, runState)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("action %d: %w", i+1, err))
+			problems = append(problems, err)
 			continue
 		}
 		if bound.Section != "" {
@@ -335,7 +341,7 @@ func NewFieldset[T i18n.Words](label T) *Fieldset {
 	words, key := messages.WordsOf(label)
 	f := &Fieldset{label: words, columns: grid.Columns(2)}
 	f.texts.set("label", key)
-	f.self = f
+	f.self, f.site = f, callsite.Here()
 
 	return f
 }

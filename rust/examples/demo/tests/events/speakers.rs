@@ -15,8 +15,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use serde_json::{Value, json};
 
-use crate::support::{forge, staff};
-use crate::{ENDS_AT, STARTS_AT, error_names, input, saved};
+use crate::support::{error_names, forge, staff};
+use crate::{ENDS_AT, STARTS_AT, input, saved};
 
 fn speaker(name: &str) -> Speaker {
     Speaker {
@@ -94,6 +94,10 @@ async fn a_repeater_describes_its_item_form_to_the_page(app: Application) -> lar
     assert_eq!(
         speakers["children"][5]["requiredWhen"],
         json!({ "op": "isTrue", "field": "keynote" })
+    );
+    assert_eq!(
+        speakers["children"][4]["hiddenWhen"],
+        json!({ "op": "eq", "field": "../kind", "value": "social" })
     );
     Ok(())
 }
@@ -287,11 +291,11 @@ async fn the_view_page_shows_the_speakers_as_a_running_order(app: Application) -
         .await
         .assert_halogen();
     view.component("Halogen/Resources/View")
-        .equals("resource.infolist.components.11.component", "RepeatableEntry")
-        .equals("resource.infolist.components.11.name", "speakers")
-        .equals("resource.infolist.components.11.table.0.label", "Speaker")
-        .equals("resource.infolist.components.11.table.3.hiddenHeaderLabel", true)
-        .equals("resource.infolist.components.11.children.3.iconOnly", true)
+        .equals("resource.infolist.components.14.component", "RepeatableEntry")
+        .equals("resource.infolist.components.14.name", "speakers")
+        .equals("resource.infolist.components.14.table.0.label", "Speaker")
+        .equals("resource.infolist.components.14.table.3.hiddenHeaderLabel", true)
+        .equals("resource.infolist.components.14.children.3.iconOnly", true)
         .equals("record.speakers.0.values.name", "Linh")
         .equals("record.speakers.0.values.keynote", true)
         .equals("record.speakers.1.values.name", "Grace")

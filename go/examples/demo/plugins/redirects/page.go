@@ -2,14 +2,16 @@ package redirects
 
 import (
 	"context"
-	"strconv"
+	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/cache"
 	"go.laravel.com/db"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen"
@@ -25,7 +27,7 @@ type LinksOverview struct {
 	Link string `json:"link"`
 	// Answer is where the link that the user checked last leads.
 	Answer string `json:"answer"`
-	// PostLinks is where the website serves a post, as /posts/{slug}.
+	// PostLinks is where the website serves the posts, as /read/….
 	PostLinks string `json:"post_links"`
 	Kept      int    `json:"kept"`
 }
@@ -39,21 +41,21 @@ const checkedFor = time.Hour
 // under the link, which stays in its field for the next try. Checking
 // changes nothing, so the activity log leaves it out.
 func checkLinkPage[U User](policy policy[U]) *halogen.Page[LinksOverview, U] {
-	return halogen.NewPage[LinksOverview](Text.Label("check.title"), policy.viewAny).
+	return halogen.NewPage[LinksOverview]("Check a link", policy.viewAny).
 		Slug("check-link").
 		NavigationIcon(schema.IconSearch).
-		SubmitLabel(Text.Label("check.submit")).
+		SubmitLabel("Check").
 		WithoutActivityLog().
 		Form(func(o *LinksOverview) *form.Form {
 			return form.New(
 				form.NewTextInput(&o.Link).
-					Label(Text.Label("check.link")).
+					Label("Link").
 					Required().
 					MaxLength(2048).
-					HelperText(Text.Label("check.link_help")),
-				entries.NewTextEntry(&o.Answer).Label(Text.Label("check.answer")).Placeholder(Text.Label("check.answer_placeholder")),
-				entries.NewTextEntry(&o.PostLinks).Label(Text.Label("check.post_links")),
-				entries.NewTextEntry(&o.Kept).Label(Text.Label("check.old_links_kept")),
+					HelperText("For example, https://theforge.example/read/forge/a-headline"),
+				entries.NewTextEntry(&o.Answer).Label("Where it leads").Placeholder("Check a link to see where it leads"),
+				entries.NewTextEntry(&o.PostLinks).Label("Post links"),
+				entries.NewTextEntry(&o.Kept).Label("Old links kept"),
 			)
 		}).
 		MountFunc(func(ctx context.Context, user *U) (*LinksOverview, error) {
@@ -61,7 +63,7 @@ func checkLinkPage[U User](policy policy[U]) *halogen.Page[LinksOverview, U] {
 			if err != nil {
 				return nil, err
 			}
-			overview := &LinksOverview{PostLinks: configOf(ctx).PostPath + "{slug}", Kept: kept}
+			overview := &LinksOverview{PostLinks: configOf(ctx).PostPath + "…", Kept: kept}
 			link, ok, err := cache.Get[string](ctx, checkedKey(*user))
 			if err != nil || !ok {
 				return overview, err
@@ -96,25 +98,23 @@ func whereItLeads(ctx context.Context, link string) (string, schema.Status, erro
 	redirect, err := model.Query[Redirect]().WhereEq("from_path", path).First(ctx)
 	switch {
 	case db.IsNotFound(err):
-		return Text.MessageWith(ctx, "check.served", map[string]string{"path": path}), schema.StatusInfo, nil
+		return lang.Get(ctx, ":path has no redirect", "path", path), schema.StatusInfo, nil
 	case err != nil:
 		return "", "", err
 	}
 
-	answer := Text.MessageWith(ctx, "check.leads_to", map[string]string{
-		"path": path, "to": redirect.ToPath, "code": strconv.Itoa(redirect.Status.Code()),
-	})
+	answer := lang.Get(ctx, ":path leads to :to, with a :code", "path", path, "to", redirect.ToPath, "code", redirect.Status.Code())
 
 	return answer, schema.StatusSuccess, nil
 }
 
-// PathOf returns the path of link, without its scheme and host, its query
-// string and fragment, or a trailing slash:
-// https://theforge.example/posts/a/?utm_source=x is /posts/a.
+// PathOf returns the path of link, decoded, without its scheme and host, its
+// query string and fragment, or a trailing slash:
+// https://theforge.example/b%C3%A0i/?utm_source=x is /bài.
 func PathOf(link string) string {
 	link = strings.TrimSpace(link)
 	path := link
-	if _, rest, ok := strings.Cut(link, "://"); ok {
+	if _, rest, ok := strings.Cut(link, "://"); ok && !strings.HasPrefix(link, "/") {
 		path = "/"
 		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 			path = rest[slash:]
@@ -127,8 +127,16 @@ func PathOf(link string) string {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
+	// No database keeps a path that decodes to anything but text.
+	if decoded, err := url.PathUnescape(path); err == nil && utf8.ValidString(decoded) && !hasControl(decoded) {
+		return decoded
+	}
 
 	return path
+}
+
+func hasControl(text string) bool {
+	return strings.ContainsFunc(text, func(r rune) bool { return r < ' ' || r == 0x7f })
 }
 
 func configOf(ctx context.Context) *Config {

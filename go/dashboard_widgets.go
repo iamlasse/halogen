@@ -17,7 +17,7 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
-	"halogenhq.dev/halogen/internal/messages"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/names"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
@@ -28,8 +28,11 @@ var pageNames = map[widgets.Page]string{widgets.PageIndex: "list", widgets.PageE
 
 // WidgetItem is a widget as a page places it, such as a *widgets.Item.
 type WidgetItem interface {
-	BindWidget(target bind.WidgetTarget) (bind.Widget, error)
+	widgetBinder
 }
+
+// Its own name keeps the binder's type out of the documentation.
+type widgetBinder = bind.WidgetItem
 
 type resourceWidgets struct {
 	header, footer           []WidgetItem
@@ -58,6 +61,7 @@ func (r *resource) bootWidgets() []error {
 	r.widgets.boundHeader, problems = bindWidgets(r.widgets.header, target, "header widget")
 	footer, more := bindWidgets(r.widgets.footer, target, "footer widget")
 	r.widgets.boundFooter, problems = footer, append(problems, more...)
+	problems = append(problems, hiddenByDefaultProblems(slices.Concat(r.widgets.boundHeader, footer), "a dashboard")...)
 	for _, above := range r.widgets.boundHeader {
 		for _, below := range r.widgets.boundFooter {
 			if above.Type != below.Type {
@@ -80,7 +84,17 @@ func (r *resource) placedWidgets() (header, footer []bind.Widget) {
 }
 
 func (r *resource) narrowQuery(ctx context.Context, query rows.Rows) rows.Rows {
-	return r.untrashed(r.narrow(ctx, query))
+	return r.withinParents(ctx, r.untrashed(r.narrow(ctx, query)))
+}
+
+// withinParents narrows a nested resource's records, where no URL names their parent, to those of the parents that the
+// user's scope reaches. A parent in the trash keeps its records, as its own pages do.
+func (r *resource) withinParents(ctx context.Context, query rows.Rows) rows.Rows {
+	if r.nested == nil || r.relation != nil {
+		return query
+	}
+
+	return query.WhereIn(r.nested.foreignKey, r.nested.parent.scope(ctx).Select(r.nested.ownerKey))
 }
 
 // Two widgets of one name would share the prop that holds their data.
@@ -90,19 +104,19 @@ func bindWidgets[I bind.WidgetItem](items []I, target bind.WidgetTarget, place s
 	for _, item := range items {
 		widget, err := item.BindWidget(target)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("its %s: %w", place, err))
+			problems = append(problems, callsite.Within("its "+place, err))
 			continue
 		}
 		for _, page := range widget.Pages {
 			if _, ok := pageNames[widgets.Page(page)]; !ok {
-				problems = append(problems, fmt.Errorf("its %s %s shows on %q, which is no page of a resource: give On widgets.PageIndex, PageEdit or PageView", place, widget.Name, page))
+				problems = append(problems, widget.Site.At(fmt.Errorf("its %s %s shows on %q, which is no page of a resource: give On widgets.PageIndex, PageEdit or PageView", place, widget.Name, page)))
 			}
 		}
 		if other := slices.IndexFunc(bound, func(other bind.Widget) bool { return other.Name == widget.Name }); other >= 0 {
 			if bound[other].Type == widget.Type {
-				problems = append(problems, fmt.Errorf("its %ss place the %s widget twice: place it once", place, widget.Name))
+				problems = append(problems, widget.Site.At(fmt.Errorf("its %ss place the %s widget twice: place it once", place, widget.Name)))
 			} else {
-				problems = append(problems, fmt.Errorf("its %ss %s and %s share the name %s: give one of them another with a Name method", place, bound[other].Type, widget.Type, widget.Name))
+				problems = append(problems, widget.Site.At(fmt.Errorf("its %ss %s and %s share the name %s: give one of them another with a Name method", place, bound[other].Type, widget.Type, widget.Name)))
 			}
 			continue
 		}
@@ -120,9 +134,6 @@ func (pg *resourcePages) widgets(r *web.Request, page widgets.Page, query *schem
 	props := inertia.Props{}
 	header, footer := pg.resource.placedWidgets()
 	run := bind.WidgetRun{Page: string(page), TableQuery: query, Scope: pg.scopeWidgetQuery}
-	if pg.resource.nested != nil {
-		run.Parent = pg.resource.nested.key
-	}
 	if page != widgets.PageIndex {
 		run.RecordKey = r.PathValue("record")
 	}
@@ -141,7 +152,7 @@ func (pg *resourcePages) widgets(r *web.Request, page widgets.Page, query *schem
 // A nested resource's page counts the records under its parent record alone.
 func (pg *resourcePages) scopeWidgetQuery(ctx context.Context, query rows.Rows) rows.Rows {
 	if r := pg.resource; r.relation != nil && r.modelType() == query.Model() {
-		return r.narrowQuery(ctx, query).WhereIn(r.keyColumn, r.relation.related().Select(r.keyColumn))
+		return r.narrowQuery(ctx, query).WhereIn(r.resolved.keyColumn, r.relation.related().Select(r.resolved.keyColumn))
 	}
 
 	return pg.panel.scopeWidgetQuery(ctx, query)
@@ -150,6 +161,7 @@ func (pg *resourcePages) scopeWidgetQuery(ctx context.Context, query rows.Rows) 
 // A widget whose data fails is left out of the page, which says so, rather than failing it.
 func (p *panel) widgetProps(r *web.Request, widgets []bind.Widget, run bind.WidgetRun, props inertia.Props) ([]schema.Widget, error) {
 	schemas := []schema.Widget{}
+	run.Path, run.CanList = r.URL.Path, p.canLists
 	if run.Scope == nil {
 		run.Scope = p.scopeWidgetQuery
 	}
@@ -164,7 +176,7 @@ func (p *panel) widgetProps(r *web.Request, widgets []bind.Widget, run bind.Widg
 		run := run
 		run.Query = scopedQuery(r.URL.RawQuery, widget.Name)
 		run.Table = func(ctx context.Context, model reflect.Type, defaults bind.TableDefaults) (any, error) {
-			return p.tableData(namespaced(r.WithContext(ctx), widget.Name), model, defaults)
+			return p.widgetTable(namespaced(r.WithContext(ctx), widget.Name), model, defaults)
 		}
 		listeners, err := p.widgetListeners(r, widget)
 		if err != nil {
@@ -238,8 +250,8 @@ func widgetSchema(ctx context.Context, widget bind.Widget, run bind.WidgetRun) s
 	if heading := widget.Heading(ctx, run); heading != "" {
 		shown.Heading = &heading
 	}
-	if widget.Description != "" {
-		shown.Description = &widget.Description
+	if description := widget.Description(ctx, run); description != "" {
+		shown.Description = &description
 	}
 	if widget.Poll > 0 {
 		shown.PollingInterval = new(widget.Poll.Milliseconds())
@@ -254,11 +266,11 @@ func widgetSchema(ctx context.Context, widget bind.Widget, run bind.WidgetRun) s
 	return shown
 }
 
-// The cache keeps data per user, filters, page, record, parent record, the widget's query, the list's query, tenant and
-// locale, whose words the data holds.
+// The cache keeps data per user, filters, page, the widget's query, the list's query, tenant, locale and time zone. The
+// page's path tells its record and its parent record too.
 func (p *panel) widgetData(ctx context.Context, widget bind.Widget, run bind.WidgetRun) (jsontext.Value, error) {
 	resolve := func(ctx context.Context) (jsontext.Value, error) {
-		data, err := widget.Content(messages.With(ctx, p.languages.translator), run)
+		data, err := widget.Content(p.languages.carry(ctx), run)
 		if err != nil {
 			return nil, err
 		}
@@ -279,7 +291,7 @@ func (p *panel) widgetData(ctx context.Context, widget bind.Widget, run bind.Wid
 	if current, ok := tenantOf(ctx); ok {
 		tenant = fmt.Sprint(current.Key)
 	}
-	key := names.CacheKey("halogen:widget", widget.Type.PkgPath()+"."+widget.Type.Name(), string(filters), auth.ID(ctx), run.Page, run.RecordKey, run.Parent, run.Query.Encode(), string(list), tenant, p.id, i18n.Locale(ctx))
+	key := names.CacheKey("halogen:widget", widget.Type.PkgPath()+"."+widget.Type.Name(), string(filters), auth.ID(ctx), run.Path, run.Query.Encode(), string(list), tenant, p.id, i18n.Locale(ctx), i18n.Timezone(ctx).String())
 
 	return cache.Flexible(ctx, key, widget.Fresh, widget.Stale, resolve)
 }
@@ -308,8 +320,7 @@ func scopedQuery(rawQuery, name string) url.Values {
 // WithoutPanelWidgets leaves out the widgets named names that the panel
 // adds after the home dashboard's own with its Widgets, such as a plugin's
 // that the host doesn't want there. Only the home dashboard shows the
-// panel's widgets, so the panel fails to boot when another dashboard leaves
-// one out, or when the panel adds no widget of a name.
+// panel's widgets. The panel fails to boot when it adds no widget of a name.
 func (d *Dashboard[U, F]) WithoutPanelWidgets(names ...string) *Dashboard[U, F] {
 	d.engine.without = append(d.engine.without, names...)
 
@@ -320,10 +331,7 @@ func (p *panel) leftOutProblems() []error {
 	var problems []error
 	for _, dashboard := range p.dashboards {
 		for _, name := range dashboard.without {
-			switch {
-			case !dashboard.isHome():
-				problems = append(problems, fmt.Errorf("halogen: the %s panel's dashboard at %q leaves out the panel's widget %s, which only the home dashboard shows: drop its WithoutPanelWidgets", p.id, dashboard.path(), name))
-			case !slices.ContainsFunc(p.boundWidgets, func(widget bind.Widget) bool { return widget.Name == name }):
+			if dashboard.isHome() && !slices.ContainsFunc(p.boundWidgets, func(widget bind.Widget) bool { return widget.Name == name }) {
 				problems = append(problems, fmt.Errorf("halogen: the %s panel's home dashboard leaves out the widget %s, which the panel's Widgets don't add", p.id, name))
 			}
 		}

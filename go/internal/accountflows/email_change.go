@@ -15,6 +15,7 @@ import (
 
 	"halogenhq.dev/halogen/accounts"
 	"halogenhq.dev/halogen/internal/names"
+	"halogenhq.dev/halogen/internal/turn"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -35,13 +36,14 @@ func (a *Accounts) requestChange(r *web.Request, user accounts.HasEmailChangeVer
 	if err != nil {
 		return err
 	}
-	if err := mail.To(mail.Addr(email)).Queue(r, accounts.EmailChangeLink{URL: verify, Email: email}); err != nil {
+	locale := a.services.ReaderLocale(r, user)
+	if err := mail.To(mail.Addr(email)).Locale(locale).Queue(r, accounts.EmailChangeVerification{URL: verify, Email: email}); err != nil {
 		return err
 	}
-	if err := mail.To(user).Queue(r, accounts.EmailChangeNotice{URL: revert, Email: email}); err != nil {
+	if err := mail.To(user).Locale(locale).Queue(r, accounts.EmailChangeNotice{URL: revert, Email: email}); err != nil {
 		return err
 	}
-	dispatch(r, accounts.EmailChangeRequested{Panel: panel, Actor: id})
+	dispatch(r, accounts.EmailChangeRequested{Panel: panel, Actor: id, IP: r.IP()})
 	a.notify(r, a.services.Trans(r, "auth.email_change.sent", map[string]string{"email": email}), schema.StatusInfo, false)
 
 	return nil
@@ -68,7 +70,7 @@ func (a *Accounts) applyChange(r *web.Request, revert bool) *web.Response {
 		target, key, blocked = a.services.Login, "reverted", from
 	}
 	expired := false
-	err := cache.Lock(names.CacheKey("halogen.email_change.lock", panel, id), 10*time.Second).BlockRun(r, 10*time.Second, func(ctx context.Context) error {
+	err := turn.Run(r, names.CacheKey("halogen.email_change.lock", panel, id), 10*time.Second, 10*time.Second, func(ctx context.Context) error {
 		found, err := a.users.Find(ctx, id)
 		if err != nil {
 			return err

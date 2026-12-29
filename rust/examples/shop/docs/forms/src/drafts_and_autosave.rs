@@ -1,4 +1,4 @@
-//! The samples of docs/rust/forms/drafts-and-autosave.md.
+//! The samples of docs/forms/drafts-and-autosave.md.
 
 pub mod save_anywhere_long_form {
     //#region forms/drafts-and-autosave/1
@@ -25,14 +25,13 @@ pub mod save_anywhere_long_form {
         }
 
         fn table(table: Table<Category>) -> Table<Category> {
-            table.columns((TextColumn::new(Category::name).searchable(),))
+            table.columns([TextColumn::new(Category::name).searchable()])
         }
     }
     //#endregion forms/drafts-and-autosave/1
 }
 
-pub mod ask_leaving_unsaved_changes {
-    //#region forms/drafts-and-autosave/2
+pub mod leave_unsaved_changes_without_asking {
     use halogen::Panel;
     use halogen_react::React;
 
@@ -42,9 +41,10 @@ pub mod ask_leaving_unsaved_changes {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
-            .unsaved_changes_alerts()
+            //#region forms/drafts-and-autosave/2
+            .without_unsaved_changes_alerts()
+        //#endregion forms/drafts-and-autosave/2
     }
-    //#endregion forms/drafts-and-autosave/2
 }
 
 pub mod autosave_edit_page {
@@ -71,7 +71,7 @@ pub mod autosave_edit_page {
         }
 
         fn table(table: Table<Product>) -> Table<Product> {
-            table.columns((TextColumn::new(Product::name).searchable(),))
+            table.columns([TextColumn::new(Product::name).searchable()])
         }
     }
     //#endregion forms/drafts-and-autosave/3

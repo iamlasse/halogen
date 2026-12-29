@@ -282,7 +282,6 @@ async fn a_search_finds_the_posts_whose_text_holds_each_of_its_words(app: Applic
         .await
         .assert_halogen()
         .equals("resource.table.searchable", true)
-        .equals("resource.table.searchMode", "fullText")
         .assert_count_table_records(2)
         .assert_can_see_table_records([notes.id, teaser.id])
         .assert_can_not_see_table_records([by_rusty.id, tips.id, party.id]);
@@ -1007,7 +1006,7 @@ async fn the_weekly_plan_groups_the_posts_by_stage_in_the_workflows_order(app: A
         "resource.table.groups",
         json!([
             { "name": "stage", "label": "Stage", "collapsible": true },
-            { "name": "category__name", "label": "Section", "collapsible": true },
+            { "name": "category__name", "label": "Section", "collapsible": true, "collapsed": true },
         ]),
     )
     .equals("query.group", json!({ "name": "stage", "descending": false }))
@@ -1196,6 +1195,6 @@ async fn the_editors_tabs_keep_the_posts_to_review_and_the_scheduled_ones(app: A
         .deferred("default", &["tabCounts"])
         .load_deferred_props()
         .await
-        .equals("tabCounts", json!({ "needs_review": 1, "scheduled": 1 }));
+        .equals("tabCounts", json!({ "all": 4, "needs_review": 1, "scheduled": 1 }));
     Ok(())
 }

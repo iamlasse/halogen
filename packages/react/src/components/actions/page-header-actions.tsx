@@ -1,14 +1,17 @@
 import { resolveUrl, type Action, type ActionItem, type RecordActionState } from '@halogenhq/core';
+import { headerSlots, linkedOnNone } from '@halogenhq/core/action-items';
 import { actionsOf } from '@halogenhq/core/action-run';
 import { usePage } from '@inertiajs/react';
 import type { ReactNode } from 'react';
 import { useActionRunner } from '@/components/actions/action-runner';
-import { HeaderActionBar, linkedOnNone } from '@/components/actions/header-actions';
+import { HeaderActionBar } from '@/components/actions/header-actions';
+import { usePageDock } from '@/components/patterns/page-header';
 import { useActionLink } from '@/hooks/use-action-link';
 import { useActionKeyBindings } from '@/hooks/use-key-bindings';
 import { toast } from '@/lib/toast';
 
-// A page's actions run on no record, at the page's own URL, whatever draws its content.
+// A page's actions run on no record, at the page's own URL, whatever draws its content. On a phone they dock as a
+// record's do.
 export function PageHeaderActions({
     actions: items,
     states,
@@ -36,16 +39,19 @@ export function PageHeaderActions({
         if (action) run(action, null);
         return action !== undefined;
     });
+    const { primary } = headerSlots(items, (action) => !!states[action.name], 'auto');
+    const dock = usePageDock(!!primary);
+    const bar = { items, states, running, run, choice: 'auto' } as const;
     return (
         <>
-            <HeaderActionBar
-                items={items}
-                states={states}
-                running={running}
-                run={run}
-                choice="auto"
-                controls={controls}
-            />
+            {dock ? (
+                <>
+                    {dock(<HeaderActionBar {...bar} />)}
+                    {controls}
+                </>
+            ) : (
+                <HeaderActionBar {...bar} controls={controls} />
+            )}
             {runner.modal}
         </>
     );

@@ -12,12 +12,17 @@ pub struct AuthLoginProps {
     #[serde(flatten)]
     pub shared: SharedProps,
     /// The login form: the panel's login page's, its login, password and "Remember me" unless the page
-    /// sets others.
-    #[serde(default)]
-    pub form: Form,
-    /// Where the form posts.
-    #[serde(default)]
-    pub url: String,
+    /// sets others. Absent with `url` on a panel without a password login, which shows its other buttons
+    /// alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
+    /// Where the form posts. Absent without `form`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The panel's limit in seconds, which logged the user out because they weren't active for as long.
+    /// Only until the next login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<u64>,
     /// The page that asks for a link to reset a forgotten password, when the panel has one.
     #[serde(
         default,
@@ -25,6 +30,15 @@ pub struct AuthLoginProps {
         with = "serde_with::rust::double_option"
     )]
     pub request_password_reset_url: Option<Option<String>>,
+    /// Where a passkey signs the user in, when the panel offers it: a `GET` answers the WebAuthn
+    /// request options as JSON, `{"publicKey": ..}`, and a `POST` takes the assertion as
+    /// `credential` with `remember`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub passkey_login_url: Option<Option<String>>,
     /// The sign-up page, when the panel has a registration.
     #[serde(
         default,
@@ -185,8 +199,22 @@ pub struct AuthConfirmPasswordProps {
     /// The props that every page shares.
     #[serde(flatten)]
     pub shared: SharedProps,
+    /// How the user confirms it's them.
+    #[serde(flatten)]
+    pub confirmation: PasswordConfirmation,
+}
+
+/// How a user confirms it's them: with their password, or with their second factor when they turned one
+/// on. The confirm page has it among its props, and answers it alone to a request that expects JSON and
+/// isn't an Inertia visit, which the dialog over an action that asks for a confirmation makes.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordConfirmation {
     /// Where the answer posts, as `{ password }`, or `{ provider, code }` or `{ recovery_code }` for a
-    /// second factor.
+    /// second factor. A wrong one's error names the field that it sent. A right one gets a `201`
+    /// without a body when the request expects JSON and isn't an Inertia visit, and a redirect
+    /// otherwise.
     #[serde(default)]
     pub url: String,
     /// The second factors that the user turned on, in the panel's order, which the page asks for
@@ -202,6 +230,7 @@ pub struct AuthConfirmPasswordProps {
     )]
     pub provider: Option<Option<String>>,
     /// Where "Send a new code" posts, when the provider sends its codes, as email authentication does.
+    /// It answers as `url` does, with a `202`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -215,11 +244,31 @@ pub struct AuthConfirmPasswordProps {
     /// The page that the user returns to without confirming: the one the action ran from.
     #[serde(default)]
     pub cancel_url: String,
-    /// Whether the user has a password, which the page asks for without a second factor. With neither, the
-    /// page offers to log in again, since a recent login then confirms it's them.
+    /// Whether the user has a password, which the page asks for without a second factor. False for every
+    /// user of a panel without a password login. With neither, the page offers to log in again, since a
+    /// recent login then confirms it's them.
     pub has_password: bool,
     /// Whether the user may answer with one of their recovery codes instead.
     pub has_recovery: bool,
+}
+
+/// Whether the user confirmed it's them within the panel's timeout, from
+/// `GET {passwordConfirmationUrl}/status`. The renderer asks before it runs an action that requires
+/// it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PasswordConfirmationStatus {
+    /// Whether an action that requires a confirmation runs without another.
+    pub confirmed: bool,
+}
+
+/// How long the user stays logged in without doing anything, from `GET {path}/idle` on a panel with an
+/// `idleTimeout`. Asking isn't an activity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IdleStatus {
+    /// The whole seconds until the limit.
+    pub seconds_left: u64,
 }
 
 /// A provider of a multi-factor challenge, as the page offers it.
@@ -266,6 +315,66 @@ pub struct AuthSetUpRequiredMultiFactorAuthenticationProps {
         with = "serde_with::rust::double_option"
     )]
     pub continue_url: Option<Option<String>>,
+}
+
+/// The profile's section that deletes the user's account, which a recent confirmation of the user's
+/// password or second factor comes before.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountDeletionState {
+    /// The profile's own URL, where a `DELETE` deletes the account, then logs the user out and leads to
+    /// the login page.
+    pub url: String,
+    /// Why the user may not delete their account, which the section shows in place of its button: the
+    /// policy's reason, or that the user acts as another. Absent when they may.
+    pub denial: Option<String>,
+}
+
+/// The profile's section of the devices that the user is logged in on.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DevicesState {
+    /// The devices, this one first and then the last active. At most 50. Absent when the panel can't
+    /// tell them, such as when the sessions aren't in the database.
+    pub items: Option<Vec<Device>>,
+    /// Where a `DELETE` with the user's `password` logs out every device but this one. Absent for a
+    /// user without a password.
+    pub logout_url: Option<String>,
+    /// How many devices `items` leaves out.
+    pub more: Option<u64>,
+}
+
+/// A session that the user is logged in with.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Device {
+    /// The browser's name, such as `Firefox`, by the rules of `conformance/vectors/user-agents.json`.
+    /// Absent when they name none.
+    pub browser: Option<String>,
+    /// The address of the session's last request.
+    pub ip_address: Option<String>,
+    /// Whether the session is the one that asks.
+    pub is_current: bool,
+    /// What the device is. Absent when its user agent doesn't say.
+    pub kind: Option<DeviceKind>,
+    /// When the user last opened a page or saved something with it, as an RFC 3339 instant. What a page
+    /// loads by itself doesn't count.
+    pub last_active_at: String,
+    /// The operating system's name, such as `Windows`, by the same rules. Absent when they name none.
+    pub system: Option<String>,
+}
+
+/// A computer, or a phone or a tablet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceKind {
+    /// A computer.
+    Desktop,
+    /// A phone or a tablet.
+    Mobile,
 }
 
 /// The user's multi-factor authentication, by provider, which the profile's section and the set-up

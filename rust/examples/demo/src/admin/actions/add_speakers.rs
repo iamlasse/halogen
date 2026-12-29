@@ -2,10 +2,9 @@ use halogen::form::{Form, FormState, Repeater, TextInput};
 use halogen::{Action, ActionDefinition, ActionResult, BulkAction, Fail, Input};
 use laravel::auth::Access;
 use laravel::db::Json;
+use laravel::lang;
 use serde::{Deserialize, Serialize};
 
-use crate::admin::newsroom::Newsroom;
-use crate::admin::resources::MeetupResource;
 use crate::models::{Meetup, MeetupPolicy, Speaker, User};
 
 /// The most speakers a meetup's lineup holds, as its form allows.
@@ -32,7 +31,7 @@ fn speakers() -> Repeater<AddSpeakersInput, Speaker> {
             ))
         })
         .item_label(Speaker::name)
-        .add_action_label(Newsroom::MeetupsAddSpeaker)
+        .add_action_label("Add speaker")
         .min_items(1)
         .max_items(LINEUP)
         // The speakers are appended, so their order in the modal doesn't matter.
@@ -68,7 +67,9 @@ async fn add(meetup: &mut Meetup, speakers: &[Speaker]) -> laravel::Result<()> {
 #[derive(Action)]
 pub struct AddSpeakers;
 
-impl Action<MeetupResource> for AddSpeakers {
+impl Action for AddSpeakers {
+    type Model = Meetup;
+    type User = User;
     type Input = AddSpeakersInput;
 
     fn definition(
@@ -77,10 +78,11 @@ impl Action<MeetupResource> for AddSpeakers {
         // A long list of speakers needs the room of a panel that slides over the page, and is costly to
         // type again, so a stray click beside the panel leaves it open.
         definition
-            .label(Newsroom::MeetupsAddSpeakers)
+            .label("Add speakers")
+            .past_label("Added speakers")
             .slide_over()
             .without_closing_by_clicking_away()
-            .schema((speakers(),))
+            .schema([speakers()])
     }
 
     async fn authorize(user: &User, meetup: &Meetup) -> laravel::Result<Access> {
@@ -89,7 +91,7 @@ impl Action<MeetupResource> for AddSpeakers {
 
     async fn handle(meetup: &mut Meetup, _user: &User, input: AddSpeakersInput) -> laravel::Result<ActionResult> {
         add(meetup, &input.speakers).await?;
-        Ok(ActionResult::success("Speakers added."))
+        Ok(ActionResult::success(lang::get!("Speakers added")))
     }
 }
 
@@ -100,16 +102,19 @@ impl Action<MeetupResource> for AddSpeakers {
 #[derive(Action)]
 pub struct AddSpeakersToSelected;
 
-impl BulkAction<MeetupResource> for AddSpeakersToSelected {
+impl BulkAction for AddSpeakersToSelected {
+    type Model = Meetup;
+    type User = User;
     type Input = AddSpeakersInput;
 
     fn definition(
         definition: ActionDefinition<Meetup, AddSpeakersInput>,
     ) -> ActionDefinition<Meetup, AddSpeakersInput> {
         definition
-            .label(Newsroom::MeetupsAddSpeakers)
+            .label("Add speakers")
+            .past_label("Added speakers")
             .slide_over()
-            .schema((speakers(),))
+            .schema([speakers()])
             .atomic()
             .failure_notification_title("Not every meetup got the speakers")
     }
@@ -120,7 +125,7 @@ impl BulkAction<MeetupResource> for AddSpeakersToSelected {
 
     async fn handle(meetup: &mut Meetup, _user: &User, input: &AddSpeakersInput) -> laravel::Result<()> {
         if meetup.speakers.0.len() + input.speakers.len() > LINEUP as usize {
-            return Err(Fail(format!("{}'s lineup is full", meetup.title)).into());
+            return Err(Fail(lang::get!(":title's lineup is full", title = meetup.title)).into());
         }
         add(meetup, &input.speakers).await
     }

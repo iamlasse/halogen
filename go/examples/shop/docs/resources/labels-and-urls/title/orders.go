@@ -1,6 +1,5 @@
-// Package admin holds the orders resource whose titles name the customer,
-// of the Go edition's page "Set labels, URLs and navigation"
-// (docs/go/resources/labels-and-urls.md).
+// Package admin holds the orders resource whose titles name the customer, of
+// the page "Labels and URLs" (docs/resources/labels-and-urls.md).
 package admin
 
 //#region resources/labels-and-urls/5
@@ -17,8 +16,7 @@ import (
 	"shop/policies"
 )
 
-// Orders reads each order with its customer, whom its title names: "Order
-// #10263 for Olivia Martin".
+// Orders loads the customer so the title can include their name.
 func Orders() *halogen.Resource[models.Order, models.User] {
 	return panels.NewResource[models.Order]().
 		Policy(halogen.Policy[models.Order, models.User]{
@@ -28,7 +26,7 @@ func Orders() *halogen.Resource[models.Order, models.User] {
 			Delete:  policies.DeleteOrder,
 		}).
 		RecordTitleAttribute(func(o *models.Order) *string { return &o.Number }).
-		QueryFunc(func(_ context.Context, query *model.Builder[models.Order], _ *models.User) *model.Builder[models.Order] {
+		Scope(func(query *model.Builder[models.Order]) *model.Builder[models.Order] {
 			return query.With("customer")
 		}).
 		RecordTitleFunc(func(_ context.Context, o *models.Order) string {

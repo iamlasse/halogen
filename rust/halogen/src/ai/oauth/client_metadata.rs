@@ -95,47 +95,6 @@ pub struct ClientMetadata {
 }
 
 impl ClientMetadata {
-    /// The client's authentication methods at the token endpoint, by the draft's section 5:
-    /// `token_endpoint_auth_methods_supported`, else `token_endpoint_auth_method`, else `none`, never
-    /// RFC 7591's default of `client_secret_basic`.
-    pub fn token_endpoint_auth_methods(&self) -> Vec<&str> {
-        match (
-            &self.token_endpoint_auth_methods_supported,
-            &self.token_endpoint_auth_method,
-        ) {
-            (Some(methods), _) => methods.iter().map(String::as_str).collect(),
-            (None, Some(method)) => vec![method.as_str()],
-            (None, None) => vec!["none"],
-        }
-    }
-
-    /// Whether the client uses the grant type `grant_type`, such as `authorization_code`.
-    pub fn has_grant_type(&self, grant_type: &str) -> bool {
-        match &self.grant_types {
-            Some(grant_types) => grant_types.iter().any(|own| own == grant_type),
-            None => grant_type == "authorization_code",
-        }
-    }
-
-    /// Whether the client uses the response type `response_type`, such as `code`.
-    pub fn has_response_type(&self, response_type: &str) -> bool {
-        match &self.response_types {
-            Some(response_types) => response_types.iter().any(|own| own == response_type),
-            None => response_type == "code",
-        }
-    }
-
-    /// Whether `redirect_uri` is one of the client's, by simple string comparison.
-    pub fn has_redirect_uri(&self, redirect_uri: &str) -> bool {
-        self.redirect_uris.iter().any(|own| own == redirect_uri)
-    }
-
-    /// The host of the client's ID, which a consent screen shows beside the name the client gives
-    /// itself (the draft's section 10.6).
-    pub fn host(&self) -> Option<String> {
-        Url::parse(&self.client_id).ok()?.host_str().map(str::to_owned)
-    }
-
     // The draft's sections 4 and 4.1.
     fn problem(&self, client_id: &str, document: &Value) -> Option<&'static str> {
         if self.client_id != client_id {
@@ -195,15 +154,6 @@ struct Cached {
 
 /// Whether `client_id` is a Client ID Metadata Document's URL, by the draft's section 3: HTTPS, a
 /// host, no user info, a path other than `/` without `.` or `..` segments, and no fragment.
-///
-/// ```
-/// use halogen::ai::oauth::client_metadata::is_client_id_url;
-///
-/// assert!(is_client_id_url("https://claude.ai/oauth/mcp-oauth-client-metadata"));
-/// assert!(!is_client_id_url("https://claude.ai/"));
-/// assert!(!is_client_id_url("http://claude.ai/client.json"));
-/// assert!(!is_client_id_url("forge-cli"));
-/// ```
 pub fn is_client_id_url(client_id: &str) -> bool {
     let Ok(url) = Url::parse(client_id) else {
         return false;
@@ -254,10 +204,13 @@ pub async fn client_metadata(client_id: &str) -> Result<ClientMetadata, ClientMe
     }
     let fetched = match fetch::<Value>(client_id, MAX_DOCUMENT_BYTES).await {
         Ok(fetched) => fetched,
-        Err(FetchError::Unavailable(reason)) => {
+        Err(FetchError::Unavailable { reason, error }) => {
             return match cached {
                 Some(cached) => Ok(cached.metadata),
-                None => Err(ClientMetadataError::Unavailable(reason)),
+                None => {
+                    laravel::report(error);
+                    Err(ClientMetadataError::Unavailable(reason))
+                }
             };
         }
         Err(FetchError::Refused(reason)) => return Err(ClientMetadataError::Invalid(reason)),
@@ -297,7 +250,17 @@ impl<T> Fetched<T> {
 #[derive(Debug)]
 pub(crate) enum FetchError {
     Refused(String),
-    Unavailable(String),
+    // `error` holds what the network said, for the log alone.
+    Unavailable { reason: String, error: laravel::Error },
+}
+
+impl FetchError {
+    fn unavailable(reason: String) -> Self {
+        Self::Unavailable {
+            error: laravel::Error::msg(reason.clone()),
+            reason,
+        }
+    }
 }
 
 // No redirects, no proxy, HTTPS alone, and a resolver that refuses special-use addresses.
@@ -338,10 +301,10 @@ pub(crate) async fn fetch<T: DeserializeOwned>(url: &str, max_bytes: usize) -> R
             .total_timeout(FETCH_SECONDS.seconds())
             .stream()
             .await
-            .map_err(|error| classify(url, &error))?;
+            .map_err(|error| classify(url, error))?;
         if response.status() != 200 {
             return Err(if response.server_error() {
-                FetchError::Unavailable(format!("`{url}` answered {}", response.status()))
+                FetchError::unavailable(format!("`{url}` answered {}", response.status()))
             } else {
                 FetchError::Refused(format!("`{url}` answered {}, not 200", response.status()))
             });
@@ -357,7 +320,7 @@ pub(crate) async fn fetch<T: DeserializeOwned>(url: &str, max_bytes: usize) -> R
         let (max_age, no_store) = cache_control(response.header("cache-control").unwrap_or_default());
         let mut chunks = response.chunks();
         let mut body = Vec::new();
-        while let Some(chunk) = chunks.try_next().await.map_err(|error| classify(url, &error))? {
+        while let Some(chunk) = chunks.try_next().await.map_err(|error| classify(url, error))? {
             if body.len() + chunk.len() > max_bytes {
                 return Err(too_large());
             }
@@ -374,21 +337,25 @@ pub(crate) async fn fetch<T: DeserializeOwned>(url: &str, max_bytes: usize) -> R
     laravel::task::timeout(FETCH_SECONDS.seconds(), read)
         .await
         .unwrap_or_else(|_| {
-            Err(FetchError::Unavailable(format!(
+            Err(FetchError::unavailable(format!(
                 "`{url}` took longer than {FETCH_SECONDS} seconds"
             )))
         })
 }
 
-fn classify(url: &str, error: &client::Error) -> FetchError {
-    let mut source: Option<&(dyn StdError + 'static)> = Some(error);
+fn classify(url: &str, error: client::Error) -> FetchError {
+    let mut source: Option<&(dyn StdError + 'static)> = Some(&error);
     while let Some(cause) = source {
         if cause.is::<SpecialUseAddress>() {
             return FetchError::Refused(format!("`{url}` resolves to a special-use address"));
         }
         source = cause.source();
     }
-    FetchError::Unavailable(format!("`{url}` couldn't be reached: {error}"))
+    let reason = format!("`{url}` couldn't be reached");
+    FetchError::Unavailable {
+        error: laravel::Error::from(error).context(reason.clone()),
+        reason,
+    }
 }
 
 fn cache_control(header: &str) -> (Option<i64>, bool) {
@@ -586,24 +553,13 @@ mod tests {
         assert_eq!(fresh("no-store"), 300);
     }
 
-    #[test]
-    fn a_document_without_a_method_authenticates_with_none_and_uses_the_code_grant() {
-        let metadata: ClientMetadata = serde_json::from_value(json!({ "client_id": CLAUDE })).unwrap();
-        assert_eq!(metadata.token_endpoint_auth_methods(), ["none"]);
-        assert!(metadata.has_grant_type("authorization_code"));
-        assert!(!metadata.has_grant_type("urn:ietf:params:oauth:grant-type:jwt-bearer"));
-        assert!(metadata.has_response_type("code"));
-        assert_eq!(metadata.host().as_deref(), Some("claude.ai"));
-    }
-
     #[laravel::test(app = application)]
     async fn a_document_is_fetched_checked_and_cached(_app: Application) {
         let http = client::fake().with(CLAUDE, document()).prevent_stray_requests();
 
         let metadata = client_metadata(CLAUDE).await.unwrap();
         assert_eq!(metadata.client_name.as_deref(), Some("Claude"));
-        assert!(metadata.has_redirect_uri("https://claude.ai/api/mcp/auth_callback"));
-        assert!(!metadata.has_redirect_uri("https://claude.ai/api/mcp/auth_callback/"));
+        assert_eq!(metadata.redirect_uris, ["https://claude.ai/api/mcp/auth_callback"]);
         assert_eq!(client_metadata(CLAUDE).await.unwrap(), metadata);
 
         http.assert_sent_count(1);

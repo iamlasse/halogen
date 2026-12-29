@@ -24,7 +24,7 @@ import (
 //	}
 //
 // The panel calls it on a new user, so it reads nothing of its receiver.
-// It returns nil and no error when no user matches, as Laravel for Go's
+// It returns nil and no error when no user matches, as Laravel Go's
 // FindByEmail does, which the login refuses. The panel then checks the
 // user's access and second factor as after a password.
 type HasSocialLogin[U any] interface {
@@ -33,17 +33,30 @@ type HasSocialLogin[U any] interface {
 
 // Provider is a social login's button and the scopes it asks for.
 type Provider struct {
+	providerBinding
+
 	settings accountsession.SocialProvider
 }
 
-// NewProvider offers the Laravel for Go social provider name, such as
+// Its own name keeps the binding's type out of the documentation.
+type providerBinding = accountsession.SocialProviderBinding
+
+// NewProvider offers the Laravel Go social provider name, such as
 // social.GitHub, whose client the application's configuration sets.
+//
+// One that the application registers with app.SocialProvider, such as
+// "okta", takes its keys from OKTA_CLIENT_ID and OKTA_CLIENT_SECRET, and
+// the panel names its own callback, {panel}/auth/okta/callback. Without
+// both, it keeps the client that it was registered with, whose RedirectURI
+// is to be the panel's callback.
 func NewProvider(name social.Provider) *Provider {
-	return &Provider{settings: accountsession.SocialProvider{Name: name}}
+	p := &Provider{settings: accountsession.SocialProvider{Name: name}}
+	p.providerBinding = p.bindProvider
+
+	return p
 }
 
-// Label sets the name on the provider's button: words, or a catalog's
-// label, which reads in the request's locale.
+// Label sets the name on the provider's button.
 func (p *Provider) Label[T i18n.Words](label T) *Provider {
 	p.settings.Label = i18n.LabelOf(label)
 
@@ -64,8 +77,7 @@ func (p *Provider) Scopes(scopes ...string) *Provider {
 	return p
 }
 
-// BindProvider hands the panel the button's settings.
-func (p *Provider) BindProvider() accountsession.SocialProvider {
+func (p *Provider) bindProvider() accountsession.SocialProvider {
 	settings := p.settings
 	settings.Scopes = slices.Clone(settings.Scopes)
 

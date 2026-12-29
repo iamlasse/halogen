@@ -1,13 +1,29 @@
 <script setup lang="ts">
-import { SheetContent } from '@/components/ui/sheet';
+import { XIcon } from '@lucide/vue';
+import { Button } from '@/components/patterns/button';
+import { SheetClose, SheetContent } from '@/components/ui/sheet';
+import { useTranslator } from '@/lib/i18n';
 
-// The registry's sheet content carries the translated close already; this wrapper adds the renderer's marker, so
-// a walk and the sweep find the drawer (`data-halogen-sheet`).
-defineOptions({ inheritAttrs: false });
+// The registry's close button says "Close" in English, so this one takes the panel's language.
+const { showCloseButton = true } = defineProps<{ showCloseButton?: boolean }>();
+const t = useTranslator();
 </script>
 
 <template>
-    <SheetContent data-halogen-sheet="" v-bind="$attrs">
-        <slot />
+    <SheetContent data-halogen-sheet="" :show-close-button="false">
+        <template v-if="$slots.render" #render="scope">
+            <slot name="render" v-bind="scope" />
+        </template>
+        <template #default="scope">
+            <slot v-bind="scope" />
+            <SheetClose v-if="showCloseButton" :aria-label="t('layout.close')">
+                <template #render="{ props, children }">
+                    <Button variant="ghost" size="icon-sm" class="absolute end-3 top-3" v-bind="props">
+                        <component :is="children" />
+                    </Button>
+                </template>
+                <XIcon aria-hidden="true" />
+            </SheetClose>
+        </template>
     </SheetContent>
 </template>

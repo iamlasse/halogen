@@ -1,4 +1,4 @@
-//! The samples of docs/rust/resources/lenses.md.
+//! The samples of docs/resources/lenses.md.
 
 pub mod list_low_stock {
     //#region resources/lenses/1
@@ -7,7 +7,7 @@ pub mod list_low_stock {
     use halogen::{Icon, Lens};
     use laravel::db::Builder;
 
-    use crate::models::{Category, Product, ProductPolicy, ProductStatus, User};
+    use crate::models::{Category, Product, ProductPolicy, ProductStatus};
 
     #[halogen::resource(
         model = Product,
@@ -19,6 +19,7 @@ pub mod list_low_stock {
         fn lenses() -> Vec<Lens<Product>> {
             vec![
                 Lens::new("low-stock")
+                    .label("To restock")
                     .icon(Icon::PackageMinus)
                     .table(|table| {
                         table
@@ -29,12 +30,13 @@ pub mod list_low_stock {
                                 TextColumn::relationship(
                                     Product::category,
                                     Category::name,
-                                ),
+                                )
+                                .label("Category"),
                                 TextColumn::new(Product::stock).numeric(0).sortable(),
                             ))
                             .default_sort(Product::stock, SortDirection::Asc)
                     })
-                    .query_with(|query: Builder<Product>, _user: &User| {
+                    .scope(|query: Builder<Product>| {
                         query
                             .filter(Product::status.eq(ProductStatus::Active))
                             .filter(Product::stock.lt(10))
@@ -43,11 +45,14 @@ pub mod list_low_stock {
         }
 
         fn form(form: Form<Product>) -> Form<Product> {
-            form.components((TextInput::new(Product::name).required().max_length(255),))
+            form.components((
+                TextInput::new(Product::name).required().max_length(255),
+                TextInput::new(Product::stock).required().min_value(0),
+            ))
         }
 
         fn table(table: Table<Product>) -> Table<Product> {
-            table.columns((TextColumn::new(Product::name).searchable(),))
+            table.columns([TextColumn::new(Product::name).searchable()])
         }
     }
     //#endregion resources/lenses/1

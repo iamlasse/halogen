@@ -1,5 +1,5 @@
-// Package admin holds the samples of the Go edition's page "Column basics"
-// (docs/go/tables/column-basics.md).
+// Package admin holds the samples of the page "Column basics"
+// (docs/tables/columns.md).
 package admin
 
 //#region tables/column-basics/1
@@ -7,6 +7,7 @@ import (
 	"context"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/numeric"
 
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/form"
@@ -47,9 +48,8 @@ func Customers() *halogen.Resource[models.Customer, models.User] {
 					VisibleFrom(schema.ContainerSizeMD),
 				table.NewCountTextColumn(&c.Orders).
 					Label("Orders").
-					Alignment(schema.AlignmentEnd).
 					Sortable(),
-				table.NewSumTextColumn(&c.Orders, "total").
+				table.NewSumTextColumn(&c.Orders, func(o *models.Order) *numeric.Decimal { return &o.Total }).
 					Label("Spent").
 					Money("USD").
 					HeaderTooltip("Every order's total, shipping included").
@@ -65,15 +65,6 @@ func Customers() *halogen.Resource[models.Customer, models.User] {
 
 //#endregion tables/column-basics/1
 
-//#region tables/column-basics/2
-
-// OrdersTable lists the customers with how many orders each has placed.
-func OrdersTable(c *models.Customer) *table.Table {
-	return table.New(table.NewCountTextColumn(&c.Orders).Label("Orders"))
-}
-
-//#endregion tables/column-basics/2
-
 //#region tables/column-basics/4
 
 // YearTable lists the customers beside a narrow count under a long header.
@@ -81,7 +72,7 @@ func YearTable(c *models.Customer) *table.Table {
 	return table.New(
 		table.NewTextColumn(&c.Name),
 		table.NewCountTextColumn(&c.Orders).
-			Label("Orders placed this year").
+			Label("Number of orders placed").
 			Width("1%").
 			WrapHeader(),
 	)
@@ -111,7 +102,7 @@ func SignupTable(c *models.Customer) *table.Table {
 
 // PhoneTable hides the phone numbers until the user shows them.
 func PhoneTable(c *models.Customer) *table.Table {
-	return table.New(table.NewTextColumn(&c.Phone).ToggleableHiddenByDefault())
+	return table.New(table.NewTextColumn(&c.Name), table.NewTextColumn(&c.Phone).ToggleableHiddenByDefault())
 }
 
 //#endregion tables/column-basics/8
@@ -121,7 +112,7 @@ func PhoneTable(c *models.Customer) *table.Table {
 // SpentTable shows an admin what each customer's orders came to.
 func SpentTable(c *models.Customer) *table.Table {
 	return table.New(
-		table.NewSumTextColumn(&c.Orders, "total").
+		table.NewSumTextColumn(&c.Orders, func(o *models.Order) *numeric.Decimal { return &o.Total }).
 			Money("USD").
 			VisibleFor(ViewRevenue),
 	)
@@ -142,16 +133,19 @@ func WithheldPhoneTable(c *models.Customer) *table.Table {
 
 // CountryTable shows the countries where the table has room for them.
 func CountryTable(c *models.Customer) *table.Table {
-	return table.New(table.NewTextColumn(&c.Country).VisibleFrom(schema.ContainerSizeMD))
+	return table.New(table.NewTextColumn(&c.Name), table.NewTextColumn(&c.Country).VisibleFrom(schema.ContainerSizeMD))
 }
 
 //#endregion tables/column-basics/11
 
 //#region tables/column-basics/12
 
-// AlignedOrdersTable lines the counts up at the end of their cells.
-func AlignedOrdersTable(c *models.Customer) *table.Table {
-	return table.New(table.NewCountTextColumn(&c.Orders).Alignment(schema.AlignmentEnd))
+// AlignedCountryTable lines the countries up at the end of their cells.
+func AlignedCountryTable(c *models.Customer) *table.Table {
+	return table.New(
+		table.NewTextColumn(&c.Name),
+		table.NewTextColumn(&c.Country).Alignment(schema.AlignmentEnd),
+	)
 }
 
 //#endregion tables/column-basics/12
@@ -162,7 +156,9 @@ func AlignedOrdersTable(c *models.Customer) *table.Table {
 func WriteToTable(c *models.Customer) *table.Table {
 	return table.New(
 		table.NewTextColumn(&c.Email).
-			URLFunc(func(customer *models.Customer) string { return "mailto:" + customer.Email }),
+			URLFunc(func(_ context.Context, customer *models.Customer) (string, error) {
+				return "mailto:" + customer.Email, nil
+			}),
 	)
 }
 

@@ -1,9 +1,9 @@
 //! A post's article, which its writer and its editor write together during review: their edits
 //! meet in a draft that changes no post until one of them saves, only those who may edit the post
 //! join it, a long feature's draft keeps its whole history on every engine, an image that one of
-//! them attaches is the other's to save too and settles in the draft once saved, a ready post's
-//! frozen article has no draft to join, and a draft that nobody touched for a month goes with the
-//! schedule's `halogen:prune`.
+//! them attaches is the other's to save too and settles in the draft once saved, or stays for the
+//! next save while the draft can't settle, a ready post's frozen article has no draft to join, and a
+//! draft that nobody touched for a month goes with the schedule's `halogen:prune`.
 
 use app::admin::resources::PostResource;
 use app::models::{CollaborationDraft, Post, Role, Stage, User};
@@ -16,6 +16,7 @@ use laravel::broadcast;
 use laravel::http::client::Attachment;
 use laravel::model::{create, update};
 use laravel::storage;
+use laravel::stream::TryStreamExt;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -25,22 +26,7 @@ use yrs::{
     XmlTextPrelim, XmlTextRef,
 };
 
-use crate::support::{forge, staff};
-
-/// The application as it runs with Reverb, which relays the draft's updates.
-fn with_reverb() -> Application {
-    app::testing::configure()
-        .with_envs([
-            ("BROADCAST_CONNECTION", "reverb"),
-            ("REVERB_APP_ID", "forge"),
-            ("REVERB_APP_KEY", "forge-key"),
-            ("REVERB_APP_SECRET", "forge-secret"),
-            ("REVERB_HOST", "ws.theforge.test"),
-            ("REVERB_PORT", "443"),
-            ("REVERB_SCHEME", "https"),
-        ])
-        .create()
-}
+use crate::support::{forge, staff, with_reverb};
 
 /// A contributor's post in review, with the editor who reviews it.
 async fn in_review() -> laravel::Result<(User, User, Post)> {
@@ -459,5 +445,134 @@ async fn a_ready_posts_frozen_article_has_no_draft_to_join(app: Application) -> 
         .acting_as_past_challenge(&editor)
         .await
         .assert_ok();
+    Ok(())
+}
+
+/// `levels` elements, each the child of the one before, of which only the first is deleted.
+fn nested(levels: u32) -> Vec<u8> {
+    let doc = Doc::with_client_id(7);
+    let article = doc.get_or_insert_xml_fragment("default");
+    let mut txn = doc.transact_mut();
+    let mut element = article.push_back(&mut txn, XmlElementPrelim::empty("blockquote"));
+    for _ in 1..levels {
+        element = element.push_back(&mut txn, XmlElementPrelim::empty("blockquote"));
+    }
+    let mut update = txn.encode_state_as_update_v1(&StateVector::default());
+    update.pop();
+    update.extend([1, 7, 1, 0, 1]);
+    update
+}
+
+#[laravel::test(app = with_reverb)]
+async fn a_draft_takes_no_update_that_nests_deeper_than_an_article(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let (writer, _, post) = in_review().await?;
+    let _broadcasts = broadcast::fake();
+    let panel = app.halogen().tenant(&forge);
+
+    // One value of 100,000 lists, each the only item of the one before.
+    let mut value = [&[1, 1, 7, 0, 8, 1, 7][..], b"default", &[1]].concat();
+    value.extend([117, 1].repeat(100_000));
+    value.extend([126, 0]);
+    for update in [&value, &nested(20_000)] {
+        panel
+            .start_draft::<PostResource>(post.id, Post::content, update)
+            .acting_as_past_challenge(&writer)
+            .await
+            .assert_status(422);
+    }
+    assert_eq!(CollaborationDraft::query().count().await?, 0);
+
+    panel
+        .start_draft::<PostResource>(post.id, Post::content, &nested(100))
+        .acting_as_past_challenge(&writer)
+        .await
+        .assert_json_path("accepted", true);
+    panel
+        .sync_draft::<PostResource>(post.id, Post::content, &value)
+        .acting_as_past_challenge(&writer)
+        .await
+        .assert_status(422);
+    Ok(())
+}
+
+#[laravel::test(app = with_reverb)]
+async fn a_save_leaves_a_stored_draft_that_nests_too_deep(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let _local = storage::fake("local")?;
+    let (writer, _, post) = in_review().await?;
+    let _broadcasts = broadcast::fake();
+    let token = attach(&app, &writer, &post).await.json()["token"]
+        .as_str()
+        .expect("the upload's token")
+        .to_owned();
+    app.halogen()
+        .tenant(&forge)
+        .start_draft::<PostResource>(post.id, Post::content, &illustrated(&token))
+        .acting_as_past_challenge(&writer)
+        .await
+        .assert_json_path("accepted", true);
+    let mut draft = CollaborationDraft::query().first_or_fail().await?;
+    update!(draft { state: nested(50_000) }).await?;
+
+    app.halogen()
+        .tenant(&forge)
+        .update_raw::<PostResource>(
+            post.id,
+            json!({ "title": post.title, "content": format!(r#"<img alt="The pipeline" data-id="{token}">"#) }),
+        )
+        .acting_as_past_challenge(&writer)
+        .await
+        .assert_redirect_contains(&format!("/admin/forge/posts/{}", post.id));
+    let content = Post::find_or_fail(post.id).await?.content.expect("the article");
+    assert!(content.contains("posts/"), "{content}");
+    Ok(())
+}
+
+#[laravel::test(app = with_reverb)]
+async fn an_image_whose_draft_cant_settle_is_still_the_editors_to_save(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let local = storage::fake("local")?;
+    let (writer, editor, post) = in_review().await?;
+    let _broadcasts = broadcast::fake();
+    let token = attach(&app, &writer, &post).await.json()["token"]
+        .as_str()
+        .expect("the upload's token")
+        .to_owned();
+    let article = illustrated(&token);
+    app.halogen()
+        .tenant(&forge)
+        .start_draft::<PostResource>(post.id, Post::content, &article)
+        .acting_as_past_challenge(&writer)
+        .await
+        .assert_json_path("accepted", true);
+    let save = |user: &User| {
+        app.halogen()
+            .tenant(&forge)
+            .update_raw::<PostResource>(
+                post.id,
+                json!({ "title": post.title, "content": format!(r#"<img alt="The pipeline" data-id="{token}">"#) }),
+            )
+            .acting_as_past_challenge(user)
+    };
+    let edit_page = format!("/admin/forge/posts/{}", post.id);
+
+    // A draft that can't be read stays as it is, and so does the upload that its image names.
+    let mut draft = CollaborationDraft::query().first_or_fail().await?;
+    update!(draft { state: nested(50_000) }).await?;
+    save(&writer).await.assert_redirect_contains(&edit_page);
+    let waiting: Vec<String> = local.all_files("halogen-tmp").try_collect().await?;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+
+    // Minh's form still holds the token, which his save stores and settles.
+    update!(draft { state: article }).await?;
+    save(&editor).await.assert_redirect_contains(&edit_page);
+    let [[Some(path), _]] = &draft_images(&app, &editor, &post).await?[..] else {
+        panic!("the draft holds one image");
+    };
+    assert!(path.starts_with("posts/"), "{path}");
+    local.assert_exists(path).await;
+    let waiting: Vec<String> = local.all_files("halogen-tmp").try_collect().await?;
+    assert!(waiting.is_empty(), "{waiting:?}");
     Ok(())
 }

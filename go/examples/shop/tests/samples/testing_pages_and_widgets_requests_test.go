@@ -115,7 +115,7 @@ func TestASchemaPagesSelectOffersTheCategoriesToWhomMaySubmit(t *testing.T) {
 	var chosen int64
 	restocks := halogen.NewPage[restock]("Restock", policies.ViewPanel).
 		Form(func(r *restock) *form.Form {
-			return form.New(form.NewSelect(&r.CategoryID).Relationship(&r.Category, "name").Required())
+			return form.New(form.NewSelect(&r.CategoryID).Relationship(&r.Category, &r.Category.Name).Required())
 		}).
 		MountFunc(func(context.Context, *models.User) (*restock, error) { return &restock{CategoryID: chosen}, nil }).
 		SubmitFor(policies.UpdateSettings).
@@ -163,7 +163,7 @@ func TestARecordPageLoadsOptionsAndKeepsItsUpload(t *testing.T) {
 	const record = "/admin/products/linen-apron"
 	const page = record + "/shelf"
 
-	admin.Get(page).AssertOK().AssertInertia("Halogen/Pages/Show").
+	admin.Get(page).AssertOK().
 		AssertProp("record.sku", product.SKU).
 		AssertProp("optionLabels.category_id", product.Category.Name).
 		AssertProp("page.submit", true).
@@ -198,8 +198,8 @@ func TestARecordPageLoadsOptionsAndKeepsItsUpload(t *testing.T) {
 
 func TestADashboardReadsItsFiltersFromTheQuery(t *testing.T) {
 	client := client(t, shop.Panel().Dashboards(reports.ReportsDashboard()))
-	staff := client.Create(factories.User.State(factories.Staff))
-	browser := client.ActingAs(&staff).Client
+	admin := client.Create(factories.User)
+	browser := client.ActingAs(&admin).Client
 	category, err := model.Query[models.Category]().OrderBy("id").First(client.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +208,6 @@ func TestADashboardReadsItsFiltersFromTheQuery(t *testing.T) {
 
 	query := url.Values{"filters[from]": {"2026-11-01"}, "filters[to]": {"2026-11-30"}, "filters[category_id]": {strconv.FormatInt(category.ID, 10)}}
 	browser.Get(dashboard+"?"+query.Encode()).AssertOK().
-		AssertInertia("Halogen/Dashboard").
 		AssertProp("filters.from", "2026-11-01").
 		AssertProp("filters.to", "2026-11-30").
 		AssertProp("optionLabels.category_id", category.Name).

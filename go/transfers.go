@@ -17,6 +17,8 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
+	"halogenhq.dev/halogen/internal/dialogoptions"
 	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
@@ -25,14 +27,20 @@ import (
 // ExportSchema is a resource's export, such as an *export.Exporter, which
 // the resource resolves over its model when the panel registers.
 type ExportSchema interface {
-	BindExport(probe *bind.Probe) (bind.Exporter, error)
+	exportBinder
 }
 
 // ImportSchema is a resource's import, such as an *imports.Importer, which
 // the resource resolves over its model when the panel registers.
 type ImportSchema interface {
-	BindImport(probe *bind.Probe) (bind.Importer, error)
+	importBinder
 }
+
+// Their own names keep the binders' types out of the documentation.
+type (
+	exportBinder = bind.ExportBinder
+	importBinder = bind.ImportBinder
+)
 
 // Export sets the export of the resource's list, which build returns over
 // p, a probe of the model. The policy's Export decides who may run it,
@@ -76,8 +84,8 @@ func (r *Resource[M, U]) ImportWithExtra[E any, I ImportSchema](build func(p *M,
 		if r.engine.newExtra == nil || reflect.TypeOf(r.engine.newExtra()).Elem() != extra {
 			return bind.Importer{}, fmt.Errorf("it takes the extra input %s, which isn't the form's: give the form the same one with FormWithExtra", extra)
 		}
-		in := new(E)
-		probe.WithExtra(bind.ProbeOf(in))
+		beside, in := bind.NewProbe[E]()
+		probe.WithExtra(beside)
 		return build(p, in).BindImport(probe)
 	})
 
@@ -119,9 +127,13 @@ func chosenOptions(ctx context.Context, options *bind.DialogOptions, sent jsonte
 	if err != nil {
 		return nil, err
 	}
-	chosen, err := options.Prepare(ctx, values)
+	chosen := options.NewInput()
+	checked, err := validate.Check(ctx, validate.Form{Inputs: options.Inputs, Operation: schema.OperationCreate, Values: values})
+	if err == nil {
+		err = checked.Into(chosen)
+	}
 	if err != nil {
-		return nil, err
+		return nil, dialogoptions.UnderMember(err)
 	}
 
 	return json.Marshal(chosen)
@@ -154,16 +166,16 @@ func (r *resource) bootTransfers(probe *bind.Probe, form bind.Form) []error {
 	if r.exporter != nil {
 		exporter, err := r.exporter(probe)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("its export: %w", err))
+			problems = append(problems, callsite.Within("its export", err))
 		}
-		r.export = &exporter
+		r.resolved.export = &exporter
 	}
 	if r.importer == nil {
 		return problems
 	}
 	importer, err := r.importer(probe)
 	if err != nil {
-		problems = append(problems, fmt.Errorf("its import: %w", err))
+		problems = append(problems, callsite.Within("its import", err))
 	}
 	for i, column := range importer.Columns {
 		at := slices.IndexFunc(form.Inputs, func(input bind.Input) bool { return input.Field.Column == column.Name })
@@ -175,7 +187,7 @@ func (r *resource) bootTransfers(probe *bind.Probe, form bind.Form) []error {
 			problems = append(problems, fmt.Errorf("its import writes %s, a related value that a plugin keeps in rows of its own and reads from no file's text: leave the column out of the import", column.Name))
 			continue
 		}
-		if column.Label.Key() == "" {
+		if column.Label.English() == "" {
 			importer.Columns[i].Label = i18n.LabelOf(form.Inputs[at].Label)
 			if label := form.Inputs[at].LabelKey; label != nil {
 				importer.Columns[i].Label = *label
@@ -192,7 +204,7 @@ func (r *resource) bootTransfers(probe *bind.Probe, form bind.Form) []error {
 	for _, column := range slices.Sorted(maps.Keys(importer.FillOptions)) {
 		problems = append(problems, fillProblem(form, column))
 	}
-	r.imports = &importer
+	r.resolved.imports = &importer
 
 	return problems
 }
@@ -228,7 +240,7 @@ func (r *resource) defaultTransfers(place actionPlace) []bind.ActionItem {
 		return nil
 	}
 	var items []bind.ActionItem
-	toolbar := bind.Actions(r.actions.bound[placeToolbar])
+	toolbar := bind.Actions(r.resolved.actions.bound[placeToolbar])
 	for _, builtin := range []bind.Builtin{bind.BuiltinImport, bind.BuiltinExport} {
 		if builtin == bind.BuiltinImport && r.importer == nil || builtin == bind.BuiltinExport && r.exporter == nil ||
 			slices.ContainsFunc(toolbar, func(action *bind.Action) bool { return action.Builtin == builtin }) {
@@ -244,6 +256,8 @@ func (r *resource) defaultTransfers(place actionPlace) []bind.ActionItem {
 
 // A resource that exports asks the grants about its export whether its policy sets Export or not.
 func (r *resource) authorizeExport(ctx context.Context) error {
+	ctx, span := newTrace(r, "export").span(ctx, "authorize")
+	defer span.End()
 	if err := r.authorizeViewAny(ctx); err != nil {
 		return err
 	}
@@ -262,7 +276,7 @@ func (r *resource) authorizeImport(ctx context.Context) error {
 		switch {
 		case r.policy.imports != nil:
 			return r.policy.imports(ctx, user, nil)
-		case r.imports != nil && r.imports.UpdateOnly:
+		case r.resolved.imports != nil && r.resolved.imports.UpdateOnly:
 			return r.authorizeViewAny(ctx)
 		}
 		return r.authorizeCreate(ctx)
@@ -278,9 +292,9 @@ func (r *resource) authorizeTransfer(ctx context.Context, builtin bind.Builtin) 
 }
 
 func (p *panel) transferRoutes(route *routing.Router, pages *resourcePages) {
-	handle := pages.transferHandler(false)
-	p.recordPageRoutes(route, pages, handle((*resource).downloadExport))
+	p.recordPageRoutes(route, pages, pages.transferHandler(false, bind.BuiltinExport)((*resource).downloadExport))
 	route.Name(importsRoute + ".").Group(func(route *routing.Router) {
+		handle := pages.transferHandler(false, bind.BuiltinImport)
 		route.Get("/imports/example", handle((*resource).importExample)).Name("example")
 		p.importRoute(route.Post("/imports", handle((*resource).storeImport)).Name("store"), pages.resource)
 		route.Get("/imports/{import}/failures", handle((*resource).importFailures)).Name("failures")
@@ -302,10 +316,10 @@ func (p *panel) importRoute(route *routing.Route, resource *resource) {
 
 func (r *resource) notifiedTransfers() []string {
 	var transfers []string
-	if r.export != nil && r.export.CanQueue() {
+	if r.resolved.export != nil && r.resolved.export.CanQueue() {
 		transfers = append(transfers, "its export is queued, or writes a file that doesn't stream, whose link a database notification sends")
 	}
-	if r.imports != nil {
+	if r.resolved.imports != nil {
 		transfers = append(transfers, "its import tells its user how it went in a database notification")
 	}
 	for _, name := range r.queuedActions() {
@@ -321,11 +335,11 @@ func (r *resource) hasTransfers() bool {
 }
 
 func (r *resource) importBytes() int64 {
-	if r.imports == nil {
+	if r.resolved.imports == nil {
 		return 0
 	}
 
-	return r.imports.MaxBytes
+	return r.resolved.imports.MaxBytes
 }
 
 func (p *panel) registerTransfers(app *laravel.Registrar) {
@@ -385,8 +399,8 @@ func (p *panel) managerTransfers(at origin) (*resource, bool) {
 	return resource, resource != nil
 }
 
-func (pg *resourcePages) managedTransfers(r *web.Request, relation string) (*resource, error) {
-	mp, err := pg.bindManagerNamed(r, relation, recordEdit)
+func (pg *resourcePages) managedTransfers(r *web.Request, relation string, transfer bind.Builtin) (*resource, error) {
+	mp, err := pg.bindOffering(r, relation, offersTransfer(transfer))
 	if err != nil {
 		return nil, err
 	}
@@ -402,14 +416,15 @@ func (r *resource) placeTransfers(at origin) {
 }
 
 func (p *panel) relationTransferRoutes(route *routing.Router, pages *resourcePages) {
-	handle := pages.transferHandler(true)
 	route.Name(exportsRoute + ".").Group(func(route *routing.Router) {
+		handle := pages.transferHandler(true, bind.BuiltinExport)
 		route.Post("/exports", handle((*resource).storeExport)).Name("store")
 		route.Get("/exports/streams/{token}", handle((*resource).streamExport)).Name("stream")
 		route.Get("/{exports}/{file}", handle((*resource).downloadExport)).Name("show").Where("exports", routing.In("exports"))
 		optionRoutes(route, exportsRoute, handle((*resource).storeExport))
 	})
 	route.Name(importsRoute + ".").Group(func(route *routing.Router) {
+		handle := pages.transferHandler(true, bind.BuiltinImport)
 		route.Get("/imports/example", handle((*resource).importExample)).Name("example")
 		store := route.Post("/imports", handle((*resource).storeImport)).Name("store")
 		var largest int64

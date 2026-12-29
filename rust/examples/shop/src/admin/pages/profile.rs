@@ -32,7 +32,7 @@ impl halogen::Page for ProfilePage {
                 .label("Current password")
                 .password()
                 .current_password()
-                .hint("Needed to change your email address."),
+                .hint("Required to change your email"),
             AiAccess::new(),
         ))
     }
@@ -45,23 +45,20 @@ impl halogen::Page for ProfilePage {
         }))
     }
 
-    /// A new address needs the current password, which its field checked, and mustn't be
-    /// another user's. It waits for its owner to open the link that the panel mails it.
+    /// A new address mustn't be another user's. Once the current password confirms it, it
+    /// waits for its owner to open the link that the panel mails it.
     async fn submit(user: &User, profile: Profile) -> laravel::Result<ActionResult> {
         if profile.email != user.email {
-            let input = Map::from_iter([
-                (
-                    "current_password".to_owned(),
-                    Value::from(profile.current_password),
-                ),
-                ("email".to_owned(), Value::from(profile.email.as_str())),
-            ]);
+            halogen::accounts::require_password_confirmation::<User>().await?;
+            let input = Map::from_iter([(
+                "email".to_owned(),
+                Value::from(profile.email.as_str()),
+            )]);
             Rules::new()
-                .field("current_password", [Rule::required()])
                 .field("email", [Rule::unique(User::email).ignore(user.id)])
                 .validate(&input)
                 .await?;
-            halogen::auth::request_email_change(user, &profile.email).await?;
+            halogen::accounts::request_email_change(user, &profile.email).await?;
         }
 
         user.clone().update().name(profile.name).await?;

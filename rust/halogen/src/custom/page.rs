@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 
 use super::handler::{PageHandlers, Run};
 use crate::action::PageActions;
+use crate::activity_log::timeline::RunLabel;
 use crate::cluster::ClusterInfo;
 use crate::form::{FileRules, FormSpec, Operation};
 use crate::http::user_decisions::decided_once;
@@ -20,7 +21,8 @@ use crate::icon_nodes;
 use crate::macro_support::hooked;
 use crate::navigation::Badge;
 use crate::page::{AnyPage, Navigation, PageOptions, PanelPage, navigation};
-use crate::panel::{AbilityList, Decider};
+use crate::panel::AbilityList;
+use crate::render_hook;
 use crate::resource::BoxFuture;
 use crate::schema::{self, Width};
 use crate::{Admin, Panel, PanelId};
@@ -244,8 +246,7 @@ impl<P: CustomPage> AnyPage<P::User> for RegisteredPage<P> {
     }
 
     fn abilities<'p>(&'p self, list: &mut AbilityList<'p, P::User>) {
-        let decider = Some(Decider::Type(TypeId::of::<P>()));
-        list.user(self.ability(), decider, move |user| self.can_access(user));
+        list.own("", self.ability(), TypeId::of::<P>(), move |user| self.can_access(user));
         self.handlers.list_abilities(list);
         self.actions.list_abilities(list);
         for (_, form) in self.actions.modal_forms() {
@@ -259,6 +260,11 @@ impl<P: CustomPage> AnyPage<P::User> for RegisteredPage<P> {
 
     fn slug(&self) -> &str {
         &self.path
+    }
+
+    fn read_labels(&self) {
+        P::title().text();
+        drop(self.header_actions_schema());
     }
 
     fn navigation(&self) -> Option<Navigation> {
@@ -287,7 +293,7 @@ impl<P: CustomPage> AnyPage<P::User> for RegisteredPage<P> {
         self.options.title_or(P::title).text()
     }
 
-    fn action_labels(&self) -> Vec<(String, String)> {
+    fn action_labels(&self) -> Vec<(String, RunLabel)> {
         self.actions.labels()
     }
 
@@ -306,7 +312,13 @@ impl<P: CustomPage> AnyPage<P::User> for RegisteredPage<P> {
         input: serde_json::Map<String, serde_json::Value>,
         transactions: bool,
     ) -> BoxFuture<'a, crate::ActionResult> {
-        Box::pin(self.actions.run(user, self.slug(), action, input, transactions))
+        Box::pin(self.actions.run(
+            user,
+            self.slug(),
+            action,
+            crate::action::run::RunInput::new(input),
+            transactions,
+        ))
     }
 
     fn upload_rules<'a>(
@@ -374,5 +386,6 @@ pub async fn show<P: CustomPage, I: PanelId>(
     };
     props.extend(header.badges.prop());
     props.extend(cluster.into_iter().flatten());
+    render_hook::enter(P::COMPONENT);
     Ok(inertia::render(P::COMPONENT, props).without_ssr())
 }

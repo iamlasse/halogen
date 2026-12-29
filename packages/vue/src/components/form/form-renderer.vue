@@ -1,149 +1,100 @@
-<script setup lang="ts">
-import type { Component, FormStore, OptionLabels, ResponsiveCount } from '@halogenhq/core';
-import { gridColumns, type PerSize } from '@halogenhq/core/grid';
-import { pageCards } from '@halogenhq/core/page-cards';
-import { router } from '@inertiajs/vue3';
-import { computed, h, provide, ref, watchPostEffect, type VNode } from 'vue';
-import type { FormContext, FormFiles } from '@/components/form/form-context';
-import { FORM_STORE } from '@/components/fields/form-actions';
-import FormItems from '@/components/form/form-items.vue';
-import GridLayout from '@/components/fields/grid.vue';
-import SectionBody from '@/components/patterns/section-body.vue';
-import { useKept } from '@/lib/use-kept';
-import { useFocusFirstError } from '@/lib/use-focus-first-error';
-import { useSnapshot } from '@/lib/use-snapshot';
+<script lang="ts">
+import type { ResponsiveCount } from '@halogenhq/core';
+import type { FormFiles } from '@halogenhq/core/upload';
 
+// Those that a bare `columns(2)` gives a form, as many of two as keep 14rem each.
+const FORM_COLUMNS: ResponsiveCount = { default: 1, md: 2 };
+</script>
+
+<script setup lang="ts">
+import type { FormStore, OptionLabels } from '@halogenhq/core';
+import { gridColumns } from '@halogenhq/core/grid';
+import { computed, provide, watchPostEffect, type Component } from 'vue';
+import { LABELS_INSIDE } from '@/components/fields/field-label';
+import { FORM_STORE } from '@/components/fields/form-actions';
+import { preload } from '@/components/form/form-chunks';
+import type { FormContext } from '@/components/form/form-field';
+import FormBody from '@/components/form/form-items/form-body.vue';
+import FormContents from '@/components/form/form-items/form-contents.vue';
+import { provideHostForm } from '@/lib/use-form-context';
+import { useFormSelector } from '@/lib/use-form-store';
+import { useKept } from '@/lib/use-kept';
+
+// A conditionally hidden field stays mounted, and is disabled, so that it keeps its value and the browser doesn't
+// validate it. A layout hides while its conditions hide it or every one of its components hides. Each part follows what
+// it shows of the store alone, so a change draws the fields it reaches and nothing around them.
 const {
     store,
     resourceUrl,
     optionsUrl,
     optionLabels = {},
     entryUrls = {},
-    // The form's columns unless it sets its own.
-    columns = { default: 1, md: 2 },
+    columns = FORM_COLUMNS,
     recordKey,
     files,
-    fillsPage = false,
-    // The fields in a row that wraps, each in its own box.
-    row = false,
-    autofocus,
+    labelLinks,
+    row,
 } = defineProps<{
     store: FormStore;
+    // The rich editor loads its mentions and blocks under it.
     resourceUrl: string;
-    // The selects and the host's fields whose options the server finds ask for them under it: the resource's own
-    // unless it says otherwise.
+    // The selects whose options the server finds ask for them under it: an action's URL for its modal's, and
+    // `resourceUrl` otherwise.
     optionsUrl?: string;
     // The records that the relationship fields have chosen, by field.
     optionLabels?: OptionLabels;
+    // By the entry's name.
     entryUrls?: Record<string, string>;
+    // `FORM_COLUMNS` for components without a form's schema, as an action's modal.
     columns?: ResponsiveCount;
     // A relationship select that ignores the record being edited leaves it out.
     recordKey?: string;
+    // A form without it, such as a relation manager's, can't upload.
     files?: FormFiles;
-    // A page's form shows its fields in cards: its sections are cards, and the fields between them sit in a card of
-    // their own, where a section is drawn flat.
+    // Lists the form's sections above its components, with a link to each.
+    tableOfContents?: boolean;
+    // A page's form shows its components in cards: its sections are cards, and the components between them sit in a
+    // card of their own.
     fillsPage?: boolean;
-    row?: boolean;
-    // The field whose control the form focuses, over the store's own pick.
+    // Focused in place of the schema's `autofocus` field, as the field the user was in before the bundle ran.
     autofocus?: string;
+    // A link at the end of a field's label line, by the field's name. It follows the field in the tab order.
+    labelLinks?: Record<string, Component>;
+    // One row that wraps instead of the form's grid, each field as wide as its control, as a page header's filters.
+    row?: boolean;
 }>();
 
-// The triggers of a field's hint or affix actions read the form's store through this.
-provide(FORM_STORE, store);
-
-const form = useSnapshot(store, (form) => form);
-const operation = computed(() => form.value.operation);
-const failed = computed(() => Object.keys(form.value.errors).length > 0);
-const pending = computed(() => form.value.processing);
-const focused = computed(() => form.value.fields.find((field) => field.autofocus)?.name);
-const layout = computed(() => gridColumns(columns));
-
-// In a grid of their own columns, one column each. The same function for as long as the form draws.
-const renderItems = (components: Component[], columns: PerSize<number>, context: FormContext): VNode[] => [
-    h(GridLayout, { columns }, () => h(FormItems, { components, columns, fallback: 1, context })),
-];
-
-// The same object for as long as the form draws the same things, so that only what follows a value draws again. The
-// selects ask for their options under the form's resource unless it says otherwise.
+const components = useFormSelector(store, (form) => form.components);
+const operation = useFormSelector(store, (form) => form.operation);
 const given = useKept(() => ({
     resourceUrl,
     optionsUrl: optionsUrl ?? resourceUrl,
     optionLabels,
     entryUrls,
-    columns: layout.value,
+    columns: gridColumns(columns),
     recordKey,
     files,
 }));
-const context = computed((): FormContext => ({
+const context = computed<FormContext>(() => ({
     ...given.value,
     store,
     operation: operation.value,
-    renderItems,
+    labelLinks,
 }));
-// Inside a card, a section is drawn flat rather than as a card of its own.
-const nested = computed((): FormContext => ({ ...context.value, nested: true }));
 
-const root = ref<HTMLElement | null>(null);
-// The grid's own box, since a component's ref is its instance rather than its element.
-const setRoot = (instance: unknown) => {
-    root.value = (instance as { $el?: HTMLElement } | null)?.$el ?? null;
-};
-useFocusFirstError(root, pending, failed);
+watchPostEffect(() => void preload(components.value, operation.value));
 
-// On a full load, and after a visit to the page, which otherwise focuses the page's heading.
-const focusName = computed(() => (operation.value === 'view' ? undefined : (autofocus ?? focused.value)));
-watchPostEffect((onCleanup) => {
-    const name = focusName.value;
-    if (!name) return;
-    const focus = () => document.getElementById(name)?.focus({ preventScroll: true });
-    focus();
-    const off = router.on('navigate', focus);
-    onCleanup(off);
-});
-
-// Core's `pageCards`: a component that draws its own card shows as it is, and each run of the others sits in a card
-// of its own.
-const cards = computed(() => (fillsPage ? pageCards(form.value.components, operation.value) : []));
+provide(FORM_STORE, store);
+provideHostForm(store);
+provide(LABELS_INSIDE, row);
 </script>
 
 <template>
-    <!-- The fields in a row that wraps, each in a box of its column's least width. The form's own box is the grid, as it
-         is in react, so a page's stylesheet finds it at the same place. -->
-    <div v-if="row" ref="root" data-halogen-form="" class="flex min-w-0 flex-wrap items-end gap-x-field-x gap-y-field">
-        <FormItems :components="form.components" :columns="context.columns" fallback="full" :context="context" wraps />
+    <div v-if="tableOfContents" class="@container/form">
+        <div class="flex flex-col gap-3 sm:gap-5">
+            <FormContents :store="store" />
+            <FormBody :context="context" :fills-page="fillsPage" :autofocus="autofocus" :row="row" />
+        </div>
     </div>
-    <GridLayout v-else :ref="setRoot" data-halogen-form="" :columns="layout">
-        <FormItems
-            v-if="!fillsPage"
-            :components="form.components"
-            :columns="context.columns"
-            fallback="full"
-            :context="context"
-        />
-        <template v-else>
-            <template v-for="(card, index) in cards" :key="index">
-                <FormItems
-                    v-if="card.framed"
-                    :components="card.components"
-                    :columns="context.columns"
-                    fallback="full"
-                    :context="context"
-                />
-                <div v-else class="col-span-full min-w-0">
-                    <div data-halogen-card="" class="section-card">
-                        <SectionBody>
-                            <GridLayout :columns="layout">
-                                <FormItems
-                                    :components="card.components"
-                                    :columns="context.columns"
-                                    fallback="full"
-                                    :context="nested"
-                                />
-                            </GridLayout>
-                        </SectionBody>
-                    </div>
-                </div>
-            </template>
-        </template>
-    </GridLayout>
+    <FormBody v-else :context="context" :fills-page="fillsPage" :autofocus="autofocus" :row="row" />
 </template>

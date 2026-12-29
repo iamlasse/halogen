@@ -1,14 +1,18 @@
+/** @module @internal */
+
 // `@halogenhq/core/action-run`: how the actions of a page run, which a renderer's triggers and modals bind to.
 import { router, type FormDataConvertible, type OptimisticCallback } from '@inertiajs/core';
+import { finalFocus, NOWHERE, originOf, restoreFocus } from './action-focus';
 import type { ActionLink } from './action-link';
 import { resourceCacheTag } from './cache-tags';
-import type { Action, ActionItem, BulkSelection, Notification, RecordActionState } from './contract.gen';
-import { keepPageOnRefusal } from './errors';
+import type { Action, ActionItem, BulkSelection, Notification, RecordActionState, ActionGroup } from './contract.gen';
+import { errorToasts, keepPageOnRefusal } from './errors';
 import type { Translator } from './i18n';
+import { resetFailedParts } from './part-load-error';
+import { confirmFirst, type ConfirmedAction } from './password-confirmation';
 import { afterVisits, failed, isVisiting } from './writes';
 
 export { type ActionModalOptions, type LoadedModal, createActionModal } from './action-modal';
-export { optimisticRows } from './optimistic-rows';
 
 // How a run goes beyond its action and endpoint.
 export type RunOptions = {
@@ -20,6 +24,9 @@ export type RunOptions = {
     heading?: string;
     description?: string;
     submit?: string;
+    // The records that the confirmation asks the user to count before it runs, as a permanent delete of every matching
+    // record does.
+    countToType?: number;
     // The title of the record the action runs on, which a modal without a heading of its own names.
     record?: string;
     // The record's version as the page showed it, which the run of an action that requires one sends back.
@@ -42,7 +49,8 @@ type Runs = {
     // The resource, or the page, whose actions run, which a run invalidates the cached pages of.
     slug: string;
     t: Translator;
-    // Shows the refusal of an optimistic run, whose page stays. The server's own toasts come with the page.
+    // Shows the refusal of an optimistic run, whose page stays, and the errors of a run without a form. The server's own
+    // toasts come with the page.
     notify: (notification: Notification) => void;
 };
 
@@ -62,6 +70,9 @@ type OpenedAction = { action: Action; url: string; options: RunOptions };
 type ActionRunSnapshot = {
     // The action whose modal the user opened, which stays as the modal closes.
     opened: OpenedAction | null;
+    // Which opening it is. A renderer draws each modal anew, so that nothing of the last one stays, such as the failure
+    // of its code to load.
+    opening: number;
     open: boolean;
     // The endpoint of the action that is running without a modal, whose trigger spins.
     running: string | null;
@@ -73,13 +84,19 @@ type ActionRun = {
     getSnapshot: () => ActionRunSnapshot;
     // A renderer sets them after each of its renders.
     setOptions: (options: ActionRunOptions) => void;
-    // Runs `action` at its endpoint `url`, or opens its modal first when it has one (see `opensModal`). An action that
-    // shows its page in a modal, such as `ViewAction`, opens the page at `url` there.
-    run: (action: Action, url: string, options?: RunOptions) => void;
+    // Runs `action` at its endpoint `url`, or opens its modal first when it has one (see `opensModal`), from the
+    // `trigger` that the focus returns to. An action that shows its page in a modal, such as `ViewAction`, opens the
+    // page at `url` there.
+    run: (action: Action, url: string, trigger: HTMLElement | null, options?: RunOptions) => void;
     // Opens the modal of the record action that the page's address names, as a link in a notification asks, once the
     // page has authorized it. Answers whether the action is one of `deepLinks`.
     openLink: (link: ActionLink) => boolean;
     setOpen: (open: boolean) => void;
+    // Where the focus goes as the modal closes: its trigger, or the first control of the trigger's row or card, or of
+    // the one that took its place, once the run has taken the trigger away, or else the list's caption.
+    finalFocus: () => HTMLElement | null;
+    // Once the modal has closed, takes back the focus that the page dropped as the run took the trigger away.
+    restoreFocus: () => void;
 };
 
 // Runs the actions of a page's records and holds the one modal that they open, which lives with the page rather than
@@ -87,15 +104,17 @@ type ActionRun = {
 export function createActionRun(initial: ActionRunOptions): ActionRun {
     const listeners = new Set<() => void>();
     let options = initial;
-    let snapshot: ActionRunSnapshot = { opened: null, open: false, running: null };
+    let snapshot: ActionRunSnapshot = { opened: null, opening: 0, open: false, running: null };
+    let origin = NOWHERE;
 
     const show = (changes: Partial<ActionRunSnapshot>) => {
         snapshot = { ...snapshot, ...changes };
         listeners.forEach((listener) => listener());
     };
     const openModal = (opened: OpenedAction) => {
+        resetFailedParts();
         options.onOpen?.(opened.action);
-        show({ opened, open: true });
+        show({ opened, opening: snapshot.opening + 1, open: true });
     };
 
     return {
@@ -107,48 +126,91 @@ export function createActionRun(initial: ActionRunOptions): ActionRun {
         setOptions: (next) => {
             options = next;
         },
-        run: (action, url, given) => {
+        run: (action, url, trigger, given) => {
             const all = { ...options.defaults, ...given };
-            if (opensModal(action)) return openModal({ action, url, options: all });
-            postRun(url, options, all, (running) => show({ running: running ? url : null }));
+            if (opensModal(action)) {
+                origin = originOf(trigger);
+                return openModal({ action, url, options: all });
+            }
+            postRun(action, url, options, all, {
+                onProcessing: (running) => show({ running: running ? url : null }),
+                onLocation: all.onSuccess,
+            });
         },
         openLink: ({ action: name, record: key, version }) => {
             const linked = actionsOf(options.deepLinks ?? []).find((action) => action.name === name);
             if (!linked || key === null || linked.resourceAction || opensPage(linked)) return false;
             const url = `${options.resourceUrl}/${encodeURIComponent(key)}/actions/${encodeURIComponent(name)}`;
+            origin = NOWHERE;
             openModal({ action: linkedAction(linked), url, options: { authorize: true, key, version } });
             return true;
         },
         setOpen: (open) => show({ open }),
+        finalFocus: () => finalFocus(origin),
+        restoreFocus: () => restoreFocus(origin),
     };
 }
 
-// Posts a run of the action at `url`, after the write or the visit in flight, which it would interrupt.
+type RunCallbacks = {
+    // An optimistic run only waits for the user to confirm it's them.
+    onProcessing?: (processing: boolean) => void;
+    // As the run goes out, which is when the modal of an optimistic one closes.
+    onSend?: () => void;
+    // As the run sends the browser to another address, such as a download's file, which it saves while the page stays.
+    // A modal listens for that itself.
+    onLocation?: () => void;
+    // The modal's that runs it (`LoadedModal`).
+    signal?: AbortSignal;
+};
+
+// Posts a run of the `action` at `url`, after the write or the visit in flight, which it would interrupt.
 //
 // The page shows the outcome of an optimistic run at once (`options.optimistic`), so that nothing waits for it: no
 // spinner, and a modal that closed as the run started. One that the server refuses, such as a run that the policy
 // denies since the page loaded, leaves the page where it is rather than showing the error page: Inertia puts the row
 // back as it restores an optimistic visit, and the refusal shows as a toast.
+//
+// An action that requires it asks the user to confirm it's them first (`confirmFirst`).
 export function postRun(
+    action: ConfirmedAction,
     url: string,
     { slug, t, notify }: Runs,
     options: RunOptions,
-    onProcessing: (processing: boolean) => void = () => {},
+    { onProcessing = () => {}, onSend, onLocation, signal }: RunCallbacks = {},
 ) {
     const { selection, version, input = {}, only, optimistic, onSuccess } = options;
-    const post = () =>
+    const post = () => {
+        const stop = router.on('location', ({ detail }) => {
+            if (!detail.versionChange) onLocation?.();
+        });
         router.post(runUrl(url, version), runBody(selection, input), {
             ...(only && { only }),
-            ...(optimistic
-                ? { optimistic, onHttpException: keepPageOnRefusal(t, notify) }
-                : { onFinish: () => onProcessing(false) }),
+            ...(optimistic && { optimistic, onHttpException: keepPageOnRefusal(t, notify) }),
+            onFinish: () => {
+                stop();
+                if (!optimistic) onProcessing(false);
+            },
             preserveScroll: true,
             invalidateCacheTags: resourceCacheTag(slug),
             onSuccess: (page) => !failed(page) && onSuccess?.(),
+            onError: (errors) => {
+                for (const notification of errorToasts(errors, t)) notify(notification);
+            },
         });
-    if (!optimistic) onProcessing(true);
-    if (optimistic || isVisiting()) void afterVisits().then(post);
-    else post();
+    };
+    let waited = false;
+    const onWaiting = (waiting: boolean) => {
+        waited = waiting;
+        onProcessing(waiting);
+    };
+    const send = () => {
+        onSend?.();
+        if (!optimistic) onProcessing(true);
+        else if (waited) onProcessing(false);
+        if (optimistic || isVisiting()) void afterVisits().then(post);
+        else post();
+    };
+    confirmFirst(action, send, { onWaiting, signal });
 }
 
 // The endpoint that a run posts to: `url`, with the record's `version` as the page showed it for an action that
@@ -201,4 +263,11 @@ export function linkedAction(action: Action): Action {
 // The built-in Edit and View lead to the record's pages, and an action may show one in a modal.
 function opensPage(action: Action): boolean {
     return action.inModal === true || action.name === 'edit' || action.name === 'view';
+}
+
+// From the actions it holds, which keep their names wherever the section moves.
+export function sectionKey(section: ActionGroup) {
+    return actionsOf(section.group)
+        .map((action) => action.name)
+        .join(' ');
 }

@@ -19,15 +19,20 @@ type PasswordConfirmationFailed struct{ Panel, Actor, IP string }
 
 // RequirePasswordConfirmation protects a page or an action until the user
 // confirms their password, within the panel's PasswordConfirmation window:
-// the panel sends them to confirm, then back. Outside a panel request it
-// refuses with a 423.
+// the panel sends them to confirm, then back. A form that took their
+// current password in the same request confirms it too, and one whose field
+// they left blank fails on that field. Outside a panel request it refuses
+// with a 423.
 func RequirePasswordConfirmation(ctx context.Context) error {
 	scope := accountsession.From(ctx)
 	if scope == nil {
 		return web.Errorf(http.StatusLocked, "Password confirmation required")
 	}
-	if scope.Recent {
+	if scope.Recent || scope.Given {
 		return nil
+	}
+	if scope.Blank != nil {
+		return scope.Blank
 	}
 
 	return scope.Require(scope.Request.WithContext(ctx), "")
@@ -45,7 +50,9 @@ func RequirePasswordConfirmation(ctx context.Context) error {
 // Within the panel's PasswordConfirmation window, the login stands for a
 // confirmation when the panel forces the user to set up their first second
 // factor, and for a user who has neither a password nor a second factor to
-// confirm with.
+// confirm with. A panel with an IdleTimeout counts from it, and refuses a
+// login without one.
 func RecordLogin(r *web.Request, user auth.Authenticatable) {
-	r.Session().Put(accountsession.LoggedInKey, accountsession.Confirmed{User: user.AuthIdentifier(), At: date.Now(r)})
+	r.Session().Forget(accountsession.IdleLogoutKey)
+	accountsession.PutConfirmed(r.Session(), accountsession.LoggedInKey, user, date.Now(r))
 }

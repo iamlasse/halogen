@@ -1,12 +1,10 @@
-//! The newsroom's MCP server, `/admin/mcp`, past its resource server: what it tells an AI client about
-//! itself, the tools it lists to the caller alone and the resources they reach at the panel's own
-//! URL, the scope that a narrowed token steps up to, the calls a minute that it lets in, the span of
-//! each call, MCP's own checks of each request, and the misuse of a resource's MCP and API access that
-//! fails at boot.
+//! The newsroom's MCP server under The Forge, `/admin/forge/mcp`, past its resource server: what it
+//! tells an AI client about itself, the tools it lists to the caller alone, the panel's own URL, which
+//! runs no call, the scope that a narrowed token steps up to, the calls a minute that it lets in, the
+//! span of each call, MCP's own checks of each request, and the misuse of a resource's MCP and API
+//! access that fails at boot.
 
 use std::collections::BTreeMap;
-use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
 
 use app::admin::actions::{Publish, PublishSelected};
 use app::admin::relation_managers::CommentsRelationManager;
@@ -20,16 +18,16 @@ use halogen::testing::prelude::*;
 use halogen::{Panel, any_user};
 use halogen_react::React;
 use laravel::http::Method;
+use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use serde_json::json;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id};
-use tracing::{Dispatch, Subscriber};
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+use tracing::Dispatch;
+use tracing_subscriber::layer::SubscriberExt;
 
 use crate::boot_check::boot_report;
-use crate::support::staff;
+use crate::support::spans::Spans;
+use crate::support::{forge, staff};
 
 #[laravel::test]
 async fn the_server_tells_a_client_what_it_is_and_how_to_treat_the_newsroom_s_data(
@@ -37,7 +35,7 @@ async fn the_server_tells_a_client_what_it_is_and_how_to_treat_the_newsroom_s_da
 ) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
 
-    let discovered = app.halogen().mcp(&editor).discover().await;
+    let discovered = app.halogen().tenant(&forge().await?).mcp(&editor).discover().await;
     discovered.assert_ok().assert_header("content-type", "application/json");
     let result = discovered.result();
     assert_eq!(result["capabilities"]["tools"], json!({}));
@@ -70,7 +68,7 @@ async fn the_server_tells_a_client_what_it_is_and_how_to_treat_the_newsroom_s_da
 async fn the_tools_list_is_the_caller_s_own_and_no_cache_keeps_it(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
 
-    let tools = app.halogen().mcp(&editor).tools().await;
+    let tools = app.halogen().tenant(&forge().await?).mcp(&editor).tools().await;
     assert_eq!(
         tools.names(),
         ["describe-resources", "list-records", "get-record", "search-records"],
@@ -90,14 +88,19 @@ async fn the_tools_list_is_the_caller_s_own_and_no_cache_keeps_it(app: Applicati
     Ok(())
 }
 
+/// The viewers create nothing, so a viewer's client lists no `create-record`. An update that the list
+/// offers, since a post's own policy decides it, refuses a post that the viewer didn't write.
 #[laravel::test]
-async fn a_viewer_s_client_lists_the_read_tools_alone(app: Application) -> laravel::Result<()> {
+async fn a_viewer_s_client_creates_nothing_and_updates_no_colleague_s_post(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let author = staff(Role::Author).await?;
+    let post = create!(Post::factory() { user: &author, title: "Embargoed" })
+        .recycle(&forge)
+        .await?;
     let viewer = staff(Role::Viewer).await?;
+    let mcp = app.halogen().tenant(&forge).mcp(&viewer).scopes(Scope::ALL);
 
-    app.halogen()
-        .mcp(&viewer)
-        .scopes(Scope::ALL)
-        .tools()
+    mcp.tools()
         .await
         .assert_listed([
             Tool::DescribeResources,
@@ -105,39 +108,53 @@ async fn a_viewer_s_client_lists_the_read_tools_alone(app: Application) -> larav
             Tool::GetRecord,
             Tool::SearchRecords,
         ])
-        .assert_not_listed([Tool::CreateRecord, Tool::UpdateRecord, Tool::DeleteRecord]);
+        .assert_not_listed([Tool::CreateRecord]);
+    let read = mcp
+        .tool(Tool::GetRecord, json!({ "resource": "posts", "key": post.id }))
+        .await
+        .structured();
+    mcp.tool(
+        Tool::UpdateRecord,
+        json!({ "resource": "posts", "key": post.id, "version": read["version"], "values": { "title": "Hijacked" } }),
+    )
+    .await
+    .assert_tool_error("forbidden");
     Ok(())
 }
 
-/// The titles' records belong to The Forge or The Anvil, so the panel's own URL, outside both, reaches
-/// the newsroom's shared records alone: its staff, meetups and venues.
+/// A title's roles answer the panel's checks, so the panel's own URL, outside both titles, runs no
+/// call: an admin's client reads the staff under a title, as the Staff page does.
 #[laravel::test]
-async fn outside_a_title_the_tools_reach_the_newsroom_s_shared_records_alone(app: Application) -> laravel::Result<()> {
+async fn outside_a_title_the_server_runs_no_call(app: Application) -> laravel::Result<()> {
     let admin = staff(Role::Admin).await?;
-    let mcp = app.halogen().mcp(&admin);
+    let outside = app.halogen().mcp(&admin);
 
-    let described = mcp.tool(Tool::DescribeResources, json!({})).await;
-    described.assert_ok();
-    let slugs: Vec<String> = described.structured()["resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|resource| resource["resource"].as_str().map(str::to_owned))
-        .collect();
-    assert!(slugs.contains(&"staff".to_owned()), "{slugs:?}");
-    for slug in ["posts", "comments", "subscribers", "issues"] {
-        assert!(!slugs.contains(&slug.to_owned()), "{slug} in {slugs:?}");
-        mcp.tool(Tool::ListRecords, json!({ "resource": slug }))
-            .await
-            .assert_tool_error("not_found");
-    }
+    outside
+        .call("tools/list", json!({}))
+        .await
+        .assert_status(403)
+        .assert_see("under the URL of one of yours");
+    outside
+        .tool(Tool::ListRecords, json!({ "resource": "staff" }))
+        .await
+        .assert_status(403);
+    app.halogen()
+        .tenant(&forge().await?)
+        .mcp(&admin)
+        .tool(Tool::ListRecords, json!({ "resource": "staff" }))
+        .await
+        .assert_ok();
     Ok(())
 }
 
 #[laravel::test]
 async fn a_token_narrowed_to_the_staff_steps_up_for_another_resource(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
-    let mcp = app.halogen().mcp(&editor).only::<StaffResource>();
+    let mcp = app
+        .halogen()
+        .tenant(&forge().await?)
+        .mcp(&editor)
+        .only::<StaffResource>();
 
     mcp.tool(Tool::DescribeResources, json!({}))
         .await
@@ -156,7 +173,7 @@ async fn a_token_narrowed_to_the_staff_steps_up_for_another_resource(app: Applic
 #[laravel::test]
 async fn the_121st_call_in_a_minute_waits(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
-    let mcp = app.halogen().mcp(&editor);
+    let mcp = app.halogen().tenant(&forge().await?).mcp(&editor);
     app.freeze_time();
 
     for _ in 0..120 {
@@ -186,13 +203,14 @@ async fn the_121st_call_in_a_minute_waits(app: Application) -> laravel::Result<(
 #[laravel::test]
 async fn calls_at_the_same_moment_never_pass_the_limit_together(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
-    let mcp = app.halogen().mcp(&editor);
+    let mcp = app.halogen().tenant(&forge().await?).mcp(&editor);
     app.freeze_time();
     mcp.tool(Tool::DescribeResources, json!({ "resource": "staff" }))
         .await
         .assert_ok();
 
-    let calls = laravel::task::map(0..125, 125, async |_| {
+    // Ten at once: every call queues for the test's one connection, which a call waits five seconds for at most.
+    let calls = laravel::task::map(0..125, 10, async |_| {
         let result = mcp.tool(Tool::DescribeResources, json!({ "resource": "staff" })).await;
         Ok::<_, laravel::Error>(result.structured()["error"] != "rate_limited")
     })
@@ -201,40 +219,12 @@ async fn calls_at_the_same_moment_never_pass_the_limit_together(app: Application
     Ok(())
 }
 
-/// A span's name, with its attributes as text.
-type Recorded = (String, BTreeMap<String, String>);
-
-/// The spans that open.
-#[derive(Clone, Default)]
-struct Spans(Arc<Mutex<Vec<Recorded>>>);
-
-impl<S: Subscriber> Layer<S> for Spans {
-    fn on_new_span(&self, attributes: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
-        let mut fields = Fields::default();
-        attributes.record(&mut fields);
-        let name = attributes.metadata().name().to_owned();
-        self.0.lock().unwrap().push((name, fields.0));
-    }
-}
-
-#[derive(Default)]
-struct Fields(BTreeMap<String, String>);
-
-impl Visit for Fields {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_owned(), value.to_owned());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        self.0.insert(field.name().to_owned(), format!("{value:?}"));
-    }
-}
-
 #[laravel::test]
 async fn each_call_opens_a_span_of_its_tool_and_resource_without_its_arguments(
     app: Application,
 ) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
+    let forge = forge().await?;
     let secret = "Embargoed hire";
     let spans = Spans::default();
     let recorder = Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
@@ -243,6 +233,7 @@ async fn each_call_opens_a_span_of_its_tool_and_resource_without_its_arguments(
     let _default = tracing::dispatcher::set_default(&recorder);
 
     app.halogen()
+        .tenant(&forge)
         .mcp(&editor)
         .tool(Tool::ListRecords, json!({ "resource": "staff", "search": secret }))
         .await
@@ -275,6 +266,7 @@ async fn a_call_to_a_tool_that_the_server_doesn_t_have_is_an_invalid_request(app
     let editor = staff(Role::Editor).await?;
 
     app.halogen()
+        .tenant(&forge().await?)
         .mcp(&editor)
         .call("tools/call", json!({ "name": "drop-database", "arguments": {} }))
         .await
@@ -286,7 +278,7 @@ async fn a_call_to_a_tool_that_the_server_doesn_t_have_is_an_invalid_request(app
 #[laravel::test]
 async fn the_server_refuses_what_mcp_s_transport_forbids(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
-    let mcp = app.halogen().mcp(&editor);
+    let mcp = app.halogen().tenant(&forge().await?).mcp(&editor);
 
     // A header that names another method than the body's is a proxy's mistake or a forgery.
     let mismatched = mcp
@@ -367,7 +359,11 @@ fn opening_what_a_resource_doesn_t_have_fails_the_boot() {
 #[laravel::test]
 async fn an_editor_s_agent_purges_the_website_s_cache_once_she_confirms_it(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
-    let mcp = app.halogen().mcp(&editor).scopes([Scope::Read, Scope::Actions]);
+    let mcp = app
+        .halogen()
+        .tenant(&forge().await?)
+        .mcp(&editor)
+        .scopes([Scope::Read, Scope::Actions]);
     let generation = async || laravel::cache::get::<i64>(app::admin::pages::PAGE_CACHE_GENERATION).await;
     let before = generation().await?;
 
@@ -390,6 +386,7 @@ async fn an_editor_s_agent_purges_the_website_s_cache_once_she_confirms_it(app: 
     // to the staff lacks.
     let narrowed = app
         .halogen()
+        .tenant(&forge().await?)
         .mcp(&editor)
         .scopes([Scope::Read, Scope::Actions])
         .only::<StaffResource>();
@@ -399,7 +396,11 @@ async fn an_editor_s_agent_purges_the_website_s_cache_once_she_confirms_it(app: 
         .assert_status(403);
     // A viewer's agent neither reads of it nor runs it, by the page's own check.
     let viewer = staff(Role::Viewer).await?;
-    let mcp = app.halogen().mcp(&viewer).scopes([Scope::Read, Scope::Actions]);
+    let mcp = app
+        .halogen()
+        .tenant(&forge().await?)
+        .mcp(&viewer)
+        .scopes([Scope::Read, Scope::Actions]);
     let described = mcp.tool(Tool::DescribeResources, json!({})).await.structured();
     assert_eq!(described["panelActions"], json!([]));
     mcp.tool(Tool::RunAction, json!({ "action": "purge-cache" }))

@@ -1,10 +1,10 @@
 use halogen::form::Textarea;
 use halogen::{Action, ActionDefinition, ActionResult, Color, Input, Notification};
 use laravel::auth::Access;
+use laravel::lang;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::admin::relation_managers::MeetupsRelationManager;
 use crate::models::{Meetup, MeetupPolicy, User};
 
 /// Calls off a meetup that hasn't started, from the list of a venue's meetups, when the venue falls
@@ -18,7 +18,9 @@ pub struct CancelMeetupInput {
     pub reason: String,
 }
 
-impl Action<MeetupsRelationManager> for CancelMeetup {
+impl Action for CancelMeetup {
+    type Model = Meetup;
+    type User = User;
     type Input = CancelMeetupInput;
 
     fn definition(
@@ -26,15 +28,15 @@ impl Action<MeetupsRelationManager> for CancelMeetup {
     ) -> ActionDefinition<Meetup, CancelMeetupInput> {
         definition
             .label("Cancel meetup")
+            .past_label("Cancelled the meetup")
             .color(Color::Danger)
             .slide_over()
-            .modal_description_with(|meetup| format!("“{}” comes off the calendar.", meetup.title))
-            .schema((Textarea::new(CancelMeetupInput::reason)
-                .label("Reason")
-                .helper_text("The event page tells the registrants.")
+            .modal_description_with(|meetup| lang::get!("“:title” comes off the calendar", title = meetup.title))
+            .schema([Textarea::new(CancelMeetupInput::reason)
+                .helper_text("The event page tells the registrants")
                 .required()
                 .max_length(500)
-                .rows(4),))
+                .rows(4)])
             .modal_submit_action_label("Cancel meetup")
             .visible_with(|meetup| meetup.cancelled_at.is_none() && meetup.starts_at > Timestamp::now())
     }
@@ -50,7 +52,7 @@ impl Action<MeetupsRelationManager> for CancelMeetup {
             .cancellation_reason(Some(input.reason))
             .await?;
         Ok(ActionResult::success(
-            Notification::new("Meetup cancelled.").body(meetup.title.clone()),
+            Notification::new(lang::get!("Meetup cancelled")).body(meetup.title.clone()),
         ))
     }
 }

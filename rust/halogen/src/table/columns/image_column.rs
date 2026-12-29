@@ -1,14 +1,18 @@
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
+use laravel::stream::{StreamExt, TryStreamExt, iter};
 use serde_json::Value;
 
-use crate::form::{FileVisibility, List};
+use super::{Loader, related_loader};
+use crate::file_details::openable_images;
+use crate::form::{FileStorage, FileVisibility, List, RelatedValue};
 use crate::i18n::Label;
 use crate::model_column::{FilePath, Marker, ModelColumn};
-use crate::resource::Abilities;
-use crate::schema;
-use crate::table::{Column, ColumnSpec, TableColumn, TableSpec, column, option_text};
+use crate::resource::{Abilities, BoxFuture, ErasedRecord};
+use crate::schema::{self, props::NamedImage};
+use crate::table::{Column, ColumnSpec, Loaded, TableColumn, TableSpec, column, option_text};
 
 /// Shows the image at a column's URL, or the images of a list of URLs. `V` is the column's value
 /// type: an image's URL, or a JSON array of them (see [`FilePath`]). With [`disk`](Self::disk), the
@@ -16,7 +20,8 @@ use crate::table::{Column, ColumnSpec, TableColumn, TableSpec, column, option_te
 ///
 /// Every image needs a text alternative, so `A` is whether the column has one: an image column is a
 /// table's column only once [`alt`](Self::alt) describes its images or [`decorative`](Self::decorative)
-/// says they need none (D37).
+/// says they need none (D37). A [`Loaded`] column's images come with their names, as in
+/// [`related`](Self::related).
 ///
 /// ```ignore
 /// ImageColumn::new(User::avatar).alt("Avatar").circular().image_size(32)
@@ -34,6 +39,7 @@ struct ImageColumnSpec {
     column: Column,
     builtin: schema::ImageColumn,
     alt: Option<Label>,
+    loader: Option<Loader>,
 }
 
 impl<M, V, A> std::fmt::Debug for ImageColumn<M, V, A> {
@@ -51,6 +57,13 @@ pub enum Undescribed {}
 #[derive(Debug)]
 pub enum Described {}
 
+/// An image column or entry over a column of the model, which the list may sort by and whose images may be files on a
+/// disk.
+pub trait StoredImages {}
+
+impl StoredImages for Undescribed {}
+impl StoredImages for Described {}
+
 impl<M, V> ImageColumn<M, V> {
     /// A column of images that shows `column`, headed by the column's name unless `label` sets another.
     pub fn new<C>(column: C) -> Self
@@ -63,6 +76,7 @@ impl<M, V> ImageColumn<M, V> {
                 column: Column::new(column.name()),
                 builtin: schema::ImageColumn::default(),
                 alt: None,
+                loader: None,
             },
             model: PhantomData,
         }
@@ -83,23 +97,87 @@ impl<M, V> ImageColumn<M, V> {
 
     fn described(self) -> ImageColumn<M, V, Described> {
         ImageColumn {
-            spec: ImageColumnSpec {
-                column: self.spec.column,
-                builtin: self.spec.builtin,
-                alt: self.spec.alt,
-            },
+            spec: self.spec,
             model: PhantomData,
         }
     }
 }
 
-impl<M, V, A> ImageColumn<M, V, A> {
+impl<M> ImageColumn<M, Vec<String>, Loaded> {
+    /// Shows the images that the related value `value` loads for the records of a page, under `name`, which also gives
+    /// the default label, with one `load` for the page, such as the media of a collection, which a plugin keeps in rows
+    /// of its own. Each image's name is its text alternative, and a file without a picture shows as an icon:
+    /// `ImageColumn::related("photos", photos()).square().limit(3)`.
+    ///
+    /// The column is lazy, as [`TextColumn::related`](crate::table::TextColumn::related)'s is, and loads the images
+    /// itself, so give it the field's `visible_for`.
+    pub fn related<R>(name: &'static str, value: R) -> Self
+    where
+        M: Any + Clone + Send + Sync,
+        R: RelatedValue<M>,
+        R::Value: IntoIterator<Item: Into<NamedImage>>,
+    {
+        Self {
+            spec: ImageColumnSpec {
+                column: Column::computed(name),
+                builtin: schema::ImageColumn {
+                    lazy: true,
+                    ..schema::ImageColumn::default()
+                },
+                alt: None,
+                loader: Some(related_loader(value, named_images)),
+            },
+            model: PhantomData,
+        }
+    }
+
+    /// Marks the images as decorative, whose names then go unread, such as a portrait beside its name.
+    pub fn decorative(mut self) -> Self {
+        self.spec.builtin.decorative = true;
+        self
+    }
+}
+
+pub(crate) fn named_images<V: IntoIterator<Item: Into<NamedImage>>>(images: V) -> Vec<NamedImage> {
+    images.into_iter().map(Into::into).collect()
+}
+
+impl<M, V, A: StoredImages> ImageColumn<M, V, A> {
     /// Lets users sort the table by this column.
     pub fn sortable(mut self) -> Self {
         self.spec.column.set_sortable();
         self
     }
 
+    /// Reads the images from the disk named `disk`: the column holds their paths, which the list
+    /// shows by their URLs. The files of the disk named `public` have public URLs, and any other
+    /// disk's have signed URLs that last 30 minutes, for the records the user may view, unless
+    /// [`visibility`](Self::visibility) says otherwise.
+    pub fn disk(mut self, disk: impl Into<String>) -> Self {
+        self.spec.column.storage_mut().set_disk(disk.into());
+        self
+    }
+
+    /// Whether the images' URLs are public, or signed URLs that last 30 minutes. A column with a
+    /// visibility and no [`disk`](Self::disk) reads the images from the default disk.
+    pub fn visibility(mut self, visibility: FileVisibility) -> Self {
+        self.spec.column.storage_mut().set_visibility(visibility);
+        self
+    }
+
+    /// Opens each image over the page, where the user zooms, walks through a
+    /// list's images and downloads them. The server reads the first bytes of each file that shows, and
+    /// one that is no PNG, JPEG, GIF, WebP or AVIF, such as an SVG, shows without opening. The panel
+    /// refuses to boot when the column names neither a [`disk`](Self::disk) nor a
+    /// [`visibility`](Self::visibility).
+    pub fn openable(mut self) -> Self {
+        self.spec.builtin.openable = true;
+        self.spec.column.set_opens_images();
+        self
+    }
+}
+
+impl<M, V, A> ImageColumn<M, V, A> {
     /// Shows the first image at the start of the record's card, beside its lines, as a portrait or a cover tells the
     /// record at a glance. The card shows where the table's container is too narrow for its rows. Without a column
     /// that takes a place on the card, the first image column that isn't hidden by default takes this one.
@@ -136,22 +214,6 @@ impl<M, V, A> ImageColumn<M, V, A> {
     /// Sets both the height and the width of each image, in CSS pixels.
     pub fn image_size(self, pixels: u16) -> Self {
         self.image_height(pixels).image_width(pixels)
-    }
-
-    /// Reads the images from the disk named `disk`: the column holds their paths, which the list
-    /// shows by their URLs. The files of the disk named `public` have public URLs, and any other
-    /// disk's have signed URLs that last 30 minutes, for the records the user may view, unless
-    /// [`visibility`](Self::visibility) says otherwise.
-    pub fn disk(mut self, disk: impl Into<String>) -> Self {
-        self.spec.column.storage_mut().set_disk(disk.into());
-        self
-    }
-
-    /// Whether the images' URLs are public, or signed URLs that last 30 minutes. A column with a
-    /// visibility and no [`disk`](Self::disk) reads the images from the default disk.
-    pub fn visibility(mut self, visibility: FileVisibility) -> Self {
-        self.spec.column.storage_mut().set_visibility(visibility);
-        self
     }
 
     /// Shows the image at `url` when the record has no value.
@@ -231,6 +293,14 @@ impl ColumnSpec for ImageColumnSpec {
     fn column_mut(&mut self) -> &mut Column {
         &mut self.column
     }
+
+    fn is_lazy(&self) -> bool {
+        self.loader.is_some()
+    }
+
+    fn load(&self, records: &[ErasedRecord<'_>]) -> Option<BoxFuture<'static, Vec<Value>>> {
+        self.loader.as_ref().map(|load| load(records))
+    }
 }
 
 impl<M: 'static, V: 'static> TableColumn<M> for ImageColumn<M, V, Described> {
@@ -239,55 +309,137 @@ impl<M: 'static, V: 'static> TableColumn<M> for ImageColumn<M, V, Described> {
     }
 }
 
+impl<M: 'static> TableColumn<M> for ImageColumn<M, Vec<String>, Loaded> {
+    fn into_spec(self: Box<Self>) -> Box<dyn ColumnSpec> {
+        Box::new(self.spec)
+    }
+}
+
+// An openable image costs a read of its disk, so a list reads a few rows at once.
+const CONCURRENT_ROWS: usize = 8;
+
 /// Puts the URLs of the images in place of their paths in `records`, the list's paginator, for each
 /// column of `table` that reads its images from a disk. A private image's URL is signed, and only
 /// for a record whose abilities in `can`, by the route key in its attribute `route_key`, hold `view`:
-/// any other record shows none.
+/// any other record shows none. A list `of_client`, outside the panel's pages, keeps the path.
 pub async fn resolve_image_urls(
     table: &TableSpec,
     records: &mut Value,
     route_key: &str,
     can: &BTreeMap<String, Abilities>,
+    of_client: bool,
 ) -> laravel::Result<()> {
     let columns: Vec<_> = table
         .iter_columns()
-        .filter_map(|column| Some((column.name(), column.storage()?)))
+        .filter_map(|column| Some((column.name(), column.storage()?, column.opens_images())))
         .collect();
     let Some(rows) = records.get_mut("data").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    for row in rows {
-        let may_view = option_text(&row[route_key])
-            .and_then(|key| can.get(&key))
-            .is_some_and(|abilities| abilities.contains(&schema::props::RecordAbility::View));
-        for (name, storage) in &columns {
-            let Some(value) = row.get_mut(*name) else { continue };
-            if !storage.is_public() && !may_view {
+    let rows: Vec<_> = rows
+        .iter_mut()
+        .map(|row| {
+            let may_view = option_text(&row[route_key])
+                .and_then(|key| can.get(&key))
+                .is_some_and(|abilities| abilities.contains(&schema::props::RecordAbility::View));
+            resolve_row_images(&columns, row, may_view, of_client)
+        })
+        .collect();
+    iter(rows).buffered(CONCURRENT_ROWS).try_collect().await
+}
+
+async fn resolve_row_images(
+    columns: &[(&str, &FileStorage, bool)],
+    row: &mut Value,
+    may_view: bool,
+    of_client: bool,
+) -> laravel::Result<()> {
+    for (name, storage, opens) in columns {
+        let Some(value) = row.get_mut(*name) else { continue };
+        if !storage.is_public() && (of_client || !may_view) {
+            if !may_view {
                 *value = Value::Null;
-                continue;
             }
-            match value {
-                Value::String(path) => *path = storage.url(path).await?,
-                Value::Array(paths) => {
-                    for path in paths {
-                        if let Value::String(path) = path {
-                            *path = storage.url(path).await?;
-                        }
+            continue;
+        }
+        if *opens {
+            *value = openable_images(storage, value.take(), false).await?;
+            continue;
+        }
+        match value {
+            Value::String(path) => *path = storage.url(path).await?,
+            Value::Array(paths) => {
+                for path in paths {
+                    if let Value::String(path) = path {
+                        *path = storage.url(path).await?;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::form::{Change, Read, Save};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
+
+    #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+    pub struct Photo {
+        file: String,
+        media: u32,
+    }
+
+    impl From<Photo> for NamedImage {
+        fn from(photo: Photo) -> Self {
+            Self {
+                name: photo.file,
+                url: None,
+            }
+        }
+    }
+
+    pub struct Photos;
+
+    impl<M: Sync> RelatedValue<M> for Photos {
+        type Value = Vec<Photo>;
+
+        async fn load(&self, records: &[&M], _read: &Read) -> laravel::Result<Vec<Vec<Photo>>> {
+            let photo = |media| Photo {
+                file: "hall.png".into(),
+                media,
+            };
+            Ok((0..records.len()).map(|_| vec![photo(1)]).collect())
+        }
+
+        async fn save(&self, _record: &M, _value: Vec<Photo>, _save: &Save<'_>) -> laravel::Result<Option<Change>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Hall;
+
+    #[test]
+    fn a_related_value_shows_its_images_by_their_names() {
+        let photos = ImageColumn::<Hall, _, _>::related("photos", Photos)
+            .square()
+            .limit(3)
+            .spec;
+        let shown = serde_json::to_value(photos.to_schema()).unwrap();
+        assert_eq!((&shown["lazy"], &shown["limit"]), (&json!(true), &json!(3)));
+        assert!(photos.is_lazy() && shown.get("alt").is_none());
+        let loaded = ready(photos.load(&[ErasedRecord::new("halls", &Hall)]).unwrap()).unwrap();
+        assert_eq!(loaded, [json!([{ "name": "hall.png" }])]);
+    }
 
     fn schema<V: 'static>(column: ImageColumn<Post, V, Described>) -> Value {
         serde_json::to_value(column.spec.to_schema()).unwrap()

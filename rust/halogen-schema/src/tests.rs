@@ -35,6 +35,7 @@ pub(crate) fn resource() -> Resource {
             table_of_contents: false,
             locked: false,
             locales: None,
+            save_buttons: Vec::new(),
             components: vec![Component {
                 component: "TextInput".into(),
                 props: props(json!({
@@ -108,8 +109,6 @@ pub(crate) fn resource() -> Resource {
             selectable: true,
             without_query_persistence: true,
             density: Some(TableDensity::Comfortable),
-            column_manager_layout: Some(ColumnManagerLayout::Modal),
-            column_manager_columns: Some(2),
             tabs: vec![TableTab {
                 name: "verified".into(),
                 label: "Verified".into(),
@@ -131,11 +130,13 @@ pub(crate) fn resource() -> Resource {
         },
         max_content_width: Some(Width::Full),
         form_actions_are_sticky: true,
+        without_record_navigation: true,
         autosave: Some(3000),
         breadcrumbs: vec![Breadcrumb {
             title: "Teams".into(),
             url: Some("/admin/teams".into()),
         }],
+        open_to_ai: true,
         icon_nodes: IconNodes::new(),
     }
 }
@@ -147,7 +148,9 @@ fn resource_round_trips_with_camel_case_keys() {
     assert_eq!(json["pluralModelLabel"], json!("users"));
     assert_eq!(json["recordTitleAttribute"], json!("name"));
     assert_eq!(json["formActionsAreSticky"], json!(true));
+    assert_eq!(json["withoutRecordNavigation"], json!(true));
     assert_eq!(json["autosave"], json!(3000));
+    assert_eq!(json["openToAi"], json!(true));
     assert_eq!(
         json["breadcrumbs"],
         json!([{ "title": "Teams", "url": "/admin/teams" }])
@@ -180,8 +183,6 @@ fn resource_round_trips_with_camel_case_keys() {
     assert_eq!(json["table"]["selectable"], json!(true));
     assert_eq!(json["table"]["withoutQueryPersistence"], json!(true));
     assert_eq!(json["table"]["density"], json!("comfortable"));
-    assert_eq!(json["table"]["columnManagerLayout"], json!("modal"));
-    assert_eq!(json["table"]["columnManagerColumns"], json!(2));
     assert_eq!(
         json["table"]["tabs"],
         json!([{ "name": "verified", "label": "Verified", "badgeCount": true }])
@@ -237,14 +238,14 @@ fn the_panel_shares_its_brand_name_and_navigation() {
     assert_eq!(panel["timezone"], json!("Asia/Ho_Chi_Minh"));
     assert_eq!(panel["formattingLocale"], json!("vi-VN"));
     assert_eq!(panel["navigation"][0]["items"][0]["icon"], json!("users"));
-    assert!(panel.get("userMenu").is_none() && panel.get("unsavedChangesAlerts").is_none());
-    assert!(panel.get("defaultThemeMode").is_none() && panel.get("withoutThemeSwitcher").is_none());
+    assert!(panel.get("userMenu").is_none() && panel.get("withoutUnsavedChangesAlerts").is_none());
+    assert!(panel.get("withoutThemeSwitcher").is_none());
     assert!(panel.get("hasNavigationBadges").is_none() && panel.get("creatableResources").is_none());
     assert_eq!(panel["density"], json!("comfortable"));
 }
 
 #[test]
-fn the_panel_shares_its_user_menu_and_its_unsaved_changes_alerts() {
+fn the_panel_shares_its_user_menu_and_what_it_leaves_out() {
     let panel = round_trip(Panel {
         user_menu: Some(UserMenu {
             position: UserMenuPosition::Sidebar,
@@ -256,10 +257,9 @@ fn the_panel_shares_its_user_menu_and_its_unsaved_changes_alerts() {
             }]],
             ..UserMenu::default()
         }),
-        default_theme_mode: ThemeMode::Dark,
         density: Density::Compact,
         without_theme_switcher: true,
-        unsaved_changes_alerts: true,
+        without_unsaved_changes_alerts: true,
         ..Panel::default()
     });
     assert_eq!(panel["density"], json!("compact"));
@@ -270,9 +270,8 @@ fn the_panel_shares_its_user_menu_and_its_unsaved_changes_alerts() {
             "groups": [[{ "label": "Profile", "url": "/profile", "icon": "user" }]],
         })
     );
-    assert_eq!(panel["defaultThemeMode"], json!("dark"));
     assert_eq!(panel["withoutThemeSwitcher"], json!(true));
-    assert_eq!(panel["unsavedChangesAlerts"], json!(true));
+    assert_eq!(panel["withoutUnsavedChangesAlerts"], json!(true));
 }
 
 #[test]

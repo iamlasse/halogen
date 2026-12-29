@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 
+use laravel::http::StatusCode;
 use laravel::queue::BatchId;
 use serde_json::{Map, Value};
 
+use super::added::{is_bulk, is_header, is_record};
 use super::{DeclaredResource, ResourceActions};
 use crate::action::actions::ActionsSpec;
-use crate::action::run::{ran_on_record, ran_on_resource};
-use crate::action::{ActionResult, BulkCheck, QueuedRun, RecordLessAction};
+use crate::action::run::{RunInput, ran_on_record, ran_on_resource};
+use crate::action::{ActionResult, BulkCheck, Placement, QueuedRun, RecordLessAction};
+use crate::activity_log::runs::{Batch, Written};
 use crate::events::{FieldChange, RecordUpdated};
+use crate::form::item_passwords::leave_item_passwords_out;
 use crate::form::{FormSpec, Operation, UploadTarget};
 use crate::macro_support::{
     ActionRun, BulkOutcome, FormRecord, RowAnswers, Selected, Trace, run_action, run_bulk, run_related_action,
@@ -33,8 +37,13 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
             .ok_or_else(|| laravel::abort(404))
     }
 
+    // A bulk run names the selected records in its outcome, as the list does.
+    async fn authorize_selection(&self, user: &U) -> laravel::Result<()> {
+        laravel::abort_unless(self.can_view_any(Some(user)).await?, 403)
+    }
+
     // A page's header action or one of the toolbar's, on no record. A relation manager has none.
-    fn record_less_action(&self, name: &str) -> laravel::Result<&RecordLessAction<U>> {
+    pub(super) fn record_less_action(&self, name: &str) -> laravel::Result<&RecordLessAction<U>> {
         if self.related_resource().is_some() {
             return Err(laravel::abort(404));
         }
@@ -64,9 +73,11 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
             let record = self.typed.find(&self.parts.labels.slug, user, key, false);
             return Ok((actions, trace.query(record).await?));
         }
+        let action = self.parts.record_actions.find(first)?;
         let engine = self.engine(Some(user));
         let record = trace.query(find(&*engine, key)).await?;
         if needs_update(first) {
+            action.authorize(user, &record).await?;
             self.allows(Some(user), &record, RecordAbility::Update)
                 .await?
                 .authorize()?;
@@ -79,8 +90,7 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
     }
 
     /// What a row of the list answers of `record` for `user`, or a guest: what the policy lets them do, and the
-    /// states of its actions, at `version`. A relation manager's row offers no action that updates a record whose
-    /// related resource refuses the update.
+    /// states of its actions, at `version`.
     pub async fn row_answers(
         &self,
         user: Option<&U>,
@@ -91,12 +101,13 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
         // A guest runs no action.
         if let Some(user) = user {
             let parts = &self.parts;
-            let mut actions = parts.record_actions.states(user, record).await?;
+            let update = match self.related_resource() {
+                Some(_) => Some(self.allows(Some(user), record, RecordAbility::Update).await?),
+                None => None,
+            };
+            let mut actions = parts.record_actions.states(user, record, update.as_ref()).await?;
             let mut allowed = parts.toolbar_actions.allowed(user, record).await?;
-            if self.related_resource().is_some()
-                && !self.allows(Some(user), record, RecordAbility::Update).await?.allowed()
-            {
-                actions.retain(|name, _| !needs_update(name));
+            if update.is_some_and(|update| !update.allowed()) {
                 allowed.retain(|name| !needs_update(name));
             }
             if let Some(version) = version {
@@ -120,13 +131,13 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
             _ => &self.parts.edit_actions,
         };
         let record = page.model.record();
-        let mut states = actions.states(user, record).await?;
+        let mut states = actions.states(user, record, None).await?;
         if actions.requires_version()
-            && let Some(version) = self.edit_form().current_version(record)?
+            && let Some(version) = self.edit_form().current_version(record).await?
         {
             actions.set_version(&mut states, &version);
         }
-        page.header_actions = actions.schema_for(user).await?;
+        page.header_actions = actions.header_for(user, &states).await?;
         page.action_badges = actions.badges(user, &states);
         page.action_states = states;
         Ok(())
@@ -135,7 +146,17 @@ impl<U: PanelUser> DeclaredResource<'_, U> {
 
 impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
     fn transaction<'a>(&'a self, write: BoxFuture<'a, ()>) -> BoxFuture<'a, ()> {
-        Box::pin(async move { transaction_on(&self.parts.model.connection()?, write).await })
+        Box::pin(async move {
+            match self.parts.model {
+                Some(model) => transaction_on(&model.connection()?, write).await,
+                // A store's records have no transaction: the write runs as it is.
+                None => write.await,
+            }
+        })
+    }
+
+    fn has_transactions(&self) -> bool {
+        self.parts.model.is_some()
     }
 
     fn run_action<'a>(
@@ -143,10 +164,13 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         user: &'a U,
         key: &'a str,
         action: &'a str,
-        input: Map<String, Value>,
+        input: RunInput,
         version: Option<&'a str>,
         related: &'a [(&'a str, &'a dyn Resource<U>)],
     ) -> BoxFuture<'a, ActionResult> {
+        if let Some(added) = self.added_action(action, is_record) {
+            return Box::pin(self.run_added_action(user, key, added, input));
+        }
         Box::pin(async move {
             let parts = &self.parts;
             let engine = self.engine(Some(user));
@@ -176,8 +200,9 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         Box::pin(async move {
             match record {
                 Some(record) => {
-                    let key = self.parts.model.key_of(record)?;
-                    ran_on_record(user, self.slug(), action, key, is_bulk).await
+                    let key = self.parts.record.key_of(record)?;
+                    let title = self.reported_title(record)?;
+                    ran_on_record(user, self.slug(), action, (key, title), is_bulk).await
                 }
                 None => ran_on_resource(user, self.slug(), action).await,
             }
@@ -194,24 +219,29 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         Box::pin(async move {
             let engine = self.engine(Some(user));
             let mut changes = engine.reported_changes(before, after)?;
-            let columns = &engine.edit_form().writes.changed;
-            changes.extend(
-                page.into_iter()
-                    .filter(|change| !columns.iter().any(|(name, _)| *name == change.field)),
-            );
+            let edit = engine.edit_form();
+            // A store's change is that of the form's field, which no column names.
+            let is_form_field = |field: &str| match edit.model {
+                Some(_) => edit.writes.changed.iter().any(|(name, _)| *name == field),
+                None => edit.form.fields().any(|own| own.name() == field),
+            };
+            changes.extend(page.into_iter().filter(|change| !is_form_field(&change.field)));
             if changes.is_empty() {
                 return Ok(());
             }
             let (panel, actor, origin) = written_by(user)?;
-            dispatch_write(RecordUpdated {
-                panel,
-                resource: self.slug().to_owned(),
-                key: self.parts.model.key_of(after)?,
-                actor,
-                origin,
-                changes,
-            })
-            .await
+            let written = Written::by(user).of(self.parts.record.json(after)?);
+            written
+                .during(dispatch_write(RecordUpdated {
+                    panel,
+                    resource: self.slug().to_owned(),
+                    key: self.parts.record.key_of(after)?,
+                    title: engine.reported_title(after)?,
+                    actor,
+                    origin,
+                    changes,
+                }))
+                .await
         })
     }
 
@@ -219,19 +249,36 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         &'a self,
         user: &'a U,
         action: &'a str,
-        input: Map<String, Value>,
+        input: RunInput,
     ) -> BoxFuture<'a, ActionResult> {
+        if let Some(added) = self.added_action(action, is_header) {
+            return Box::pin(self.run_added_header_action(user, added, input));
+        }
         Box::pin(async move {
             let action = self.record_less_action(action)?;
             let trace = Trace::new(self.slug(), action.name());
             trace.authorize(action.authorize(user)).await?;
-            action.throttle(user, &self.parts.labels.slug).await?;
+            action
+                .throttle(user, &self.parts.labels.slug, input.check.as_ref())
+                .await?;
             let uploads = UploadTarget::ResourceAction(self.slug().to_owned(), action.name().to_owned());
             let result = trace.write(action.run(user, input, Some(&uploads))).await?;
-            if !result.is_pending_queue() {
+            if !result.is_pending_queue() && !result.is_pending_download() {
                 ran_on_resource(user, self.slug(), action.name()).await?;
             }
             Ok(result)
+        })
+    }
+
+    fn check_row_action<'a>(&'a self, user: &'a U, key: &'a str, action: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let found = self.parts.record_actions.find(action)?;
+            if !found.varies_by_record() {
+                return Ok(());
+            }
+            let engine = self.engine(Some(user));
+            let record = Trace::new(self.slug(), action).query(find(&*engine, key)).await?;
+            laravel::abort_unless(found.is_open_on(&record), 403)
         })
     }
 
@@ -243,13 +290,30 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         input: Option<Map<String, Value>>,
     ) -> BoxFuture<'a, schema::ActionModal> {
         Box::pin(async move {
-            let (actions, record) = self.actions_on(user, key, action).await?;
-            let attributes = self.parts.model.json(&record)?;
-            actions.modal(user, &record, &attributes, action, input).await
+            let (actions, mut record) = self.actions_on(user, key, action).await?;
+            if actions.find(action)?.shows_private_files()
+                && !self.allows(Some(user), &record, RecordAbility::View).await?.allowed()
+            {
+                record = record.without_private_files();
+            }
+            let attributes = self.parts.record.json(&record)?;
+            let mut modal = actions.modal(user, &record, &attributes, action, input).await?;
+            if let Some(content) = &mut modal.content {
+                leave_item_passwords_out(self.parts.form.fields(), &mut content.values);
+            }
+            Ok(modal)
         })
     }
 
     fn action_form<'a>(&'a self, user: &'a U, on: RunsOn<'a>, action: &'a str) -> BoxFuture<'a, &'a FormSpec> {
+        let kind: fn(Placement) -> bool = match on {
+            RunsOn::Record(_) => is_record,
+            RunsOn::NoRecord => is_header,
+            RunsOn::Selection => is_bulk,
+        };
+        if let Some(added) = self.added_action(action, kind) {
+            return Box::pin(self.added_action_form(user, on, added));
+        }
         Box::pin(async move {
             match on {
                 RunsOn::Record(key) => {
@@ -259,9 +323,7 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
                 RunsOn::NoRecord => self.record_less_action(action)?.form_for(user).await,
                 RunsOn::Selection => {
                     let form = self.parts.toolbar_actions.find(action)?.form()?;
-                    if !self.can_view_any(Some(user)).await? {
-                        return Err(laravel::abort(403));
-                    }
+                    self.authorize_selection(user).await?;
                     Ok(form)
                 }
             }
@@ -269,7 +331,9 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
     }
 
     fn modal_forms(&self) -> Vec<(&str, &FormSpec)> {
-        self.parts.modal_forms()
+        let mut forms = self.parts.modal_forms();
+        forms.extend(self.added_modal_forms());
+        forms
     }
 
     fn run_bulk_action<'a>(
@@ -278,10 +342,19 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         action: &'a str,
         keys: &'a [String],
         versions: BTreeMap<String, String>,
-        input: Map<String, Value>,
+        input: RunInput,
     ) -> BoxFuture<'a, BulkOutcome> {
+        if let Some(added) = self.added_action(action, is_bulk) {
+            return Box::pin(async move {
+                let _batch = Batch::begin();
+                self.authorize_selection(user).await?;
+                self.run_added_bulk_action(user, added, keys, input).await
+            });
+        }
         Box::pin(async move {
+            let _batch = Batch::begin();
             let bulk_action = self.parts.toolbar_actions.find(action)?;
+            self.authorize_selection(user).await?;
             let selected = Selected { keys, versions, input };
             let engine = self.engine(Some(user));
             let transactions = self.database_transactions().await;
@@ -290,8 +363,15 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
     }
 
     fn check_bulk_action<'a>(&'a self, user: &'a U, action: &'a str, keys: &'a [String]) -> BoxFuture<'a, BulkCheck> {
+        if let Some(added) = self.added_action(action, is_bulk) {
+            return Box::pin(async move {
+                self.authorize_selection(user).await?;
+                self.check_added_bulk_action(user, added, keys).await
+            });
+        }
         Box::pin(async move {
             let bulk_action = self.parts.toolbar_actions.find(action)?;
+            self.authorize_selection(user).await?;
             check_bulk(self.engine(Some(user)), user, bulk_action, keys).await
         })
     }
@@ -311,14 +391,13 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
         action_page(lists, &parts.toolbar_actions, on, action)
     }
 
-    fn undo_offer<'a>(&'a self, user: &'a U, key: &'a str, undo: &'a str) -> BoxFuture<'a, Option<NotificationAction>> {
-        if self.related_resource().is_some() {
-            return Box::pin(async move {
-                Err(laravel::Error::msg(format!(
-                    "a run offers to undo it with `{undo}`, which only a resource's own record actions can"
-                )))
-            });
-        }
+    fn undo_offer<'a>(
+        &'a self,
+        user: &'a U,
+        key: &'a str,
+        url: &'a str,
+        undo: &'a str,
+    ) -> BoxFuture<'a, Option<NotificationAction>> {
         Box::pin(async move {
             let parts = &self.parts;
             let action = parts
@@ -327,8 +406,16 @@ impl<U: PanelUser> ResourceActions<U> for DeclaredResource<'_, U> {
                 .or_else(|_| parts.edit_actions.find(undo))
                 .or_else(|_| parts.view_actions.find(undo))
                 .or_else(|_| parts.hidden_actions.find(undo))?;
-            let record = self.typed.find(&self.parts.labels.slug, user, key, false).await?;
-            action.undo_offer(user, &record).await
+            let found = match self.related_resource() {
+                Some(_) => find(&*self.engine(Some(user)), key).await,
+                None => self.typed.find(&self.parts.labels.slug, user, key, false).await,
+            };
+            match found {
+                Ok(record) => action.undo_offer(user, &record, url).await,
+                // The run took the record out of the user's reach, and has succeeded.
+                Err(error) if error.status() == StatusCode::NOT_FOUND => Ok(None),
+                Err(error) => Err(error),
+            }
         })
     }
 

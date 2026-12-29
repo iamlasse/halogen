@@ -1,76 +1,56 @@
 <script setup lang="ts">
-import { colorClass, type TableTab } from '@halogenhq/core';
+import type { TableTab } from '@halogenhq/core';
 import { cappedCount } from '@halogenhq/core/table';
-import { computed, ref } from 'vue';
+import { shallowRef, type ComponentPublicInstance } from 'vue';
 import Icon from '@/components/icon.vue';
-import TabsList from '@/components/ui/tabs/tabs-list.vue';
-import TabsTrigger from '@/components/ui/tabs/tabs-trigger.vue';
-import { useSelectedTabInView } from '@/lib/use-selected-tab-in-view';
+import StatusBadge from '@/components/patterns/status-badge.vue';
+import { TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { elementOf } from '@/lib/element-of';
 import { useTranslator } from '@/lib/i18n';
-import { cn } from '@/lib/cn';
+import { useSelectedTabInView } from '@/lib/use-selected-tab-in-view';
 
-// The list's tabs, as the table names them, each with its count once the server counted it. The tab that the list
-// shows is selected from outside, by the Tabs that holds the row.
-const { tabs, active, counts, countLimit, label } = defineProps<{
+const { active, counts, countLimit } = defineProps<{
     tabs: TableTab[];
     active: string | undefined;
-    // By name, for the tabs that show a badge, once the server counted them.
+    // By name, for the tabs that show a badge, once the server counted them, unless the page says them elsewhere.
     counts?: Record<string, number>;
     countLimit?: number | null;
     // What the tabs are of, such as "Posts".
     label: string;
 }>();
-
 const t = useTranslator();
-// A template ref on a component holds the component, not its element.
-const row = ref<HTMLElement | null>(null);
-const setRow = (element: unknown) =>
-    (row.value = (element as { $el?: HTMLElement } | null)?.$el ?? (element as HTMLElement | null) ?? null);
+const row = shallowRef<HTMLElement | null>(null);
+const setRow = (drawn: ComponentPublicInstance | Element | null) => (row.value = elementOf(drawn));
 useSelectedTabInView(row, () => active);
 
-const shown = computed(() =>
-    tabs.map((tab) => {
-        const count = counts?.[tab.name];
-        // A status colour marks records that wait, so an empty tab's count stays gray.
-        const color = count ? (tab.badgeColor ?? undefined) : undefined;
-        const capped = count === undefined ? null : cappedCount(count, countLimit);
-        return {
-            tab,
-            color,
-            badge: !!tab.badgeCount && count !== undefined,
-            text: capped === null ? count : t('table.tabs.capped_count', { count: capped }),
-        };
-    }),
-);
+function badge(count: number) {
+    const capped = cappedCount(count, countLimit);
+    return capped === null ? count : t('table.tabs.capped_count', { count: capped });
+}
+// A status colour marks records that wait, so an empty tab's count stays gray.
+const colorOf = (tab: TableTab) => (counts?.[tab.name] ? (tab.badgeColor ?? undefined) : undefined);
 </script>
 
 <template>
-    <!-- The padding keeps the selected tab's bar, 5 px under the tab, inside the scrolling list; h-9 keeps the tab
-         26 px. -->
     <TabsList
         :ref="setRow"
         variant="line"
         data-halogen-tabs=""
         :aria-label="t('table.tabs', { label })"
-        class="tab-row max-w-full overflow-x-auto pb-1.5 group-data-horizontal/tabs:h-9"
+        class="h-12! max-w-full justify-start gap-4 overflow-x-auto p-0"
     >
         <TabsTrigger
-            v-for="item in shown"
-            :key="item.tab.name"
-            :value="item.tab.name"
-            :data-halogen-tab="item.tab.name"
-            :data-halogen-state="item.tab.name === active ? 'active' : 'inactive'"
+            v-for="tab in tabs"
+            :key="tab.name"
+            :value="tab.name"
+            :data-halogen-tab="tab.name"
+            :data-halogen-state="tab.name === active ? 'active' : 'inactive'"
+            class="h-full focus-visible:ring-inset group-data-horizontal/tabs:after:-bottom-px"
         >
-            <Icon v-if="item.tab.icon" :name="item.tab.icon" aria-hidden="true" />
-            {{ item.tab.label }}
-            <span
-                v-if="item.badge"
-                data-halogen-badge=""
-                :data-halogen-color="item.color"
-                :class="cn('status-badge', colorClass(item.color ?? 'gray', 'subtle'))"
-            >
-                {{ item.text }}
-            </span>
+            <Icon v-if="tab.icon" :name="tab.icon" aria-hidden="true" />{{ tab.label
+            }}<StatusBadge v-if="tab.badgeCount && counts?.[tab.name] !== undefined" :color="colorOf(tab)">{{
+                badge(counts[tab.name]!)
+            }}</StatusBadge>
         </TabsTrigger>
     </TabsList>
 </template>

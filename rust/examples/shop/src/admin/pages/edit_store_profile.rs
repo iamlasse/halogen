@@ -1,4 +1,4 @@
-//#region tenancy/tenant-pages/5
+//#region users-and-access/tenant-pages/5
 use halogen::form::{Form, TextInput};
 use halogen::{ActionResult, Input};
 use serde::{Deserialize, Serialize};
@@ -14,9 +14,9 @@ pub struct StoreProfile {
 #[halogen::page(slug = "store", title = "Store profile", policy = StorePolicy::update)]
 impl halogen::Page for EditStoreProfilePage {
     fn components(form: Form<StoreProfile>) -> Form<StoreProfile> {
-        form.components((TextInput::new(StoreProfile::name)
+        form.components([TextInput::new(StoreProfile::name)
             .required()
-            .max_length(255),))
+            .max_length(255)])
     }
 
     async fn mount(_user: &User) -> laravel::Result<Option<StoreProfile>> {
@@ -30,7 +30,7 @@ impl halogen::Page for EditStoreProfilePage {
     ) -> laravel::Result<ActionResult> {
         let mut store = current().await?;
         store.update().name(profile.name).await?;
-        Ok(ActionResult::success("Saved."))
+        Ok(ActionResult::success("Saved"))
     }
 }
 
@@ -38,4 +38,4 @@ impl halogen::Page for EditStoreProfilePage {
 async fn current() -> laravel::Result<Store> {
     Store::find_or_fail(halogen::tenancy::key::<Store>()?).await
 }
-//#endregion tenancy/tenant-pages/5
+//#endregion users-and-access/tenant-pages/5

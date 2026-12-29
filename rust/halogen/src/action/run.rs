@@ -1,4 +1,5 @@
 use std::any::TypeId;
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -10,21 +11,84 @@ use serde_json::{Map, Value};
 
 use super::definition::RateLimit;
 use super::input::Input;
-use super::result::ActionResult;
-use super::{Action, own_ability};
+use super::result::{ActionResult, is_downloading};
+use super::{ActionOf, own_ability};
+use crate::accounts::confirmation;
 use crate::entries::InfolistAccess;
 use crate::events::{ActionRan, BulkActionRan, PageActionRan, PanelActionRan, ResourceActionRan};
-use crate::form::input::{check_relationships, stop_precognition_after_step};
-use crate::form::options::{form_option_labels, related_models, related_resources};
+use crate::form::input::{check_current_passwords, check_relationships, stop_precognition_after_step};
+use crate::form::options::{form_option_labels, grant_select_modals, related_models, related_resources, selects};
 use crate::form::{
-    Field, FieldAccess, FormSpec, ItemKeys, Operation, StoredFiles, UploadTarget, has_uploads, store_files,
+    FieldAccess, FieldStates, FormSpec, ItemKeys, Operation, StoredFiles, UploadTarget, has_uploads,
+    save_buttons_problem, store_files,
 };
 use crate::http::precognition::Precognition;
 use crate::macro_support::{dispatch_write, hooked, written_by};
 use crate::panel::{self, AnyPanel};
-use crate::resource::{BoxFuture, ErasedRecord, ModelResource, RecordOptions};
+use crate::resource::{BoxFuture, ErasedRecord};
 use crate::schema::{self, props::OptionLabels};
 use crate::{PanelUser, PolicyAbility};
+
+/// What a run of an action takes from its caller: the values of the action's modal, by field, and what a Precognition
+/// request asks to check of them, in place of the run. Nothing about it travels in the request's context.
+#[derive(Debug, Clone, Default)]
+pub struct RunInput {
+    pub(crate) values: Map<String, Value>,
+    pub(crate) check: Option<Precognition>,
+    // Whether a bulk run's outcome names only the records that its user may view, as what a program reads does.
+    pub(crate) names_viewed: bool,
+}
+
+impl RunInput {
+    /// The run of `values`.
+    pub fn new(values: Map<String, Value>) -> Self {
+        Self {
+            values,
+            ..Self::default()
+        }
+    }
+
+    /// The run that a request sends, with `check`, what its Precognition headers ask, which its handler reads.
+    pub(crate) fn sent(values: Map<String, Value>, check: Option<Precognition>) -> Self {
+        Self {
+            values,
+            check,
+            ..Self::default()
+        }
+    }
+
+    /// The run of `values` that checks them as the run would, and runs nothing.
+    pub(crate) fn checking(values: Map<String, Value>) -> Self {
+        Self {
+            values,
+            check: Some(Precognition::whole()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn naming_viewed(self, names_viewed: bool) -> Self {
+        Self { names_viewed, ..self }
+    }
+
+    /// The modal's values, by field.
+    pub fn values(&self) -> &Map<String, Value> {
+        &self.values
+    }
+
+    /// Whether the run checks its input alone, and stops before it writes.
+    pub fn is_check(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// Stops a check with the `204` that its endpoint answers, once what comes before the write passed. A run goes on.
+    ///
+    /// # Errors
+    ///
+    /// The `204` of a check.
+    pub fn stop_check(&self) -> laravel::Result<()> {
+        Precognition::stop(self.check.as_ref())
+    }
+}
 
 // What a record action's type does, which the engine runs on the record and the valid input it found.
 pub(super) trait Runner<U>: Send + Sync {
@@ -50,7 +114,7 @@ pub(super) trait Runner<U>: Send + Sync {
 
 pub(super) struct Typed<A, R>(pub(super) PhantomData<fn() -> (A, R)>);
 
-impl<A: Action<R>, R: ModelResource> Runner<R::User> for Typed<A, R> {
+impl<A: ActionOf<R>, R: 'static> Runner<A::User> for Typed<A, R> {
     fn ability(&self) -> Option<PolicyAbility> {
         own_ability::<A>(true)
     }
@@ -59,7 +123,7 @@ impl<A: Action<R>, R: ModelResource> Runner<R::User> for Typed<A, R> {
         TypeId::of::<A>()
     }
 
-    fn authorize<'a>(&'a self, user: &'a R::User, record: &'a ErasedRecord<'_>) -> BoxFuture<'a, Access> {
+    fn authorize<'a>(&'a self, user: &'a A::User, record: &'a ErasedRecord<'_>) -> BoxFuture<'a, Access> {
         match record.downcast_ref() {
             Ok(record) => hooked(self.ability(), Some(user), Box::pin(A::authorize(user, record))),
             Err(error) => failed(error),
@@ -72,7 +136,7 @@ impl<A: Action<R>, R: ModelResource> Runner<R::User> for Typed<A, R> {
 
     fn run<'a>(
         &'a self,
-        user: &'a R::User,
+        user: &'a A::User,
         record: &'a mut ErasedRecord<'static>,
         values: Map<String, Value>,
     ) -> laravel::Result<BoxFuture<'a, ActionResult>> {
@@ -100,6 +164,9 @@ pub(crate) fn check_modal(name: &str, form: Option<&FormSpec>) {
     if let Some(problem) = super::form_action::form_actions_problem(form, &format!("the action `{name}`'s modal")) {
         panic!("{problem}");
     }
+    if let Some(problem) = save_buttons_problem(form, &format!("the action `{name}`'s modal")) {
+        panic!("{problem}");
+    }
     if let Some(field) = form.fields().find(|field| field.is_unique() && !field.has_unique_in()) {
         panic!(
             "the action `{name}` can't check that `{}` is unique: an action's input has no table, so name the column \
@@ -107,12 +174,25 @@ pub(crate) fn check_modal(name: &str, form: Option<&FormSpec>) {
             field.name(),
         );
     }
-    let opens_modals = |field: &&Field| field.relationship().is_some_and(RecordOptions::opens_modals);
-    if let Some(field) = form.fields().find(opens_modals) {
+    if let Some((select, _)) = selects(form.fields()).find(|(_, options)| options.has_table_select()) {
         panic!(
-            "the action `{name}`'s modal opens no other: drop `create_option_form`, `edit_option_form` and \
-             `table_select` from its `{}` select, which the resource's form can have",
-            field.name(),
+            "the action `{name}`'s modal opens no table to choose from: drop `table_select` from its `{select}` select, \
+             which the resource's form can have",
+        );
+    }
+}
+
+/// Refuses the option forms of an action that runs outside a resource, whose modal has no route for them.
+#[track_caller]
+pub(crate) fn assert_no_option_forms(name: &str, form: Option<&FormSpec>) {
+    if let Some((select, _)) = form
+        .into_iter()
+        .flat_map(|form| selects(form.fields()))
+        .find(|(_, options)| options.opens_option_form())
+    {
+        panic!(
+            "the action `{name}`'s modal opens no option form: drop `create_option_form` and `edit_option_form` from \
+             its `{select}` select, which only the actions of a resource and of a relation manager can have",
         );
     }
 }
@@ -147,7 +227,11 @@ pub(crate) async fn modal_access<U: Send + Sync + 'static>(
     user: &U,
 ) -> laravel::Result<FieldAccess> {
     match form {
-        Some(form) => form.access(user).await,
+        Some(form) => {
+            let mut access = form.access(user).await?;
+            grant_select_modals(form, user, &mut access).await?;
+            Ok(access)
+        }
         None => Ok(FieldAccess::default()),
     }
 }
@@ -180,27 +264,78 @@ pub(super) fn declared_input(form: Option<&FormSpec>, own: impl FnOnce() -> Sche
     form.map_or_else(own, |form| form.json_schema(Operation::Create, &FieldAccess::default()))
 }
 
-// A Precognition request (D29) stops here with a `204` once the input is valid, so the action never runs.
+// A check (D29) stops here with a `204` once the input is valid, so the action never runs.
 pub(crate) async fn validated<U: Send + Sync + 'static>(
     form: Option<&FormSpec>,
     user: &U,
-    input: Map<String, Value>,
+    input: RunInput,
 ) -> laravel::Result<Map<String, Value>> {
-    let check = Precognition::current();
-    let check = check.as_ref();
+    // The request that queued the run or made the download's link took the password.
+    if super::queued::is_running() || is_downloading() {
+        return without_password(form, user, input).await;
+    }
     let Some(form) = form else {
-        Precognition::stop(check)?;
+        input.stop_check()?;
         return Ok(Map::new());
     };
     let access = form.access(user).await?;
+    let (values, states) = modal_values(form, user, input, &access).await?;
+    let shown = form.fields().filter(|field| {
+        field.is_current_password() && !field.is_hidden_on(Operation::Create) && !states.is_excluded(field.name())
+    });
+    check_current_passwords(shown.collect(), user, &values).await?;
+    Ok(values)
+}
+
+// What `validated` answers for a run whose current password another request takes, with a blank one.
+pub(super) async fn without_password<U: Send + Sync + 'static>(
+    form: Option<&FormSpec>,
+    user: &U,
+    input: RunInput,
+) -> laravel::Result<Map<String, Value>> {
+    let Some(form) = form else {
+        input.stop_check()?;
+        return Ok(Map::new());
+    };
+    let mut access = form.access(user).await?;
+    for field in form.fields().filter(|field| field.is_current_password()) {
+        access.hide(field.name());
+    }
+    let (values, _) = modal_values(form, user, input, &access).await?;
+    Ok(blank_passwords(Some(form), values))
+}
+
+// `values` with a blank current password, for what outlives the request that took it. A typed input's `String` decodes
+// from no missing value.
+pub(super) fn blank_passwords(form: Option<&FormSpec>, mut values: Map<String, Value>) -> Map<String, Value> {
+    for field in form.iter().flat_map(|form| form.fields()) {
+        if field.is_current_password() {
+            values.insert(field.name().to_owned(), Value::String(String::new()));
+        }
+    }
+    values
+}
+
+async fn modal_values<U: Send + Sync + 'static>(
+    form: &FormSpec,
+    user: &U,
+    input: RunInput,
+    access: &FieldAccess,
+) -> laravel::Result<(Map<String, Value>, FieldStates)> {
+    let RunInput {
+        values: input, check, ..
+    } = input;
+    let check = check.as_ref();
     let wording = crate::form::Wording::current().await;
-    let (states, mut values) = form.resolve(Operation::Create, input, None, &access, &[], &wording)?;
+    let confirms =
+        check.is_none() && form.requires_confirmation(Operation::Create, &input, None, access, &HashSet::new());
+    let (states, mut values) = form.resolve(Operation::Create, input, None, access, &[], &wording)?;
     let rules = laravel::validation::Rules::new();
     // The input is no record, so a `unique_in` check ignores none.
     let unique = crate::page::unique_in(form, None);
     Precognition::asked(
         check,
-        form.validate_resolved(Operation::Create, &states, &mut values, &access, rules, unique)
+        form.validate_resolved(Operation::Create, &states, &mut values, access, rules, unique)
             .await,
     )?;
     // The input is no record, so no choice passes for being one that the record holds already.
@@ -211,11 +346,28 @@ pub(crate) async fn validated<U: Send + Sync + 'static>(
             .await,
     )?;
     Precognition::asked(check, form.check_search_results(Operation::Create, &values, None).await)?;
+    Precognition::asked(
+        check,
+        form.check_new_tags(Operation::Create, &values, None, access).await,
+    )?;
     if let Some(panel) = relating_panel::<U>(form).await? {
-        check_relationships(form, user, &values, &related_resources(&panel, form), None, None, check).await?;
+        check_relationships(
+            form,
+            user,
+            &values,
+            &related_resources(&panel, form),
+            None,
+            None,
+            check,
+            Operation::Create,
+        )
+        .await?;
     }
     stop_precognition_after_step(form, Operation::Create, user, &values, check).await?;
-    Ok(values)
+    if confirms {
+        confirmation::require_recent::<U>().await?;
+    }
+    Ok((values, states))
 }
 
 // The panel whose resources bound the records that the modal's relationship selects choose, when it has some.
@@ -235,7 +387,7 @@ pub(super) async fn option_labels<U: Send + Sync + 'static>(
         return Ok(OptionLabels::default());
     };
     let panel = relating_panel::<U>(form).await?;
-    form_option_labels(panel.as_deref(), user, form, values).await
+    form_option_labels(panel.as_deref(), user, form, values, Operation::Create).await
 }
 
 // A run that takes no uploads fails here: its files can't be ones that the user uploaded.
@@ -256,7 +408,7 @@ async fn store_modal_files(
 pub(super) async fn validated_with_files<U: Send + Sync + 'static>(
     form: Option<&FormSpec>,
     user: &U,
-    input: Map<String, Value>,
+    input: RunInput,
     uploads: Option<&UploadTarget>,
 ) -> laravel::Result<(Map<String, Value>, StoredFiles)> {
     let mut values = validated(form, user, input).await?;
@@ -271,13 +423,14 @@ pub(crate) fn assert_no_uploads(name: &str, form: Option<&FormSpec>, place: &str
     }
 }
 
-// A Precognition request runs nothing, so its middleware's own throttle bounds it.
+// A check runs nothing, so the Precognition middleware's own throttle bounds it.
 pub(super) async fn throttle<U: PanelUser>(
     rate_limit: Option<&RateLimit>,
     user: &U,
     scope: &str,
+    check: Option<&Precognition>,
 ) -> laravel::Result<()> {
-    let (Some(rate_limit), None) = (rate_limit, Precognition::current()) else {
+    let (Some(rate_limit), None) = (rate_limit, check) else {
         return Ok(());
     };
     let (path, actor, _) = crate::macro_support::written_by(user)?;
@@ -311,7 +464,7 @@ pub(crate) async fn ran_on_record<U: Authenticatable>(
     user: &U,
     resource: &str,
     action: &str,
-    key: Value,
+    (key, title): (Value, Option<String>),
     is_bulk: bool,
 ) -> laravel::Result<()> {
     let (panel, actor, origin) = written_by(user)?;
@@ -321,6 +474,7 @@ pub(crate) async fn ran_on_record<U: Authenticatable>(
             panel,
             resource,
             key,
+            title,
             actor,
             origin,
             action,
@@ -333,6 +487,7 @@ pub(crate) async fn ran_on_record<U: Authenticatable>(
         panel,
         resource,
         key,
+        title,
         actor,
         origin,
         action,

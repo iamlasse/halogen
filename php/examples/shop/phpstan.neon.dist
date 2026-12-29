@@ -1,0 +1,18 @@
+parameters:
+    level: max
+    parseModelCastsMethod: true
+    databaseMigrationsPath:
+        - database/migrations
+        - docs/announcements/database/migrations
+        - docs/database/migrations
+    configDirectories:
+        - docs/app/Integrations/Assistant/config
+        - docs/maintenance-banner/config
+        - config
+        - docs/app/Plugins/Services/config
+        - docs/app/Users/Company/config
+    paths:
+        - app
+        - database
+        - docs
+        - tests

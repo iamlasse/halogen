@@ -1,5 +1,6 @@
 use halogen::Icon;
 use halogen::form::{Form, Select};
+use halogen::i18n::Label;
 use halogen::rich_content::CustomBlock;
 use laravel::time::tz::TimeZone;
 use laravel::time::{Dates, Timestamp};
@@ -20,7 +21,10 @@ pub struct MeetupCard {
 
 impl CustomBlock for MeetupCard {
     const ID: &'static str = "meetup-card";
-    const LABEL: &'static str = "Meetup card";
+
+    fn label() -> Label {
+        "Meetup card".into()
+    }
 
     fn icon() -> Option<Icon> {
         Some(Icon::CalendarDays)
@@ -33,10 +37,10 @@ impl CustomBlock for MeetupCard {
             .order_by(Meetup::starts_at.asc())
             .get()
             .await?;
-        Ok(form.components((Select::new(MeetupCard::meetup_id)
+        Ok(form.components([Select::new(MeetupCard::meetup_id)
             .label("Meetup")
             .options(upcoming.into_iter().map(|meetup| (meetup.id, meetup.title)))
-            .required(),)))
+            .required()]))
     }
 
     /// Nothing once the meetup is deleted.

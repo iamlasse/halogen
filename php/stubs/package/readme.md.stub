@@ -1,0 +1,34 @@
+# Halogen {{ title }} for Laravel PHP
+
+The {{ title }} {{ kind }} for your [Halogen](https://halogenhq.dev) panel.
+
+## Install
+
+```shell
+composer require {{ package }}
+```
+
+Add the {{ kind }} to the panel, in its provider:
+
+```php
+use {{ namespace }}\{{ class }};
+
+return Panel::make('admin')
+    ->{{ adds }};
+```
+
+{{ readme_part }}
+
+## Compatibility
+
+| halogen/halogen | {{ package }} |
+|---|---|
+| {{ halogen }} | 0.1.0 |
+
+## Help
+
+Ask a question or report a bug in the [repository](../README.md#help). Report a vulnerability [privately](../SECURITY.md).
+
+## License
+
+[MIT](../LICENSE)

@@ -1,549 +1,231 @@
+import { trim, type Chart } from '@halogenhq/core';
 import {
-    afterWrites,
-    CHART_LABELS_HOOK,
-    chartColor,
-    formatNumber,
-    trim,
-    type Chart,
-    type ChartDataset,
-    type Curve,
-} from '@halogenhq/core';
-import { formatBucket, isChartEmpty, isPartialBucket } from '@halogenhq/core/chart';
-import { router } from '@inertiajs/react';
+    chartFormats,
+    chartHeight,
+    chartMarks,
+    isChartEmpty,
+    isPartialBucket,
+    isSliced,
+    saysTotals,
+    type ChartFormats,
+    type ChartSize,
+} from '@halogenhq/core/chart';
+import { Link } from '@inertiajs/react';
 import { ChevronDownIcon } from 'lucide-react';
-import { useState, type CSSProperties } from 'react';
-import {
-    Area,
-    AreaChart,
-    Bar,
-    BarChart,
-    CartesianGrid,
-    Cell,
-    Line,
-    LineChart,
-    Pie,
-    PieChart,
-    PolarAngleAxis,
-    PolarGrid,
-    Radar,
-    RadarChart,
-    Scatter,
-    ScatterChart,
-    XAxis,
-    YAxis,
-    ZAxis,
-    type TextProps,
-} from 'recharts';
-import { disclosureToggle } from '@/components/fields/control-state';
-import { Button } from '@/components/ui/button';
-import {
-    ChartContainer,
-    ChartLegend,
-    ChartLegendContent,
-    ChartTooltip,
-    ChartTooltipContent,
-    type ChartConfig,
-} from '@/components/ui/chart';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { useCallback, useMemo, type ReactNode } from 'react';
+import { BrowserSuspense } from '@/components/suspense';
+import { Button } from '@/components/patterns/button';
+import { EmptyState } from '@/components/patterns/empty-state';
+import { Skeleton } from '@/components/ui/skeleton';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { WidgetEmptyStateView } from '@/components/widgets/stats-overview';
+import { WidgetSelect } from '@/components/widgets/widget-select';
 import { useFormattingLocale, useTimeZone } from '@/lib/format';
-import { useDirection, useTranslator } from '@/lib/i18n';
-import { fieldSurface } from '@/components/fields/control-state';
-import { cn } from '@/lib/cn';
+import { useTranslator } from '@/lib/i18n';
+import { lazyExport } from '@/lib/lazy';
+import { chunks } from '@/lib/page-chunks';
 
-type Props = {
+type ControlsProps = {
     data: Chart;
     // The query string carries the chart's filter under it, as `growth[filter]=yearly`.
     name: string;
     // Picking another filter reloads it alone.
     prop: string;
     heading?: string | null;
-    // One series over the groups of a column, rather than over time, colours each group's bar, as a pie its slices.
-    colorsGroups?: boolean;
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
 };
 
-// Assistive technology reads the table of the values, as the drawing itself is hidden from it.
-export function ChartWidget({ data, name, prop, heading, colorsGroups = false }: Props) {
+// The chart's filter and its toggle, at the end of its title's line.
+export function ChartControls({ data, name, prop, heading, open, onOpenChange }: ControlsProps) {
     const t = useTranslator();
-    const [open, setOpen] = useState(true);
-    const controls = data.filter || data.collapsible;
     return (
-        <div className="flex flex-col gap-3">
-            {controls && (
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                    {data.filter && <Filter data={data} name={name} prop={prop} heading={heading} />}
-                    {data.collapsible && (
-                        <Button
-                            variant="ghost"
-                            size="sm"
-                            className={disclosureToggle}
-                            aria-expanded={open}
-                            onClick={() => setOpen(!open)}
-                            aria-label={trim(
-                                t(open ? 'widgets.chart.collapse' : 'widgets.chart.expand', {
-                                    heading: heading ?? '',
-                                }),
-                            )}
-                        >
-                            <ChevronDownIcon aria-hidden className={open ? 'rotate-180' : undefined} />
-                        </Button>
-                    )}
-                </div>
+        <>
+            {data.filter && (
+                <WidgetSelect
+                    label={trim(t('widgets.chart.filter', { heading: heading ?? '' }))}
+                    reload={{ name, prop }}
+                    queryKey="filter"
+                    value={data.filter.value}
+                    items={data.filter.options.map((option) => ({ value: option.value, label: option.label }))}
+                />
             )}
-            {open && <Body data={data} heading={heading} colorsGroups={colorsGroups} />}
-        </div>
+            {data.collapsible && (
+                <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="-me-1.5"
+                    aria-expanded={open}
+                    onClick={() => onOpenChange(!open)}
+                    aria-label={trim(
+                        t(open ? 'widgets.chart.collapse' : 'widgets.chart.expand', { heading: heading ?? '' }),
+                    )}
+                >
+                    <ChevronDownIcon aria-hidden className={open ? 'rotate-180' : undefined} />
+                </Button>
+            )}
+        </>
     );
 }
 
-function Body({ data, heading, colorsGroups }: { data: Chart; heading?: string | null; colorsGroups: boolean }) {
+// What a chart's card shows beside its title: its legend, which leaves the drawing its height, then the toggle of its
+// values and the controls of a chart that has some.
+export function ChartTools({
+    data,
+    heading,
+    shown = true,
+    withData,
+    onWithData,
+    colorsGroups = false,
+    controls,
+}: {
+    data: Chart;
+    heading?: string | null;
+    shown?: boolean;
+    withData: boolean;
+    onWithData: (withData: boolean) => void;
+    colorsGroups?: boolean;
+    controls?: ReactNode;
+}) {
+    const t = useTranslator();
+    const draws = shown && !isChartEmpty(data);
+    return (
+        <>
+            {draws && (
+                <div className="order-last basis-full empty:hidden @lg:order-none @lg:min-w-48 @lg:flex-1">
+                    <ChartKey data={data} heading={heading} colorsGroups={colorsGroups} />
+                </div>
+            )}
+            <div className="ms-auto flex shrink-0 items-center gap-1 empty:hidden">
+                {draws && (
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        className="last:-me-2.75"
+                        aria-expanded={withData}
+                        onClick={() => onWithData(!withData)}
+                    >
+                        {t(withData ? 'widgets.chart.hide_data' : 'widgets.chart.data')}
+                    </Button>
+                )}
+                {controls}
+            </div>
+        </>
+    );
+}
+
+type Props = {
+    data: Chart;
+    heading?: string | null;
+    size?: ChartSize;
+    // One series over the groups of a column, rather than over time, colours each group's bar, as a pie its slices.
+    colorsGroups?: boolean;
+    // Whether the values show under the drawing. The toggle and the legend are on the title's line.
+    withData?: boolean;
+};
+
+// Its table of values is assistive technology's way to what the drawing shows, and the keyboard's to a chart that has no
+// categories to step through.
+export function ChartWidget({ data, heading, size = 'regular', colorsGroups = false, withData = false }: Props) {
     const t = useTranslator();
     if (isChartEmpty(data)) {
         return data.emptyState ? (
             <WidgetEmptyStateView state={data.emptyState} />
         ) : (
-            <p className="py-8 text-center text-sm text-muted-foreground">{t('widgets.empty')}</p>
+            <EmptyState size="compact" title={t('widgets.empty')} titleAs="p" />
         );
     }
-    return (
-        <>
-            <div aria-hidden>
-                <Drawing data={data} colorsGroups={colorsGroups} />
-            </div>
-            <details className="text-sm">
-                <summary className="relative hit-area cursor-pointer text-muted-foreground">
-                    {t('widgets.chart.data')}
-                </summary>
-                {data.type === 'scatter' || data.type === 'bubble' ? (
-                    <PointsTable data={data} caption={heading} />
-                ) : (
-                    <DataTable data={data} caption={heading} />
-                )}
-            </details>
-        </>
-    );
-}
-
-// The reload waits for a save in flight, whose page would replace what loads before it.
-function Filter({ data, name, prop, heading }: Props) {
-    const t = useTranslator();
-    const filter = data.filter!;
-    const [picked, setPicked] = useState<string | null>(null);
-    const items = filter.options.map((option) => ({ value: option.value, label: option.label }));
-    const pick = async (value: string | null) => {
-        if (!value || value === filter.value) return;
-        setPicked(value);
-        await afterWrites();
-        router.reload({ only: [prop], data: { [name]: { filter: value } }, onFinish: () => setPicked(null) });
-    };
-    return (
-        <Select items={items} value={picked ?? filter.value} onValueChange={pick}>
-            <SelectTrigger
-                aria-label={trim(t('widgets.chart.filter', { heading: heading ?? '' }))}
-                size="sm"
-                className={cn('w-auto min-w-36', fieldSurface)}
-            >
-                <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-                {items.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                    </SelectItem>
-                ))}
-            </SelectContent>
-        </Select>
-    );
-}
-
-function useFormats(data: Chart) {
-    const pageLocale = useFormattingLocale();
-    const locale = data.locale ?? pageLocale;
-    const timeZone = useTimeZone();
-    return {
-        label: (label: unknown) => formatBucket(String(label), { interval: data.interval, locale, timeZone }),
-        longLabel: (label: unknown) =>
-            formatBucket(String(label), { interval: data.interval, locale, timeZone, style: 'long' }),
-        value: (value: unknown) => formatNumber(value, { locale, ...data.yAxis }) ?? String(value ?? ''),
-        number: (value: unknown) => formatNumber(value, { locale }) ?? String(value ?? ''),
-    };
-}
-
-// As Recharts hands it to the formatter.
-type TooltipEntry = {
-    value?: unknown;
-    dataKey?: unknown;
-    color?: string;
-    payload?: { fill?: string; value?: unknown };
-};
-
-// Writes the value in the chart's format rather than the browser's.
-function tooltipEntry(config: ChartConfig, value: (entry: TooltipEntry) => string) {
-    return function TooltipEntry(_value: unknown, name: unknown, entry: TooltipEntry) {
-        const color = entry.payload?.fill ?? entry.color;
-        return (
-            <>
-                <div
-                    className="size-2.5 shrink-0 rounded-xs bg-(--color-bg)"
-                    style={{ '--color-bg': color } as CSSProperties}
-                />
-                <div className="flex flex-1 items-center justify-between gap-2 leading-none">
-                    <span className="text-muted-foreground">{config[String(name)]?.label ?? String(name)}</span>
-                    <span className="font-mono font-medium text-foreground tabular-nums">{value(entry)}</span>
-                </div>
-            </>
-        );
-    };
-}
-
-// Straight unless the chart says otherwise.
-const curves: Record<Curve, 'linear' | 'monotone' | 'step'> = { linear: 'linear', smooth: 'monotone', step: 'step' };
-
-// Recharts puts the hook on each label.
-const categoryTick: TextProps & { [CHART_LABELS_HOOK]: string } = { [CHART_LABELS_HOOK]: '' };
-
-// The value axis sits at the inline start, so a right-to-left page draws its first bucket on the right. Recharts takes
-// physical sides.
-function useAxisSides() {
-    const rtl = useDirection() === 'rtl';
-    return {
-        reversed: rtl,
-        orientation: rtl ? ('right' as const) : ('left' as const),
-        margin: rtl ? { left: 8, right: 0 } : { left: 0, right: 8 },
-    };
-}
-
-// A legend wraps in a card narrower than its one row, rather than run past the card's edge.
-const LEGEND = 'flex-wrap gap-x-4 gap-y-1';
-
-function box(data: Chart, height: number): CSSProperties {
-    return { blockSize: `${Math.min(data.maxHeight ?? height, height)}px` };
-}
-
-function Drawing({ data, colorsGroups }: { data: Chart; colorsGroups: boolean }) {
-    const format = useFormats(data);
-    const sides = useAxisSides();
-    switch (data.type) {
-        case 'pie':
-        case 'doughnut':
-        case 'polarArea':
-            return <Slices data={data} />;
-        case 'radar':
-            return <RadarDrawing data={data} />;
-        case 'scatter':
-        case 'bubble':
-            return <Points data={data} />;
-    }
-    const config = seriesConfig(data.datasets);
-    const groups =
-        colorsGroups && data.type === 'bar' && !data.interval && data.datasets.length === 1 && !data.datasets[0].color;
-    // The tooltip's swatch takes a bar's own `fill`.
-    const rows = data.labels.map((label, row) =>
-        Object.fromEntries([
-            ['label', label],
-            ...data.datasets.map((dataset, index) => [`d${index}`, dataset.data?.[row] ?? 0]),
-            ...(groups ? [['fill', `var(--color-s${row})`]] : []),
-        ]),
-    );
-    const partial = (index: number) => isPartialBucket(data, index);
-    const stackId = data.stacked ? 'stack' : undefined;
-    const curve = curves[data.curve ?? 'linear'];
-    const series = data.datasets.map((_, index) => {
-        const key = `d${index}`;
-        const color = `var(--color-${key})`;
-        switch (data.type) {
-            case 'bar':
-                return (
-                    <Bar
-                        key={key}
-                        dataKey={key}
-                        fill={color}
-                        stackId={stackId}
-                        radius={barRadius(data, index)}
-                        isAnimationActive={false}
-                    >
-                        {rows.map((_, row) => (
-                            // The bucket still in progress is paler, as its figure isn't final.
-                            <Cell
-                                key={row}
-                                // Recharts lays a cell's props over its bar's, so an absent fill keeps the series' own.
-                                {...(groups ? { fill: `var(--color-s${row})` } : {})}
-                                fillOpacity={partial(row) ? 0.45 : 1}
-                            />
-                        ))}
-                    </Bar>
-                );
-            case 'area':
-                return (
-                    <Area
-                        key={key}
-                        dataKey={key}
-                        type={curve}
-                        stackId={stackId}
-                        stroke={color}
-                        fill={color}
-                        fillOpacity={0.2}
-                        dot={<PartialDot data={data} color={color} />}
-                        isAnimationActive={false}
-                    />
-                );
-            default:
-                return (
-                    <Line
-                        key={key}
-                        dataKey={key}
-                        type={curve}
-                        stroke={color}
-                        strokeWidth={2}
-                        dot={<PartialDot data={data} color={color} />}
-                        isAnimationActive={false}
-                    />
-                );
-        }
-    });
-    const horizontal = data.type === 'bar' && data.horizontal;
-    const Cartesian = data.type === 'bar' ? BarChart : data.type === 'area' ? AreaChart : LineChart;
-    const categories = {
-        dataKey: 'label',
-        tick: categoryTick,
-        tickFormatter: format.label,
-        tickLine: false,
-        axisLine: false,
-    };
-    const values = { tickFormatter: format.value, tickLine: false, axisLine: false, allowDecimals: false };
-    return (
-        <ChartContainer
-            config={config}
-            className="aspect-auto w-full"
-            style={{
-                ...box(data, horizontal ? 320 : 256),
-                ...seriesColors(data.datasets),
-                ...(groups ? labelColors(data.labels) : {}),
-            }}
+    // Many rows scroll here, rather than stretch the widgets beside the chart.
+    const values = (
+        <ScrollArea
+            role="group"
+            aria-label={t('widgets.chart.values', { heading: heading || t('widgets.chart.unnamed') })}
+            className="flex max-h-64 flex-col"
         >
-            <Cartesian
-                data={rows}
-                layout={horizontal ? 'vertical' : 'horizontal'}
-                accessibilityLayer={false}
-                margin={sides.margin}
-            >
-                <CartesianGrid vertical={horizontal} horizontal={!horizontal} />
-                {horizontal ? (
-                    <>
-                        <XAxis type="number" {...values} reversed={sides.reversed} />
-                        <YAxis type="category" {...categories} width={96} orientation={sides.orientation} />
-                    </>
-                ) : (
-                    <>
-                        <XAxis {...categories} tickMargin={8} minTickGap={24} reversed={sides.reversed} />
-                        <YAxis {...values} width={48} orientation={sides.orientation} />
-                    </>
-                )}
-                <ChartTooltip
-                    content={
-                        <ChartTooltipContent
-                            labelFormatter={format.longLabel}
-                            formatter={tooltipEntry(config, (entry) => format.value(entry.value))}
-                        />
-                    }
-                />
-                {data.datasets.length > 1 && <ChartLegend content={<ChartLegendContent className={LEGEND} />} />}
-                {series}
-            </Cartesian>
-        </ChartContainer>
+            {data.type === 'scatter' || data.type === 'bubble' ? (
+                <PointsTable data={data} caption={heading} />
+            ) : (
+                <DataTable data={data} caption={heading} />
+            )}
+        </ScrollArea>
+    );
+    return (
+        <div className="flex flex-col gap-3">
+            <Figure data={data} heading={heading} size={size} colorsGroups={colorsGroups} />
+            {withData && values}
+        </div>
     );
 }
 
-// In a stack only the stack's two ends are rounded, so that the joins between the series stay square. Recharts takes
-// the corners from the top left, clockwise.
-export function barRadius(data: Chart, index: number): number | [number, number, number, number] {
-    const last = data.datasets.length - 1;
-    if (!data.stacked || last === 0) return 4;
-    const first = index === 0;
-    if (!first && index !== last) return 0;
-    if (data.type === 'bar' && data.horizontal) return first ? [4, 0, 0, 4] : [0, 4, 4, 0];
-    return first ? [0, 0, 4, 4] : [4, 4, 0, 0];
-}
-
-// Only the bucket still in progress has a dot, hollow, as its figure isn't final.
-function PartialDot({
+// The legend of a chart with several series, or of a pie's slices, in the order of their declaration.
+export function ChartKey({
     data,
-    color,
-    cx,
-    cy,
-    index,
+    heading,
+    colorsGroups = false,
 }: {
     data: Chart;
-    color: string;
-    cx?: number;
-    cy?: number;
-    index?: number;
+    heading?: string | null;
+    colorsGroups?: boolean;
 }) {
-    if (index === undefined || cx === undefined || cy === undefined || !isPartialBucket(data, index)) return <g />;
-    return <circle cx={cx} cy={cy} r={4} fill="var(--card)" stroke={color} strokeWidth={2} />;
-}
-
-// The tooltip and the legend show them.
-function seriesConfig(datasets: ChartDataset[]): ChartConfig {
-    return Object.fromEntries(datasets.map((dataset, index) => [`d${index}`, { label: dataset.label }]));
-}
-
-// Set as `--color-*` properties on the chart's container rather than in the config, whose colours the registry's chart
-// writes into a `<style>` element that a strict Content Security Policy blocks.
-function markColors(colors: string[], prefix: string): CSSProperties {
-    return Object.fromEntries(colors.map((color, index) => [`--color-${prefix}${index}`, color]));
-}
-
-// Each its own or the palette's next.
-function seriesColors(datasets: ChartDataset[]): CSSProperties {
-    return markColors(
-        datasets.map((dataset, index) => chartColor(dataset.color, index)),
-        'd',
-    );
-}
-
-function labelColors(labels: string[]): CSSProperties {
-    return markColors(
-        labels.map((_, index) => chartColor(null, index)),
-        's',
-    );
-}
-
-// A polar area's slices are as wide as each other and as long as their value.
-function Slices({ data }: { data: Chart }) {
+    const t = useTranslator();
     const format = useFormats(data);
-    const dataset = data.datasets[0];
-    const config: ChartConfig = Object.fromEntries(
-        data.labels.map((label, index) => [`s${index}`, { label: format.longLabel(label) }]),
-    );
-    const colors = labelColors(data.labels);
-    const slices = data.labels.map((label, index) => ({
-        key: `s${index}`,
-        label,
-        value: dataset?.data?.[index] ?? 0,
-        share: 1,
-        fill: `var(--color-s${index})`,
-    }));
-    const largest = Math.max(...slices.map((slice) => slice.value), 0);
-    const polar = data.type === 'polarArea';
+    const names = isSliced(data) ? data.labels.map(format.longLabel) : data.datasets.map(({ label }) => label);
+    if (names.length < 2 && !isSliced(data)) return null;
+    const { marks } = chartMarks(data, colorsGroups);
     return (
-        <ChartContainer config={config} className="aspect-auto w-full" style={{ ...box(data, 288), ...colors }}>
-            <PieChart accessibilityLayer={false}>
-                <ChartTooltip
-                    content={
-                        <ChartTooltipContent
-                            nameKey="key"
-                            hideLabel
-                            // A polar area's slices are drawn from their `share`, and their value is the slice's own.
-                            formatter={tooltipEntry(config, (entry) => format.value(entry.payload?.value))}
-                        />
-                    }
-                />
-                <Pie
-                    data={slices}
-                    dataKey={polar ? 'share' : 'value'}
-                    nameKey="key"
-                    innerRadius={data.type === 'doughnut' ? '55%' : 0}
-                    outerRadius={
-                        polar
-                            ? (slice: { value: number }) =>
-                                  `${largest ? Math.max(slice.value / largest, 0.04) * 80 : 0}%`
-                            : '80%'
-                    }
-                    isAnimationActive={false}
-                    // The drawing is hidden from assistive technology, so its slices take no tab stop.
-                    rootTabIndex={-1}
-                />
-                <ChartLegend content={<ChartLegendContent nameKey="key" className={LEGEND} />} />
-            </PieChart>
-        </ChartContainer>
-    );
-}
-
-function RadarDrawing({ data }: { data: Chart }) {
-    const format = useFormats(data);
-    const config = seriesConfig(data.datasets);
-    const rows = data.labels.map((label, row) =>
-        Object.fromEntries([
-            ['label', label],
-            ...data.datasets.map((dataset, index) => [`d${index}`, dataset.data?.[row] ?? 0]),
-        ]),
-    );
-    return (
-        <ChartContainer
-            config={config}
-            className="aspect-auto w-full"
-            style={{ ...box(data, 288), ...seriesColors(data.datasets) }}
+        <ul
+            aria-label={t('widgets.chart.legend', { heading: heading || t('widgets.chart.unnamed') })}
+            className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground"
         >
-            <RadarChart data={rows} accessibilityLayer={false}>
-                <ChartTooltip
-                    content={
-                        <ChartTooltipContent
-                            labelFormatter={format.longLabel}
-                            formatter={tooltipEntry(config, (entry) => format.value(entry.value))}
-                        />
-                    }
-                />
-                <PolarGrid />
-                <PolarAngleAxis dataKey="label" tick={categoryTick} tickFormatter={format.label} />
-                {data.datasets.map((_, index) => (
-                    <Radar
-                        key={index}
-                        dataKey={`d${index}`}
-                        stroke={`var(--color-d${index})`}
-                        fill={`var(--color-d${index})`}
-                        fillOpacity={0.2}
-                        isAnimationActive={false}
-                    />
-                ))}
-                {data.datasets.length > 1 && <ChartLegend content={<ChartLegendContent className={LEGEND} />} />}
-            </RadarChart>
-        </ChartContainer>
+            {names.map((name, index) => (
+                <li key={index} className="flex items-center gap-1.5">
+                    <span aria-hidden="true" className="size-2 rounded-[2px]" style={{ background: marks[index] }} />
+                    {name}
+                </li>
+            ))}
+        </ul>
     );
 }
 
-// A bubble's points are as large as their size.
-function Points({ data }: { data: Chart }) {
+function useFormats(data: Chart): ChartFormats {
+    const pageLocale = useFormattingLocale();
+    const timeZone = useTimeZone();
+    const { interval, yAxis, locale } = data;
+    return useMemo(
+        () => chartFormats({ interval, yAxis, locale }, { locale: pageLocale, timeZone }),
+        [interval, yAxis, locale, pageLocale, timeZone],
+    );
+}
+
+// It measures its card, so the server's page holds its place and its table.
+const ChartDrawing = lazyExport(chunks.chartDrawing, 'ChartDrawing');
+
+function Figure({
+    data,
+    heading,
+    size,
+    colorsGroups,
+}: Required<Omit<Props, 'heading' | 'withData'>> & Pick<Props, 'heading'>) {
+    const t = useTranslator();
     const format = useFormats(data);
-    const sides = useAxisSides();
-    const config = seriesConfig(data.datasets);
-    const coordinate = (entry: TooltipEntry) =>
-        entry.dataKey === 'y' ? format.value(entry.value) : format.number(entry.value);
+    const { groups, marks } = useMemo(() => chartMarks(data, colorsGroups), [data, colorsGroups]);
+    const partial = useCallback((row: number) => isPartialBucket(data, row), [data]);
+    const name = heading || t('widgets.chart.unnamed');
     return (
-        <ChartContainer
-            config={config}
-            className="aspect-auto w-full"
-            style={{ ...box(data, 256), ...seriesColors(data.datasets) }}
-        >
-            {/* Room above the highest tick, so that a point on it shows whole: more for a bubble, which is larger. */}
-            <ScatterChart accessibilityLayer={false} margin={{ ...sides.margin, top: data.type === 'bubble' ? 16 : 8 }}>
-                <CartesianGrid />
-                <XAxis type="number" dataKey="x" tickLine={false} axisLine={false} reversed={sides.reversed} />
-                <YAxis
-                    type="number"
-                    dataKey="y"
-                    tickLine={false}
-                    axisLine={false}
-                    width={48}
-                    orientation={sides.orientation}
-                    tickFormatter={format.value}
+        <div style={{ blockSize: `${chartHeight(data, size)}px` }}>
+            <BrowserSuspense fallback={<Skeleton className="size-full" />}>
+                <ChartDrawing
+                    data={data}
+                    name={name}
+                    groups={groups}
+                    marks={marks}
+                    format={format}
+                    partial={partial}
+                    withTotals={size === 'band' && saysTotals(data)}
                 />
-                {data.type === 'bubble' && <ZAxis type="number" dataKey="r" range={[40, 640]} />}
-                <ChartTooltip
-                    content={<ChartTooltipContent hideLabel formatter={tooltipEntry(config, coordinate)} />}
-                />
-                {data.datasets.length > 1 && <ChartLegend content={<ChartLegendContent className={LEGEND} />} />}
-                {data.datasets.map((dataset, index) => (
-                    <Scatter
-                        key={index}
-                        name={`d${index}`}
-                        data={dataset.points ?? []}
-                        fill={`var(--color-d${index})`}
-                        isAnimationActive={false}
-                    />
-                ))}
-            </ScatterChart>
-        </ChartContainer>
+            </BrowserSuspense>
+        </div>
     );
 }
 
@@ -551,10 +233,9 @@ function Points({ data }: { data: Chart }) {
 function DataTable({ data, caption }: { data: Chart; caption?: string | null }) {
     const t = useTranslator();
     const format = useFormats(data);
-    const slices = data.type === 'pie' || data.type === 'doughnut' || data.type === 'polarArea';
-    const datasets = slices ? data.datasets.slice(0, 1) : data.datasets;
+    const datasets = isSliced(data) ? data.datasets.slice(0, 1) : data.datasets;
     return (
-        <Table className="mt-2">
+        <Table>
             {caption && <caption className="sr-only">{caption}</caption>}
             <TableHeader>
                 <TableRow>
@@ -576,7 +257,7 @@ function DataTable({ data, caption }: { data: Chart; caption?: string | null }) 
                         </TableHead>
                         {datasets.map((dataset, index) => (
                             <TableCell key={index} className="text-end tabular-nums">
-                                {format.value(dataset.data?.[row])}
+                                <Behind url={dataset.urls?.[row]}>{format.value(dataset.data?.[row])}</Behind>
                             </TableCell>
                         ))}
                     </TableRow>
@@ -591,7 +272,7 @@ function PointsTable({ data, caption }: { data: Chart; caption?: string | null }
     const format = useFormats(data);
     const bubble = data.type === 'bubble';
     return (
-        <Table className="mt-2">
+        <Table>
             {caption && <caption className="sr-only">{caption}</caption>}
             <TableHeader>
                 <TableRow>
@@ -617,7 +298,9 @@ function PointsTable({ data, caption }: { data: Chart; caption?: string | null }
                                 {dataset.label}
                             </TableHead>
                             <TableCell className="text-end tabular-nums">{format.number(point.x)}</TableCell>
-                            <TableCell className="text-end tabular-nums">{format.value(point.y)}</TableCell>
+                            <TableCell className="text-end tabular-nums">
+                                <Behind url={dataset.urls?.[row]}>{format.value(point.y)}</Behind>
+                            </TableCell>
                             {bubble && (
                                 <TableCell className="text-end tabular-nums">{format.number(point.r)}</TableCell>
                             )}
@@ -626,5 +309,18 @@ function PointsTable({ data, caption }: { data: Chart; caption?: string | null }
                 )}
             </TableBody>
         </Table>
+    );
+}
+
+// A value that leads to the list of the records behind it.
+function Behind({ url, children }: { url: string | null | undefined; children: ReactNode }) {
+    if (!url) return children;
+    return (
+        <Link
+            href={url}
+            className="relative hit-area rounded-sm underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+            {children}
+        </Link>
     );
 }

@@ -17,7 +17,6 @@ func Test{{.Page}}Opens(t *testing.T) {
 	user := client.Create(factories.User)
 
 	page := client.ActingAs(&user).Get("{{.URL}}").AssertOK().
-		AssertInertia("Halogen/Pages/Show").
 		AssertProp("page.title", "{{.Title}}"){{if .Fields}}.
 		AssertProp("page.form.components.0.name", "title"){{end}}{{if .Submits}}.
 		AssertProp("page.submit", true).
@@ -34,6 +33,6 @@ func Test{{.Page}}Saves(t *testing.T) {
 
 	saved := client.ActingAs(&user).WithHeader("Referer", "{{.URL}}").
 		PatchJSON("{{.URL}}", map[string]any{"title": "{{.Title}}"}).AssertOK()
-	halogentest.AssertNotified(t, saved, schema.StatusSuccess, "Saved.")
+	halogentest.AssertNotified(t, saved, schema.StatusSuccess, "Saved")
 }
 {{- end}}

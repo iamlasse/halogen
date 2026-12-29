@@ -74,7 +74,7 @@ func TestAReaderAddedByTheTeamIsLowercasedAndAskedToConfirm(t *testing.T) {
 		t.Errorf("the reader who confirmed is %s, since %v", confirmed.Status, confirmed.ConfirmedAt)
 	}
 
-	// "Create & create another" stays on the create page.
+	// "Create and add another" stays on the create page.
 	admin.WithoutRedirects().
 		PostJSON("/admin/forge/subscribers?_another=1", map[string]any{"email": "an.nguyen@example.com", "first_name": "An"}).
 		AssertRedirect("/admin/forge/subscribers/create")
@@ -149,7 +149,7 @@ func TestAReaderWhoseListenersFailIsSavedAllTheSame(t *testing.T) {
 		t.Errorf("the reader is %s", name)
 	}
 
-	saved(halogentest.CallAction(admin.From("/admin/forge/subscribers"), reader, "delete", nil), "Deleted.")
+	saved(halogentest.CallAction(admin.From("/admin/forge/subscribers"), reader, "delete", nil), "Subscriber deleted")
 	client.AssertDatabaseMissing("subscribers", db.Values{"id": mai.ID})
 }
 
@@ -157,7 +157,7 @@ func TestAReadersVietnameseNameIsFoundWithOrWithoutAccents(t *testing.T) {
 	client := tests.New(t)
 	ctx := client.Context()
 	if db.From(ctx).Dialect() == db.SQLite {
-		t.Skip("SQLite's like folds the case of ASCII letters only, until Laravel for Go folds the others (LG9)")
+		t.Skip("SQLite's like folds the case of ASCII letters only, until Laravel Go folds the others (LG9)")
 	}
 	forge, err := model.Query[models.Publication]().WhereEq("slug", "forge").First(ctx)
 	if err != nil {
@@ -211,7 +211,7 @@ func TestTheMailingListPaintsBeforeItsReadersArrive(t *testing.T) {
 	halogentest.ReadList(t, loaded).AssertCountTableRecords(375)
 	all := halogentest.LoadTable(t, moderator.Get("/admin/forge/subscribers?filter[]=").AssertOK())
 	halogentest.ReadList(t, all).AssertCountTableRecords(500)
-	loaded.AssertProp("query.page", 1)
+	loaded.AssertProp("query.page", nil)
 }
 
 func TestSupportReadsAReaderOnTheirViewPage(t *testing.T) {
@@ -230,7 +230,6 @@ func TestSupportReadsAReaderOnTheirViewPage(t *testing.T) {
 	tests.As(t, client, models.RoleModerator).Get(page).AssertOK().
 		AssertProp("resource.infolist.components.0.name", "email").
 		AssertProp("resource.infolist.components.0.icon", "mail").
-		AssertProp("resource.infolist.components.0.inlineLabel", true).
 		AssertProp("resource.infolist.components.1.badge", true).
 		AssertProp("resource.infolist.components.2.bulleted", true).
 		AssertProp("record.email", "an@example.com").
@@ -296,4 +295,28 @@ func TestStripesPartTheReadersLongList(t *testing.T) {
 	client := tests.New(t)
 	tests.As(t, client, models.RoleModerator).Get("/admin/forge/subscribers").AssertOK().
 		AssertProp("resource.table.striped", true)
+}
+
+func TestTheNewsletterDeskReadsInHowManyLanguagesItsReadersRead(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	admin := tests.As(t, client, models.RoleAdmin)
+	languages := func(query string) float64 {
+		t.Helper()
+		return admin.Get("/admin/forge/subscribers?" + query).AssertOK().ReloadOnly("allSummaries").Prop[float64]("allSummaries.email.custom.languages")
+	}
+
+	// The list keeps the confirmed subscribers by default, who read in both
+	// of the magazine's languages.
+	read, err := model.Query[models.Subscriber]().WhereEq("publication_id", tests.Forge(t, ctx).ID).WhereEq("status", models.SubscriberStatusSubscribed).WhereNotNull("confirmed_at").Distinct().Pluck[string](ctx, "locale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := languages(""); int(got) != len(read) || len(read) != 2 {
+		t.Errorf("the readers read in %v languages, not %d", got, len(read))
+	}
+	// A search that keeps the readers of one language counts it alone.
+	if got := languages("filter[builder][0][constraint]=locale&filter[builder][0][operator]=is&filter[builder][0][value]=vi"); got != 1 {
+		t.Errorf("the Vietnamese readers read in %v languages", got)
+	}
 }

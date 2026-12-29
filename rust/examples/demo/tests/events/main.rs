@@ -4,29 +4,42 @@
 mod support;
 
 mod actions;
+mod activity_names;
 mod agenda;
 mod agenda_pages;
 mod api;
+mod calendar;
+mod deleted_files;
 mod description;
+mod file_viewer;
+mod fill;
 mod form;
+mod hidden_entries;
 mod hidden_fields;
+mod item_secrets;
+mod left_out_pages;
 mod list;
 mod mcp;
 mod meetup_photos;
+mod number_rules;
 mod photos;
 mod reactivity;
+mod relation_pages;
+mod replicate;
 mod selects;
 mod slides;
 mod speakers;
+mod stack;
 mod topics;
 mod undo;
+mod unviewed_files;
+mod unviewed_titles;
 mod venue_import;
 mod venues;
 mod write_order;
 
 use app::models::Meetup;
 use laravel::model::create;
-use laravel::testing::TestResponse;
 use serde_json::{Value, json};
 
 /// When the meetups of these tests start, as the date and time pickers send it.
@@ -55,12 +68,4 @@ fn input(title: &str, fields: Value) -> Value {
         input.as_object_mut().unwrap().extend(fields);
     }
     input
-}
-
-/// The names of the fields that a JSON response's errors name, in order.
-#[track_caller]
-fn error_names(response: &TestResponse) -> Vec<String> {
-    response.assert_status(422);
-    let errors = response.json()["errors"].clone();
-    errors.as_object().expect("the errors").keys().cloned().collect()
 }

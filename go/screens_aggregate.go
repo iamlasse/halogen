@@ -16,6 +16,7 @@ import (
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
+	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
@@ -59,7 +60,7 @@ type aggregated struct {
 func (e exposed) aggregating(r *web.Request, query url.Values, asked aggregation, relate func(r *web.Request, model reflect.Type) (exposed, error)) (func(r *web.Request) (aggregated, error), validation.Errors, error) {
 	list, query := e.listFor(query)
 	res := list.resource
-	if res.records != nil {
+	if res.isStored() {
 		return nil, nil, web.Errorf(http.StatusNotAcceptable, "These records come from a store, which can't add them up.")
 	}
 	seen, err := res.tableFor(e.within(r))
@@ -67,7 +68,7 @@ func (e exposed) aggregating(r *web.Request, query url.Values, asked aggregation
 		return nil, nil, err
 	}
 	var invalid validation.Errors
-	tableQuery, _, err := list.clientQuery(seen.list, query)
+	tableQuery, _, err := list.clientQuery(e.within(r), seen.list, query)
 	if input, ok := errors.AsType[*web.InputError](err); ok {
 		invalid = append(invalid, input.Fields...)
 	} else if err != nil {
@@ -86,6 +87,8 @@ func (e exposed) aggregating(r *web.Request, query url.Values, asked aggregation
 	if len(invalid) > 0 {
 		return nil, invalid, nil
 	}
+	_, dateType, ok := res.shownColumn(seen.settings.Columns, asked.date)
+	ofDays := ok && rows.IsDay(dateType)
 
 	return func(r *web.Request) (aggregated, error) {
 		r = e.within(r)
@@ -97,6 +100,9 @@ func (e exposed) aggregating(r *web.Request, query url.Values, asked aggregation
 			return aggregated{}, err
 		}
 		calendar := rows.Calendar{Interval: asked.interval, WeekStart: time.Monday}
+		dated := rows.Dated{Date: asked.date, OfDays: ofDays, Within: func(from, to any) rows.Source {
+			return matching.Where(asked.date, ">=", from).Where(asked.date, "<", to)
+		}}
 		switch {
 		case groups.relation != nil:
 			read, err := rows.KeyGroups(r, a, matching, groups.relation.ForeignKey)
@@ -139,16 +145,16 @@ func (e exposed) aggregating(r *web.Request, query url.Values, asked aggregation
 			}
 			return aggregated{groups: values, format: format}, nil
 		case asked.date != "" && asked.days > 0:
-			value, comparison, err := rows.Compared(r, a, asked.days, func(from, to time.Time) rows.Source {
-				return matching.Where(asked.date, ">=", from).Where(asked.date, "<", to)
+			value, comparison, err := rows.Compared(r, a, schema.StatRangeDays(asked.days), func(from, to time.Time) rows.Source {
+				if ofDays {
+					zone := i18n.Timezone(r)
+					return dated.Within(rows.FirstDay(from, zone), rows.FirstDay(to, zone))
+				}
+				return dated.Within(from, to)
 			})
 			return aggregated{value: value, comparison: comparison, format: format}, err
 		case asked.date != "":
-			now := date.Now(r).UTC()
-			from, to := calendar.Last(now, max(asked.last, 1))
-			points, err := rows.Trend(r, a, calendar, func(from, to time.Time) rows.Source {
-				return matching.Where(asked.date, ">=", from).Where(asked.date, "<", to)
-			}, asked.date, from, to, now)
+			points, err := rows.Trend(r, a, calendar.Last(date.Now(r).In(i18n.Timezone(r)), max(asked.last, 1)), dated)
 			return aggregated{points: points, format: format}, err
 		}
 		value, _, err := rows.Value(r, a, matching)
@@ -184,6 +190,16 @@ func (g valueGroups) named(r *web.Request, p *panel) []rows.Named {
 func (r *resource) aggregationOf(columns []schema.Column, asked aggregation, invalid *validation.Errors) (rows.Aggregate, valueGroups, *schema.NumberFormat) {
 	var format *schema.NumberFormat
 	function := functionNames[asked.function]
+	unread := func(name string) string {
+		var names []string
+		for _, column := range columns {
+			if _, _, ok := r.shownColumn(columns, columnName(column)); ok {
+				names = append(names, columnName(column))
+			}
+		}
+
+		return unreadColumn(name, names)
+	}
 	a := rows.Aggregate{Function: asked.function}
 	switch {
 	case asked.function == rows.FunctionCount && asked.column != "":
@@ -193,7 +209,7 @@ func (r *resource) aggregationOf(columns []schema.Column, asked aggregation, inv
 	case asked.column != "":
 		column, typ, ok := r.shownColumn(columns, asked.column)
 		if !ok {
-			invalid.Add("column", unreadColumn(asked.column))
+			invalid.Add("column", unread(asked.column))
 		} else if kind, ok := rows.KindOf(typ); ok {
 			a.Column, a.Kind = asked.column, kind
 			if json.Unmarshal(column.Props["numeric"], &format) != nil {
@@ -205,7 +221,7 @@ func (r *resource) aggregationOf(columns []schema.Column, asked aggregation, inv
 	}
 	if asked.date != "" {
 		if _, typ, ok := r.shownColumn(columns, asked.date); !ok {
-			invalid.Add("date", unreadColumn(asked.date))
+			invalid.Add("date", unread(asked.date))
 		} else if !rows.IsMoment(typ) {
 			invalid.Add("date", fmt.Sprintf("`%s` isn't a date column.", asked.date))
 		}
@@ -217,7 +233,7 @@ func (r *resource) aggregationOf(columns []schema.Column, asked aggregation, inv
 		column, typ, ok := r.shownColumn(columns, asked.by)
 		switch {
 		case !ok:
-			invalid.Add("by", unreadColumn(asked.by))
+			invalid.Add("by", unread(asked.by))
 		case rows.IsBoolean(typ):
 			groups.boolean = true
 		default:
@@ -231,8 +247,18 @@ func (r *resource) aggregationOf(columns []schema.Column, asked aggregation, inv
 	return a, groups, format
 }
 
-func unreadColumn(name string) string {
-	return fmt.Sprintf("These records have no column `%s` that you may read.", name)
+// unreadColumn is the fault of a column that isn't among columns, those of the list that the viewer may read.
+func unreadColumn(name string, columns []string) string {
+	return fmt.Sprintf("These records have no column `%s` that you may read.%s", name, offered("columns", columns))
+}
+
+func columnName(column schema.Column) string {
+	var name string
+	if json.Unmarshal(column.Props["name"], &name) != nil {
+		return ""
+	}
+
+	return name
 }
 
 // shownColumn returns the column named name of columns, a table's as the user sees it, with the Go type of the model's
@@ -240,8 +266,7 @@ func unreadColumn(name string) string {
 func (r *resource) shownColumn(columns []schema.Column, name string) (schema.Column, reflect.Type, bool) {
 	model := r.modelType()
 	for _, column := range columns {
-		var named string
-		if json.Unmarshal(column.Props["name"], &named) != nil || named != name {
+		if columnName(column) != name {
 			continue
 		}
 		for _, field := range db.Fields(model) {
@@ -266,8 +291,7 @@ func (r *resource) shownRelation(columns []schema.Column, name string) (bind.Rel
 			continue
 		}
 		for _, column := range columns {
-			var named string
-			if json.Unmarshal(column.Props["name"], &named) == nil && (named == relation.ForeignKey || strings.HasPrefix(named, relation.Name+".")) {
+			if named := columnName(column); named == relation.ForeignKey || strings.HasPrefix(named, relation.Name+".") {
 				return relation, true
 			}
 		}
@@ -281,22 +305,11 @@ func (r *resource) shownRelation(columns []schema.Column, name string) (bind.Rel
 func (e exposed) viewableTitles(r *web.Request, keys []string) ([]*string, error) {
 	titles := make([]*string, len(keys))
 	res := e.resource
-	var keyType reflect.Type
-	for _, field := range db.Fields(res.modelType()) {
-		if field.Column == res.keyColumn {
-			keyType = res.modelType().FieldByIndex(field.Index).Type
-		}
-	}
-	var typed []any
-	for _, key := range keys {
-		if value, err := bind.ParseKey(key, keyType); keyType != nil && err == nil {
-			typed = append(typed, value)
-		}
-	}
+	typed := res.typedKeys(keys)
 	if len(typed) == 0 {
 		return titles, nil
 	}
-	records, err := res.scoped(r).WhereIn(res.keyColumn, typed).Get(r)
+	records, err := res.scoped(r).WhereIn(res.resolved.keyColumn, typed).Get(r)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +322,7 @@ func (e exposed) viewableTitles(r *web.Request, keys []string) ([]*string, error
 		if !allowed {
 			continue
 		}
-		key, err := columnValue(record, res.keyColumn)
+		key, err := columnValue(record, res.resolved.keyColumn)
 		if err != nil {
 			return nil, err
 		}

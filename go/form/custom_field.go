@@ -10,7 +10,6 @@ import (
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/messages"
-	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -24,6 +23,7 @@ type CustomField struct {
 
 	component       string
 	hostProps       any
+	hostPropsFunc   func(ctx context.Context) (any, error)
 	related         bind.RelatedValue
 	search          RelatedSearcher
 	relatedProblems func() []string
@@ -97,8 +97,26 @@ func (c *CustomField) Props(props any) *CustomField {
 	return c
 }
 
+// PropsFunc gives the component the props that props returns for each
+// request, in place of those of Props, such as what the user may do in it.
+// It runs on the server with the context of whoever opens the form, which
+// auth.User reads the user from:
+//
+//	form.NewCustomField(&v.Location, "MapPicker").
+//		PropsFunc(func(ctx context.Context) (any, error) {
+//			return MapPickerProps{Zoom: 13, Movable: auth.User[models.User](ctx).IsEditor()}, nil
+//		})
+//
+// The browser receives them, so check again what the user may do where the
+// server does it.
+func (c *CustomField) PropsFunc(props func(ctx context.Context) (any, error)) *CustomField {
+	c.hostPropsFunc = props
+
+	return c
+}
+
 func (c *CustomField) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
-	_, props, err := messages.Props(c.hostProps)
+	_, props, err := messages.Props(c.hostProps, c.hostPropsFunc)
 	if err != nil {
 		return nil
 	}
@@ -160,19 +178,14 @@ func (c *CustomField) bind(probe *bind.Probe) (schema.Component, []bind.Input, e
 	if err := errors.Join(problems...); err != nil {
 		return schema.Component{}, nil, err
 	}
-	encodedProps, _, err := messages.Props(c.hostProps)
+	encodedProps, _, err := messages.Props(c.hostProps, c.hostPropsFunc)
 	if err != nil {
 		return schema.Component{}, nil, fmt.Errorf("the %s field's props: %w", resolved.field.Column, err)
 	}
 	input := resolved.input
 	input.RelatedValue = c.related
 	if c.search != nil {
-		input.Options = func(ctx context.Context, query bind.OptionsQuery) ([]schema.SelectOption, error) {
-			return c.search.Search(ctx, query.Search)
-		}
-		input.OptionLabels = func(ctx context.Context, _ rows.Rows, values []string) ([]schema.SelectOption, error) {
-			return c.search.Labels(ctx, values)
-		}
+		input.Options, input.OptionLabels = searchedBy(c.search)
 	}
 	if wire, dehydrate := unwrapped(resolved.field.Type); wire != nil {
 		input.Wire, input.Dehydrate = wire, dehydrate

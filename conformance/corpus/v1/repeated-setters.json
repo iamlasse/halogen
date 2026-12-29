@@ -1,0 +1,63 @@
+{
+    "description": "Setters called twice: a value's second call replaces the first, and a list's adds to it.",
+    "cases": [
+        {
+            "name": "two lengths, two dates and two lists of suggestions",
+            "operation": "create",
+            "form": {
+                "columns": {
+                    "default": 1,
+                    "md": 2
+                },
+                "components": [
+                    {
+                        "component": "TextInput",
+                        "nullable": true,
+                        "name": "category",
+                        "label": "Category",
+                        "required": false,
+                        "maxLength": 20,
+                        "datalist": [
+                            "Rust",
+                            "Laravel"
+                        ]
+                    },
+                    {
+                        "component": "DateTimePicker",
+                        "inputWidth": "10rem",
+                        "name": "embargo_on",
+                        "label": "Embargo on",
+                        "required": false,
+                        "withoutTime": true,
+                        "minDate": "2025-01-01",
+                        "maxDate": "2027-06-30"
+                    },
+                    {
+                        "component": "TagsInput",
+                        "name": "tags",
+                        "label": "Tags",
+                        "required": false,
+                        "default": [
+                            "rust"
+                        ],
+                        "suggestions": [
+                            "rust",
+                            "ops"
+                        ]
+                    }
+                ]
+            },
+            "record": {},
+            "expect": [
+                {
+                    "role": "combobox",
+                    "name": "Category"
+                },
+                {
+                    "role": "combobox",
+                    "name": "Tags"
+                }
+            ]
+        }
+    ]
+}

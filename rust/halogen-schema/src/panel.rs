@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssistantPanel, CreatableResource, DatabaseNotificationsPosition, Density, Icon, IconAlias, IconNodes, KeyBinding,
-    MenuItem, NavigationGroup, NotificationsPosition, RenderHookComponent, Sidebar, SubNavigationPosition, ThemeMode,
+    AssistantPanel, Color, CreatableResource, DatabaseNotificationsPosition, Density, Icon, IconAlias, IconNodes,
+    KeyBinding, MenuItem, NavigationGroup, NotificationsPosition, RenderHookComponent, Sidebar, SubNavigationPosition,
     UserMenu, Width, components, props,
 };
 
@@ -75,23 +75,27 @@ pub struct Panel {
     pub sub_navigation_position: SubNavigationPosition,
     /// The user menu of a logged-in member, or none when the panel has none.
     pub user_menu: Option<UserMenu>,
-    /// The theme of a user who hasn't chosen one, the system's unless set.
-    #[serde(default, skip_serializing_if = "ThemeMode::is_system")]
-    pub default_theme_mode: ThemeMode,
     /// How much room the controls, rows and sections take: `comfortable` unless the panel sets
     /// `compact`.
     #[serde(default)]
     pub density: Density,
+    /// The environment that the application runs in, when the panel marks it: the renderer draws its label
+    /// as a badge and its color along the top of the window, on every page.
+    pub environment: Option<EnvironmentIndicator>,
     /// Whether the user menu leaves out the theme choice, so that every page has the default theme.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub without_theme_switcher: bool,
-    /// Whether leaving a form with unsaved changes asks first.
+    /// Whether leaving a form with unsaved changes asks nothing first.
     #[serde(default, skip_serializing_if = "components::is_false")]
-    pub unsaved_changes_alerts: bool,
+    pub without_unsaved_changes_alerts: bool,
     /// Whether an item has a badge, which the page then asks for as the optional prop
     /// `navigationBadges`.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub has_navigation_badges: bool,
+    /// Whether the panel keeps views of its lists, which the command palette then asks
+    /// `GET {panel}/saved-views` for as it opens. Absent for a guest.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub has_saved_views: bool,
     /// The host's and the plugins' ES modules, which the renderer loads with the pages that need them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asset_modules: Vec<AssetModule>,
@@ -119,6 +123,23 @@ pub struct Panel {
     pub global_search: Option<GlobalSearch>,
     /// Where a guest logs in, which the error page links to. Only a guest receives it.
     pub login_url: Option<String>,
+    /// Where a member confirms it's them, which the dialog over an action that requires it asks. The
+    /// panel's own URL, since `path` may be the current tenant's. Left out on a page of a host that doesn't
+    /// answer it, whose runs lead to the confirm page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_confirmation_url: Option<String>,
+    /// After how many seconds without an activity the panel logs a member out. The renderer warns them a
+    /// minute before. Absent on a panel without a limit.
+    pub idle_timeout: Option<u64>,
+    /// Whether the renderer tells the server that the member is active, with `POST {path}/idle` at most
+    /// once a minute: a panel of the application has an `idleTimeout`, this one or another that the same
+    /// login opens.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub reports_activity: bool,
+    /// What the sidebar, the command palette and a link back to the home dashboard call it, when it has a
+    /// `title` or a `navigation_label` of its own. None for a guest, and for a dashboard named by the
+    /// catalog's `pages.dashboard.title`.
+    pub home_label: Option<String>,
     /// Where the logo leads, and the panel's own path then sends the user, when it isn't the panel's
     /// path: a panel without a home dashboard has no Dashboard item then. `Some(None)`, in a panel that
     /// sets one, when the user has none.
@@ -246,6 +267,16 @@ pub struct AssetModule {
     /// The URLs of the stylesheets that load with it, before what it registers renders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stylesheets: Vec<String>,
+}
+
+/// The mark of the environment that the application runs in, which tells its pages from another's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentIndicator {
+    /// The environment's name, such as `Staging`.
+    pub label: String,
+    /// The color of the badge and of the line along the top of the window.
+    pub color: Color,
 }
 
 /// The wording of the toast of a failed request.

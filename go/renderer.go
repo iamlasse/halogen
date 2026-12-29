@@ -5,18 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/routing"
+	"go.laravel.com/view"
+	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/internal/bundle"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/schema"
 )
 
 // Renderer draws a panel's pages in the browser from the schema and props
 // that the panel sends. A panel chooses it with Panel.Renderer, and registers
-// it as the package that serves its bundle at /vendor/halogen-<id>/.
+// it as the package that serves its bundle at /vendor/halogen-<id>/, with
+// RendererBundle.Serve.
 type Renderer interface {
 	laravel.Package
 	// Bundle returns the renderer's built bundle, with what the import map
@@ -41,16 +49,8 @@ type RendererBundle struct {
 	// @halogenhq/core built it for, such as {"schema": 1}, and an entry of
 	// each shared module, Halogen's and its own, beside the chunks they load.
 	// A file may have the copy that the build compressed with Brotli beside
-	// it, app.js.br beside app.js, for the renderer's own route to serve.
-	//
-	// A renderer that renders on the server, for Panel.SSR, has ssr.js as
-	// well: one ES module that runs on Node with no other package, and reads
-	// halogen.json beside itself, where halogen:ssr writes messages, the
-	// catalog at each panel.catalogUrl, and versions, the asset version of
-	// each panel. It exports serve({ host, port }), which starts Inertia's SSR
-	// server on 127.0.0.1:13714 unless told otherwise, and render(page), which
-	// answers Inertia's { head, body }, or null for a page that it leaves to
-	// the browser.
+	// it, app.js.br beside app.js, which Serve sends to a browser that accepts
+	// it.
 	Assets fs.FS
 	// SharedModules are its framework's bare specifiers that a host's asset
 	// module imports, and the bundle's entry that the import map resolves each
@@ -73,6 +73,11 @@ type RendererBundle struct {
 	// component.field, component.column, component.entry, page.custom,
 	// extensions.vite.config and theme.css.
 	Stubs map[string]string
+	// ScreenDocument is the HTML document that an AI client draws a screen
+	// with, whole, with an empty <script type="application/json"></script>
+	// for the panel's words. An MCP server of a renderer without one shows no
+	// screens.
+	ScreenDocument string
 }
 
 // SharedModule is a bare specifier of the panel's import map and the entry
@@ -131,6 +136,9 @@ func (b RendererBundle) Check() error {
 	if len(missing) > 0 {
 		problems = append(problems, fmt.Errorf("the renderer %s's bundle has no %s: build it, and embed the directory that holds it", b.ID, strings.Join(missing, ", ")))
 	}
+	if b.ScreenDocument != "" && !strings.Contains(b.ScreenDocument, documentWords) {
+		problems = append(problems, fmt.Errorf("the renderer %s's screen document has no place for the words: leave an empty %s in it", b.ID, documentWords))
+	}
 	if len(problems) == 0 {
 		if _, err := bundle.Read(b.Assets, b.Pages, b.Extension); err != nil {
 			problems = append(problems, fmt.Errorf("the renderer %s: %w", b.ID, err))
@@ -138,6 +146,40 @@ func (b RendererBundle) Check() error {
 	}
 
 	return errors.Join(problems...)
+}
+
+// Serve serves the bundle at /vendor/halogen-<id>/, as a renderer's Register
+// does, through a route of its own, which answers before the framework's asset
+// route and which no file of the application's public/vendor/halogen-<id>/
+// shadows. A browser that accepts Brotli gets the copy that the build
+// compressed, and any other a file that the route compresses with gzip. The
+// chunks under assets/, whose names carry their content's hash, are cached for
+// good at any URL, since the entry imports them by name with no ?id= (LG6);
+// any other file is cached for good at the ?id= that view.VendorAsset gives
+// it, and revalidated elsewhere.
+func (b RendererBundle) Serve(app *laravel.Registrar) {
+	namespace := b.vendorNamespace()
+	app.Assets(namespace, b.Assets)
+	app.Bare(func(route *routing.Router, _ *config.Config) {
+		route.Get("/vendor/"+namespace+"/{file...}", func(req *web.Request) *web.Response {
+			name := req.PathValue("file")
+			file := bundle.File{Name: name, NamedByContent: strings.HasPrefix(name, "assets/")}
+			contents, compressed := bundle.Brotli(b.Assets, name, req.Header)
+			if compressed {
+				file.Encoding = "br"
+			} else {
+				var err error
+				if contents, err = fs.ReadFile(b.Assets, name); err != nil {
+					// Another server may have the file while a release goes out, or this one once it's up to date.
+					return web.Abort(http.StatusNotFound).WithHeader("Cache-Control", "no-store")
+				}
+			}
+			versioned, _ := url.Parse(view.VendorAsset(req, namespace, name))
+			file.Contents, file.Hash = contents, versioned.Query().Get("id")
+
+			return file.Serve(req)
+		})
+	})
 }
 
 func (b RendererBundle) vendorNamespace() string {
@@ -156,28 +198,6 @@ func typeName(value any) string {
 	return kind.Name()
 }
 
-func (p *panel) rendererProblems() []error {
-	err := p.rendererBundle.Check()
-	if err == nil {
-		return nil
-	}
-	var problems []error
-	for _, problem := range unjoin(err) {
-		problems = append(problems, fmt.Errorf("halogen: the %s panel: %w", p.id, problem))
-	}
-
-	return problems
-}
-
-func unjoin(err error) []error {
-	if joined, ok := err.(joinedError); ok {
-		return joined.Unwrap()
-	}
-
-	return []error{err}
-}
-
-// What errors.Join returns implements it.
-type joinedError interface {
-	Unwrap() []error
+func (p *panel) rendererProblems() error {
+	return callsite.Within("halogen: the "+p.id+" panel", p.rendererBundle.Check())
 }

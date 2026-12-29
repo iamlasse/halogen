@@ -3,6 +3,7 @@
 package messages
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -11,25 +12,40 @@ import (
 	"slices"
 	"strings"
 
+	"go.laravel.com/lang"
+
 	"halogenhq.dev/halogen/i18n"
-	"halogenhq.dev/halogen/internal/lang"
+	shipped "halogenhq.dev/halogen/internal/lang"
 	"halogenhq.dev/halogen/internal/localize"
 	"halogenhq.dev/halogen/schema"
 )
 
-// Translator is a panel's catalogs, by BCP 47 tag: Halogen's en, and those
+// ActivityEvent begins the key of what the activity log calls an event, which
+// ends with the event's name.
+const ActivityEvent = "activity.event."
+
+// Translator is a panel's catalogs, by BCP 47 tag: Halogen's en and vi, and those
 // that the panel adds.
 type Translator struct {
 	catalogs map[string]map[string]string
-	// The same messages, whose labels package i18n alone makes.
-	labels *i18n.Catalog[string]
 }
 
-// New returns a translator that holds Halogen's en catalog.
+// New returns a translator that holds Halogen's English and Vietnamese catalogs.
 func New() (*Translator, error) {
-	t := &Translator{catalogs: map[string]map[string]string{}, labels: i18n.NewCatalog[string]("halogen")}
-	if err := t.Add(i18n.English, lang.English()); err != nil {
+	t := &Translator{catalogs: map[string]map[string]string{}}
+	if err := t.Add(i18n.English, shipped.English()); err != nil {
 		return nil, err
+	}
+	if err := t.Add(i18n.Vietnamese, shipped.Vietnamese()); err != nil {
+		return nil, err
+	}
+	// Vietnamese uses the other form for every count.
+	vi := t.catalogs[i18n.Vietnamese]
+	for key := range t.catalogs[i18n.English] {
+		base, plural := strings.CutSuffix(key, ".one")
+		if vi[key] == "" && (!plural || vi[base+".other"] == "") {
+			return nil, fmt.Errorf("the vi catalog lacks %q", key)
+		}
 	}
 
 	return t, nil
@@ -37,10 +53,12 @@ func New() (*Translator, error) {
 
 // Add adds locale's messages, or rewords those of the keys that catalog
 // names: a JSON object from the keys of Halogen's en catalog to messages,
-// such as {"resources.created": "Đã tạo."}. A key that catalog leaves out
-// keeps its en message. It fails when locale isn't a language tag, such as
-// vi or pt-BR, when catalog isn't an object of strings, or when it names a
-// key that Halogen has no message for, as a misspelt key does.
+// such as {"resources.created": "Đã tạo"}. Omitted keys keep their
+// translation or fall back to en. Keys under validation.attributes and
+// activity.event may also name the application's own columns and events. It
+// fails when locale isn't a language tag, such as vi or pt-BR, when catalog
+// isn't an object of strings, or when it names another key that Halogen has no
+// message for, as a misspelt key does.
 func (t *Translator) Add(locale string, catalog []byte) error {
 	tag := strings.ReplaceAll(locale, "_", "-")
 	isTag := tag != "" && !slices.ContainsFunc(strings.Split(tag, "-"), func(part string) bool {
@@ -56,7 +74,7 @@ func (t *Translator) Add(locale string, catalog []byte) error {
 	if english, ok := t.catalogs[i18n.English]; ok {
 		var unknown []string
 		for _, key := range slices.Sorted(maps.Keys(messages)) {
-			if !isKnown(english, key) && !strings.HasPrefix(key, localize.Attributes+".") {
+			if !isKnown(english, key) && !isOpen(key) {
 				unknown = append(unknown, fmt.Sprintf("%q", key))
 			}
 		}
@@ -71,19 +89,72 @@ func (t *Translator) Add(locale string, catalog []byte) error {
 		t.catalogs[tag] = map[string]string{}
 	}
 	maps.Copy(t.catalogs[tag], messages)
-	t.labels.Messages(tag, catalog)
 
 	return nil
+}
+
+// Declare lets the panel show locale when no catalog holds it or its language,
+// whose messages the application's lang files may have.
+func (t *Translator) Declare(locale string) {
+	if _, ok := t.Negotiate(locale); !ok && localize.CheckTag(locale) == nil {
+		t.catalogs[locale] = map[string]string{}
+	}
+}
+
+// HasMessages reports whether locale has any message, from its catalog or
+// from the lang files of the application of ctx.
+func (t *Translator) HasMessages(ctx context.Context, locale string) bool {
+	tag, ok := t.Negotiate(locale)
+	if !ok {
+		return false
+	}
+	if len(t.catalogs[tag]) > 0 {
+		return true
+	}
+	ctx = lang.WithLocale(ctx, tag)
+	for text, counted := range t.English() {
+		if counted && localize.TranslateCount(ctx, 2, text, text) != text || !counted && localize.Translate(ctx, text) != text {
+			return true
+		}
+	}
+
+	return false
+}
+
+// English returns Halogen's messages in English, as the lang files key them,
+// each with whether it depends on a count.
+func (t *Translator) English() map[string]bool {
+	texts := map[string]bool{}
+	for key, text := range t.catalogs[i18n.English] {
+		switch base, form := countedForm(t.catalogs[i18n.English], key); {
+		case base == "" && !isOpen(key):
+			texts[text] = false
+		case form == "other":
+			texts[text] = true
+		}
+	}
+
+	return texts
+}
+
+// The counted message whose form key names, with the form, or "" for none.
+func countedForm(english map[string]string, key string) (base, form string) {
+	dot := strings.LastIndexByte(key, '.')
+	if dot < 0 || !localize.IsPluralForm(key, func(base string) bool { return english[base+".other"] != "" }) {
+		return "", ""
+	}
+
+	return key[:dot], key[dot+1:]
 }
 
 // Attributes returns the panel's attribute map, which its translations give
 // under validation.attributes: what each locale calls each column, by the
 // column's name.
-func (t *Translator) Attributes() map[string]map[string]string {
-	attributes := map[string]map[string]string{}
+func (t *Translator) Attributes() localize.Attributes {
+	attributes := localize.Attributes{}
 	for tag, messages := range t.catalogs {
 		for key, message := range messages {
-			if column, ok := strings.CutPrefix(key, localize.Attributes+"."); ok {
+			if column, ok := strings.CutPrefix(key, localize.AttributesPrefix); ok {
 				if attributes[tag] == nil {
 					attributes[tag] = map[string]string{}
 				}
@@ -93,6 +164,12 @@ func (t *Translator) Attributes() map[string]map[string]string {
 	}
 
 	return attributes
+}
+
+// The keys that end with a name of the application's own, a column's or an
+// event's, which Halogen can't check.
+func isOpen(key string) bool {
+	return strings.HasPrefix(key, localize.AttributesPrefix) || strings.HasPrefix(key, ActivityEvent)
 }
 
 func isKnown(english map[string]string, key string) bool {
@@ -122,19 +199,8 @@ func (t *Translator) Negotiate(requested string) (string, bool) {
 	return t.find(language)
 }
 
-// PanelLocale returns the tag of the catalog for a panel's locale, and fails
-// when the locale has no messages, which keeps the panel from booting.
-func (t *Translator) PanelLocale(locale string) (string, error) {
-	tag, ok := t.Negotiate(locale)
-	if !ok {
-		return "", fmt.Errorf("the panel's locale %q has no messages: add them with Translations(%q, ...)", locale, locale)
-	}
-
-	return tag, nil
-}
-
 // Locales returns the tags of the locales that the translator has messages
-// for, en among them, in order.
+// for, including en and vi, in order.
 func (t *Translator) Locales() []string {
 	return slices.Sorted(maps.Keys(t.catalogs))
 }
@@ -149,86 +215,159 @@ func (t *Translator) find(tag string) (string, bool) {
 	return "", false
 }
 
-// Message returns the message of key in locale, or else in en, or else the
-// key itself.
-func (t *Translator) Message(locale, key string) string {
-	for _, locale := range []string{locale, i18n.English} {
-		if message, ok := t.catalogs[locale][key]; ok {
-			return message
+// The catalogs that locale reads its messages from before English: its own,
+// then its language's.
+func (t *Translator) of(locale string) []string {
+	var tags []string
+	language, _, _ := strings.Cut(locale, "-")
+	for _, requested := range []string{locale, language} {
+		if tag, ok := t.find(requested); ok && !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
 		}
+	}
+
+	return tags
+}
+
+// Message returns the message of key in the language of ctx, or else the key
+// itself.
+func (t *Translator) Message(ctx context.Context, key string) string {
+	if message, ok := t.Lookup(ctx, key); ok {
+		return message
 	}
 
 	return key
 }
 
-// Label returns the message of key as words that a builder shows, as a
-// [i18n.Catalog]'s Label does its own: they read in the locale of each request
-// that shows them.
+// Lookup returns the message of key in the language of ctx, and whether there
+// is one: the catalogs', or else the lang files' of its English text, or else
+// that text.
+func (t *Translator) Lookup(ctx context.Context, key string) (string, bool) {
+	for _, tag := range t.of(i18n.Locale(ctx)) {
+		if message, ok := t.catalogs[tag][key]; ok {
+			return message, true
+		}
+	}
+	english, ok := t.catalogs[i18n.English][key]
+	if !ok {
+		return "", false
+	}
+
+	return localize.Translate(ctx, english), true
+}
+
+// Label returns the message of key as words that a builder shows, which read
+// in the language of each request that shows them.
 func (t *Translator) Label(key string) i18n.Label {
-	return t.labels.Label(key)
+	return i18n.HalogenLabel(cmp.Or(t.catalogs[i18n.English][key], key), func(ctx context.Context) string { return t.Message(ctx, key) })
 }
 
-// Choice returns the form of the plural message key for count in locale, or
-// else in en: the form of the category that the locale's CLDR plural rules
-// give count, as Intl.PluralRules does in the renderer, or else its other
-// form, as Vietnamese, which has no plural, has alone.
-func (t *Translator) Choice(locale, key string, count int) string {
-	for _, locale := range []string{locale, i18n.English} {
-		if message, ok := localize.Counted(t.catalogs[locale], locale, key, count); ok {
+// Choice returns the form of the counted message key for count in the
+// language of ctx, as Lookup finds it: the form of the category that the
+// language's CLDR plural rules give count, as Intl.PluralRules does in the
+// renderer, or else its other form, as Vietnamese, which has no plural, has
+// alone.
+func (t *Translator) Choice(ctx context.Context, key string, count int) string {
+	for _, tag := range t.of(i18n.Locale(ctx)) {
+		if message, ok := localize.Counted(t.catalogs[tag], tag, key, count); ok {
 			return message
 		}
 	}
+	english := t.catalogs[i18n.English]
+	if other := english[key+".other"]; other != "" {
+		return localize.TranslateCount(ctx, count, cmp.Or(english[key+".one"], other), other)
+	}
 
-	return key
+	return cmp.Or(english[key], key)
 }
 
-// Catalog returns locale's messages over en's: the catalog that the
-// renderer looks its messages up in.
-func (t *Translator) Catalog(locale string) map[string]string {
-	catalog := maps.Clone(t.catalogs[i18n.English])
-	maps.Copy(catalog, t.catalogs[locale])
+// Catalog returns every message in the language of ctx, those that it lacks in
+// English: what the renderer looks its messages up in.
+func (t *Translator) Catalog(ctx context.Context) map[string]string {
+	english := t.catalogs[i18n.English]
+	locale := i18n.Locale(ctx)
+	own := map[string]string{}
+	for _, tag := range slices.Backward(t.of(locale)) {
+		maps.Copy(own, t.catalogs[tag])
+	}
+	catalog := maps.Clone(english)
+	for key, text := range english {
+		base, form := countedForm(english, key)
+		if base == "" {
+			if _, ok := own[key]; !ok {
+				catalog[key] = localize.Translate(ctx, text)
+			}
+			continue
+		}
+		isOwn := func(known string) bool {
+			return localize.IsPluralForm(known, func(of string) bool { return of == base })
+		}
+		if form != "other" || slices.ContainsFunc(slices.Collect(maps.Keys(own)), isOwn) {
+			continue
+		}
+		for category, translated := range pluralForms(ctx, cmp.Or(english[base+".one"], text), text) {
+			catalog[base+"."+category] = translated
+		}
+	}
+	maps.Copy(catalog, own)
 
 	return catalog
 }
 
-// WordsOf returns words as they read at boot, in en for a catalog's label,
-// with that label, which a request reads in its own locale, or nil for plain
-// words.
-func WordsOf[T i18n.Words](words T) (string, *i18n.Label) {
-	if label, ok := any(words).(i18n.Label); ok {
-		return label.Message(context.Background()), &label
+// The translated form of each plural category of the language of ctx. The lang
+// files answer a count, so each category is asked for by the largest count
+// that it holds, which no exact form such as =0 covers.
+func pluralForms(ctx context.Context, one, other string) map[string]string {
+	locale := i18n.Locale(ctx)
+	counts := map[string]int{}
+	for count := range 201 {
+		counts[localize.PluralCategory(locale, count)] = count
+	}
+	counts[localize.PluralCategory(locale, 1_000_000)] = 1_000_000
+	forms := map[string]string{}
+	for category, count := range counts {
+		if translated := localize.TranslateCount(ctx, count, one, other); translated != one && translated != other {
+			forms[category] = translated
+		}
+	}
+	if _, ok := counts["other"]; !ok {
+		if translated := localize.TranslateFraction(ctx, one, other); translated != other {
+			forms["other"] = translated
+		}
 	}
 
-	return any(words).(string), nil
+	return forms
 }
 
-// IsWords reports whether label is words, the same in every locale, rather
-// than a catalog's label.
-func IsWords(label i18n.Label) bool {
-	return label.Equal(i18n.LabelOf(label.Key()))
+// WordsOf returns the English of words, which a declared schema holds, with
+// the label that a request reads in its own language, or nil for no words.
+func WordsOf[T i18n.Words](words T) (string, *i18n.Label) {
+	label := i18n.LabelOf(words)
+	english := label.English()
+	if english == "" {
+		return "", nil
+	}
+
+	return english, &label
 }
 
-// Labels are the catalog's labels among those of a list of options or
-// values, by the text of each value, which a request reads in its own locale.
+// Labels are the labels of a list of options or values, by the text of each
+// value, which a request reads in its own language.
 type Labels map[string]i18n.Label
 
-// Add keeps label as the label of value, in place of an earlier one, when a
-// catalog gives it, and returns its words as they read at boot.
+// Add keeps label as the label of value, in place of an earlier one, and
+// returns its English.
 func (l *Labels) Add(value string, label i18n.Label) string {
-	if IsWords(label) {
-		delete(*l, value)
-		return label.Key()
-	}
 	if *l == nil {
 		*l = Labels{}
 	}
 	(*l)[value] = label
 
-	return label.Message(context.Background())
+	return label.English()
 }
 
-// Option returns the option that writes value and shows label as it reads
-// at boot, and keeps label when a catalog gives it.
+// Option returns the option that writes value and shows label's English, and
+// keeps label.
 func (l *Labels) Option(value string, label i18n.Label) schema.SelectOption {
 	return schema.SelectOption{Value: value, Label: l.Add(value, label)}
 }
@@ -261,9 +400,27 @@ func (l Labels) In(ctx context.Context) map[string]string {
 // read at boot: each i18n.Label in them as its message in en, with its
 // :name placeholders for the component to fill. When they hold a label, it
 // also returns the function that encodes them in the locale of a request.
-func Props(props any) (jsontext.Value, func(ctx context.Context) (jsontext.Value, error), error) {
-	if props == nil {
-		props = map[string]any{}
+// What compute returns, unless it is nil, takes the place of props in a
+// request. At boot, computed props without props beside them are null, as a
+// render hook's are.
+func Props(props any, compute func(ctx context.Context) (any, error)) (jsontext.Value, func(ctx context.Context) (jsontext.Value, error), error) {
+	if compute != nil {
+		encoded := jsontext.Value("null")
+		if props != nil {
+			var err error
+			if encoded, err = encodeProps(context.Background(), props, nil); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		return encoded, func(ctx context.Context) (jsontext.Value, error) {
+			computed, err := compute(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			return encodeProps(ctx, computed, nil)
+		}, nil
 	}
 	labelled := false
 	encoded, err := encodeProps(context.Background(), props, &labelled)
@@ -283,6 +440,10 @@ func PropsIn(ctx context.Context, props any) (jsontext.Value, error) {
 
 // Sorted, since the request's props are part of what its schema's key hashes.
 func encodeProps(ctx context.Context, props any, labelled *bool) (jsontext.Value, error) {
+	if props == nil {
+		props = map[string]any{}
+	}
+
 	return json.Marshal(props, json.Deterministic(true), json.WithMarshalers(json.MarshalToFunc(func(encoder *jsontext.Encoder, label i18n.Label) error {
 		if labelled != nil {
 			*labelled = true

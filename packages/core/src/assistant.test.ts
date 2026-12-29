@@ -1,18 +1,21 @@
 // @vitest-environment jsdom
-import { http, router, type HttpRequestConfig, type Page } from '@inertiajs/core';
+import { http, HttpResponseError, router, type HttpRequestConfig, type Page } from '@inertiajs/core';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import {
     argumentRows,
-    conversationUrl,
     createConversation,
     deleteConversation,
     listConversations,
     MESSAGE_LIMIT,
     renameConversation,
+    stepLine,
     toolCall,
+    undoTimeLeft,
 } from './assistant';
-import type { MessageChunk } from './contract.gen';
+import { conversationUrl } from './assistant-history';
+import type { ConversationMessage, Flash, MessageChunk } from './contract.gen';
 import type { Translator } from './i18n';
+import { iconNode } from './icon-nodes';
 import { RECORD_PROPS } from './record-props';
 import { endSession } from './session-ended';
 
@@ -44,14 +47,91 @@ const asked = () => fetch.mock.calls.map(([url, init]) => `${init?.method} ${Str
 
 function session() {
     const onOpened = vi.fn();
-    const conversation = createConversation({ conversationsUrl: '/admin/assistant/conversations', t, onOpened });
-    return { conversation, onOpened };
+    const onGone = vi.fn();
+    const conversation = createConversation({
+        conversationsUrl: '/admin/assistant/conversations',
+        t,
+        onOpened,
+        onGone,
+    });
+    return { conversation, onOpened, onGone };
 }
 
 beforeEach(() => {
     fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No answer was queued.'));
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe('a step that the user undid', () => {
+    const run = (restored: number, kept: number, refused: number) => ({ restored, kept, refused });
+    const words = ((key: string, params: object) => `${key} ${JSON.stringify(params)}`) as unknown as Translator;
+
+    it('says how much of its run was put back', () => {
+        expect(stepLine(words, 'Ran Approve', undefined)).toBe('Ran Approve');
+        expect(stepLine(words, 'Ran Approve', run(5, 0, 0))).toBe('assistant.undone.all {"step":"Ran Approve"}');
+        expect(stepLine(words, 'Ran Approve', run(3, 1, 1))).toBe(
+            'assistant.undone.some {"step":"Ran Approve","restored":3,"count":5}',
+        );
+        expect(stepLine(words, 'Ran Approve', run(0, 5, 0))).toBe('assistant.undone.none {"step":"Ran Approve"}');
+    });
+
+    it('offers its Undo until its time passes', () => {
+        const undo = { action: 'undo', expiresAt: '2026-12-17T08:10:00Z' };
+        const at = (time: string) => Date.parse(time);
+        expect(undoTimeLeft(undo, at('2026-12-17T08:09:00Z'))).toBe(60_000);
+        expect(undoTimeLeft(undo, at('2026-12-17T08:10:00Z'))).toBe(0);
+    });
+
+    it("marks the call that a visit's flash names, through the stream's replay, and drops it with its conversation", async () => {
+        let flashed: (flash: Flash) => void = () => {};
+        const unlisten = vi.fn();
+        vi.spyOn(router, 'on').mockImplementation(((_: string, listen: (event: unknown) => void) => {
+            flashed = (flash) => listen({ detail: { flash } });
+            return unlisten;
+        }) as never);
+        vi.spyOn(router, 'reload').mockImplementation(() => {});
+        const { conversation } = session();
+        const stop = conversation.start();
+        const ran: MessageChunk[] = [
+            { type: 'start', messageId: 'm1', messageMetadata: metadata('running') },
+            { type: 'tool-input-available', toolCallId: 't1', toolName: 'run-action', input: {}, dynamic: true },
+            { type: 'tool-output-available', toolCallId: 't1', output: { summary: 'Ran Approve' } },
+            { type: 'finish', messageMetadata: metadata('completed') },
+        ];
+        const output = () => {
+            const part = conversation.getSnapshot().messages.at(-1)!.parts.at(-1)!;
+            return part.type === 'dynamic-tool' ? part.output : undefined;
+        };
+        fetch.mockResolvedValueOnce(stream(...ran));
+        await conversation.send('Approve them');
+        flashed({ undone: { conversationId: 'another', toolCallId: 't1', undone: run(1, 0, 0) } });
+        flashed({});
+        expect(output()).toEqual({ summary: 'Ran Approve' });
+        flashed({ undone: { conversationId: 'c1', toolCallId: 't1', undone: run(1, 0, 0) } });
+        expect(output()).toEqual({ summary: 'Ran Approve', undone: run(1, 0, 0) });
+        fetch.mockResolvedValueOnce(stream(...ran));
+        await conversation.follow();
+        expect(output()).toEqual({ summary: 'Ran Approve', undone: run(1, 0, 0) });
+
+        // A loaded conversation says itself what was undone.
+        const stored = structuredClone(conversation.getSnapshot().messages.at(-1)!) as ConversationMessage;
+        vi.spyOn(http.getClient(), 'request').mockResolvedValue({
+            status: 200,
+            headers: {},
+            data: JSON.stringify({ conversation: { id: 'c1', title: 'A', lastMessageAt: '' }, messages: [stored] }),
+        } as never);
+        await conversation.open('c1');
+        fetch.mockResolvedValueOnce(stream(...ran));
+        await conversation.follow();
+        expect(output()).toEqual({ summary: 'Ran Approve', undone: run(1, 0, 0) });
+        conversation.clear();
+        fetch.mockResolvedValueOnce(stream(...ran));
+        await conversation.send('Approve them');
+        expect(output()).toEqual({ summary: 'Ran Approve' });
+        stop();
+        expect(unlisten).toHaveBeenCalledOnce();
+    });
+});
 
 describe('createConversation', () => {
     it('opens a conversation with a first message, and goes on with the next under it', async () => {
@@ -71,7 +151,7 @@ describe('createConversation', () => {
 
         fetch.mockResolvedValueOnce(
             stream(
-                ...answered('Done.').map((chunk) => (chunk.type === 'start' ? { ...chunk, messageId: 'm2' } : chunk)),
+                ...answered('Done').map((chunk) => (chunk.type === 'start' ? { ...chunk, messageId: 'm2' } : chunk)),
             ),
         );
         await conversation.send('Thanks');
@@ -145,7 +225,11 @@ describe('createConversation', () => {
     it('opens a conversation and follows the run that goes on, again as the network comes back', async () => {
         const { conversation } = session();
         const messages = { conversation: { id: 'c1', title: 'Hi', lastMessageAt: '' }, messages: [] as unknown[] };
-        const running = { id: 'm1', role: 'assistant', metadata: metadata('running'), parts: [] };
+        const iconNodes = { megaphone: [['path', { d: 'm3 11 18-5v12L3 14v-3z' }]] };
+        const call = { type: 'dynamic-tool', toolCallId: 't1', toolName: 'run-action', input: {} };
+        const approval = { id: 'a1', descriptor: { ...proposal, iconNodes } };
+        const parts = [{ ...call, state: 'approval-requested', approval }];
+        const running = { id: 'm1', role: 'assistant', metadata: metadata('running'), parts };
         vi.spyOn(http, 'getClient').mockReturnValue({
             request: async () => ({
                 status: 200,
@@ -156,6 +240,7 @@ describe('createConversation', () => {
         fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
         await conversation.open('c1');
         expect(asked()).toEqual(['GET /admin/assistant/conversations/c1/run']);
+        expect(iconNode('megaphone')).toEqual(iconNodes.megaphone);
 
         const stop = conversation.start();
         fetch.mockResolvedValueOnce(stream(...answered('Back.')));
@@ -165,6 +250,50 @@ describe('createConversation', () => {
         window.dispatchEvent(new Event('online'));
         expect(asked(), 'a run that ended is followed no more').toHaveLength(2);
         stop();
+    });
+
+    it('shows the conversation that the user opened last, and sends a message once it has opened', async () => {
+        const { conversation } = session();
+        const answers = new Map<string, (answer: unknown) => void>();
+        vi.spyOn(http.getClient(), 'request').mockImplementation(
+            ({ url }) => new Promise((resolve) => answers.set(url.slice(-2), resolve as never)),
+        );
+        const answer = (id: string) =>
+            answers.get(id)!({
+                status: 200,
+                headers: {},
+                data: JSON.stringify({ conversation: { id, title: id, lastMessageAt: '' }, messages: [] }),
+            });
+        const slow = conversation.open('c1');
+        const opened = conversation.open('c2');
+        fetch.mockResolvedValueOnce(stream(...answered('Here.')));
+        const said = conversation.send('Go on');
+        answer('c2');
+        await opened;
+        answer('c1');
+        await Promise.all([slow, said]);
+        expect(conversation.getSnapshot().conversation!.id).toBe('c2');
+        expect(asked()).toEqual(['POST /admin/assistant/conversations/c2/messages']);
+
+        const late = conversation.open('c1');
+        conversation.clear();
+        answer('c1');
+        await late;
+        expect(conversation.getSnapshot()).toMatchObject({ conversation: undefined, messages: [] });
+    });
+
+    it('says that a conversation was deleted meanwhile, and forgets it', async () => {
+        const { conversation, onGone } = session();
+        vi.spyOn(http.getClient(), 'request').mockRejectedValue(
+            new HttpResponseError('Not found', { status: 404, headers: {}, data: '{"message":"Not Found"}' }),
+        );
+        await conversation.open('c1');
+        expect(conversation.getSnapshot().failure).toEqual({ status: 404, message: 'assistant.history.gone' });
+        expect(onGone).toHaveBeenCalledOnce();
+
+        fetch.mockResolvedValueOnce(new Response('{}', { status: 404 }));
+        await conversation.send('Hi');
+        expect(onGone, 'a new conversation has none to forget').toHaveBeenCalledOnce();
     });
 
     it('says what a refused message failed with, and when to come back, and lets an ended session through', async () => {

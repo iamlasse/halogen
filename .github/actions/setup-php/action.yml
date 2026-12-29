@@ -1,0 +1,30 @@
+name: Set up PHP
+description: Installs PHP and the versions that the composer.lock of the package, of The Forge, of Shop and of the plugins hold.
+inputs:
+  php:
+    description: The PHP release. The oldest that the package supports, by default.
+    default: '8.4'
+runs:
+  using: composite
+  steps:
+    # Ubuntu's PHP reads the system's time zones, whose former names, such as Asia/Saigon, are a package of their own.
+    - shell: bash
+      run: sudo apt-get update && sudo apt-get install --no-install-recommends -y tzdata-legacy
+    - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+      with:
+        php-version: ${{ inputs.php }}
+        extensions: pdo_sqlite, pdo_pgsql, pdo_mysql
+        coverage: none
+        tools: composer:v2
+    - shell: bash
+      run: composer install --no-interaction --no-progress
+      working-directory: php
+    - shell: bash
+      run: composer install --no-interaction --no-progress
+      working-directory: php/examples/demo
+    - shell: bash
+      run: composer install --no-interaction --no-progress
+      working-directory: php/examples/shop
+    - shell: bash
+      run: composer install --no-interaction --no-progress
+      working-directory: plugins

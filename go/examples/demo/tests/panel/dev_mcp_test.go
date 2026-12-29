@@ -9,7 +9,6 @@ import (
 
 	"go.laravel.com/laraveltest"
 
-	"halogenhq.dev/halogen/doctor"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/halogentest/conformance"
 
@@ -17,30 +16,39 @@ import (
 	"demo/tests"
 )
 
-// What a coding agent reads of The Forge through halogen:mcp, which every edition's Forge answers the same.
-func TestEachToolAnswersAsEveryEditionDoes(t *testing.T) {
+// What a coding agent reads of The Forge through halogen:mcp, which every Forge answers the same.
+func TestEachToolAnswersAsEveryImplementationDoes(t *testing.T) {
 	client := tests.New(t)
 	cases := filepath.Join("..", "..", "..", "..", "..", "conformance", "dev-mcp", "cases.json")
 	conformance.AssertDevMCPCases[models.User](t, client, cases, "role")
 }
 
-func TestTheDoctorToolFindsAWritersPostsWithoutAnIndex(t *testing.T) {
+func TestTheDoctorToolFindsTagsWithoutTheirUniqueIndex(t *testing.T) {
 	client := tests.New(t)
-	dropWritersIndex(t, client)
+	dropTagsIndex(t, client)
 	answer, err := halogentest.NewDevMCP(t, client).Call("doctor", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var reports doctor.Reports
+	var reports struct {
+		Panels []struct {
+			Resources []resourceReport `json:"resources"`
+		} `json:"panels"`
+	}
 	if err := json.Unmarshal(answer, &reports); err != nil {
 		t.Fatal(err)
 	}
-	at := slices.IndexFunc(reports.Panels[0].Resources, func(resource doctor.Resource) bool { return resource.Slug == "posts" })
+	at := slices.IndexFunc(reports.Panels[0].Resources, func(resource resourceReport) bool { return resource.Slug == "tags" })
 	if at < 0 || !slices.ContainsFunc(reports.Panels[0].Resources[at].Findings, func(finding string) bool {
-		return strings.HasPrefix(finding, "`posts.user_id` is a relation's key with no index")
+		return strings.HasPrefix(finding, "`post_tags.name` is unique with no unique index")
 	}) {
 		t.Errorf("the doctor finds %s", answer)
 	}
+}
+
+type resourceReport struct {
+	Slug     string   `json:"slug"`
+	Findings []string `json:"findings"`
 }
 
 func TestProductionListsNoToolAndAnswersNone(t *testing.T) {

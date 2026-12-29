@@ -3,6 +3,7 @@ package widgets
 import (
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/langtest"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -72,19 +74,17 @@ func TestAWidgetTakesTheNameThatItsNameMethodGives(t *testing.T) {
 }
 
 func TestAWidgetsWordsReadInTheLocaleOfItsRequest(t *testing.T) {
-	catalog := i18n.NewCatalog("newsroom", "month", "none", "nobody", "invite").
-		Messages("en", []byte(`{"month": "In the last 30 days", "none": "No readers", "nobody": "Readers show here.", "invite": "Invite a reader"}`)).
-		Messages("vi", []byte(`{"month": "Trong 30 ngày qua", "none": "Chưa có độc giả", "nobody": "Độc giả hiện ở đây.", "invite": "Mời độc giả"}`))
-	empty := NewEmptyState(catalog.Label("none")).Description(catalog.Label("nobody")).Action(catalog.Label("invite"), "/admin/readers/create")
-	stats := NewStatsOverview(NewStat("Published", 112).Description(catalog.Label("month")), NewStat("Pending", 4)).EmptyState(empty)
-	chart := NewLineChart().EmptyState(empty)
+	catalog := langtest.Words{"In the last 30 days": "Trong 30 ngày qua", "No readers": "Chưa có độc giả", "Readers show here.": "Độc giả hiện ở đây.", "Invite a reader": "Mời độc giả", "Published": "Đã đăng", "Readers": "Độc giả"}
+	empty := NewEmptyState("No readers").Description("Readers show here.").Action("Invite a reader", "/admin/readers/create")
+	stats := NewStatsOverview(NewStat("Published", 112).Description("In the last 30 days"), NewStat("Pending", 4)).EmptyState(empty)
+	chart := NewLineChart().EmptyState(empty).Dataset(NewDataset("Readers", 3, 5))
 	for locale, want := range map[string][]string{
-		"vi": {"Trong 30 ngày qua", "Chưa có độc giả", "Độc giả hiện ở đây.", "Mời độc giả"},
-		"en": {"In the last 30 days", "No readers", "Readers show here.", "Invite a reader"},
+		"vi": {"Đã đăng", "Trong 30 ngày qua", "Chưa có độc giả", "Độc giả hiện ở đây.", "Mời độc giả", "Độc giả"},
+		"en": {"Published", "In the last 30 days", "No readers", "Readers show here.", "Invite a reader", "Readers"},
 	} {
-		ctx := i18n.WithLocale(context.Background(), locale)
+		ctx := catalog.In(t, locale)
 		overview, growth := stats.Schema(ctx), chart.Schema(ctx)
-		if got := []string{*overview.Stats[0].Description, overview.EmptyState.Heading, *overview.EmptyState.Description, growth.EmptyState.Action.Label}; !reflect.DeepEqual(got, want) {
+		if got := []string{overview.Stats[0].Label, *overview.Stats[0].Description, overview.EmptyState.Heading, *overview.EmptyState.Description, growth.EmptyState.Action.Label, growth.Datasets[0].Label}; !reflect.DeepEqual(got, want) {
 			t.Errorf("the words in %s are %q", locale, got)
 		}
 		if overview.Stats[1].Description != nil || overview.EmptyState.Action.URL != "/admin/readers/create" {
@@ -93,43 +93,50 @@ func TestAWidgetsWordsReadInTheLocaleOfItsRequest(t *testing.T) {
 	}
 }
 
-var headings = i18n.NewCatalog("headings", "orders").
-	Messages("en", []byte(`{"orders": "Orders to ship"}`)).
-	Messages("vi", []byte(`{"orders": "Đơn chờ giao"}`))
+var headings = langtest.Words{"Orders to ship": "Đơn chờ giao", "Paid, not sent": "Đã trả tiền, chưa gửi"}
 
 type headed struct{}
 
 func (headed) Heading(ctx context.Context, _ *Context[struct{}, struct{}]) string {
-	return headings.Message(ctx, "orders")
+	return i18n.LabelOf("Orders to ship").Message(ctx)
+}
+
+func (headed) Description(ctx context.Context, _ *Context[struct{}, struct{}]) string {
+	return i18n.LabelOf("Paid, not sent").Message(ctx)
 }
 
 func (headed) Content(context.Context, *Context[struct{}, struct{}]) (*StatsOverview, error) {
 	return NewStatsOverview(), nil
 }
 
-// Its Heading has 0.4's shape, without the request's context.
+// Its Heading and its Description read no request.
 type headedWithoutContext struct{}
 
 func (headedWithoutContext) Heading(*Context[struct{}, struct{}]) string { return "Orders to ship" }
+
+func (headedWithoutContext) Description() string { return "Paid, not sent" }
 
 func (headedWithoutContext) Content(context.Context, *Context[struct{}, struct{}]) (*StatsOverview, error) {
 	return NewStatsOverview(), nil
 }
 
-func TestAWidgetsHeadingReadsTheLocaleOfItsRequest(t *testing.T) {
+func TestAWidgetsHeadingAndDescriptionReadTheLocaleOfTheirRequest(t *testing.T) {
 	target := bind.WidgetTarget{User: reflect.TypeFor[struct{}](), Filters: reflect.TypeFor[struct{}]()}
 	bound, err := New(headed{}).BindWidget(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for locale, want := range map[string]string{"vi": "Đơn chờ giao", "en": "Orders to ship"} {
-		if got := bound.Heading(i18n.WithLocale(context.Background(), locale), bind.WidgetRun{}); got != want {
-			t.Errorf("the heading in %s is %q", locale, got)
+	for locale, want := range map[string][2]string{"vi": {"Đơn chờ giao", "Đã trả tiền, chưa gửi"}, "en": {"Orders to ship", "Paid, not sent"}} {
+		ctx := headings.In(t, locale)
+		if got := [2]string{bound.Heading(ctx, bind.WidgetRun{}), bound.Description(ctx, bind.WidgetRun{})}; got != want {
+			t.Errorf("the heading and the description in %s are %q", locale, got)
 		}
 	}
 	_, err = New(headedWithoutContext{}).BindWidget(target)
-	if err == nil || !strings.Contains(err.Error(), "the headed-without-context widget has a Heading that its page can't call: declare it as Heading(ctx context.Context, c *widgets.Context[struct {}, struct {}]) string") {
-		t.Errorf("a Heading without the request's context binds with %v", err)
+	for _, method := range []string{"Heading", "Description"} {
+		if want := fmt.Sprintf("the headed-without-context widget has a %s that its page can't call: declare it as %[1]s(ctx context.Context, c *widgets.Context[struct {}, struct {}]) string", method); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("a %s without the request's context binds with %v", method, err)
+		}
 	}
 }
 

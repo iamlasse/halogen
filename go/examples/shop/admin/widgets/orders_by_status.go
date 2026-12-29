@@ -1,7 +1,7 @@
 package widgets
 
 //#region widgets/charts/3
-//#region tutorial/dashboard/5
+//#region getting-started/tutorial-actions/dashboard-5
 import (
 	"context"
 	"time"
@@ -24,7 +24,7 @@ func (OrdersByStatus) Heading(context.Context, *widgets.Context[models.User, str
 }
 
 // Description says which orders count.
-func (OrdersByStatus) Description() string {
+func (OrdersByStatus) Description(context.Context, *widgets.Context[models.User, struct{}]) string {
 	return "Placed in the last 30 days."
 }
 
@@ -43,6 +43,6 @@ func (OrdersByStatus) Content(ctx context.Context, c *widgets.Context[models.Use
 	return widgets.NewDoughnutChart().Partition("Orders", groups), nil
 }
 
-//#endregion tutorial/dashboard/5
+//#endregion getting-started/tutorial-actions/dashboard-5
 
 //#endregion widgets/charts/3

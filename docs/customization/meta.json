@@ -1,0 +1,13 @@
+{
+  "title": "Customization",
+  "index": "Introduction",
+  "pages": [
+    "index",
+    "themes",
+    "design-tokens",
+    "render-hooks",
+    "custom-components",
+    "panel-controls",
+    "custom-elements"
+  ]
+}

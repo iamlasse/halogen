@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
+	"go.laravel.com/date"
+	"go.laravel.com/db"
+
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/wire"
 	"halogenhq.dev/halogen/schema"
 )
@@ -27,6 +32,9 @@ type Group struct {
 	// Date keys the groups by the day of the column's values, in the
 	// request's time zone.
 	Date bool
+	// Dates is whether a group by the day holds a column of dates, which
+	// no time zone shifts, rather than of instants.
+	Dates bool
 	// Labels title the groups by their values, in the order the groups
 	// follow.
 	Labels []GroupLabel
@@ -70,6 +78,15 @@ func (g Group) RecordGroups(ctx context.Context, writer *wire.Writer, records []
 			return nil, err
 		}
 		key := g.key(ctx, value)
+		if g.Related != nil {
+			relates, err := g.Related.relates(record)
+			if err != nil {
+				return nil, err
+			}
+			if !relates {
+				key = nil
+			}
+		}
 		if last := len(groups) - 1; last >= 0 && equalKeys(groups[last].Key, key) {
 			groups[last].Count++
 			continue
@@ -84,6 +101,26 @@ func (g Group) RecordGroups(ctx context.Context, writer *wire.Writer, records []
 	}
 
 	return groups, nil
+}
+
+// Blank keeps q's records to those of the group without a key.
+func (g Group) Blank(ctx context.Context, q rows.Rows) rows.Rows {
+	if g.Related != nil {
+		return q.WhereNotExists(g.Related.related(db.From(ctx).Dialect()))
+	}
+
+	return q.WhereNull(g.Column)
+}
+
+// Whether the relationship loaded a record into record that the list shows.
+func (c RelatedColumn) relates(record any) (bool, error) {
+	held := reflect.ValueOf(record).Elem()
+	relation, err := RelationNamed(held.Type(), c.Relation)
+	if err != nil {
+		return false, err
+	}
+
+	return !held.FieldByIndex(relation.Index).IsZero(), nil
 }
 
 // An instant groups by the day it falls on in the request's time zone.
@@ -108,9 +145,26 @@ func (g Group) key(ctx context.Context, value jsontext.Value) *string {
 	return &text
 }
 
+// Day returns the first and the last value of the column that the group
+// of the day key holds, a group by the day's key: the first and the last
+// moment of the day in the request's time zone, or the date itself for a
+// column of dates. It returns false for a key that names no day.
+func (g Group) Day(ctx context.Context, key string) (first, last any, ok bool) {
+	day, err := date.Parse(key)
+	if !g.Date || err != nil {
+		return nil, nil, false
+	}
+	if g.Dates {
+		return day, day, true
+	}
+	zone := i18n.Timezone(ctx)
+
+	return day.In(zone).UTC(), day.AddDays(1).In(zone).Add(-time.Microsecond).UTC(), true
+}
+
 func (g Group) title(ctx context.Context, writer *wire.Writer, record any, value jsontext.Value, key string) (*string, error) {
 	for _, label := range g.Labels {
-		if sameJSON(label.JSON, value) {
+		if SameJSON(label.JSON, value) {
 			return new(label.Label.Message(ctx)), nil
 		}
 	}

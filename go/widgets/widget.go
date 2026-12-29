@@ -16,14 +16,15 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/names"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/schema"
 )
 
-// Content is what a widget shows: a *StatsOverview, a *Chart or a
-// *TableWidget[M].
+// Content is what a widget shows: a *StatsOverview, a *Chart, a
+// *TableWidget[M] or a *CalendarWidget[M].
 type Content interface {
 	component() string
 	whenVisible() bool
@@ -42,12 +43,11 @@ type Content interface {
 //	func (PostsPerWeek) Content(ctx context.Context, c *widgets.Context[models.User, struct{}]) (*widgets.Chart, error)
 //
 // A widget may also have a Heading(ctx context.Context, c *Context[U, F])
-// string method, its heading for the request, which reads the request's
-// locale from ctx as a catalog's Message does, a Description() string
-// method, and a
-// Name() string method, its name in place of its type's, which keeps its
-// prop and its query string when the type is renamed, or tells apart two
-// types of one name in other packages.
+// string method and a Description method of the same shape, its heading and
+// the line below it for the request, in its language, as lang.Get gives
+// them, and a Name() string method, its name in place of its type's, which
+// keeps its prop and its query string when the type is renamed, or tells
+// apart two types of one name in other packages.
 type Widget[U, F any, C Content] interface {
 	Content(ctx context.Context, c *Context[U, F]) (C, error)
 }
@@ -126,8 +126,7 @@ func (c *Context[U, F]) ChartFilter[V Option[T], T i18n.Words](options ...V) V {
 }
 
 // Option is an option of a chart's filter: a constant of an enum type, whose
-// text is the value that the query string carries, and its label, words or a
-// catalog's label, which reads in the request's locale.
+// text is the value that the query string carries, and its label.
 type Option[T i18n.Words] interface {
 	comparable
 	Label() T
@@ -136,11 +135,16 @@ type Option[T i18n.Words] interface {
 // Item is a widget as a page places it: where it shows, who sees it, how it
 // loads and how much of the grid it takes.
 type Item struct {
+	widgetBinding
+
 	bound    bind.Widget
 	user     reflect.Type
 	filters  reflect.Type
 	problems []error
 }
+
+// Its own name keeps the binding's type out of the documentation.
+type widgetBinding = bind.WidgetBinding
 
 // New returns w as a page places it, which its setters configure:
 //
@@ -155,6 +159,7 @@ func New[U, F any, C Content](w Widget[U, F, C]) *Item {
 		user:    reflect.TypeFor[U](),
 		filters: reflect.TypeFor[F](),
 		bound: bind.Widget{
+			Site:        callsite.Here(),
 			Name:        names.Kebab(bind.TypeName(t)),
 			Filters:     reflect.TypeFor[F](),
 			Type:        t,
@@ -163,6 +168,7 @@ func New[U, F any, C Content](w Widget[U, F, C]) *Item {
 			Model:       content.model(),
 		},
 	}
+	item.widgetBinding = bind.Placed(item.bindWidget)
 	if named, ok := w.(interface{ Name() string }); ok {
 		item.bound.Name = named.Name()
 		if !names.IsKebab(item.bound.Name) {
@@ -174,21 +180,25 @@ func New[U, F any, C Content](w Widget[U, F, C]) *Item {
 	}); ok {
 		item.bound.ColumnSpan = new(spanned.columnSpan())
 	}
-	if described, ok := w.(interface{ Description() string }); ok {
-		item.bound.Description = described.Description()
-	}
-	headed, _ := w.(interface {
+	item.bound.Heading = func(context.Context, bind.WidgetRun) string { return "" }
+	if headed, ok := w.(interface {
 		Heading(ctx context.Context, c *Context[U, F]) string
-	})
-	// A method of another shape, such as 0.4's without the request's context, compiles and would show no heading.
-	if _, ok := reflect.TypeOf(w).MethodByName("Heading"); ok && headed == nil {
-		item.problems = append(item.problems, fmt.Errorf("the %s widget has a Heading that its page can't call: declare it as Heading(ctx context.Context, c *widgets.Context[%s, %s]) string, which reads the request's locale", item.bound.Name, reflect.TypeFor[U](), reflect.TypeFor[F]()))
-	}
-	item.bound.Heading = func(ctx context.Context, run bind.WidgetRun) string {
-		if headed == nil {
-			return ""
+	}); ok {
+		item.bound.Heading = func(ctx context.Context, run bind.WidgetRun) string {
+			return headed.Heading(ctx, &Context[U, F]{ctx: ctx, run: run})
 		}
-		return headed.Heading(ctx, &Context[U, F]{ctx: ctx, run: run})
+	} else {
+		item.unlessCalled(w, "Heading")
+	}
+	item.bound.Description = func(context.Context, bind.WidgetRun) string { return "" }
+	if described, ok := w.(interface {
+		Description(ctx context.Context, c *Context[U, F]) string
+	}); ok {
+		item.bound.Description = func(ctx context.Context, run bind.WidgetRun) string {
+			return described.Description(ctx, &Context[U, F]{ctx: ctx, run: run})
+		}
+	} else {
+		item.unlessCalled(w, "Description")
 	}
 	item.bound.Content = func(ctx context.Context, run bind.WidgetRun) (any, error) {
 		content, err := w.Content(ctx, &Context[U, F]{ctx: ctx, run: run})
@@ -202,6 +212,13 @@ func New[U, F any, C Content](w Widget[U, F, C]) *Item {
 	}
 
 	return item
+}
+
+// A method of another shape, such as one without the request's context, compiles and would show nothing.
+func (i *Item) unlessCalled(w any, method string) {
+	if _, ok := reflect.TypeOf(w).MethodByName(method); ok {
+		i.problems = append(i.problems, fmt.Errorf("the %s widget has a %s that its page can't call: declare it as %[2]s(ctx context.Context, c *widgets.Context[%[3]s, %[4]s]) string, which reads the request's locale", i.bound.Name, method, i.user, i.filters))
+	}
 }
 
 // Page is a resource's page that shows a header or footer widget.
@@ -252,6 +269,14 @@ func (i *Item) VisibleFor[U any, A ~func() auth.Ability[U]](ability A) *Item {
 	return i
 }
 
+// HiddenByDefault leaves the widget out of a dashboard until the user adds
+// it, in a panel with DashboardLayouts.
+func (i *Item) HiddenByDefault() *Item {
+	i.bound.HiddenByDefault = true
+
+	return i
+}
+
 // Poll reloads the widget's data every interval while its page is open.
 func (i *Item) Poll(interval time.Duration) *Item {
 	i.bound.Poll = interval
@@ -281,9 +306,9 @@ func (i *Item) Eager() *Item {
 	return i
 }
 
-// Cache keeps the widget's data for each user, filters, page and tenant:
-// fresh for fresh, then until stale still served while it is computed
-// again in the background.
+// Cache keeps the widget's data for each user, filters, page, tenant,
+// locale and time zone: fresh for fresh, then until stale still served
+// while it is computed again in the background.
 func (i *Item) Cache(fresh, stale time.Duration) *Item {
 	i.bound.Fresh, i.bound.Stale = fresh, stale
 
@@ -311,10 +336,8 @@ func (i *Item) ResponsiveColumnSpan(span schema.Responsive[schema.ColumnSpan]) *
 	return i
 }
 
-// BindWidget binds the widget to its page, which refuses a widget for
-// another user type or for other filters than its own.
-func (i *Item) BindWidget(target bind.WidgetTarget) (bind.Widget, error) {
-	problems := slices.Clone(i.problems)
+func (i *Item) bindWidget(target bind.WidgetTarget) (bind.Widget, error) {
+	problems := append(slices.Clone(i.problems), i.bound.Visible.Problem("the "+i.bound.Name+" widget's VisibleFor"))
 	if target.User != nil && target.User != i.user {
 		problems = append(problems, fmt.Errorf("the %s widget is for %s users, but its page is for %s users", i.bound.Name, i.user.Name(), target.User.Name()))
 	}

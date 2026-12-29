@@ -4,10 +4,11 @@ use std::time::Duration;
 use laravel::config::Config;
 use laravel::http::{IntoMiddleware, MiddlewareGroup};
 use laravel::routing::Router;
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::ExactDuration;
 
 use super::{AnyPanel, Panel};
 use crate::PanelUser;
+use crate::console::doctor::readiness::Readiness;
 use crate::csp::{ContentSecurityPolicy, Directive};
 use crate::http::middleware::BlockSession;
 use crate::panel_id::PanelId;
@@ -21,10 +22,11 @@ pub(crate) struct Http {
     pub(crate) routes: Vec<BoxRoutes>,
     pub(crate) authenticated_routes: Vec<BoxRoutes>,
     pub(crate) middleware: MiddlewareGroup,
-    pub(crate) auth_middleware: MiddlewareGroup,
+    // None until a host or a plugin adds one, so that the account gates take the user in themselves.
+    pub(crate) auth_middleware: Option<MiddlewareGroup>,
     pub(crate) content_security_policy: Arc<ContentSecurityPolicy>,
     pub(crate) session_lock: Option<BlockSession>,
-    pub(crate) has_readiness_route: bool,
+    pub(crate) readiness: Option<Arc<Readiness>>,
     pub(crate) broadcasting: bool,
     pub(crate) ssr: bool,
 }
@@ -35,10 +37,10 @@ impl Default for Http {
             routes: Vec::new(),
             authenticated_routes: Vec::new(),
             middleware: MiddlewareGroup::new(),
-            auth_middleware: MiddlewareGroup::new(),
+            auth_middleware: None,
             content_security_policy: Arc::default(),
             session_lock: Some(BlockSession::default()),
-            has_readiness_route: false,
+            readiness: None,
             broadcasting: false,
             ssr: false,
         }
@@ -140,9 +142,10 @@ impl<U: Send + Sync + 'static, I: PanelId> Panel<U, I> {
             let plugins = std::mem::take(&mut panel.plugins);
             if plugins.is_empty() {
                 let hooks = std::mem::take(&mut panel.resources_with);
-                if !hooks.is_empty() {
+                let offered = std::mem::take(&mut panel.checks.plugin_resources);
+                if !hooks.is_empty() || !offered.is_empty() {
                     let any = &mut *panel;
-                    for problem in crate::resource::add_to_resources(&mut any.resources, &hooks) {
+                    for problem in crate::resource::add_to_resources(&mut any.resources, &hooks, &offered) {
                         any.checks.problem(problem);
                     }
                 }
@@ -215,7 +218,7 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// Asks browsers to report each violation to the panel's own `POST {panel}/csp-reports`, which
     /// logs it at the `warn` level, with the page's path, the directive, the refused source's origin
     /// and where in which script it happened, and never the page's query or a sample of the refused
-    /// code. Each address sends at most 60 reports a minute, of at most 64 KB. It sets where the
+    /// code. Each network sends at most 60 reports a minute, of at most 64 KB. It sets where the
     /// reports go, as [`content_security_policy_report_to`](Self::content_security_policy_report_to)
     /// does.
     pub fn content_security_policy_report_to_panel(mut self) -> Self {
@@ -240,16 +243,19 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// in. One that writes the session asks
     /// [`is_session_read_only`](crate::is_session_read_only) first.
     pub fn auth_middleware(mut self, middleware: impl IntoMiddleware) -> Self {
-        self.http.auth_middleware.append(middleware);
+        self.http
+            .auth_middleware
+            .get_or_insert_with(MiddlewareGroup::new)
+            .append(middleware);
         self
     }
 
-    /// Answers `GET {path}/ready` with the checks of `halogen:doctor`: `204 No Content` when they
-    /// find no problem, and `503 Service Unavailable` when they find one, which only the command
-    /// tells. A deploy's readiness probe reads it. Each request inspects every resource's table and
-    /// counts its rows, so a probe asks seldom, and the route allows 6 requests a minute.
+    /// Answers `GET {path}/ready` with a 204 once the database has the tables and the columns that
+    /// the panel reads and its files disk takes a file, and with a 503 before. A deploy's readiness
+    /// probe asks it without a session, as often as it likes: the server checks at most every ten
+    /// seconds, and answers with the last result between. `halogen:doctor` tells what is wrong.
     pub fn readiness_route(mut self) -> Self {
-        self.http.has_readiness_route = true;
+        self.http.readiness = Some(Arc::default());
         self
     }
 
@@ -264,8 +270,8 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// a plugin's, whose place the browser fills. A page that the server can't render falls back to the
     /// shell, which the browser draws the page over.
     ///
-    /// The panel fails to boot when its renderer has no `ssr.js`
-    /// ([`Renderer::ASSETS`](crate::Renderer::ASSETS)).
+    /// The renderer keeps the module that Node runs behind the Cargo feature `ssr` of its crate, and the
+    /// panel fails to boot without it ([`Renderer::SSR`](crate::Renderer::SSR)).
     pub fn ssr(mut self) -> Self {
         self.http.ssr = true;
         self
@@ -290,8 +296,8 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     ///
     /// When `lock` is shorter than a second, so that the panel fails to build.
     #[track_caller]
-    pub fn session_lock(mut self, lock: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let lock = crate::time::exact(lock);
+    pub fn session_lock(mut self, lock: impl Into<ExactDuration>) -> Self {
+        let lock = *lock.into();
         assert!(
             lock >= Duration::from_secs(1),
             "the session lock of {lock:?} is shorter than a second"
@@ -305,9 +311,9 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// than 10 seconds, as in `.session_lock_wait(5.seconds())`. A write that doesn't get it in time
     /// answers `423 Locked` with `Retry-After: 1`, and the page says so in a toast. A wait of zero, or a
     /// negative one, answers at once.
-    pub fn session_lock_wait(mut self, wait: impl Into<ZonedDateTimeArithmetic>) -> Self {
+    pub fn session_lock_wait(mut self, wait: impl Into<ExactDuration>) -> Self {
         self.checks.sets("session_lock_wait");
-        self.http.session_lock.get_or_insert_default().wait = crate::time::exact(wait);
+        self.http.session_lock.get_or_insert_default().wait = *wait.into();
         self
     }
 

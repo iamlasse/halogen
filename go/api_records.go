@@ -4,9 +4,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 
+	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/ai"
@@ -54,7 +58,7 @@ func (p *panel) apiCallOf(r *web.Request, place apiPlace, kind bind.OperationKin
 		return nil, web.Fail(decided.denial)
 	}
 
-	return &apiCall{panel: p, caller: caller, place: place, exposed: exposed{panel: p, resource: resource, at: bind.InterfaceAPI}}, nil
+	return &apiCall{panel: p, caller: caller, place: place, exposed: exposed{panel: p, resource: resource, at: bind.InterfaceAPI, caller: caller}}, nil
 }
 
 // RFC 6750, section 3.1.
@@ -108,6 +112,9 @@ func (p *panel) apiIndex(r *web.Request, place apiPlace) *web.Response {
 	if refused != nil {
 		return refused
 	}
+	if unknown := unknownParameters(r.URL.Query()); len(unknown) > 0 {
+		return httpapi.Respond(httpapi.InvalidQuery(&web.InputError{Fields: unknown}), nil)
+	}
 	page, err := call.page(r)
 	if invalid, ok := errors.AsType[*web.InputError](err); ok {
 		return httpapi.Respond(httpapi.InvalidQuery(invalid), nil)
@@ -117,6 +124,24 @@ func (p *panel) apiIndex(r *web.Request, place apiPlace) *web.Response {
 	}
 
 	return web.JSON(page).WithHeader("Cache-Control", apiCacheControl)
+}
+
+// A list that dropped a parameter would answer with more records than the program asked for.
+func unknownParameters(asked url.Values) validation.Errors {
+	var invalid validation.Errors
+	for _, name := range slices.Sorted(maps.Keys(asked)) {
+		switch name {
+		case "cursor", "group", "lens", "locale", "page", "per_page", "search", "sort", "summaries", "tab":
+		case "filter":
+			invalid.Add("filters", "The filters are an object of values by name.")
+		default:
+			if !strings.HasPrefix(name, "filter[") {
+				invalid.Add(name, fmt.Sprintf("These records' list has no parameter `%s`.", name))
+			}
+		}
+	}
+
+	return invalid
 }
 
 // An If-None-Match that names the record's version is a 304 (RFC 9110, section 13.1.2).
@@ -129,7 +154,7 @@ func (p *panel) apiShow(r *web.Request, place apiPlace, key string) *web.Respons
 	if err != nil {
 		return web.Fail(err)
 	}
-	if httpapi.NoneMatchFails(r.Header.Get("If-None-Match"), record.etag) {
+	if record.etag != "" && httpapi.NoneMatchFails(r.Header.Get("If-None-Match"), record.etag) {
 		return web.NoContent().WithStatus(http.StatusNotModified).WithHeader("ETag", record.etag).WithHeader("Cache-Control", apiCacheControl)
 	}
 
@@ -137,18 +162,28 @@ func (p *panel) apiShow(r *web.Request, place apiPlace, key string) *web.Respons
 }
 
 func recordAnswer(status int, record exposedRecord) *web.Response {
-	return web.JSON(record.attributes).WithStatus(status).WithHeader("Cache-Control", apiCacheControl).WithHeader("ETag", record.etag)
+	answer := web.JSON(record.attributes).WithStatus(status).WithHeader("Cache-Control", apiCacheControl)
+	if record.etag == "" {
+		return answer
+	}
+
+	return answer.WithHeader("ETag", record.etag)
 }
 
-// A record that the save moved out of what the user may read answers with no body.
+// A record that the save moved out of what the user may read, or that the credential doesn't read, answers with no
+// body.
 func (c *apiCall) reread(r *web.Request, status int, key string) *web.Response {
+	unread := web.NoContent()
+	if status != http.StatusOK {
+		unread = unread.WithStatus(status)
+	}
+	if !c.reads() {
+		return unread
+	}
 	record, err := c.read(r, key)
 	switch web.StatusOf(err) {
 	case http.StatusForbidden, http.StatusNotFound:
-		if status == http.StatusOK {
-			return web.NoContent()
-		}
-		return web.NoContent().WithStatus(status)
+		return unread
 	}
 	if err != nil {
 		return web.Fail(err)
@@ -166,7 +201,7 @@ func (p *panel) apiStore(r *web.Request, place apiPlace) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	record, err := call.create(r, body)
+	record, err := call.create(r, body, nil)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -205,11 +240,15 @@ func (c *apiCall) precondition(r *web.Request, record any) (version string, stal
 	return current.String(), false, nil
 }
 
-// The 412 of a write over a version that changed, with the record as the user may read it now.
+// The 412 of a write over a version that changed, with the record as the user may read it now, or with its ETag alone
+// for a credential that doesn't read it.
 func (c *apiCall) stale(r *web.Request, key string) *web.Response {
 	record, err := c.read(r, key)
 	if err != nil {
 		return web.Fail(err)
+	}
+	if !c.reads() {
+		return httpapi.PreconditionFailed(nil, record.etag)
 	}
 	encoded, err := json.Marshal(record.attributes)
 	if err != nil {
@@ -240,7 +279,7 @@ func (p *panel) apiUpdate(r *web.Request, place apiPlace, key string) *web.Respo
 	if err != nil {
 		return web.Fail(err)
 	}
-	err = call.update(r, record, body, version)
+	err = call.update(r, record, body, version, nil)
 	if _, conflict := errors.AsType[*conflictError](err); conflict {
 		return call.stale(r, key)
 	}

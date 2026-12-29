@@ -1,5 +1,4 @@
 import {
-    isBlankText,
     errorId,
     initialValues,
     shownFields,
@@ -8,14 +7,20 @@ import {
     type FormValues,
     type Repeater,
     type RepeaterColumn,
-    type Translator,
 } from '@halogenhq/core';
 import { choiceLayout, gridColumns } from '@halogenhq/core/grid';
+import {
+    itemHeading,
+    itemLabel,
+    listAbilities,
+    type ListAbilities,
+    CELL_ALIGNMENTS,
+    type ListEdits,
+} from '@halogenhq/core/list-fields';
 import { ChevronDownIcon } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { disclosureToggle } from '@/components/fields/control-state';
-import { FieldHeading, FieldHelperText, RequiredMark } from '@/components/fields/field-label';
+import { FieldHeading, FieldHelperText, LEGEND_ROW, RequiredMark } from '@/components/fields/field-label';
 import {
     AddBetween,
     AddButton,
@@ -23,17 +28,15 @@ import {
     ItemActions,
     ItemList,
     itemsOf,
-    type ListAbilities,
-    listAbilities,
-    listEdits,
-    type ListEdits,
     type ListFieldProps,
     ListItem,
     useItem,
     useItemKeys,
+    useListEdits,
 } from '@/components/fields/item-list';
 import { SortableHandle, SortableInstructions } from '@/components/fields/sortable';
-import { Button } from '@/components/ui/button';
+import { SharedTips } from '@/components/patterns/tip';
+import { Button } from '@/components/patterns/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { FieldError, FieldSet } from '@/components/ui/field';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -41,6 +44,7 @@ import { useFormSelector } from '@/hooks/use-form-store';
 import { useItemContext } from '@/hooks/use-item-context';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
+import { useLocale } from '@/lib/panel-context';
 
 // An item's fields evaluate their conditions over the item, and show the server's errors under their path, such as
 // `members.1.name`. A collapsed item keeps its fields mounted, and expands when one of them has an error or fails the
@@ -53,7 +57,7 @@ export function RepeaterField({ component, context, id, error, disabled }: ListF
     const count = useFormSelector(store, (form) => itemsOf(form, name).length);
     const [keys, setKeys, initial] = useItemKeys(count);
     const can = listAbilities(component, disabled, maxItems != null && count >= maxItems);
-    const edit = listEdits<FormValues>(store, component, keys, setKeys);
+    const [edit, root] = useListEdits<FormValues>(store, component, keys, setKeys);
     const itemAt = (index: number) => store.item(name, index).getSnapshot().values;
     const add = (index: number) => edit.insert(index, initialValues(shownFields(component.children, operation)));
     const list = {
@@ -66,7 +70,6 @@ export function RepeaterField({ component, context, id, error, disabled }: ListF
         context,
         id: `${id}.${index}`,
         index,
-        count,
         can,
         edit,
         add,
@@ -80,8 +83,8 @@ export function RepeaterField({ component, context, id, error, disabled }: ListF
         ? choiceLayout(grid)
         : { className: cn('grid grid-cols-1', component.compact ? 'gap-2' : 'gap-3') };
     const body = component.table?.length ? (
-        <RepeaterTable component={component} sortable={can.reorder}>
-            <ItemList {...list} render={<TableBody />}>
+        <RepeaterTable component={component} can={can}>
+            <ItemList {...list} render={<TableBody className="@max-xl/rows:block" />}>
                 {(index, key, sortable) => <TableItem key={key} {...row(index, key, sortable)} />}
             </ItemList>
         </RepeaterTable>
@@ -106,16 +109,22 @@ export function RepeaterField({ component, context, id, error, disabled }: ListF
     return (
         // A fieldset is at least as wide as its content, and an item's header doesn't wrap: on a phone the items would
         // widen the field past its column rather than cut their headings short.
-        <FieldSet data-invalid={!!error} className="min-w-0">
+        <FieldSet
+            data-invalid={!!error}
+            data-empty={count === 0 || undefined}
+            className={cn('min-w-0', count === 0 && EMPTY)}
+        >
             <FieldHeading component={component} id={id} legendId={`${id}-legend`} />
-            <div role="group" aria-labelledby={`${id}-legend`} className="grid grid-cols-1 gap-3">
-                {count > 0 && body}
+            <div
+                ref={root}
+                tabIndex={-1}
+                role="group"
+                aria-labelledby={`${id}-legend`}
+                className="grid grid-cols-1 gap-3 outline-none"
+            >
+                {count > 0 && <SharedTips>{body}</SharedTips>}
                 {can.add && (
-                    <AddButton
-                        id={count === 0 ? id : undefined}
-                        alignment={component.addActionAlignment}
-                        onClick={() => add(count)}
-                    >
+                    <AddButton id={count === 0 ? id : undefined} onClick={() => add(count)}>
                         {addActionLabel ?? t('forms.fields.repeater.add', { label })}
                     </AddButton>
                 )}
@@ -127,9 +136,11 @@ export function RepeaterField({ component, context, id, error, disabled }: ListF
     );
 }
 
+// An empty list is one line, its label and its Add button.
+const EMPTY = cn(LEGEND_ROW, 'justify-between [&>p]:basis-full [&>[role=alert]]:basis-full');
+
 type RowProps = Pick<ListFieldProps<'Repeater'>, 'component' | 'context' | 'id'> & {
     index: number;
-    count: number;
     can: ListAbilities;
     edit: ListEdits<FormValues>;
     add: (index: number) => void;
@@ -139,11 +150,12 @@ type RowProps = Pick<ListFieldProps<'Repeater'>, 'component' | 'context' | 'id'>
     instructions?: string;
 };
 
-function useRow({ component, context, id, index, count, can, edit, clone, itemKey, instructions }: RowProps) {
-    const t = useTranslator();
+function useRow({ component, context, id, index, can, edit, clone, itemKey, instructions }: RowProps) {
+    const locale = useLocale();
+    const { t } = locale;
     const { item, error, invalid } = useItem(context.store, component.name, index);
-    const label = useFormSelector(item, (form) => itemLabelOf(form.values, component));
-    const heading = headingOf(component, index, label, t);
+    const label = useFormSelector(item, (form) => itemLabel(form.values, component, locale));
+    const heading = itemHeading(component, index, label, t);
     return {
         context: useItemContext(context, item, `${id}.`, `${context.fieldPath ?? ''}${component.name}.`),
         heading,
@@ -157,13 +169,14 @@ function useRow({ component, context, id, index, count, can, edit, clone, itemKe
             <>
                 {component.extraItemActions && <ExtraActions actions={component.extraItemActions} item={item} />}
                 <ItemActions
+                    itemKey={itemKey}
                     index={index}
-                    count={count}
                     heading={heading}
                     can={can}
                     edit={edit}
                     clone={clone}
                     confirm={!!component.requiresDeleteConfirmation}
+                    inTable={!!component.table?.length}
                 />
             </>
         ),
@@ -186,7 +199,6 @@ function CardItem({ collapsed, addsBetween, ...props }: RowProps & { collapsed: 
                     collapsible={!!component.collapsible}
                     collapsed={collapsed}
                     compact={!!component.compact}
-                    truncate={!component.withoutItemLabelTruncation}
                     invalid={invalid}
                 >
                     {content}
@@ -203,7 +215,8 @@ function CardItem({ collapsed, addsBetween, ...props }: RowProps & { collapsed: 
 }
 
 // A cell holds one of the item's components, across the whole cell. The handle and the actions sit in a box of the
-// inputs' height, at their top, on their middle.
+// inputs' height, at their top, on their middle. Where the table is too narrow for its columns, a row's cells wrap,
+// each under its column's label, and the handle and the actions take the line over them.
 function TableItem(props: RowProps) {
     const { component, itemKey, instructions } = props;
     const { context, handle, actions, error, errorId } = useRow(props);
@@ -211,18 +224,52 @@ function TableItem(props: RowProps) {
     const cells = useMemo(() => component.children.map((child) => [inCell(child)]), [component]);
     const y = component.compact ? 'py-1' : 'py-2';
     return (
-        <ListItem value={itemKey} sortable={instructions !== undefined} render={<TableRow />}>
+        <ListItem
+            value={itemKey}
+            sortable={instructions !== undefined}
+            render={
+                <TableRow className="@max-xl/rows:relative @max-xl/rows:flex @max-xl/rows:flex-wrap @max-xl/rows:items-end @max-xl/rows:gap-x-2 @max-xl/rows:gap-y-3 @max-xl/rows:p-3" />
+            }
+        >
             {handle && (
-                <TableCell className={cn('w-0 pe-0 align-top', y)}>
+                <TableCell
+                    className={cn(
+                        'w-0 pe-0 align-top @max-xl/rows:absolute @max-xl/rows:start-3 @max-xl/rows:top-3 @max-xl/rows:w-auto',
+                        y,
+                        STACKED,
+                    )}
+                >
                     <div className={CONTROL_ROW}>{handle}</div>
                 </TableCell>
             )}
             {cells.map((cell, column) => (
-                <TableCell key={column} className={cn('align-top', component.compact ? 'p-1' : 'px-2 py-2')}>
+                <TableCell
+                    key={column}
+                    className={cn(
+                        'align-top',
+                        component.compact ? 'p-1' : 'px-2 py-2',
+                        CELL_ALIGNMENTS[component.table?.[column]?.alignment ?? 'start'],
+                        STACKED,
+                        component.table?.[column]?.width
+                            ? '@max-xl/rows:w-(--column-width)'
+                            : '@max-xl/rows:min-w-56 @max-xl/rows:flex-1',
+                    )}
+                    style={{ '--column-width': component.table?.[column]?.width } as CSSProperties}
+                >
+                    {component.table?.[column] && !component.table[column].hiddenHeaderLabel && (
+                        <StackedLabel column={component.table[column]} />
+                    )}
                     {context.renderItems(cell, columns, context)}
                 </TableCell>
             ))}
-            <TableCell className={cn('w-0 ps-0 align-top', y)}>
+            <TableCell
+                className={cn(
+                    'w-0 ps-0 align-top @max-xl/rows:-order-1 @max-xl/rows:w-full',
+                    !handle && '@max-xl/rows:has-[>:only-child:empty]:hidden',
+                    y,
+                    STACKED,
+                )}
+            >
                 <div className={cn(CONTROL_ROW, 'justify-end gap-1')}>{actions}</div>
                 {error && <FieldError id={errorId}>{error}</FieldError>}
             </TableCell>
@@ -230,28 +277,32 @@ function TableItem(props: RowProps) {
     );
 }
 
-function RepeaterTable({
-    component,
-    sortable,
-    children,
-}: {
-    component: Repeater;
-    sortable: boolean;
-    children: ReactNode;
-}) {
+const STACKED = '@max-xl/rows:max-w-full @max-xl/rows:p-0';
+
+// Screen readers hear the field's own.
+function StackedLabel({ column }: { column: RepeaterColumn }) {
+    return (
+        <span aria-hidden="true" className="mb-1.5 hidden text-start text-sm font-medium @max-xl/rows:block">
+            {column.label}
+            {column.required && <RequiredMark />}
+        </span>
+    );
+}
+
+function RepeaterTable({ component, can, children }: { component: Repeater; can: ListAbilities; children: ReactNode }) {
     const t = useTranslator();
     return (
-        <div className="overflow-hidden rounded-lg border">
-            <Table className={cn('fields-fill', component.compact && 'text-sm')}>
-                <TableHeader>
+        <div className="@container/rows overflow-hidden rounded-lg border">
+            <Table className={cn('fields-fill @max-xl/rows:block', component.compact && 'text-sm')}>
+                <TableHeader className="@max-xl/rows:hidden">
                     <TableRow>
-                        {sortable && (
+                        {can.reorder && (
                             <TableHead className="w-0 pe-0">
                                 <span className="sr-only">{t('forms.fields.sortable.column')}</span>
                             </TableHead>
                         )}
                         {component.table?.map((column, index) => (
-                            <ColumnHead key={index} column={column} />
+                            <ColumnHead key={index} column={column} moves={can.buttons} />
                         ))}
                         <TableHead className="w-0">
                             <span className="sr-only">{t('table.actions.label')}</span>
@@ -266,17 +317,17 @@ function RepeaterTable({
 
 const ALIGNMENTS: Record<Alignment, string> = { start: 'text-start', center: 'text-center', end: 'text-end' };
 
-const CONTROL_ROW = 'flex h-control items-center';
+const CONTROL_ROW = 'flex h-8 items-center';
 
 // The width is the column's minimum too, so that a narrow form scrolls the table sideways rather than squeeze a
-// column's control.
-function ColumnHead({ column }: { column: RepeaterColumn }) {
+// column's control. A column without one gives the row's menu of moves its place.
+function ColumnHead({ column, moves }: { column: RepeaterColumn; moves: boolean }) {
     return (
         <TableHead
             className={cn(
                 column.alignment && ALIGNMENTS[column.alignment],
                 column.wrapHeader && 'whitespace-normal',
-                !column.width && 'min-w-column',
+                !column.width && (moves ? 'min-w-40' : 'min-w-48'),
             )}
             style={column.width ? { width: column.width, minWidth: column.width } : undefined}
         >
@@ -300,7 +351,6 @@ type ItemProps = {
     collapsible: boolean;
     collapsed: boolean;
     compact?: boolean;
-    truncate?: boolean;
     // One of the item's fields has an error, which expands it.
     invalid: boolean;
     // The error of the item itself, such as one that isn't an object.
@@ -317,7 +367,6 @@ export function RepeaterItem({
     collapsible,
     collapsed,
     compact,
-    truncate = true,
     invalid,
     error,
     errorId,
@@ -360,24 +409,13 @@ export function RepeaterItem({
             >
                 {handle}
                 {icon}
-                <span
-                    id={headingId}
-                    className={cn('min-w-0 flex-1 text-sm font-medium', truncate ? 'truncate' : 'break-words')}
-                >
-                    {heading}
+                <span id={headingId} className="min-w-0 flex-1 truncate text-sm font-medium">
+                    <bdi>{heading}</bdi>
                 </span>
                 {actions}
                 {collapsible && (
                     <CollapsibleTrigger
-                        render={
-                            <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                className={disclosureToggle}
-                                aria-label={heading}
-                            />
-                        }
+                        render={<Button type="button" variant="ghost" size="icon-sm" aria-label={heading} />}
                     >
                         <ChevronDownIcon
                             aria-hidden="true"
@@ -421,15 +459,4 @@ function SimpleItem({
             {error && <FieldError id={errorId}>{error}</FieldError>}
         </div>
     );
-}
-
-function itemLabelOf(item: FormValues, { itemLabel }: Repeater) {
-    const value = itemLabel ? item[itemLabel] : undefined;
-    return (typeof value === 'string' && !isBlankText(value)) || typeof value === 'number' ? String(value) : undefined;
-}
-
-// An item without its label yet is "Item 3", which already holds its number, so only a label takes one.
-function headingOf({ itemNumbers }: Repeater, index: number, label: string | undefined, t: Translator) {
-    if (label === undefined) return t('forms.fields.repeater.item', { position: index + 1 });
-    return itemNumbers ? t('forms.fields.repeater.numbered', { position: index + 1, label }) : label;
 }

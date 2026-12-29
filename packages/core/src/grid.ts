@@ -1,4 +1,14 @@
-import type { ColumnSpan, GridDirection, ResponsiveColumnSpan, ResponsiveCount, ResponsiveOrder } from './contract.gen';
+/** @module @internal */
+
+import type {
+    ColumnSpan,
+    GridDirection,
+    ResponsiveColumnSpan,
+    ResponsiveCount,
+    ResponsiveOrder,
+    Stat,
+    ContainerSize,
+} from './contract.gen';
 
 const sizes = ['default', 'xs', 'sm', 'md', 'lg', 'xl', '2xl', '3xl', '4xl', '5xl', '6xl', '7xl'] as const;
 
@@ -147,6 +157,48 @@ export function balancedColumns(widths: readonly number[], gap: number, room: nu
     return null;
 }
 
+// What one figure of an overview takes: a wide one has a range or a line beside it, and a long one is as wide as a phone.
+type StatRoom = { isWide?: boolean; isLong?: boolean; hasLine?: boolean };
+
+// One value draws no line.
+export const hasLine = (stat: Pick<Stat, 'chart'>) => (stat.chart?.length ?? 0) > 1;
+
+// The places of an overview's figures on its card: two to a row, where a wide one takes the row, three from 42rem and
+// four from 56rem, or one fewer where the last would otherwise stand alone. Of two or three from 42rem, a wide one is
+// half as wide again as the others. The lines all stand beside their figures, or under them where a long one leaves its
+// line no room, so that the figures of a row look alike.
+export function statPlaces(stats: StatRoom[]): {
+    columns: PerSize<number>;
+    spans: ResponsiveColumnSpan[];
+    isLineUnder: boolean;
+} {
+    const count = stats.length;
+    const most = (columns: number) => {
+        const held = Math.min(columns, count);
+        return held > 2 && count % held === 1 ? held - 1 : held;
+    };
+    const weights = stats.map(({ isWide }) => (isWide ? 3 : 2));
+    const weighs = count < 4 && new Set(weights).size > 1;
+    const columns = gridColumns({
+        default: most(2),
+        '2xl': weighs ? weights.reduce((sum, weight) => sum + weight, 0) : most(3),
+        '4xl': most(4),
+    });
+    const items = stats.map(({ isWide, isLong }, index) => ({
+        columnSpan: {
+            default: isWide || isLong ? ('full' as const) : 1,
+            ...(!isWide && { md: 1 }),
+            '2xl': weighs ? weights[index] : 1,
+            '4xl': 1,
+        },
+    }));
+    return {
+        columns,
+        spans: fillingSpans(columns, items, 1),
+        isLineUnder: stats.some(({ hasLine, isLong }) => hasLine && isLong),
+    };
+}
+
 // The span of each item at each size, where an item that its row would hold alone, with room left beside it, spans the
 // row, as the grid places them in order. An item absent below a size leaves its place to the next there. Items placed
 // by a start or an order keep their own spans, since the order of the rows is theirs.
@@ -188,6 +240,34 @@ export function fillingSpans(
     return spans;
 }
 
+// Tailwind's container sizes, in rem.
+const widths: PerSize<number> = {
+    default: 0,
+    xs: 20,
+    sm: 24,
+    md: 28,
+    lg: 32,
+    xl: 36,
+    '2xl': 42,
+    '3xl': 48,
+    '4xl': 56,
+    '5xl': 64,
+    '6xl': 72,
+    '7xl': 80,
+};
+
+// How many columns a grid of `width` rem has, and how many of them an item spans.
+export function spanAt(
+    columns: ResponsiveCount,
+    columnSpan: ResponsiveColumnSpan | undefined,
+    width: number,
+): { count: number; span: ColumnSpan } {
+    const size = sizes.filter((each) => width >= widths[each]).at(-1) ?? 'default';
+    const count = gridColumns(columns)[size];
+    const span = cascade<ColumnSpan>(columnSpan, 1)[size];
+    return { count, span: span === 'full' || span >= count ? 'full' : Math.max(1, Math.floor(span)) };
+}
+
 // A span or a start past the grid's last column stops at it, so that the grid never grows columns of its own.
 export function gridItem(
     columns: PerSize<number>,
@@ -214,3 +294,18 @@ export function gridItem(
     );
     return { className: `${placed.className} ${orders.className}`, style: { ...placed.style, ...orders.style } };
 }
+
+// Hides a widget in a grid narrower than the container size from which it shows.
+export const HIDDEN_BELOW: Record<ContainerSize, string> = {
+    xs: '@max-xs:hidden',
+    sm: '@max-sm:hidden',
+    md: '@max-md:hidden',
+    lg: '@max-lg:hidden',
+    xl: '@max-xl:hidden',
+    '2xl': '@max-2xl:hidden',
+    '3xl': '@max-3xl:hidden',
+    '4xl': '@max-4xl:hidden',
+    '5xl': '@max-5xl:hidden',
+    '6xl': '@max-6xl:hidden',
+    '7xl': '@max-7xl:hidden',
+};

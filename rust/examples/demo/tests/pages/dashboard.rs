@@ -1,7 +1,7 @@
-//! The dashboards (T11.1–T11.3, T11.5–T11.7): the editor-in-chief's morning, and the community
+//! The dashboards (T11.1–T11.3, T11.5–T11.8): the editor-in-chief's morning, and the community
 //! team's Audience. Their widgets are authorized before they compute anything and load after the
-//! page, or once a chart scrolls into view, but for the overview, which comes with it; the chart of
-//! new subscribers is cached, the pending comments poll and approve as the queue does, the posts by
+//! page, or once a chart scrolls into view, but for the overview, which comes with it, whose new
+//! subscribers cover the range that the editor picks; the chart of new subscribers is cached, the pending comments poll and approve as the queue does, the posts by
 //! section are one grouped query, and the filters, the section among them, are validated before any
 //! widget reads them.
 
@@ -10,7 +10,7 @@ use app::admin::dashboard::{AdminDashboard, AudienceDashboard, DashboardFilters,
 use app::admin::resources::CommentResource;
 use app::admin::widgets::{AudienceOverview, NewSubscribers, PostsByCategory, WriterFees};
 use app::models::{
-    Category, Comment, CommentStatus, Location, Meetup, Post, Role, Subscriber, SubscriberStatus, User, Venue,
+    Category, Comment, CommentStatus, DashboardLayout, Meetup, Post, Role, Subscriber, SubscriberStatus, User, Venue,
 };
 use halogen::Status;
 use halogen::testing::AssertableHalogenPage;
@@ -127,6 +127,62 @@ async fn the_dashboard_lists_its_widgets_and_sends_the_overview_with_the_page(ap
         };
         assert_eq!(deferred.contains_key(*name), !chart, "{name}");
     }
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_new_subscribers_cover_the_range_that_the_editor_picks(app: Application) -> laravel::Result<()> {
+    app.travel_to("2026-12-21T10:30:00Z".parse::<Timestamp>()?);
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    for joined in [
+        "2026-12-18T09:00:00Z",
+        "2026-12-02T09:00:00Z",
+        "2026-11-25T09:00:00Z",
+        "2026-11-10T09:00:00Z",
+        "2026-10-01T09:00:00Z",
+    ] {
+        create!(Subscriber::factory() { created_at: joined.parse::<Timestamp>()? })
+            .recycle(&forge)
+            .await?;
+    }
+    let new_subscribers = async |query: &str| {
+        let page = app
+            .get(format!("/admin/forge?{query}"))
+            .acting_as_past_challenge(&editor)
+            .await
+            .assert_ok()
+            .assert_halogen();
+        let stat = page.widget_data::<AudienceOverview>().await.stats.remove(0);
+        let comparison = stat.comparison.expect("the new subscribers compare");
+        let range = stat.range.expect("the new subscribers cover a range").to_string();
+        assert_eq!(
+            stat.ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["7d", "30d", "90d", "mtd", "qtd"]
+        );
+        (range, stat.value, comparison.change, comparison.days)
+    };
+
+    // The last 30 days until the editor picks a range, against the 30 before them.
+    assert_eq!(new_subscribers("").await, ("30d".into(), json!(3), Some(2.0), 30));
+    assert_eq!(
+        new_subscribers("audience-overview[range]=7d").await,
+        ("7d".into(), json!(1), None, 7)
+    );
+    assert_eq!(
+        new_subscribers("audience-overview[range]=90d").await,
+        ("90d".into(), json!(5), None, 90)
+    );
+    // The month so far, against the same days of November.
+    assert_eq!(
+        new_subscribers("audience-overview[range]=mtd").await,
+        ("mtd".into(), json!(2), Some(1.0), 21)
+    );
+    // A range that the stat doesn't offer covers its default.
+    assert_eq!(
+        new_subscribers("audience-overview[range]=ytd").await,
+        ("30d".into(), json!(3), Some(2.0), 30)
+    );
     Ok(())
 }
 
@@ -249,7 +305,7 @@ async fn a_widget_that_fails_is_rescued_while_the_others_load(app: Application) 
 }
 
 #[laravel::test]
-async fn the_new_subscribers_chart_is_cached_for_each_user(app: Application) -> laravel::Result<()> {
+async fn the_new_subscribers_chart_is_cached_for_each_user_and_time_zone(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let admin = staff(Role::Admin).await?;
     let moderator = staff(Role::Moderator).await?;
@@ -272,6 +328,12 @@ async fn the_new_subscribers_chart_is_cached_for_each_user(app: Application) -> 
             &chart(&moderator).await.assert_halogen_partial_reload(),
             "new-subscribers"
         ),
+        3.0
+    );
+    let mut abroad = User::find_or_fail(admin.id).await?;
+    abroad.update().timezone(Some("Europe/Berlin".to_owned())).await?;
+    assert_eq!(
+        total(&chart(&abroad).await.assert_halogen_partial_reload(), "new-subscribers"),
         3.0
     );
     Ok(())
@@ -353,7 +415,12 @@ async fn the_pending_comments_page_under_their_own_name(app: Application) -> lar
     .equals("widget:pending-comments.records.prev_cursor", Value::Null)
     .has_count("widget:pending-comments.records.data", 10)
     .equals("widget:pending-comments.resource.table.toolbarActions", json!([]))
-    .equals("widget:pending-comments.paginated", true);
+    .equals("widget:pending-comments.paginated", true)
+    // Its footer counts the comment past its first page too, and a page that scrolls on has no sum of its own.
+    .equals(
+        "widget:pending-comments.summaries",
+        json!({ "all": { "body": { "count": 11 } } }),
+    );
     let next = page
         .prop("widget:pending-comments.records.next_cursor")
         .and_then(Value::as_str)
@@ -434,22 +501,18 @@ async fn the_next_meetup_shows_with_its_venues_place(app: Application) -> larave
             "location": null,
             "calendarUrl": null,
             "words": {
-                "none": "No meetup is planned.",
+                "none": "No meetup is planned",
                 "inPerson": "In person",
                 "online": "Online",
                 "when": "When",
                 "where": "Where",
-                "calendar": "See the month on the Calendar",
+                "calendar": "See the month on the calendar",
                 "openMap": "Open the map at :place",
             },
         }),
     );
 
-    let place = Location {
-        lat: 21.0285,
-        lng: 105.8542,
-    };
-    let venue = create!(Venue::factory() { name: "The Hanoi Hub", location: place }).await?;
+    let venue = create!(Venue::factory() { name: "The Hanoi Hub", latitude: 21.0285, longitude: 105.8542 }).await?;
     create!(Meetup::factory() { title: "Rust Hanoi", venue_id: venue.id }).await?;
     create!(Meetup::factory() { title: "Held last month", starts_at: Timestamp::now() - (30 * 24).hours() }).await?;
     create!(Meetup::factory() { title: "Later", starts_at: Timestamp::now() + (60 * 24).hours() }).await?;
@@ -460,14 +523,14 @@ async fn the_next_meetup_shows_with_its_venues_place(app: Application) -> larave
             "widget:next-meetup.location",
             json!({ "lat": 21.0285, "lng": 105.8542 }),
         );
-    // Its month on the Calendar, through the page's typed URL.
+    // Its month on the meetups' calendar, through the resource's typed URL.
     let calendar = page
         .prop("widget:next-meetup.calendarUrl")
         .and_then(Value::as_str)
-        .expect("the link to the Calendar")
+        .expect("the link to the calendar")
         .to_owned();
     assert!(
-        calendar.starts_with("http://localhost/admin/forge/calendar?month="),
+        calendar.starts_with("http://localhost/admin/forge/meetups?layout=calendar&date="),
         "{calendar}"
     );
     Ok(())
@@ -728,12 +791,9 @@ async fn approving_from_the_dashboard_is_authorized_as_the_row_action_is(app: Ap
     reload(&app, &moderator, "", "widget:pending-comments")
         .await
         .assert_halogen_partial_reload()
+        .equals("widget:pending-comments.resource.table.recordActions.0.name", "approve")
         .equals(
-            "widget:pending-comments.resource.table.recordActions.0.group.0.name",
-            "approve",
-        )
-        .equals(
-            "widget:pending-comments.resource.table.recordActions.0.group.0.optimistic",
+            "widget:pending-comments.resource.table.recordActions.0.optimistic",
             json!({ "status": "approved" }),
         )
         .has(&format!("{state}.version"));
@@ -759,7 +819,7 @@ async fn approving_from_the_dashboard_is_authorized_as_the_row_action_is(app: Ap
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Comment approved.");
+        .assert_notified(Status::Success, "Comment approved");
     assert_eq!(Comment::find_or_fail(comment.id).await?.status, CommentStatus::Approved);
     Ok(())
 }
@@ -943,7 +1003,7 @@ async fn the_audience_dashboard_is_the_community_teams(app: Application) -> lara
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "2 bounced readers were removed.");
+        .assert_notified(Status::Success, "2 bounced readers were removed");
     let left: Vec<i64> = Subscriber::query()
         .get()
         .await?
@@ -951,5 +1011,103 @@ async fn the_audience_dashboard_is_the_community_teams(app: Application) -> lara
         .map(|subscriber| subscriber.id)
         .collect();
     assert_eq!(left, [reader.id]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn each_of_the_staff_has_one_layout_which_keeps_what_the_page_did_not_name(
+    app: Application,
+) -> laravel::Result<()> {
+    forge().await?;
+    let admin = staff(Role::Admin).await?;
+    let arrange = |sent: Value| {
+        app.put("/admin/forge/layout")
+            .from("/admin/forge")
+            .acting_as_past_challenge(&admin)
+            .json(sent)
+    };
+    for shown in [["next-meetup", "writer-fees"], ["writer-fees", "next-meetup"]] {
+        arrange(json!({ "widgets": shown.map(|name| json!({ "name": name })), "hidden": ["posts-by-category"] }))
+            .await
+            .assert_redirect_to("/admin/forge");
+    }
+    let mut layout = DashboardLayout::query().sole().await?;
+    assert_eq!(
+        layout.widgets,
+        json!([
+            { "name": "writer-fees" },
+            { "name": "next-meetup" },
+            { "name": "posts-by-category", "hidden": true },
+        ])
+    );
+    let home = async || {
+        app.get("/admin/forge")
+            .acting_as_past_challenge(&admin)
+            .await
+            .assert_ok()
+            .assert_halogen()
+    };
+    let page = home().await;
+    assert_eq!(
+        widget_names(&page),
+        [
+            "audience-overview",
+            "writer-fees",
+            "new-subscribers",
+            "pending-comments",
+            "next-meetup"
+        ]
+    );
+    page.equals("dashboard.layout.customized", true)
+        .equals("dashboard.layout.hidden.0.name", "posts-by-category")
+        .equals("dashboard.layout.hidden.1.name", "posts-per-week");
+
+    // What no layout keeps is left out, rather than failing the page.
+    let unreadable =
+        json!(["next-meetup", { "name": 4 }, { "name": "writer-fees", "columnSpan": "half", "hidden": true }]);
+    layout.update().widgets(unreadable).await?;
+    let page = home().await;
+    assert!(!widget_names(&page).contains(&"writer-fees".to_owned()));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_dashboard_refuses_what_is_no_layout(app: Application) -> laravel::Result<()> {
+    forge().await?;
+    let admin = staff(Role::Admin).await?;
+    let many: Vec<String> = (0..201).map(|index| format!("widget-{index}")).collect();
+    for (sent, field) in [
+        (json!({ "widgets": [] }), "hidden"),
+        (
+            json!({ "widgets": [{ "columnSpan": 1 }], "hidden": [] }),
+            "widgets.0.name",
+        ),
+        (json!({ "widgets": [{ "name": " " }], "hidden": [] }), "widgets.0.name"),
+        (
+            json!({ "widgets": [{ "name": "next-meetup", "columnSpan": 0 }], "hidden": [] }),
+            "widgets.0.columnSpan",
+        ),
+        (
+            json!({ "widgets": [{ "name": "next-meetup", "columnSpan": 256 }], "hidden": [] }),
+            "widgets.0.columnSpan",
+        ),
+        (
+            json!({ "widgets": [{ "name": "next-meetup" }, { "name": "next-meetup" }], "hidden": [] }),
+            "widgets.1.name",
+        ),
+        (
+            json!({ "widgets": [{ "name": "next-meetup" }], "hidden": ["next-meetup"] }),
+            "hidden.0",
+        ),
+        (json!({ "widgets": [], "hidden": many }), "hidden"),
+    ] {
+        app.put("/admin/forge/layout")
+            .acting_as_past_challenge(&admin)
+            .json(sent)
+            .await
+            .assert_unprocessable()
+            .assert_invalid(&[field]);
+    }
+    assert_eq!(DashboardLayout::query().count().await?, 0);
     Ok(())
 }

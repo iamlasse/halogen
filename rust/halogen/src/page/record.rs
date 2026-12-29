@@ -10,8 +10,9 @@ use super::form::field_problems;
 use super::{MountedRecord, denial, mounted_record, object, record_page_path, transaction, unique_in};
 use crate::action::{ActionResult, Input, form_action};
 use crate::form::options::{
-    FieldOptions, OptionsQuery, form_option_labels, form_options, related_models, related_resources,
+    FieldOptions, OptionsQuery, form_option_labels, form_options, has_option_labels, related_models, related_resources,
 };
+use crate::form::save_buttons_problem;
 use crate::form::state::{after_validation_problem, live_fields_problem};
 use crate::form::{FileRules, Form, FormInput, FormSpec, ItemKeys, Operation, StoredFiles, UploadTarget, store_files};
 use crate::http::precognition::Precognition;
@@ -19,8 +20,10 @@ use crate::http::routes::is_record_segment;
 use crate::i18n::Label;
 use crate::icon_nodes;
 use crate::macro_support::hooked;
+use crate::model_type::ModelType;
 use crate::panel::AnyPanel;
-use crate::resource::{BoxFuture, ErasedRecord, Write, WriteKind};
+use crate::resource::engine::record_files::FileHolders;
+use crate::resource::{BoxFuture, ErasedRecord, Write, outside_trash};
 use crate::schema::{self, Icon, Width};
 use crate::{ModelResource, PanelUser, RecordAbility, Resource};
 
@@ -72,7 +75,7 @@ pub trait RecordPage: Send + Sync + 'static {
     /// The page's path segment under its record, such as `seo-preview`.
     const SLUG: &'static str;
 
-    /// The page's heading: words, or a key of a [`Catalog`](crate::i18n::Catalog), which resolves in
+    /// The page's heading, which resolves in
     /// the request's locale.
     fn title() -> Label;
 
@@ -155,6 +158,17 @@ pub trait RecordPage: Send + Sync + 'static {
         Self::title().text()
     }
 
+    /// The label of the form's submit button for `user` on `record`, which says what submitting does, such as "Save the
+    /// count": "Save changes" by default.
+    fn submit_label(
+        user: &<Self::Resource as ModelResource>::User,
+        record: &<Self::Resource as ModelResource>::Model,
+        data: &Self::Data,
+    ) -> Option<String> {
+        let _ = (user, record, data);
+        None
+    }
+
     /// The page's URL on `record`, as in `SeoPreviewPage::url(&post)`.
     ///
     /// # Errors
@@ -216,7 +230,7 @@ pub(crate) trait AnyRecordPage<U>: Send + Sync {
         user: &'a U,
         resource: &'a dyn Resource<U>,
         key: &'a str,
-        input: Map<String, Value>,
+        write: Write,
     ) -> BoxFuture<'a, laravel::Result<Submitted>>;
 
     fn options<'a>(
@@ -231,7 +245,7 @@ pub(crate) trait AnyRecordPage<U>: Send + Sync {
     fn upload_rules<'a>(&'a self, user: &'a U, record: &'a ErasedRecord<'a>, path: &'a str)
     -> BoxFuture<'a, FileRules>;
 
-    fn related_models(&self) -> Vec<(&'static str, TypeId)>;
+    fn related_models(&self) -> Vec<(&'static str, ModelType)>;
 
     fn form(&self) -> &FormSpec;
 }
@@ -277,7 +291,7 @@ where
             subheading: None,
             form,
             submit,
-            submit_label: None,
+            submit_label: P::submit_label(user, &record, &data),
             submit_denial,
             header_actions: Vec::new(),
             max_content_width: P::MAX_CONTENT_WIDTH,
@@ -286,12 +300,13 @@ where
             record: mut shown,
             file_urls,
             download_urls,
+            file_details,
             entry_urls,
         } = mounted_record(&self.form, operation, data, &access).await?;
-        let option_labels = if related_models(&self.form).is_empty() {
-            None
+        let option_labels = if has_option_labels(&self.form) {
+            Some(form_option_labels(Some(panel), user, &self.form, &shown, operation).await?)
         } else {
-            Some(form_option_labels(Some(panel), user, &self.form, &shown).await?)
+            None
         };
         if let (true, Some(version)) = (submit, version) {
             shown.insert("version".into(), version);
@@ -312,6 +327,9 @@ where
         if let Some(labels) = option_labels {
             props.insert("optionLabels", labels);
         }
+        if let Some(details) = file_details {
+            props.insert("fileDetails", details);
+        }
         if let Some(badges) = frame.sub_navigation_badges {
             props.insert("subNavigationBadges", badges);
         }
@@ -325,22 +343,24 @@ where
         user: &User<P>,
         resource: &dyn Resource<User<P>>,
         key: &str,
-        mut input: Map<String, Value>,
+        mut write: Write,
     ) -> laravel::Result<laravel::Result<Submitted>> {
-        let record: Model<P> = resource
+        let owner = resource
             .authorization()
             .owner(user, crate::ResourcePage::View(key))
-            .await?
-            .downcast()?;
+            .await?;
+        let record: Model<P> = outside_trash(resource, owner)?.downcast()?;
         authorize_submit::<P>(user, &record).await?;
-        let sent = input.remove("version");
+        write.values.remove("version");
+        let sent = write.version.take();
         let path = record_page_path(resource.identity().slug(), key, P::SLUG);
         // The row stays locked from the check to the write, as an edit page's does.
         let locks = panel.writes.database_transactions || sent.is_some();
         let mut stored = StoredFiles::default();
         let submit = async {
             // A save that came first, such as one that changed who may edit the record, is seen here.
-            let record: Model<P> = resource.authorization().locked_owner(user, key).await?.downcast()?;
+            let owner = resource.authorization().locked_owner(user, key).await?;
+            let record: Model<P> = outside_trash(resource, owner)?.downcast()?;
             authorize_submit::<P>(user, &record).await?;
             let data = P::mount(user, &record).await?;
             // Validating isn't saving, so a save since the page opened is no conflict yet.
@@ -348,8 +368,9 @@ where
                 sent,
                 resource
                     .reads()
-                    .record_version(&ErasedRecord::new(resource.identity().slug(), &record))?,
-                Precognition::current(),
+                    .record_version(&ErasedRecord::new(resource.identity().slug(), &record))
+                    .await?,
+                write.check.as_ref(),
             ) && sent != current
             {
                 let access = self.form.schema_for(user).await?.1;
@@ -361,7 +382,7 @@ where
             }
             let mounted = object(serde_json::to_value(data)?)?;
             let (data, values, files) = self
-                .validate(panel, user, &record, &path, input, mounted.clone())
+                .validate(panel, user, &record, &path, write, mounted.clone())
                 .await?;
             stored = files;
             let result = P::submit(user, &record, data).await?;
@@ -386,14 +407,14 @@ where
         user: &User<P>,
         record: &Model<P>,
         path: &str,
-        input: Map<String, Value>,
+        write: Write,
         mounted: Map<String, Value>,
     ) -> laravel::Result<(P::Data, Map<String, Value>, StoredFiles)> {
         let validated = FormInput::validate(
             &self.form,
             Operation::Edit,
             user,
-            Write::sent(WriteKind::Form, input),
+            write,
             Some(&mounted),
             laravel::validation::Rules::new(),
             &[],
@@ -402,13 +423,13 @@ where
         .await?;
         let related = related_resources(panel, &self.form);
         validated
-            .check_relationships(&self.form, user, &related, Some(&mounted), None)
+            .check_relationships(&self.form, user, &related, Some(&mounted), None, Operation::Edit)
             .await?;
         Precognition::stop(validated.check())?;
         let mut values = validated.into_values();
         let stored = Value::Object(mounted.clone());
         let target = UploadTarget::RecordPage(path.to_owned());
-        let files = store_files(
+        let mut files = store_files(
             &self.form,
             &target,
             &mut values,
@@ -417,6 +438,7 @@ where
             &ItemKeys::default(),
         )
         .await?;
+        files.keep_held(FileHolders::of(panel.edit_forms()));
         for (name, value) in mounted {
             values.entry(name).or_insert(value);
         }
@@ -485,6 +507,7 @@ where
         problems.extend(live_fields_problem(&self.form, &format!("{name}'s form")));
         problems.extend(after_validation_problem(&self.form, &format!("{name}'s form")));
         problems.extend(form_action::form_actions_problem(&self.form, &format!("{name}'s form")));
+        problems.extend(save_buttons_problem(&self.form, &format!("{name}'s form")));
         if is_record_segment(P::SLUG) {
             problems.push(format!(
                 "{name} takes the path of one of the record's own routes: give it another slug"
@@ -518,9 +541,9 @@ where
         user: &'a User<P>,
         resource: &'a dyn Resource<User<P>>,
         key: &'a str,
-        input: Map<String, Value>,
+        write: Write,
     ) -> BoxFuture<'a, laravel::Result<Submitted>> {
-        Box::pin(self.submit(panel, user, resource, key, input))
+        Box::pin(self.submit(panel, user, resource, key, write))
     }
 
     fn options<'a>(
@@ -534,8 +557,8 @@ where
         Box::pin(async move {
             let record = record.downcast_ref()?;
             authorize_submit::<P>(user, record).await?;
-            let access = self.form.access(user).await?;
-            form_options(panel, user, &self.form, &access, field, query).await
+            let access = self.form.field_access(user).await?;
+            form_options(panel, user, &self.form, (&access, Operation::Edit), field, query).await
         })
     }
 
@@ -552,7 +575,7 @@ where
         })
     }
 
-    fn related_models(&self) -> Vec<(&'static str, TypeId)> {
+    fn related_models(&self) -> Vec<(&'static str, ModelType)> {
         related_models(&self.form)
     }
 

@@ -1,84 +1,111 @@
 <script setup lang="ts">
 import { colorClass, modalWidth } from '@halogenhq/core';
+import { modalText, alignmentOf } from '@halogenhq/core/action-items';
 import { postRun } from '@halogenhq/core/action-run';
-import { computed, ref, useTemplateRef } from 'vue';
-import { succeeded, type ModalProps } from '@/components/actions/action-modal';
-import { alignmentOf, ModalIcon, modalText, optimistically } from '@/components/actions/action-modal-header';
-import { controlSurface } from '@/components/fields/control-state';
+import { isTypedCount } from '@halogenhq/core/table';
+import { computed, ref, useId, useTemplateRef } from 'vue';
+import type { ModalEmits, ModalProps } from '@/components/actions/action-modal';
+import { DescriptionSkeleton, ModalIcon, optimistically } from '@/components/actions/action-modal-header';
+import { AlertDialogAction, AlertDialogCancel, AlertDialogContent } from '@/components/patterns/alert-dialog';
 import {
     AlertDialog,
-    AlertDialogCancel,
-    AlertDialogContent,
     AlertDialogDescription,
     AlertDialogFooter,
     AlertDialogHeader,
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import AlertDialogAction from '@/components/patterns/alert-dialog-action.vue';
-import { cn } from '@/lib/cn';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { elementOf } from '@/lib/element-of';
+import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
 import { toast } from '@/lib/toast';
 
-// The focus starts on the heading of a danger action, so that Enter never deletes what the user hasn't read yet. It
-// stays a centred card on a phone, where a form's modal is a sheet: UI SDK's alert dialog never presents as one.
-const props = defineProps<ModalProps>();
+defineOptions({ inheritAttrs: false });
 
+// The focus starts on Cancel for a danger action, so that Enter never deletes what the user hasn't read yet.
+const { action, url, slug, options, loaded, open, finalFocus } = defineProps<ModalProps>();
+const emit = defineEmits<ModalEmits>();
 const t = useTranslator();
+const locale = useFormattingLocale();
 const processing = ref(false);
-const heading = useTemplateRef<HTMLHeadingElement>('heading');
-const submit = useTemplateRef<HTMLButtonElement>('submit');
-const text = computed(() => modalText(props.action, props.options, t, props.loaded.modal));
-const alignment = computed(() => alignmentOf(props.action));
-const danger = computed(() => props.action.color === 'danger');
-// A template ref on a component holds the component; its element is what UI SDK's focus asks for.
-const elementOf = (part: { $el?: HTMLElement } | HTMLElement | null) =>
-    (part as { $el?: HTMLElement } | null)?.$el ?? (part as HTMLElement | null) ?? null;
-const focus = () => (danger.value ? elementOf(heading.value) : elementOf(submit.value));
-// Drawn afresh on each render; null when the action warns with no icon of its own.
-const icon = () => ModalIcon(props.action);
-const run = () =>
-    props.options.optimistic
-        ? optimistically(props, t)
-        : postRun(
-              props.url,
-              { slug: props.slug, t, notify: toast },
-              { ...props.options, onSuccess: () => succeeded(props) },
-              (value) => (processing.value = value),
-          );
+const typed = ref('');
+const cancel = useTemplateRef('cancel');
+const submit = useTemplateRef('submit');
+const headingId = useId();
+const typedId = useId();
+const text = computed(() => modalText(action, options, t, loaded.modal));
+const alignment = computed(() => alignmentOf(action));
+const isCounted = computed(
+    () => options.countToType === undefined || isTypedCount(typed.value, options.countToType, locale.value),
+);
+const initialFocus = () => elementOf(action.color === 'danger' ? cancel.value : submit.value);
+const close = () => emit('update:open', false);
+
+function run() {
+    if (options.optimistic) return optimistically({ action, url, slug, options, loaded }, close, t);
+    const { onSuccess } = options;
+    postRun(
+        action,
+        url,
+        { slug, t, notify: toast },
+        {
+            ...options,
+            onSuccess: () => {
+                close();
+                onSuccess?.();
+            },
+        },
+        { onProcessing: (running) => (processing.value = running), signal: loaded.signal },
+    );
+}
+
+function completed(next: boolean) {
+    if (next) return;
+    typed.value = '';
+    emit('closed');
+}
 </script>
 
 <template>
     <AlertDialog
         :open="open"
-        @update:open="(next: boolean) => !processing && onOpenChange(next)"
-        @open-change-complete="(next: boolean) => !next && onClosed()"
+        @update:open="(next: boolean) => !processing && emit('update:open', next)"
+        @open-change-complete="completed"
     >
         <AlertDialogContent
-            data-halogen-modal=""
-            :class="cn('modal', modalWidth(action.modalWidth, 'md'))"
-            :initial-focus="focus"
+            :class="modalWidth(action.modalWidth, 'md')"
+            :initial-focus="initialFocus"
             :final-focus="finalFocus"
+            v-bind="text.description ? {} : { 'aria-describedby': headingId }"
         >
             <AlertDialogHeader :class="alignment.header">
-                <AlertDialogTitle ref="heading" tabindex="-1" class="leading-snug outline-none">
-                    <component :is="icon()" v-if="icon()" />
-                    {{ text.heading }}
+                <AlertDialogTitle :id="headingId" class="leading-snug">
+                    <ModalIcon :action="action" />{{ text.heading }}
                 </AlertDialogTitle>
-                <AlertDialogDescription>{{
-                    text.description ?? t('actions.modal.confirmation')
-                }}</AlertDialogDescription>
+                <AlertDialogDescription v-if="text.description">{{ text.description }}</AlertDialogDescription>
+                <DescriptionSkeleton v-else-if="loaded.loading" />
             </AlertDialogHeader>
+            <form v-if="options.countToType !== undefined" @submit.prevent="isCounted && !processing && run()">
+                <Field>
+                    <FieldLabel :for="typedId">
+                        {{
+                            t('table.bulk_delete.type_count', {
+                                number: new Intl.NumberFormat(locale).format(options.countToType),
+                            })
+                        }}
+                    </FieldLabel>
+                    <Input :id="typedId" v-model:value="typed" class="h-8" inputmode="numeric" autocomplete="off" />
+                </Field>
+            </form>
             <AlertDialogFooter :class="alignment.footer">
-                <AlertDialogCancel :disabled="processing" :class="cn('h-control', controlSurface)">
-                    {{ t('actions.cancel') }}
-                </AlertDialogCancel>
+                <AlertDialogCancel ref="cancel" :disabled="processing">{{ t('actions.cancel') }}</AlertDialogCancel>
                 <AlertDialogAction
                     ref="submit"
+                    :class="action.color ? colorClass(action.color, 'solid') : undefined"
                     :pending="processing || loaded.loading"
-                    :class="cn('h-control', colorClass(action.color ?? 'primary', 'solid'))"
-                    :disabled="processing || loaded.loading"
-                    :aria-busy="processing || loaded.loading || undefined"
-                    @click="run"
+                    :disabled="!isCounted"
+                    @click="() => run()"
                 >
                     {{ text.submit }}
                 </AlertDialogAction>

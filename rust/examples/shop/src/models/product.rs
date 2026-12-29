@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use laravel::auth::{Access, policy};
 use laravel::db::Json;
 use laravel::model::{
-    BelongsTo, BelongsToMany, Faker, HasMany, IntoCreate, create, factory, model,
+    BelongsTo, BelongsToMany, Faker, HasMany, IntoCreate, create, factory, join_row,
+    model,
 };
 use laravel::numeric::Decimal;
 use laravel::str::Str;
@@ -104,7 +105,15 @@ pub struct Product {
     #[has_many]
     pub order_items: HasMany<OrderItem>,
     #[belongs_to_many]
-    pub tags: BelongsToMany<Tag>,
+    pub tags: BelongsToMany<Tag, ProductTag>,
+}
+
+/// A product's tag, the row of `product_tag` that links them.
+#[join_row(table = "product_tag")]
+pub struct ProductTag {
+    /// Whether the team chose the tag on the product's form, which the store lists first.
+    #[default]
+    pub curated: bool,
 }
 
 /// The catalog is the admins'; the rest of the team reads it.
@@ -124,6 +133,13 @@ impl ProductPolicy {
     pub fn view_cost(user: &User) -> bool {
         user.is_admin()
     }
+
+    //#region resources/drafts-and-publishing/ability
+    /// Only an admin puts a product on sale.
+    pub fn publish(user: &User) -> bool {
+        user.is_admin()
+    }
+    //#endregion resources/drafts-and-publishing/ability
 
     pub fn create(user: &User) -> Access {
         keeps_catalog(user)

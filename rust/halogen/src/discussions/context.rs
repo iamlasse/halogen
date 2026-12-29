@@ -9,8 +9,8 @@ use super::DiscussionChanged;
 use super::store::ContextRef;
 use crate::page::AnyPage;
 use crate::panel::AnyPanel;
-use crate::resource::decisions::ReadRecord;
 use crate::resource::key_segment;
+use crate::resource::{PageReader, Seen};
 use crate::{PanelUser, Resource, broadcast, schema};
 
 const POLLING_INTERVAL: u32 = 10;
@@ -48,6 +48,8 @@ pub struct RecordDiscussion {
 pub(crate) struct Context {
     pub(crate) context_type: String,
     pub(crate) key: String,
+    /// The record's, empty for a page.
+    pub(crate) route_key: String,
     pub(crate) tenant: Option<String>,
     pub(crate) title: String,
     pub(crate) path: String,
@@ -55,6 +57,8 @@ pub(crate) struct Context {
     pub(crate) channel: Option<String>,
     pub(crate) can_post: bool,
     pub(crate) can_moderate: bool,
+    /// The labels of the fields that the assistant reads here, or none where it takes no question.
+    pub(crate) reads: Option<Vec<String>>,
 }
 
 impl Context {
@@ -107,6 +111,12 @@ fn of_record<U: PanelUser>(panel: &AnyPanel<U>, resource: &dyn Resource<U>, reco
         title: record.title,
         can_post: record.can_post,
         can_moderate: record.can_moderate,
+        route_key: record.route_key,
+        // The job finds a record by its resource's slug, which a nested one's path isn't.
+        reads: resource
+            .discussions()
+            .filter(|_| !slug.contains('/'))
+            .and_then(|discussions| discussions.discussion_reads()),
     }
 }
 
@@ -147,6 +157,8 @@ async fn page_under<U: PanelUser>(
         tenant: under,
         can_post: true,
         can_moderate: page.can_moderate_discussion(user).await?,
+        route_key: String::new(),
+        reads: None,
     }))
 }
 
@@ -173,12 +185,13 @@ pub(crate) async fn record_props<U: PanelUser>(
     panel: &Arc<AnyPanel<U>>,
     user: &U,
     resource: &dyn Resource<U>,
-    owner: &ReadRecord,
+    owner: &Seen<PageReader>,
     props: Props,
 ) -> laravel::Result<Props> {
     let (Some(_), Some(discussions)) = (&panel.features.discussions, resource.discussions()) else {
         return Ok(props);
     };
+    let owner = owner.read();
     let reachable = discussions.discussion_of(user, owner.record());
     let Some(record) = owner.reading(Some(user), reachable).await? else {
         return Ok(props);
@@ -221,7 +234,10 @@ async fn discussion<U: PanelUser>(
     let (Some(context), Some(discussions)) = (context, panel.features.discussions.as_ref()) else {
         return Ok(None);
     };
-    let latest = discussions.store.latest(context.as_ref(&panel.path)).await?;
+    let latest = discussions
+        .store
+        .latest(context.as_ref(panel.rows_place().key()))
+        .await?;
     Ok(Some(schema::Discussion {
         url: context.url,
         latest,

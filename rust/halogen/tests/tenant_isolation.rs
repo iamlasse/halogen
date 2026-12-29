@@ -3,184 +3,21 @@
 //! fails, naming the request, once the store forgets the tenant, a hostile configuration that the
 //! reference app has no place for. The store reads the tenant's key as a plugin does, without its model.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use halogen::form::{Form, TextInput};
-use halogen::macro_support::{BoxFuture, HasKey, StoredRecords};
-use halogen::store::{Capability, RecordStore, Stored};
-use halogen::table::{SourcePage, SourceQuery, Table, TableSource, TextColumn};
 use halogen::testing::assert_tenant_isolation;
 use halogen::testing::prelude::*;
-use halogen::{Panel, Row, any_user};
+use halogen::{Panel, any_user};
 use laravel::testing::prelude::*;
-use serde::Serialize;
 use serde_json::Value;
 
+#[path = "support/pitches.rs"]
+mod pitches;
 pub mod support;
-
+use pitches::{PitchResource, Pitches, anvil_pitch};
 use support::renderer::Fixture;
 use support::tenants::{ANVIL, FORGE, Publication};
 use support::{EDITOR, User};
-
-/// A pitch for a publication, whose title is its key.
-#[derive(Debug, Clone, PartialEq, Serialize, Row)]
-pub struct Pitch {
-    #[row(key)]
-    title: String,
-    publication_id: i64,
-}
-
-/// Every publication's pitches, in memory, which the panel reads under the request's tenant unless
-/// the store is told to forget it.
-pub struct Pitches {
-    pitches: Mutex<Vec<Pitch>>,
-    forgets_the_tenant: AtomicBool,
-}
-
-impl Default for Pitches {
-    fn default() -> Self {
-        Self {
-            pitches: Mutex::new(vec![
-                Pitch {
-                    title: "forge-pitch".to_owned(),
-                    publication_id: FORGE.id,
-                },
-                Pitch {
-                    title: "anvil-pitch".to_owned(),
-                    publication_id: ANVIL.id,
-                },
-            ]),
-            forgets_the_tenant: AtomicBool::new(false),
-        }
-    }
-}
-
-impl Pitches {
-    /// The pitches of the request's tenant, or every pitch once the store forgets the tenant.
-    fn scoped(&self) -> laravel::Result<Vec<Pitch>> {
-        let pitches = self.pitches.lock().unwrap().clone();
-        if self.forgets_the_tenant.load(Ordering::SeqCst) {
-            return Ok(pitches);
-        }
-        let tenant = halogen::tenancy::key_as::<i64>().ok_or_else(|| laravel::Error::msg("no tenant"))?;
-        Ok(pitches
-            .into_iter()
-            .filter(|pitch| pitch.publication_id == tenant)
-            .collect())
-    }
-}
-
-impl TableSource<User> for Pitches {
-    type Row = Pitch;
-
-    const SORTABLE: &'static [&'static str] = &["title"];
-
-    async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Pitch>> {
-        let rows = self.scoped()?;
-        let total = rows.len() as u64;
-        Ok(SourcePage {
-            rows,
-            total: Some(total),
-        })
-    }
-}
-
-impl RecordStore<User> for Pitches {
-    const CAPABILITIES: &'static [Capability] = &[Capability::Find, Capability::Update, Capability::Delete];
-
-    async fn find(&self, key: &str, _user: &User) -> laravel::Result<Option<Pitch>> {
-        Ok(self.scoped()?.into_iter().find(|pitch| pitch.title == key))
-    }
-
-    async fn update(
-        &self,
-        key: &str,
-        _version: Option<&str>,
-        data: halogen::form::FormData<Pitch>,
-        _user: &User,
-    ) -> laravel::Result<Stored<Pitch>> {
-        if !self.scoped()?.iter().any(|pitch| pitch.title == key) {
-            return Err(laravel::abort(404));
-        }
-        let mut pitches = self.pitches.lock().unwrap();
-        let pitch = pitches
-            .iter_mut()
-            .find(|pitch| pitch.title == key)
-            .ok_or_else(|| laravel::abort(404))?;
-        if let Some(title) = data.get(Pitch::title) {
-            pitch.title = title;
-        }
-        Ok(Stored::Saved(pitch.clone()))
-    }
-
-    async fn delete(&self, key: &str, _user: &User) -> laravel::Result<()> {
-        self.pitches.lock().unwrap().retain(|pitch| pitch.title != key);
-        Ok(())
-    }
-}
-
-impl HasKey for Pitch {
-    type Key = String;
-
-    const KEY_COLUMN: &'static str = "title";
-}
-
-impl StoredRecords for Pitch {
-    fn stored(key: Value) -> BoxFuture<'static, Option<Value>> {
-        Box::pin(async move {
-            let pitches = laravel::resolve::<Pitches>().await?;
-            let pitch = pitches
-                .pitches
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|pitch| Value::String(pitch.title.clone()) == key)
-                .cloned();
-            Ok(pitch.map(serde_json::to_value).transpose()?)
-        })
-    }
-
-    fn stored_count() -> BoxFuture<'static, u64> {
-        Box::pin(async move {
-            let pitches = laravel::resolve::<Pitches>().await?;
-            let count = pitches.pitches.lock().unwrap().len() as u64;
-            Ok(count)
-        })
-    }
-}
-
-/// Everyone writes pitches.
-pub struct PitchPolicy;
-
-impl PitchPolicy {
-    pub fn view_any(_user: &User) -> bool {
-        true
-    }
-
-    pub fn create(_user: &User) -> bool {
-        false
-    }
-
-    pub fn update(_user: &User, _pitch: &Pitch) -> bool {
-        true
-    }
-
-    pub fn delete(_user: &User, _pitch: &Pitch) -> bool {
-        true
-    }
-}
-
-#[halogen::resource(store = Pitches, policy = PitchPolicy, user = User, slug = "pitches", without_create_page)]
-impl halogen::StoreHooks for PitchResource {
-    fn form(form: Form<Pitch>) -> Form<Pitch> {
-        form.components((TextInput::new(Pitch::title).required(),))
-    }
-
-    fn table(table: Table<Pitch>) -> Table<Pitch> {
-        table.columns((TextColumn::new(Pitch::title),))
-    }
-}
 
 fn panel() -> Panel<User> {
     Panel::new(any_user::<User>)
@@ -195,14 +32,6 @@ fn create() -> Application {
             app.instance(Pitches::default());
         })
         .create()
-}
-
-/// The Anvil's pitch, as the store holds it.
-fn anvil_pitch() -> Pitch {
-    Pitch {
-        title: "anvil-pitch".to_owned(),
-        publication_id: ANVIL.id,
-    }
 }
 
 #[laravel::test(app = create)]
@@ -238,4 +67,89 @@ async fn code_that_names_no_tenant_model_reads_the_tenants_key(app: Application)
             Ok(())
         })
         .await
+}
+
+#[laravel::test(app = create)]
+async fn a_command_enters_one_tenant_after_the_other(_app: Application) -> laravel::Result<()> {
+    let panel = halogen::panel::<User>().await?;
+    let key = halogen::tenancy::key_as::<i64>;
+    for tenant in [FORGE, ANVIL] {
+        let (entered, url) = panel
+            .in_tenant(&tenant, async || Ok((key(), halogen::tenancy::url(&tenant)?)))
+            .await?;
+        assert_eq!(entered, Some(tenant.id));
+        assert!(url.ends_with(&format!("/admin/{}", tenant.slug)), "{url}");
+        assert_eq!(key(), None);
+    }
+
+    let failed = panel
+        .in_tenant(&FORGE, async || Err::<(), _>(laravel::Error::msg("no paper")))
+        .await;
+    assert_eq!(failed.unwrap_err().to_string(), "no paper");
+    assert_eq!(key(), None);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_second_tenant_waits_for_the_first(app: Application) -> laravel::Result<()> {
+    let panel = halogen::panel::<User>().await?;
+    let key = halogen::tenancy::key_as::<i64>;
+    let work = async |tenant: Publication| {
+        panel
+            .in_tenant(&tenant, async || {
+                let mut keys = vec![key()];
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                    keys.push(key());
+                }
+                Ok(keys)
+            })
+            .await
+    };
+
+    let (forge, anvil, again) = tokio::join!(work(FORGE), work(ANVIL), work(FORGE));
+    assert_eq!(forge?, [Some(FORGE.id); 4]);
+    for refused in [anvil, again] {
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("run one tenant after the other"), "{error}");
+    }
+    assert_eq!(work(ANVIL).await?, [Some(ANVIL.id); 4]);
+
+    let nested = panel
+        .in_tenant(&FORGE, async || Ok((work(ANVIL).await.is_err(), key())))
+        .await?;
+    assert_eq!(nested, (true, Some(FORGE.id)));
+
+    let under_a_request = app
+        .halogen::<User>()
+        .tenant(&FORGE)
+        .scope(async || Ok((work(ANVIL).await.is_err(), key())))
+        .await?;
+    assert_eq!(under_a_request, (true, Some(FORGE.id)));
+
+    let cut_off = tokio::time::timeout(
+        std::time::Duration::ZERO,
+        panel.in_tenant(&FORGE, async || {
+            std::future::pending::<()>().await;
+            Ok(())
+        }),
+    );
+    assert!(cut_off.await.is_err());
+    assert_eq!(key(), None);
+    Ok(())
+}
+
+fn without_tenants() -> Application {
+    support::configure(Panel::new(any_user::<User>).renderer::<Fixture>()).create()
+}
+
+#[laravel::test(app = without_tenants)]
+async fn a_panel_without_tenants_enters_none(_app: Application) -> laravel::Result<()> {
+    let panel = halogen::panel::<User>().await?;
+    let error = panel.in_tenant(&FORGE, async || Ok(())).await.unwrap_err();
+    assert!(
+        error.to_string().contains("the panel `admin` has no tenants"),
+        "{error}"
+    );
+    Ok(())
 }

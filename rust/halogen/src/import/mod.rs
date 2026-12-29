@@ -44,10 +44,8 @@ use serde_json::{Map, Value};
 use column::Column;
 pub use column::ImportColumn;
 use laravel::workflow::RunId;
-pub use workflow::{
-    BATCH_CHECK_MINUTES, BATCH_CHUNKS, DurableImport, IMPORTED_ROWS_TABLE, RECORD_LOCK_SECONDS, is_run,
-};
-pub(crate) use workflow::{ImportedRow, cancel, import_run, in_turn, list_key, record_lock};
+pub use workflow::{BATCH_CHECK_MINUTES, BATCH_CHUNKS, DurableImport, IMPORTED_ROWS_TABLE, is_run};
+pub(crate) use workflow::{ImportedRow, RECORD_LOCK_SECONDS, cancel, import_run, in_turn, list_key, record_lock};
 
 use crate::action::Input;
 use crate::broadcast::gathered;
@@ -59,7 +57,7 @@ use crate::i18n::Label;
 use crate::panel::AnyPanel;
 use crate::relation_manager::{Managed, reach};
 use crate::resource::ResourceAbility;
-use crate::schema::{self, Status};
+use crate::schema::{self, BuiltinActionName, Status};
 use crate::workplace::Workplace;
 use crate::{ModelColumn, Notification, NotificationAction, PanelUser, Resource};
 
@@ -76,10 +74,10 @@ pub const MAX_BYTES: u64 = 20 << 20;
 pub const MAX_UNPACKED_RATIO: u64 = 10;
 
 /// The most columns a row of a file may hold.
-pub const MAX_COLUMNS: usize = 200;
+pub(crate) const MAX_COLUMNS: usize = 200;
 
 /// The most bytes a cell of a file may hold: 32 KiB.
-pub const MAX_CELL_BYTES: usize = 32 << 10;
+pub(crate) const MAX_CELL_BYTES: usize = 32 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused {
@@ -298,11 +296,6 @@ impl<M: 'static> ImportAction<M> {
         self
     }
 
-    /// Whether the import only updates records, which [`update_only`](Self::update_only) sets.
-    pub fn is_update_only(&self) -> bool {
-        self.importer.is_update_only
-    }
-
     /// Writes `value` to `column` when a row creates a record, as `"import"` to a subscriber's
     /// `source`. Its form field validates it as it does a column's.
     pub fn fill_on_create<C>(mut self, column: C, value: impl Into<<C::Value as FormValue>::Input>) -> Self
@@ -345,7 +338,7 @@ impl<M: 'static> ImportAction<M> {
     ///
     /// ```ignore
     /// action
-    ///     .options::<SignUpOptions>((Toggle::new(SignUpOptions::confirm).label("Send the confirmation email"),))
+    ///     .options::<SignUpOptions>([Toggle::new(SignUpOptions::confirm).label("Send the confirmation email")])
     ///     .fill_on_create_with(SubscriberInput::send_confirmation, |options: &SignUpOptions| options.confirm)
     /// ```
     ///
@@ -517,7 +510,7 @@ impl Importer {
     }
 
     /// The column that a row's record is looked up by, when the import updates records.
-    pub fn resolve_column(&self) -> Option<&'static str> {
+    pub(crate) fn resolve_column(&self) -> Option<&'static str> {
         self.resolve
     }
 
@@ -783,7 +776,14 @@ impl QueuedImport {
             return Ok(());
         }
         let panel = self.workplace.authorize(user).await?;
-        let resource = reach(&panel, user, &self.resource, self.manager.as_ref()).await?;
+        let resource = reach(
+            &panel,
+            user,
+            &self.resource,
+            self.manager.as_ref(),
+            BuiltinActionName::Import.as_str(),
+        )
+        .await?;
         let resource: &dyn Resource<U> = &*resource;
         let imports = resource.imports().ok_or_else(|| laravel::abort(404))?;
         let importer = imports.importer().ok_or_else(|| laravel::abort(404))?;
@@ -829,7 +829,7 @@ impl QueuedImport {
         // a stop counts its rows once at most.
         let done = i64::try_from(lines.end - lines.start).unwrap_or(i64::MAX);
         laravel::cache::increment_or_add(&progress_key(&self.id), done, PROGRESS_LIFETIME).await?;
-        crate::action::queued::progressed(&panel, user, &self.id).await;
+        crate::action::followed::progressed(&panel, &self.owner, &self.id).await;
         Ok(())
     }
 
@@ -850,7 +850,14 @@ impl QueuedImport {
         let mut body = panel.trans_choice("imports.completed.body", written);
         let mut notification = Notification::new(panel.trans("imports.completed.title", &[]));
         if failed > 0 {
-            let resource = reach(&panel, user, &self.resource, self.manager.as_ref()).await?;
+            let resource = reach(
+                &panel,
+                user,
+                &self.resource,
+                self.manager.as_ref(),
+                BuiltinActionName::Import.as_str(),
+            )
+            .await?;
             let importer = resource
                 .imports()
                 .and_then(|imports| imports.importer())
@@ -871,12 +878,11 @@ impl QueuedImport {
         Ok(notification.body(body))
     }
 
-    /// The notification that tells the user who asked for the import that it stopped. The rows
+    /// The notification that tells the user who asked for the import, that it stopped. The rows
     /// written before it stopped stay written, and the import's files and the record of its rows
     /// stay until `halogen:prune` deletes them, so that "Try again" resumes it while they are kept.
     pub async fn fail<U: PanelUser>(&self) -> laravel::Result<Notification> {
         self.tell_end::<U>(ImportEnd::Failed).await;
-        self.workplace.enter();
         let panel = crate::panel::current::<U>().await?;
         let notification = Notification::new(panel.trans("imports.failed.title", &[]))
             .body(panel.trans("imports.failed.body", &[]))
@@ -994,21 +1000,11 @@ fn progress_key(id: &str) -> String {
     format!("halogen.import-progress.{id}")
 }
 
-pub(crate) async fn progress(
-    id: &str,
-    run: RunId,
-    rows: u64,
-) -> laravel::Result<Option<(u8, laravel::workflow::Status)>> {
-    let Some(info) = laravel::workflow::find(run).await? else {
-        return Ok(None);
-    };
-    let status = info.status();
+// The share of the import's `rows` that its jobs have read, from 0 to 100.
+pub(crate) async fn progress(id: &str, rows: u64) -> laravel::Result<u8> {
     let done: i64 = laravel::cache::get(&progress_key(id)).await?.unwrap_or_default();
-    let progress = match status {
-        laravel::workflow::Status::Completed => 100,
-        _ => (u64::try_from(done).unwrap_or_default().saturating_mul(100) / rows.max(1)).min(100),
-    };
-    Ok(Some((u8::try_from(progress).unwrap_or(100), status)))
+    let progress = u64::try_from(done).unwrap_or_default().saturating_mul(100) / rows.max(1);
+    Ok(u8::try_from(progress).unwrap_or(100).min(100))
 }
 
 pub(crate) struct Row<'a> {

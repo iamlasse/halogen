@@ -3,7 +3,7 @@
 // label and leaves the others to choose, then finds the post filed under its original URL and the notification that
 // says how the import went. They import a meetup's sign-up sheet into the mailing list, and ask its new reader to
 // confirm. The workbook of the subscribers selected for a sponsor's report is queued once its dialog confirms the
-// columns: the list opens again with a toast, and the notification links the admin to the file in a new tab. The report
+// columns: a toast says that it is ready, and the notification links the admin to the file in a new tab. The report
 // as a CSV file downloads at once, with the addresses masked as its dialog asks. axe checks each dialog, the feed's in
 // light and dark mode. The server's queue is `sync`, so each batch runs during its request. The scenarios add one post
 // and one reader, each under a name unique to the run, and read notifications.
@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 
 import type { Browser, Locator, Page } from '@playwright/test';
 
-import { audit, expect, openDashboard, records, signIn, test, toast } from './support';
+import { audit, cellsOf, expect, openDashboard, records, SELECT_RECORD, signIn, test, toast } from './support';
 
 async function newPage(browser: Browser, colorScheme: 'light' | 'dark' = 'light') {
     const context = await browser.newContext({ colorScheme });
@@ -21,13 +21,10 @@ async function newPage(browser: Browser, colorScheme: 'light' | 'dark' = 'light'
     return page;
 }
 
-/**
- * Gives the import's `dialog` a CSV file of `rows`. The label names the drop zone's browse button (54f6a94fb), which
- * opens the picker.
- */
+/** Gives the import's `dialog` a CSV file of `rows`. */
 async function choose(page: Page, dialog: Locator, name: string, rows: string[]) {
     const choosing = page.waitForEvent('filechooser');
-    await dialog.getByLabel('File', { exact: true }).click();
+    await dialog.getByRole('button', { name: 'File: browse' }).click();
     const chooser = await choosing;
     await chooser.setFiles({ name, mimeType: 'text/csv', buffer: Buffer.from(`${rows.join('\r\n')}\r\n`) });
 }
@@ -57,14 +54,14 @@ test('a partner feed is imported as syndicated posts, filed under their original
     await audit(page, 'the import dialog');
 
     await dialog.getByRole('button', { name: 'Import', exact: true }).click();
-    await expect(dialog.getByText("Choose the file's column for Title.")).toBeVisible();
+    await expect(dialog.getByText("Choose the file's column for Title")).toBeVisible();
     await dialog.getByRole('combobox', { name: 'Title', exact: true }).click();
     await page.getByRole('option', { name: 'Headline', exact: true }).click();
     await dialog.getByRole('combobox', { name: 'Category' }).click();
     await page.getByRole('option', { name: 'Section', exact: true }).click();
     await dialog.getByRole('button', { name: 'Import', exact: true }).click();
     await expect(dialog).toBeHidden();
-    await expect(toast(page, 'Import started')).toBeVisible();
+    await expect(toast(page, 'Import finished')).toBeVisible();
 
     const imported = await notification(page, 'Import finished');
     await expect(imported).toContainText('1 row imported.');
@@ -87,14 +84,14 @@ test("the mailing list's workbook reaches the admin who asked for it", async ({ 
     await page.goto('/admin/forge/subscribers');
     // A sponsor's report holds the readers that the team selects.
     const readers = records(page.getByRole('table', { name: 'Subscribers', exact: true }));
-    await readers.nth(0).getByRole('checkbox', { name: 'Select row' }).check();
-    await readers.nth(1).getByRole('checkbox', { name: 'Select row' }).check();
+    await readers.nth(0).getByRole('checkbox', { name: SELECT_RECORD }).check();
+    await readers.nth(1).getByRole('checkbox', { name: SELECT_RECORD }).check();
     await page.getByRole('button', { name: 'Export', exact: true }).click();
     // The dialog chooses the file's columns, all of them to begin with.
     const dialog = page.getByRole('dialog', { name: 'Export Subscribers' });
     await dialog.getByRole('button', { name: 'Export', exact: true }).click();
     await page.waitForURL(/\/admin\/forge\/subscribers(\?|$)/);
-    await expect(toast(page, 'Export started')).toBeVisible();
+    await expect(toast(page, 'Export ready')).toBeVisible();
 
     const ready = await notification(page, 'Export ready');
     const download = ready.getByRole('link', { name: 'Download', exact: true });
@@ -114,8 +111,8 @@ test("a sponsor's report masks the addresses of its readers", async ({ browser, 
     const readers = records(page.getByRole('table', { name: 'Subscribers', exact: true }));
     const addresses: string[] = [];
     for (const row of [0, 1]) {
-        await readers.nth(row).getByRole('checkbox', { name: 'Select row' }).check();
-        addresses.push((await readers.nth(row).getByRole('cell').nth(1).innerText()).trim());
+        await readers.nth(row).getByRole('checkbox', { name: SELECT_RECORD }).check();
+        addresses.push((await cellsOf(readers.nth(row)).nth(1).innerText()).trim());
     }
     await page.getByRole('button', { name: 'Export', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Export Subscribers' });
@@ -145,7 +142,7 @@ test("a sign-up sheet's new reader is asked to confirm", async ({ browser, run }
     await choose(page, dialog, 'sign-ups.csv', ['Email,First name', `${email},Mai`]);
     const confirms = dialog.getByRole('switch', { name: 'Send the confirmation email' });
     await expect(confirms, 'no reader gets an email that nobody asked for').not.toBeChecked();
-    await expect(confirms).toHaveAccessibleDescription(/^Each new address in the file gets an email/);
+    await expect(confirms).toHaveAccessibleDescription('Every new address gets a confirmation email');
     await confirms.click();
     await expect(confirms).toBeChecked();
     await audit(page, "the import's dialog with its options");

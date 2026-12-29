@@ -216,6 +216,54 @@ func TestEachReaderOpensThePostFromTheNotificationThroughThePageTheyReach(t *tes
 	}
 }
 
+func TestAMentionRechecksMembershipBeforeDelivery(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	writer, reviewer, post := inReview(t, ctx)
+	notifications, emails := notificationtest.New(client), mailtest.New(client)
+	halogentest.PostMessage(tests.AsUser(client, &writer), pageOf(post),
+		halogentest.NewMessageInput("Can you check the benchmarks?").Mention(reviewer)).AssertCreated()
+	halogentest.AssertDiscussionNotified(t, notifications, reviewer)
+
+	if removed, err := model.DetachFrom(ctx, &reviewer, "publications", post.PublicationID); err != nil || removed != 1 {
+		t.Fatalf("removed %d memberships: %v", removed, err)
+	}
+	if err := halogentest.DeliverDiscussionNotification(t, ctx, notifications, &reviewer); err != nil {
+		t.Fatal(err)
+	}
+	if stored := delivered(t, ctx, reviewer); len(stored) != 0 {
+		t.Errorf("the former member got %+v", stored)
+	}
+	halogentest.AssertDiscussionNotMailed(t, emails, &reviewer)
+}
+
+func TestPruneDropsOnlyTheThreadOfTheMissingPost(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	_, reviewer, gone := inReview(t, ctx)
+	kept := unpublishedPostOfAnother(t, ctx, models.RoleContributor)
+	editor := tests.AsUser(client, &reviewer)
+	post := func(record models.Post, body string) string {
+		t.Helper()
+		response := halogentest.PostMessage(editor, pageOf(record), halogentest.NewMessageInput(body)).AssertCreated()
+		return halogentest.ReadDiscussionPosted(t, response).Message.ID
+	}
+	first := post(gone, "Can we cut the intro?")
+	second := post(gone, "Keep the benchmarks.")
+	other := post(kept, "Ready for publication.")
+	if _, err := db.Table("posts").WhereEq("id", gone.ID).Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const messages = "halogen_discussion_messages"
+	client.AssertDatabaseHas(messages, db.Values{"id": first})
+	client.AssertDatabaseHas(messages, db.Values{"id": second})
+
+	client.Command("halogen:prune").AssertSuccessful()
+	client.AssertDatabaseMissing(messages, db.Values{"id": first})
+	client.AssertDatabaseMissing(messages, db.Values{"id": second})
+	client.AssertDatabaseHas(messages, db.Values{"id": other})
+}
+
 func TestAQueuedNotificationToSomeoneWhoLostThePostIsDropped(t *testing.T) {
 	client := tests.New(t)
 	ctx := client.Context()
@@ -275,6 +323,47 @@ func TestTheEditorsWhomAContributorAsksGetAnEmailToo(t *testing.T) {
 	halogentest.AssertDiscussionNotMailed(t, emails, &writer)
 	if stored := delivered(t, ctx, writer); len(stored) != 1 {
 		t.Errorf("the writer's bell holds %+v", stored)
+	}
+}
+
+func TestEachReaderHearsOfAMessageInTheirOwnLanguage(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	writer, reviewer, post := inReview(t, ctx)
+	chief, colleague := *tests.Staff(t, ctx, models.RoleAdmin), *tests.Hire(t, ctx, models.RoleAdmin, "chief@example.test")
+	asked := halogentest.ReadDiscussionPosted(t, halogentest.PostMessage(tests.AsUser(client, &writer), pageOf(post), halogentest.NewMessageInput("Can I cut the benchmarks?")).AssertCreated())
+
+	// The editor-in-chief reads English, and answers two readers of Vietnamese and one of English.
+	notifications, emails := notificationtest.New(client), mailtest.New(client)
+	halogentest.PostMessage(tests.AsUser(client, &chief), pageOf(post),
+		halogentest.NewMessageInput("Keep them.").ReplyTo(asked.Message.ID).Mention(reviewer).Mention(colleague)).AssertCreated()
+	for _, reader := range []struct {
+		user          models.User
+		title, action string
+	}{
+		{writer, "đã trả lời trong " + post.Title, "Mở"},
+		{reviewer, "đã nhắc tới bạn trong " + post.Title, "Mở"},
+		{colleague, "mentioned you in " + post.Title, "Open"},
+	} {
+		if err := halogentest.DeliverDiscussionNotification(t, ctx, notifications, &reader.user); err != nil {
+			t.Fatal(err)
+		}
+		stored := delivered(t, ctx, reader.user)
+		if len(stored) != 1 || !strings.HasSuffix(stored[0].Title, reader.title) || stored[0].Actions[0].Label != reader.action {
+			t.Errorf("%s reads %+v", reader.user.Name, stored)
+		}
+	}
+
+	for _, mailed := range []struct {
+		user          models.User
+		title, reason string
+	}{
+		{reviewer, "đã nhắc tới bạn trong", "Bạn nhận email này vì"},
+		{colleague, "mentioned you in", "You get this email because"},
+	} {
+		emails.AssertSent(func(_ halogen.DiscussionEmail, email *mail.Email) bool {
+			return email.HasTo(mailed.user.Email) && strings.Contains(email.Subject, mailed.title) && strings.Contains(email.HTML, mailed.reason)
+		})
 	}
 }
 

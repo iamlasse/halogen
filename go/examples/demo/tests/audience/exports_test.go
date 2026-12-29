@@ -2,6 +2,8 @@ package audience
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -11,14 +13,20 @@ import (
 	"time"
 
 	"github.com/xuri/excelize/v2"
+	laravel "go.laravel.com"
+	"go.laravel.com/auth"
 	"go.laravel.com/db"
+	"go.laravel.com/laraveltest"
 	"go.laravel.com/model"
 	"go.laravel.com/notificationtest"
 	"go.laravel.com/queuetest"
+	"go.laravel.com/webtest"
 
 	"halogenhq.dev/halogen"
+	"halogenhq.dev/halogen/export"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/schema"
+	"halogenhq.dev/halogen/table"
 
 	"demo/admin"
 	"demo/models"
@@ -57,7 +65,12 @@ func TestTheCommunityTeamExportsTheReadersSelectedForASponsorAsAWorkbook(t *test
 	// its range, and its callback the file.
 	admin := tests.As(t, client, models.RoleAdmin)
 	halogentest.Export(admin.From("/admin/forge/subscribers"), "/admin/forge/subscribers", choice).
-		AssertRedirect("/admin/forge/subscribers")
+		AssertRedirect("/admin/forge/subscribers").
+		AssertProp("queuedRuns.0.label", "Export Subscribers").
+		AssertProp("queuedRuns.0.records", 0).
+		AssertPropMissing("queuedRuns.0.progress").
+		AssertPropMissing("queuedRuns.0.cancelUrl").
+		AssertPropMissing("queuedRuns.0.notification")
 	client.Attempt(halogentest.QueuedExportPlan(t, fake, "subscribers")).AssertSucceeded()
 	batch := halogentest.AssertExportQueued(t, fake, "subscribers", 1)
 	for _, job := range batch.Jobs {
@@ -78,6 +91,12 @@ func TestTheCommunityTeamExportsTheReadersSelectedForASponsorAsAWorkbook(t *test
 		t.Fatalf("the files disk holds %v, not the workbook alone", written)
 	}
 	name := written[0][strings.LastIndex(written[0], "/")+1:]
+	ended := admin.Get("/admin/forge/subscribers").
+		AssertProp("queuedRuns.0.notification.title", "Export ready").
+		AssertProp("queuedRuns.0.notification.actions.0.label", "Download")
+	if link := ended.Prop[string]("queuedRuns.0.notification.actions.0.url"); !strings.HasSuffix(link, "/admin/forge/subscribers/exports/"+name) {
+		t.Errorf("the run downloads %s", link)
+	}
 	download := admin.Get("/admin/forge/subscribers/exports/" + name).
 		AssertOK().
 		AssertDownload("subscribers.xlsx")
@@ -97,7 +116,7 @@ func TestTheCommunityTeamExportsTheReadersSelectedForASponsorAsAWorkbook(t *test
 		t.Fatal(err)
 	}
 	_, domain, _ := strings.Cut(ann.Email, "@")
-	if want := [][]string{{"Email", "Name"}, {ann.Email[:1] + "•••@" + domain, ann.FirstName}}; !reflect.DeepEqual(rows, want) {
+	if want := [][]string{{"Email", "Full name"}, {ann.Email[:1] + "•••@" + domain, ann.FirstName}}; !reflect.DeepEqual(rows, want) {
 		t.Errorf("the workbook holds %q, want %q", rows, want)
 	}
 
@@ -177,13 +196,13 @@ func TestASecondClickOnExportStartsNoSecondWorkbook(t *testing.T) {
 	const list = "/admin/forge/subscribers"
 	choice := halogentest.ExportChoice{Columns: []string{"email"}}
 	for range 2 {
-		halogentest.Export(admin.From(list), list, choice).AssertRedirect(list).AssertFlash("toasts.0.title", "Export started")
+		halogentest.Export(admin.From(list), list, choice).AssertRedirect(list).AssertPropCount("queuedRuns", 1)
 	}
 	fake.AssertPushedTimes[any](1)
 
 	// A while later, the same list exports again.
 	client.Travel(time.Minute)
-	halogentest.Export(admin.From(list), list, choice).AssertRedirect(list).AssertFlash("toasts.0.title", "Export started")
+	halogentest.Export(admin.From(list), list, choice).AssertRedirect(list).AssertPropCount("queuedRuns", 2)
 	fake.AssertPushedTimes[any](2)
 }
 
@@ -227,7 +246,9 @@ func TestAReaderWhoLeavesTheListWhileTheExportRunsIsLeftOutOfIt(t *testing.T) {
 		t.Fatalf("the seed's readers of The Forge: %v", err)
 	}
 	for i := range readers {
-		if err := model.Update(ctx, &readers[i], db.Values{"email": fmt.Sprintf("sponsor-%d@guild.example", i)}); err != nil {
+		if err := model.Update(ctx, &readers[i], db.Values{
+			"email": fmt.Sprintf("sponsor-%d@guild.example", i), "status": models.SubscriberStatusSubscribed, "confirmed_at": time.Now(),
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -258,6 +279,13 @@ func TestAReaderWhoLeavesTheListWhileTheExportRunsIsLeftOutOfIt(t *testing.T) {
 	if len(parts) != 1 || !strings.Contains(parts[0], "sponsor-0@guild.example") || strings.Contains(parts[0], "elsewhere") || strings.Contains(parts[0], "sponsor-1") {
 		t.Errorf("the range holds %q", parts)
 	}
+
+	notifications := notificationtest.New(client)
+	halogentest.RunBatchThen(t, ctx, batch)
+	client.Attempt(halogentest.QueuedExportFinish(t, fake, "subscribers")).AssertSucceeded()
+	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleAdmin), func(n schema.Notification) bool {
+		return n.Body != nil && strings.HasPrefix(*n.Body, "1 ")
+	})
 }
 
 func TestAnExportRefusesMoreReadersThanASelectionHolds(t *testing.T) {
@@ -309,6 +337,93 @@ func TestAModeratorMovedToTheEditorsDeskWhileTheExportRunsIsToldItFailed(t *test
 	})
 }
 
+// A worker that is killed counts as a failed try, as one whose disk is away does.
+func TestAnExportOutlivesTheTriesThatFailAndTellsItsUserOnce(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	fake := queuetest.New(client)
+	notifications := notificationtest.New(client)
+	moderator := tests.As(t, client, models.RoleModerator)
+	const list = "/admin/forge/subscribers"
+	halogentest.Export(moderator, list, halogentest.ExportChoice{Columns: []string{"email"}}).AssertRedirect(list)
+	files := client.Disk("local")
+
+	// A plan that is handed out again queues no second batch.
+	plan := halogentest.QueuedExportPlan(t, fake, "subscribers")
+	client.Attempt(plan).AssertSucceeded()
+	client.Attempt(plan, queuetest.Number(2)).AssertSucceeded()
+	fake.AssertBatchCount(1)
+	batch := halogentest.AssertExportQueued(t, fake, "subscribers", 1)
+
+	without := func(suffix string, job any) {
+		t.Helper()
+		path, content := storedFile(t, ctx, files, suffix)
+		if err := files.Delete(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		if !client.Attempt(job).AssertFailed().Retryable {
+			t.Errorf("the queue doesn't try the job without its %s again", suffix)
+		}
+		if err := files.Put(ctx, path, content); err != nil {
+			t.Fatal(err)
+		}
+		client.Attempt(job, queuetest.Number(2)).AssertSucceeded()
+	}
+	without(".keys", batch.Jobs[0])
+	halogentest.RunBatchThen(t, ctx, batch)
+	finish := halogentest.QueuedExportFinish(t, fake, "subscribers")
+	without(".part", finish)
+
+	// The queue hands the last job out again, and one that failed for good before it.
+	client.Attempt(finish, queuetest.Number(3)).AssertSucceeded()
+	halogentest.RunBatchCatch(t, ctx, batch, nil)
+	client.Attempt(halogentest.QueuedExportFinish(t, fake, "subscribers")).AssertSucceeded()
+	notifications.AssertSentTimes[*halogen.Notification](1)
+	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleModerator), func(n schema.Notification) bool {
+		return n.Status == schema.StatusSuccess
+	})
+	path, _ := storedFile(t, ctx, files, ".xlsx")
+	moderator.Get(list + "/exports/" + path[strings.LastIndex(path, "/")+1:]).AssertOK()
+}
+
+func TestAPlanThatFailsForGoodTellsItsUser(t *testing.T) {
+	client := tests.New(t)
+	fake := queuetest.New(client)
+	notifications := notificationtest.New(client)
+	moderator := tests.As(t, client, models.RoleModerator)
+	halogentest.Export(moderator, "/admin/forge/subscribers", halogentest.ExportChoice{Columns: []string{"email"}}).AssertRedirect("/admin/forge/subscribers")
+	plan := halogentest.QueuedExportPlan(t, fake, "subscribers")
+	if err := plan.(interface {
+		Failed(context.Context, error) error
+	}).Failed(client.Context(), errors.New("the database is away")); err != nil {
+		t.Fatal(err)
+	}
+	client.Attempt(halogentest.QueuedExportFinish(t, fake, "subscribers")).AssertSucceeded()
+	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, client.Context(), models.RoleModerator), func(n schema.Notification) bool {
+		return n.Status == schema.StatusDanger
+	})
+}
+
+func storedFile(t *testing.T, ctx context.Context, files *laraveltest.Disk, suffix string) (string, []byte) {
+	t.Helper()
+	for path, err := range files.AllFiles(ctx, "halogen-files") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(path, suffix) {
+			continue
+		}
+		content, err := files.Get(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path, content
+	}
+	t.Fatalf("the files disk holds no %s", suffix)
+
+	return "", nil
+}
+
 func TestAStreamedExportOfTheReadersRefusesAColumnItDoesntHave(t *testing.T) {
 	client := tests.New(t)
 	admin := tests.As(t, client, models.RoleAdmin)
@@ -322,13 +437,13 @@ func TestAStreamedExportOfTheReadersRefusesAColumnItDoesntHave(t *testing.T) {
 	}
 	halogentest.Export(admin, "/admin/forge/subscribers", halogentest.ExportChoice{Columns: []string{"email", "secret"}, Format: "csv"}).
 		AssertUnprocessable().
-		AssertJSONPath("errors.columns.0", "The export has no column secret.")
+		AssertJSONPath("errors.columns.0", "The export has no column secret")
 	halogentest.Export(admin, "/admin/forge/subscribers", halogentest.ExportChoice{Columns: []string{}, Format: "csv"}).
 		AssertUnprocessable().
-		AssertJSONPath("errors.columns.0", "Choose at least one column to export.")
+		AssertJSONPath("errors.columns.0", "Choose at least one column")
 	halogentest.Export(admin, "/admin/forge/subscribers", halogentest.ExportChoice{Format: "pdf"}).
 		AssertUnprocessable().
-		AssertJSONPath("errors.format.0", "Choose one of the export's kinds of file.")
+		AssertJSONPath("errors.format.0", "Choose a format from the list")
 }
 
 func TestAWorkbookExpiresAndLeavesThePrivateDiskAfterTwoDays(t *testing.T) {
@@ -377,8 +492,52 @@ func TestAWorkbookExpiresAndLeavesThePrivateDiskAfterTwoDays(t *testing.T) {
 		admin.Get(link).
 			AssertStatus(http.StatusGone).
 			AssertInertia("Halogen/Error").
-			AssertProp("error.message", "This file expired after 2 days and is no longer kept. Run the export or the import again for a new one.")
+			AssertProp("error.message", "Files are kept for 2 days. Run it again for a new one.")
 		client.Command("halogen:prune").AssertSuccessful()
 	}
 	files.AssertMissing(written[0])
+}
+
+type auditor struct{ ID int64 }
+
+func (a auditor) AuthIdentifier() string  { return strconv.FormatInt(a.ID, 10) }
+func (auditor) AuthPassword() string      { return "" }
+func (auditor) AuthRememberToken() string { return "" }
+
+// The auditors share the store that keeps the staff's notifications, so nothing tells them of a queue's file.
+func TestAUserWithoutTheBellDownloadsAnExportThatTheQueueWouldWrite(t *testing.T) {
+	anyone := func() auth.Ability[auditor] { return func(context.Context, *auditor) error { return nil } }
+	none := func(*models.Tag) auth.Ability[auditor] {
+		return func(context.Context, *auditor) error { return auth.Deny("The auditors read.") }
+	}
+	export := func(most int) *laraveltest.Client {
+		renderer := halogentest.NewFixtureRenderer()
+		return tests.New(t, laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+			options.Packages = append(options.Packages, renderer, halogen.NewPanel("audit", anyone).
+				Renderer(renderer).
+				DatabaseNotifications(admin.Notifications).
+				Resources(halogen.For[auditor]().NewResource[models.Tag]().
+					Policy(halogen.Policy[models.Tag, auditor]{ViewAny: anyone, Create: anyone, Update: none, Delete: none}).
+					Table(func(m *models.Tag) *table.Table { return table.New(table.NewTextColumn(&m.Name)) }).
+					Export(func(m *models.Tag) *export.Exporter {
+						return export.New(export.NewColumn(&m.Name)).Queued().MaxRows(most)
+					})))
+		}))
+	}
+	as := func(client *laraveltest.Client) *webtest.Client {
+		return client.WithContext(func(ctx context.Context) context.Context { return auth.WithUser(ctx, &auditor{ID: 1}) }).Client
+	}
+	choice := halogentest.ExportChoice{Columns: []string{"name"}}
+
+	client := export(1000)
+	count, err := model.Query[models.Tag]().Count(client.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := halogentest.ExportRows(t, as(client), "/audit/tags", choice); len(rows) != count+1 {
+		t.Errorf("the file holds %d rows of %d tags", len(rows), count)
+	}
+
+	refused := halogentest.Export(as(export(1)).From("/audit/tags"), "/audit/tags", choice).AssertOK()
+	halogentest.AssertNotified(t, refused, schema.StatusDanger, "Too many rows to export")
 }

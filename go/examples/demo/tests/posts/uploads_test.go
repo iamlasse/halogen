@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/db"
 	"go.laravel.com/model"
 	"go.laravel.com/storage"
+	"go.laravel.com/str"
 	"go.laravel.com/webtest"
 
 	"halogenhq.dev/halogen/halogentest"
@@ -142,8 +144,15 @@ func TestTheListShowsALicensedCoverOnlyToWhomMayViewThePost(t *testing.T) {
 		return nil
 	}
 
-	if url, ok := cover(models.RoleEditor).(string); !ok || !strings.Contains(url, "covers/postgres-tuning.jpg") {
-		t.Errorf("the editor's list shows the cover at %v, not its signed URL", url)
+	client.TravelTo(time.Date(2026, time.December, 28, 9, 1, 12, 0, time.UTC))
+	shown, ok := cover(models.RoleEditor).(string)
+	if !ok || !strings.Contains(shown, "covers/postgres-tuning.jpg") {
+		t.Errorf("the editor's list shows the cover at %v, not its signed URL", shown)
+	}
+	// A list that loads again keeps the URL, and with it the browser's image.
+	client.Travel(3 * time.Minute)
+	if again := cover(models.RoleEditor); again != shown {
+		t.Errorf("the cover moved from %s to %v", shown, again)
 	}
 	if url := cover(models.RoleContributor); url != nil {
 		t.Errorf("the contributor's list shows the licensed cover at %v", url)
@@ -153,23 +162,30 @@ func TestTheListShowsALicensedCoverOnlyToWhomMayViewThePost(t *testing.T) {
 	if err := storage.Use("local").Put(client.Context(), "covers/postgres-tuning.jpg", []byte("pixels")); err != nil {
 		t.Fatal(err)
 	}
-	shown := tests.As(t, client, models.RoleEditor).Get("/admin/forge/posts/22").AssertOK().Prop[string]("record.cover")
+	shown = tests.As(t, client, models.RoleEditor).Get("/admin/forge/posts/22").AssertOK().Prop[string]("record.cover")
 	if !strings.Contains(shown, "covers/postgres-tuning.jpg") || !strings.Contains(shown, "signature=") {
 		t.Errorf("the View page shows the cover at %q", shown)
 	}
 }
 
-func TestDeletingAPostTakesItsCoverOffThePrivateDisk(t *testing.T) {
+func TestDeletingAPostTakesItsCoverAndLeavesItsImagesToTheLibrary(t *testing.T) {
 	client := tests.New(t)
 	ctx := client.Context()
 	author := tests.As(t, client, models.RoleAuthor)
 	token := uploadCover(t, author, 640, 360)
 	author.WithoutRedirects().PostJSON("/admin/forge/posts", map[string]any{"title": "Withdrawn", "cover": token, "cover_licensed": true}).AssertFound()
 	post := titled(t, ctx, "Withdrawn")
+	image := "posts/" + str.Random(40) + ".png"
+	if err := storage.Use("local").Put(ctx, image, []byte("image")); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Update(ctx, &post, db.Values{"content": `<p>The kernel.</p><img src="" data-id="` + image + `">`}); err != nil {
+		t.Fatal(err)
+	}
 	client.Disk("local").AssertExists(*post.Cover)
 
 	author.WithoutRedirects().PostJSON("/admin/forge/posts/"+strconv.FormatInt(post.ID, 10)+"/actions/delete", map[string]any{}).AssertFound()
-	client.Disk("local").AssertMissing(*post.Cover)
+	client.Disk("local").AssertMissing(*post.Cover).AssertExists(image)
 }
 
 func attached(html string) []string {

@@ -43,6 +43,9 @@ type MediaFile struct {
 	// Name is the file's name, such as hanoi-meetup.jpg: a random one as the
 	// rich editor stores it, until an editor names it for what it shows.
 	Name string `json:"name"`
+	// Image is the file's path on the disk, which the library shows as the
+	// picture.
+	Image string `json:"image"`
 	// Size is the file's size, in bytes.
 	Size int64 `json:"size"`
 	// ModifiedAt is when the file was last written.
@@ -163,14 +166,14 @@ func (s MediaStore) rename(ctx context.Context, key, version string, data *form.
 		return halogen.Stored[MediaFile]{Record: current}, nil
 	}
 	if !isImageName(name) || extension(name) != extension(current.Name) {
-		return halogen.Stored[MediaFile]{}, invalidName("Give the image a file name without slashes that keeps its extension.")
+		return halogen.Stored[MediaFile]{}, invalidName("Give the image a file name without slashes that keeps its extension")
 	}
 	taken, err := disk.Exists(ctx, mediaPath(name))
 	if err != nil {
 		return halogen.Stored[MediaFile]{}, err
 	}
 	if taken {
-		return halogen.Stored[MediaFile]{}, invalidName("Another image of the library has this name.")
+		return halogen.Stored[MediaFile]{}, invalidName("Another image of the library has this name")
 	}
 	if err := disk.Move(ctx, mediaPath(current.Name), mediaPath(name)); err != nil {
 		return halogen.Stored[MediaFile]{}, err
@@ -245,7 +248,7 @@ func image(ctx context.Context, disk *storage.Disk, name string) (*MediaFile, er
 		modified = time.Unix(0, 0).UTC()
 	}
 
-	return &MediaFile{Name: name, Size: meta.Size, ModifiedAt: modified}, nil
+	return &MediaFile{Name: name, Image: mediaPath(name), Size: meta.Size, ModifiedAt: modified}, nil
 }
 
 func mediaPath(name string) string {

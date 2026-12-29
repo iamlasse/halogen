@@ -3,6 +3,7 @@
 // show.
 import { HttpResponseError, router } from '@inertiajs/core';
 import { suggestEdits } from './assistant-context';
+import { conversationUrl } from './assistant-history';
 import { createMessageReader, readChunks, requestStream } from './assistant-stream';
 import { resourceCacheTag } from './cache-tags';
 import type {
@@ -11,21 +12,32 @@ import type {
     ConversationMessage,
     ConversationMessages,
     ConversationMessageWrite,
-    ConversationPage,
-    ConversationWrite,
+    Flash,
     MessageStatus,
     ToolCallRecord,
+    ToolUndo,
+    UndoneCall,
+    UndoneRun,
 } from './contract.gen';
 import { describeError } from './errors';
 import type { Translator } from './i18n';
+import { keepIconNodes } from './icon-nodes';
 import { isObject } from './json';
 import { RECORD_PROPS } from './record-props';
 import { endSession } from './session-ended';
 import { afterWrites, errorMessage, isUnauthenticated, requestJson } from './writes';
 
-export { createMessageReader, readChunks, requestStream } from './assistant-stream';
+export { blocksOf, showsProgress } from './assistant-blocks';
+export {
+    CONVERSATION_TITLE_LIMIT,
+    createConversationList,
+    deleteConversation,
+    listConversations,
+    renameConversation,
+} from './assistant-history';
 
 // The longest message that the server takes, in characters.
+/** @internal */
 export const MESSAGE_LIMIT = 10_000;
 
 // The tools that write, each after the user's approval.
@@ -51,24 +63,6 @@ function showWrites(resources: Set<string | null>) {
     );
 }
 
-export function conversationUrl(conversationsUrl: string, id: string): string {
-    return `${conversationsUrl}/${encodeURIComponent(id)}`;
-}
-
-// The user's conversations, the last one used first, a page at a time.
-export function listConversations(conversationsUrl: string, cursor?: string): Promise<ConversationPage> {
-    return requestJson({ method: 'get', url: conversationsUrl, params: cursor ? { cursor } : undefined });
-}
-
-export function renameConversation(conversationsUrl: string, id: string, title: string): Promise<Conversation> {
-    const data: ConversationWrite = { title };
-    return requestJson({ method: 'patch', url: conversationUrl(conversationsUrl, id), data });
-}
-
-export function deleteConversation(conversationsUrl: string, id: string): Promise<void> {
-    return requestJson({ method: 'delete', url: conversationUrl(conversationsUrl, id) });
-}
-
 // What the provider received of a call, while the panel keeps it.
 export function toolCall(conversationsUrl: string, id: string, call: string): Promise<ToolCallRecord> {
     const url = `${conversationUrl(conversationsUrl, id)}/calls/${encodeURIComponent(call)}`;
@@ -79,6 +73,7 @@ type ArgumentRow = { name: string; value: string };
 
 // A call's arguments as rows of a name and a value, which a step shows before their JSON. A nested value is named by its
 // path, as the server names a fault, `parts[1].date`, and a list of plain values is one row.
+/** @internal */
 export function argumentRows(input: unknown): ArgumentRow[] {
     const rows: ArgumentRow[] = [];
     const add = (name: string, value: unknown) => {
@@ -101,12 +96,31 @@ function plainText(value: unknown): string {
     return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
+// A step's line with what became of its run once the user undid it.
+export function stepLine(t: Translator, line: string, undone: UndoneRun | undefined): string {
+    if (!undone) return line;
+    const { restored, kept, refused } = undone;
+    if (restored === 0) return t('assistant.undone.none', { step: line });
+    const count = restored + kept + refused;
+    return restored === count
+        ? t('assistant.undone.all', { step: line })
+        : t('assistant.undone.some', { step: line, restored, count });
+}
+
+// The milliseconds until a step's Undo ends.
+/** @internal */
+export function undoTimeLeft({ expiresAt }: ToolUndo, now: number): number {
+    return Math.max(0, Date.parse(expiresAt) - now);
+}
+
 type ConversationOptions = {
     // The panel's `assistant.conversationsUrl`.
     conversationsUrl: string;
     t: Translator;
     // As a first message opens the conversation, which a renderer keeps, so that a reload opens it again.
     onOpened?: (conversation: Conversation) => void;
+    // As the conversation turns out to be deleted, as in another tab, so that a renderer keeps it no longer.
+    onGone?: () => void;
 };
 
 // What a request failed with, for the user.
@@ -135,8 +149,8 @@ type ConversationSession = {
     // The same object until something changes.
     getSnapshot: () => ConversationSnapshot;
     setOptions: (options: ConversationOptions) => void;
-    // Follows the run again as the network comes back and as a hidden page shows, until the function that it returns
-    // runs, which stops reading. The run goes on.
+    // Follows the run again as the network comes back and as a hidden page shows, and marks the calls that the page's
+    // visits undo, until the function that it returns runs, which stops reading. The run goes on.
     start: () => () => void;
     open: (id: string) => Promise<void>;
     // Back to a new conversation.
@@ -158,10 +172,26 @@ export function createConversation(initial: ConversationOptions): ConversationSe
     let options = initial;
     let snapshot: ConversationSnapshot = { conversation: undefined, messages: [], reading: false };
     let reading: AbortController | undefined;
+    // The conversation that loads, which a message waits for. A later one takes its place, as a new conversation does.
+    let opening: Promise<void> | undefined;
     let sent = 0;
+    // The undone calls, which a stream that replays their message leaves out.
+    let undone = new Map<string, UndoneRun>();
 
+    const marked = (message: ConversationMessage): ConversationMessage => {
+        let changed = false;
+        const parts = message.parts.map((part) => {
+            if (part.type !== 'dynamic-tool' || !part.output || !('summary' in part.output)) return part;
+            const run = undone.get(part.toolCallId);
+            if (!run || part.output.undone === run) return part;
+            changed = true;
+            return { ...part, output: { ...part.output, undone: run } };
+        });
+        return changed ? { ...message, parts } : message;
+    };
     const show = (changes: Partial<ConversationSnapshot>) => {
         snapshot = { ...snapshot, ...changes };
+        if (undone.size > 0) snapshot.messages = snapshot.messages.map(marked);
         listeners.forEach((listener) => listener());
     };
     const base = () => snapshot.conversation && conversationUrl(options.conversationsUrl, snapshot.conversation.id);
@@ -173,14 +203,22 @@ export function createConversation(initial: ConversationOptions): ConversationSe
             ? [...snapshot.messages, message]
             : snapshot.messages.map((each, index) => (index === at ? message : each));
     };
-    const failed = (failure: unknown): ConversationFailure => {
+    const mark = (call: UndoneCall | undefined) => {
+        if (!call || call.conversationId !== snapshot.conversation?.id) return;
+        undone.set(call.toolCallId, call.undone);
+        show({});
+    };
+    // `isKnown` when the request named a conversation, whose 404 says that it is gone.
+    const fail = (failure: unknown, isKnown: boolean) => {
         const status = failure instanceof HttpResponseError ? failure.response.status : 0;
         const retryAfter = failure instanceof HttpResponseError ? Number(failure.response.headers['retry-after']) : NaN;
-        return {
-            status,
-            message: errorMessage(failure) ?? describeError(options.t, status).title,
-            ...(Number.isFinite(retryAfter) && { retryAfter }),
-        };
+        const isGone = isKnown && status === 404;
+        const message = isGone
+            ? options.t('assistant.history.gone')
+            : (errorMessage(failure) ?? describeError(options.t, status).title);
+        if (isUnauthenticated(failure)) endSession(failure);
+        show({ failure: { status, message, ...(Number.isFinite(retryAfter) && { retryAfter }) } });
+        if (isGone) options.onGone?.();
     };
 
     // Reads the stream that `request` answers with, in place of one that is read already.
@@ -225,8 +263,7 @@ export function createConversation(initial: ConversationOptions): ConversationSe
             });
         } catch (failure) {
             if (controller.signal.aborted) return;
-            if (isUnauthenticated(failure)) endSession();
-            show({ failure: failed(failure) });
+            fail(failure, snapshot.conversation !== undefined);
         } finally {
             if (reading === controller) {
                 reading = undefined;
@@ -239,6 +276,37 @@ export function createConversation(initial: ConversationOptions): ConversationSe
     const follow = () => {
         const url = base();
         return url ? read((signal) => requestStream('get', `${url}/run`, { signal })) : Promise.resolve();
+    };
+
+    const load = async (id: string, isCurrent: () => boolean) => {
+        try {
+            const { conversation, messages } = await requestJson<ConversationMessages>({
+                method: 'get',
+                url: conversationUrl(options.conversationsUrl, id),
+            });
+            if (!isCurrent()) return;
+            for (const part of messages.flatMap(({ parts }) => parts))
+                if (part.type === 'dynamic-tool') keepIconNodes(part.approval?.descriptor);
+            undone = new Map(
+                messages.flatMap(({ parts }) =>
+                    parts.flatMap((part) =>
+                        part.type === 'dynamic-tool' && part.output && 'summary' in part.output && part.output.undone
+                            ? [[part.toolCallId, part.output.undone] as const]
+                            : [],
+                    ),
+                ),
+            );
+            show({ conversation, messages });
+        } catch (failure) {
+            if (isCurrent()) fail(failure, true);
+        }
+    };
+
+    const clear = () => {
+        reading?.abort();
+        opening = undefined;
+        undone.clear();
+        show({ conversation: undefined, messages: [], reading: false, error: undefined, failure: undefined });
     };
 
     return {
@@ -256,32 +324,26 @@ export function createConversation(initial: ConversationOptions): ConversationSe
             };
             window.addEventListener('online', resume);
             document.addEventListener('visibilitychange', resume);
+            const unlisten = router.on('flash', ({ detail }) => mark((detail.flash as Flash).undone));
             return () => {
+                unlisten();
                 window.removeEventListener('online', resume);
                 document.removeEventListener('visibilitychange', resume);
                 reading?.abort();
             };
         },
         open: async (id) => {
-            reading?.abort();
-            try {
-                const { conversation, messages } = await requestJson<ConversationMessages>({
-                    method: 'get',
-                    url: conversationUrl(options.conversationsUrl, id),
-                });
-                show({ conversation, messages, error: undefined, failure: undefined });
-            } catch (failure) {
-                if (isUnauthenticated(failure)) endSession();
-                show({ failure: failed(failure) });
-                return;
-            }
+            clear();
+            const loaded = load(id, () => opening === loaded);
+            opening = loaded;
+            await loaded;
+            if (opening !== loaded) return;
+            opening = undefined;
             if (status() === 'running') await follow();
         },
-        clear: () => {
-            reading?.abort();
-            show({ conversation: undefined, messages: [], reading: false, error: undefined, failure: undefined });
-        },
-        send: (text, context = []) => {
+        clear,
+        send: async (text, context = []) => {
+            if (opening) await opening;
             const url = base();
             const data: ConversationMessageWrite = { text, ...(context.length > 0 && { context }) };
             const mine: ConversationMessage = {
@@ -319,8 +381,7 @@ export function createConversation(initial: ConversationOptions): ConversationSe
             try {
                 await requestJson({ method: 'delete', url: `${url}/run` });
             } catch (failure) {
-                if (isUnauthenticated(failure)) endSession();
-                show({ failure: failed(failure) });
+                fail(failure, true);
             }
         },
         follow,

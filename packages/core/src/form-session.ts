@@ -8,7 +8,9 @@ import {
     type VisitOptions,
 } from '@inertiajs/core';
 import { createValidator, toSimpleValidationErrors, type ValidationConfig, type Validator } from 'laravel-precognition';
-import { shownFields, type FormField } from './components';
+import { shownFields, type FormField, isBuiltin } from './components';
+import { inLocale as valuesInLocale, type FieldState } from './expr';
+import { errorsAfterChange, hasError, validatesOnBlur } from './field-text';
 import { nestedForms } from './form-item';
 import {
     keepEdits,
@@ -20,7 +22,7 @@ import {
     type FieldConflict,
 } from './form-merge';
 import { mergePatches, movedPaths, resolveForm, stepPatch, withStateValue } from './form-patches';
-import { inLocaleOf, isTranslatable, startingLocale, withLocaleValue } from './form-locales';
+import { inLocaleOf, isTranslatable, startingLocale, translatableNames, withLocaleValue } from './form-locales';
 import {
     changeFieldAt,
     fieldReader,
@@ -28,6 +30,7 @@ import {
     type FieldSuggestion,
     type FormSnapshot,
     type FormStore,
+    type SaveFailure,
 } from './form-store';
 import {
     copyNotification,
@@ -40,18 +43,23 @@ import {
     type FormValues,
 } from './form-values';
 import type { Translator } from './i18n';
-import { isObject, sameItems, sameValues } from './json';
+import { isObject, sameItems, sameJson, sameValues } from './json';
 import { keepLast } from './keep-last';
+import { confirmFirst, type ConfirmedAction } from './password-confirmation';
+import { withParameter } from './record-navigation';
 import { rememberDraft, restoreDraft } from './remember';
+import { offeredButtons, withButtonValues } from './save-buttons';
 import { endSession } from './session-ended';
 import {
     errorMessage,
     failed,
+    isConfirmationRequired,
     isUnauthenticated,
     isVisiting,
     isWriting,
     requestJson,
     subscribeToVisits,
+    visitConfirmation,
 } from './writes';
 import type {
     Component,
@@ -67,9 +75,11 @@ import type {
     Operation,
     RecordActionState,
     ResourceRecord,
+    SaveButton,
 } from './contract.gen';
 
 // How long after the last change the draft is remembered, since each write clones and encrypts the whole page.
+/** @internal */
 export const DRAFT_PAUSE = 500;
 
 // Where a save goes, which Precognition asks too, with `wrap` placing the values in a larger body.
@@ -101,6 +111,12 @@ export type FormSessionOptions = {
     draftKey?: string;
     // Saves the edit page `delay` milliseconds after the last change, but one to the fields `except`.
     autosave?: { delay: number; except?: ReadonlySet<string> };
+    // The form's `saveButtons`.
+    saveButtons?: SaveButton[];
+    // The action that the form's save runs, which may ask the user to confirm it's them first.
+    runs?: ConfirmedAction;
+    // Of the modal that holds the form (`LoadedModal`), which gives up the question as it closes.
+    signal?: AbortSignal;
     // The content locales of a form with translatable fields, the form's `locales`, and the page's address, whose
     // `?locale=` names the one that the form opens in. The page's, so that the server draws the locale that the browser
     // takes over.
@@ -109,6 +125,8 @@ export type FormSessionOptions = {
     t: Translator;
     notify: (notification: Notification) => void;
 };
+
+const NO_BUTTONS: SaveButton[] = [];
 
 export type FormSession = FormStore & {
     // The methods read the latest when they run, and the listeners hear only of one that changes what the form shows.
@@ -121,13 +139,16 @@ type Submission = {
     options?: UseFormSubmitOptions;
     wrap?: (values: FormValues) => object;
     only?: string[];
-    // Whether what the user changes while the save runs stays, unsaved, over the record as saved.
-    keep?: boolean;
+    button?: SaveButton;
+    isAutosave?: boolean;
+    // Whether `runs` has asked the user to confirm it's them.
+    confirmed?: boolean;
 };
 
 // A form over Inertia's core router and `http`, as Inertia's adapters build their form helpers: an edit sends back the
 // version of the record it started from, and when another save changed the record since, the server writes nothing and
 // flashes a `conflict` (D24), which the form merges, saving again when no field conflicts.
+/** @internal */
 export function createFormSession(initial: FormSessionOptions): FormSession {
     let options = initial;
     const shown = keepLast(shownFields);
@@ -140,6 +161,8 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     let defaults = start;
     let base = start;
     let errors: Record<string, string> = {};
+    // What is left of `options.errors`.
+    let pageErrors = options.errors;
     let patches: Record<string, FieldPatch> = {};
     let processing = false;
     let uploads = 0;
@@ -154,16 +177,20 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     let version = options.record?.version as Conflict['version'] | undefined;
     // The version of another user's save, which the form takes once the user has chosen.
     let savedVersion: Conflict['version'] | undefined;
-    // The live field whose change goes once no write runs, and the one whose change waits for the user to stop typing
+    // The live fields whose changes go once no write runs, and the one whose change waits for the user to stop typing
     // or to leave it.
-    let changed: string | null = null;
+    let changed: string[] = [];
     let waiting: { name: string; timer?: ReturnType<typeof setTimeout> } | null = null;
-    // The live requests in flight, and the latest, the only one whose answer applies.
+    // The live requests in flight, all of one field, and the latest, the only one whose answer applies. Another field's
+    // change goes after them, with the state that they set.
     let asking = 0;
+    let asked: string | null = null;
     let latest = 0;
     const edits = { count: 0, last: new Map<string, number>() };
-    // The moves of lists' items since the oldest request in flight, each after the edit it counts as: an answer to a
-    // request sent before names the items by where they were.
+    // The edits when the save in flight was sent, which the moves of its items since follow.
+    let saving: number | null = null;
+    // The moves of lists' items since the oldest request in flight, a save among them, each after the edit it counts as:
+    // an answer to a request sent before names the items by where they were.
     let moves: { edit: number; list: string; from: number[] }[] = [];
     let following = followers(fieldsOf(), values);
     // A save that waits for the save it merged, or for the live changes, validations, actions and visits before it.
@@ -172,15 +199,21 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     let defaultsSet = false;
     let validator: Validator | undefined;
     let autosaved: AutosaveStatus | null = null;
+    let failedSave: SaveFailure | null = null;
+    // The button whose save the server found invalid, until the next answer: the form shows what that save asks for.
+    let pressed: SaveButton | null = null;
     // The values that the draft's and the autosave's timers follow, so that what the form opens with starts neither.
     let followed = values;
     let draftTimer: ReturnType<typeof setTimeout> | undefined;
     let autosaveTimer: ReturnType<typeof setTimeout> | undefined;
     // The content locale that the translatable fields show, which a switch changes without a request.
     let locale = startingLocale(options.locales, options.address ?? '');
+    // The one beside it, which the user asked for.
+    let secondLocale: string | null = null;
 
     const listeners = new Set<() => void>();
     let stopFollowing: (() => void) | undefined;
+    let leaving = new AbortController();
     let revision = 0;
 
     const publish = () => {
@@ -197,11 +230,11 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     const pump = () => {
         if (listeners.size === 0) return;
         followEdits();
-        if (changed !== null && !isWriting()) sendChange();
+        if (!isWriting()) sendChange();
         if (
             resubmit &&
             !processing &&
-            changed === null &&
+            changed.length === 0 &&
             asking === 0 &&
             !validating &&
             runningAction === null &&
@@ -276,13 +309,55 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         autosaveTimer = setTimeout(saveOnItsOwn, options.autosave?.delay);
     };
 
+    const firstLocale = () => options.locales?.available[0]?.code ?? '';
     const resolve = keepLast(resolveForm);
-    const resolved = () =>
-        resolve(fieldsOf(), values, options.operation, patches, options.locales?.available[0]?.code ?? '');
+    const resolved = () => resolve(fieldsOf(), values, options.operation, patches, firstLocale());
+
+    // The form as the button would save it. A field that is open stays open whatever the button sets.
+    const placed = keepLast(withButtonValues);
+    const resolvePressed = keepLast(resolveForm);
+    const overlaid = keepLast((own: ReturnType<typeof resolveForm>, whole: ReturnType<typeof resolveForm>) => {
+        const states = [...whole.states].map(([name, state]): [string, FieldState] => [
+            name,
+            Object.hasOwn(own.values, name) ? { ...state, disabled: false } : state,
+        ]);
+        return { ...whole, states: new Map(states) };
+    });
+    const resolvedWith = (button: SaveButton) => {
+        const set = placed(fieldsOf(), values, button);
+        return overlaid(resolved(), resolvePressed(fieldsOf(), set, options.operation, patches, firstLocale()));
+    };
+    const displayed = () => (pressed ? resolvedWith(pressed) : resolved());
+
+    // The fields that the button's values show or enable go too. The server puts the values themselves in place.
+    const savedWith = (button: SaveButton): FormValues => {
+        const opened = Object.entries(resolvedWith(button).values).filter(
+            ([name]) => !Object.hasOwn(button.values, name),
+        );
+        return { ...Object.fromEntries(opened), ...resolved().values };
+    };
+
+    const offer = keepLast(offeredButtons);
+    const offered = () => {
+        const { saveButtons = NO_BUTTONS, operation } = options;
+        if (saveButtons.length === 0) return saveButtons;
+        return offer(saveButtons, fieldsOf(), values, resolved().values, operation, patches, firstLocale());
+    };
 
     const replaceErrors = (next: Record<string, string>) => {
         errors = next;
         validator?.setErrors(next);
+        emit();
+    };
+
+    const changeErrors = (change: (errors: Record<string, string>) => Record<string, string>) => {
+        pageErrors = pageErrors && change(pageErrors);
+        errors = change(errors);
+        validator?.setErrors(errors);
+    };
+
+    const clearErrors: FormStore['clearErrors'] = (path, field) => {
+        changeErrors((all) => errorsAfterChange(all, field, path));
         emit();
     };
 
@@ -327,15 +402,17 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
 
     // The renderer tells of the network's failures itself.
     const tellFailure = (failure: unknown) => {
-        if (isUnauthenticated(failure)) endSession();
+        if (isUnauthenticated(failure)) endSession(failure);
         else if (failure instanceof HttpResponseError) tellRefusal(failure);
     };
 
     const sendChange = () => {
         const { live } = options;
-        const name = changed;
-        changed = null;
-        if (!live || name === null) return;
+        if (!live) changed = [];
+        const name = changed.find((field) => asking === 0 || field === asked);
+        if (!live || name === undefined) return;
+        changed = changed.filter((field) => field !== name);
+        asked = name;
         const request = ++latest;
         const sent = edits.count;
         asking++;
@@ -356,26 +433,29 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             });
     };
 
+    const queueChange = (name: string) => {
+        changed = [...changed.filter((field) => field !== name), name];
+    };
+
     const flush = (name?: string) => {
         const next = waiting;
         if (!next || (name !== undefined && next.name !== name)) return false;
         clearTimeout(next.timer);
         waiting = null;
-        changed = next.name;
+        queueChange(next.name);
         pump();
         return true;
     };
 
     const updateState = (name: string, wait?: number) => {
         if (!options.live) return;
-        const other = waiting && waiting.name !== name ? waiting.name : null;
-        clearTimeout(waiting?.timer);
-        waiting = null;
+        const isWaiting = waiting?.name === name;
+        if (isWaiting || wait !== undefined) clearTimeout(waiting?.timer);
         if (wait === undefined) {
-            // The state it sends carries the waiting field's value too.
-            changed = name;
+            if (isWaiting) waiting = null;
+            queueChange(name);
         } else {
-            if (other !== null) changed = other;
+            if (waiting && !isWaiting) queueChange(waiting.name);
             waiting = { name, timer: Number.isFinite(wait) ? setTimeout(() => flush(), wait) : undefined };
         }
         pump();
@@ -386,35 +466,88 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     const moveItems = (list: string, from: number[]) => {
         patches = movedPaths(patches, list, from);
         // With no request in flight, no answer reads the moves before this one.
-        const idle = changed === null && asking === 0 && !runningAction && !validating;
+        const idle = changed.length === 0 && asking === 0 && !runningAction && !validating && saving === null;
         moves = [...(idle ? [] : moves), { edit: ++edits.count, list, from }];
+        changeErrors((all) => movedPaths(all, list, from));
         emit();
     };
 
-    const setValue = (name: string, given: FormDataConvertible) => {
-        const field = fieldsOf().find((candidate) => candidate.name === name);
-        // A translatable field takes a text in the locale that shows, and a map of locales, as a suggestion's, whole.
-        const value =
-            locale !== null && field && isTranslatable(field) && !isObject(given)
-                ? withLocaleValue(values[name], locale, given)
-                : given;
+    const setValue = (name: string, given: FormDataConvertible) => writeValue(name, given, locale);
+
+    const writeValue = (name: string, given: FormDataConvertible, shown: string | null) => {
+        const fields = fieldsOf();
+        const field = fields.find((candidate) => candidate.name === name);
+        // A translatable field takes a text in the locale that it shows, and a map of locales, as a suggestion's, whole.
+        const written = field && isTranslatable(field) && !isObject(given) ? shown : null;
+        const value = written === null ? given : withLocaleValue(values[name], written, given);
         following.delete(name);
-        const derived = derivedValues(fieldsOf(), following, name, { ...values, [name]: value });
+        const derived = derivedValues(fields, following, name, { ...values, [name]: value });
         const edit = ++edits.count;
         for (const edited of [name, ...Object.keys(derived)]) edits.last.set(edited, edit);
+        const before = values;
         values = { ...values, ...derived, [name]: value };
+        // Precognition asks again only about a value that differs from the last it sent, so a field that it validates as
+        // the user leaves it keeps its error until the answer.
+        const isAsked = !!field && validatesOnBlur(field, options.operation) && validatesFields();
+        const isCorrected = (other: FormField) =>
+            !(other === field && isAsked) && !sameJson(before[other.name], values[other.name]);
+        changeErrors((all) =>
+            fields.reduce(
+                (kept, other) =>
+                    hasError(kept, other.name) && isCorrected(other)
+                        ? errorsAfterChange(kept, other, other.name, other === field ? written : null)
+                        : kept,
+                all,
+            ),
+        );
         emit();
     };
 
     const setLocale = (next: string) => {
         if (next === locale || !options.locales?.available.some(({ code }) => code === next)) return;
+        if (next === secondLocale) secondLocale = locale;
         locale = next;
         emit();
     };
 
+    const setSecondLocale = (next: string | null) => {
+        const others = options.locales?.available.filter(({ code }) => code !== locale) ?? [];
+        const chosen = next === null ? undefined : (others.find(({ code }) => code === next) ?? others[0]);
+        if (secondLocale === (chosen?.code ?? null)) return;
+        secondLocale = chosen?.code ?? null;
+        emit();
+    };
+
+    const localized = new Map<string, FormStore>();
+    const inLocale = (code: string): FormStore => {
+        let shown = localized.get(code);
+        if (!shown) {
+            const at = keepLast((form: FormSnapshot): FormSnapshot => ({ ...form, locale: code }));
+            const getAt = () => at(getSnapshot());
+            shown = {
+                ...store,
+                getSnapshot: getAt,
+                getField: fieldReader(getAt),
+                setValue: (name, value) => writeValue(name, value, code),
+                validateField: (name) => validateIn(name, code),
+                runAction: (action) => runActionIn(action, code),
+                acceptSuggestion: (name) => acceptAt(pathIn(name, code)),
+                dismissSuggestion: (name) => dismissAt(pathIn(name, code)),
+            };
+            localized.set(code, shown);
+        }
+        return shown;
+    };
+
+    // Where a translatable field's error and suggestion are, as `title.vi`.
+    const pathIn = (name: string, shown: string | null) => {
+        const field = fieldsOf().find((candidate) => candidate.name === name);
+        return shown !== null && field && isTranslatable(field) ? `${name}.${shown}` : name;
+    };
+
     const isFieldLocked = (name: string) => {
         const field = fieldsOf().find((candidate) => candidate.name === name);
-        const state = resolved().states.get(name);
+        const state = displayed().states.get(name);
         return !field || isLocked(field, options.operation) || !!state?.hidden || !!state?.disabled;
     };
 
@@ -424,14 +557,20 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             : options.actions?.states[action.name];
     };
 
-    const runAction = (action: FormAction) => {
+    const runAction = (action: FormAction) => runActionIn(action, locale);
+
+    const runActionIn = (action: FormAction, shown: string | null) => {
         const { actions, notify, t } = options;
         if (action.transform) {
+            const fields = fieldsOf();
+            // It reads and writes a translatable field in the locale that shows the action.
             runTransform(action.transform, {
-                fields: fieldsOf(),
-                values,
+                fields: fields.map((field) =>
+                    isTranslatable(field) ? ({ ...field, translatable: false } as FormField) : field,
+                ),
+                values: shown === null ? values : valuesInLocale(values, translatableNames(fields), shown),
                 isLocked: isFieldLocked,
-                setValue,
+                setValue: (name, value) => writeValue(name, value, shown),
                 copied: (done) => notify(copyNotification(t, done)),
             });
             return;
@@ -440,20 +579,30 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         if (!actions || runningAction || isWriting() || processing) return;
         const state = actions.states[action.name];
         if (!state || state.disabled) return;
+        // It runs until its answer has applied, so that a save meanwhile waits for the values it sets.
+        const onWaiting = (waiting: boolean) => {
+            runningAction = waiting ? action.name : null;
+            emit();
+        };
+        confirmFirst(action, () => sendAction(action, actions), { onWaiting, signal: askSignal() });
+    };
+
+    const sendAction = (action: FormAction, actions: ActionsEndpoint) => {
         const sent = edits.count;
         runningAction = action.name;
         emit();
-        requestJson<FormActionResult>({
-            method: 'post',
-            url: `${actions.url}/${action.name}`,
-            data: { action: actions.action, key: actions.key, state: values },
-        })
+        const url = `${actions.url}/${action.name}`;
+        const data = { action: actions.action, key: actions.key, state: values };
+        requestJson<FormActionResult>({ method: 'post', url, data })
             .then((result) => {
                 applyPatch(result, sent);
                 if (result.notification) options.notify(result.notification);
                 if (result.redirect) router.visit(result.redirect);
             })
-            .catch(tellFailure)
+            .catch((failure: unknown) => {
+                if (isConfirmationRequired(failure)) visitConfirmation(url, data);
+                else tellFailure(failure);
+            })
             .finally(() => {
                 // The patch has applied, so a save that waited for the action sends the values it set.
                 runningAction = null;
@@ -462,14 +611,14 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     };
 
     // Whether the save's own `onSuccess` follows: a conflict saves again, or waits for the user, instead.
-    const settle = (page: Page, submission: Submission, mine: FormValues): boolean => {
+    const settle = (page: Page, submission: Submission, mine: FormValues, sent: number): boolean => {
         const fields = fieldsOf();
         const conflict = (page.flash as Flash | undefined)?.conflict;
         if (conflict) {
             const merge = mergeConflict({
                 fields,
                 base,
-                mine: submission.keep ? values : mine,
+                mine: values,
                 theirs: conflict.theirs,
             });
             version = conflict.version;
@@ -489,16 +638,16 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             emit();
             return true;
         }
-        // A save that lands back on this form starts it over from the record as saved, whose passwords start empty.
+        // A save that lands back on this form starts it over from the record as saved, whose passwords start empty. What
+        // the user changed while the save ran stays, unsaved.
         const landed = (page.props as { record?: ResourceRecord }).record;
         if (landed) {
             const saved = initialValues(fields, landed);
-            const { only, keep } = submission;
+            const { only } = submission;
+            const since = moves.filter(({ edit }) => edit > sent);
             const kept = only
-                ? keepEdits({ fields, base, mine, latest: values, saved: landed, values: saved, only })
-                : keep
-                  ? keepLater({ fields, mine, latest: values, saved })
-                  : saved;
+                ? keepEdits({ fields, base, mine, latest: values, saved: landed, values: saved, only, moves: since })
+                : keepLater({ fields, mine, latest: values, saved, moves: since });
             version = landed.version as Conflict['version'] | undefined;
             recordConflicts = [];
             startFrom(saved, kept);
@@ -507,18 +656,40 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         return true;
     };
 
+    // A form in no modal gives up the question as it leaves the page.
+    const askSignal = () => options.signal ?? leaving.signal;
+
+    const onWaiting = (waiting: boolean) => {
+        processing = waiting;
+        emit();
+    };
+
     const send = (submission: Submission) => {
-        const { method, url, options: visit, wrap, only } = submission;
+        const { method, url, options: visit, wrap, only, button } = submission;
         if (uploads > 0) return;
         // A live change that waits or waits for its answer goes first, as the save sends the values it sets, and so do a
         // validation, whose errors would land over the save's, a form action, and a visit in flight (`isVisiting`).
-        if (flush() || changed !== null || asking > 0 || validating || runningAction !== null || isVisiting()) {
+        if (flush() || changed.length > 0 || asking > 0 || validating || runningAction !== null || isVisiting()) {
             resubmit = submission;
             return;
         }
+        if (options.runs && !submission.confirmed) {
+            const run = () => {
+                processing = false;
+                send({ ...submission, confirmed: true });
+                emit();
+            };
+            return confirmFirst(options.runs, run, { onWaiting, signal: askSignal() });
+        }
+        // The save takes every change so far. A later one sets off a delay of its own.
+        if (!only) clearTimeout(autosaveTimer);
         last = submission;
+        failedSave = null;
+        autosaved = submission.isAutosave ? 'saving' : null;
         const mine = values;
-        const all = resolved().values;
+        const sent = edits.count;
+        saving = sent;
+        const all = button ? savedWith(button) : resolved().values;
         const chosen = only ? Object.fromEntries(Object.entries(all).filter(([name]) => only.includes(name))) : all;
         const submitted = version === undefined ? chosen : { ...chosen, version };
         defaultsSet = false;
@@ -531,20 +702,37 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
                 return visit?.onStart?.(pending);
             },
             onSuccess: async (page, details) => {
+                pressed = null;
                 replaceErrors({});
-                const result = settle(page, submission, mine) ? await visit?.onSuccess?.(page, details) : undefined;
+                const settled = settle(page, submission, mine, sent);
+                if (settled && failed(page)) failedSave = 'refused';
+                autosaved = settled && submission.isAutosave && failedSave === null ? 'saved' : null;
+                const result = settled ? await visit?.onSuccess?.(page, details) : undefined;
                 if (!defaultsSet) {
-                    defaults = values;
+                    defaults = mine;
                     emit();
                 }
                 return result;
             },
             onError: (failure, details) => {
+                autosaved = null;
+                pressed = button ?? null;
                 replaceErrors(failure);
                 return visit?.onError?.(failure, details);
             },
+            onHttpException: (response) => {
+                autosaved = null;
+                failedSave = 'refused';
+                return visit?.onHttpException?.(response);
+            },
+            onNetworkError: (error) => {
+                autosaved = null;
+                failedSave = navigator.onLine ? 'unreachable' : 'offline';
+                return visit?.onNetworkError?.(error);
+            },
             onFinish: (active) => {
                 processing = false;
+                saving = null;
                 keepDraft();
                 emit();
                 return visit?.onFinish?.(active);
@@ -582,7 +770,7 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     const refusals = (): ValidationConfig => {
         const refused = (response: { data: unknown }) => tellRefusal(response.data);
         return {
-            onUnauthorized: () => endSession(),
+            onUnauthorized: ({ data }) => endSession(data),
             onForbidden: refused,
             onNotFound: refused,
             onConflict: refused,
@@ -604,21 +792,20 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         });
     };
 
+    // An action's modal wraps its input under other names than its fields', so its fields wait for the run.
+    const validatesFields = () => !!options.endpoint && !options.endpoint.wrap;
+
     // Precognition holds its requests back as the user moves on, and sends a value only once it changed since the
-    // server last saw it. An action's modal wraps its input under other names than its fields', so its fields wait for
-    // the run.
-    const validateField = (name: string) => {
-        const { endpoint } = options;
-        if (!endpoint || endpoint.wrap) return;
+    // server last saw it.
+    const validateField = (name: string) => validateIn(name, locale);
+
+    const validateIn = (name: string, shown: string | null) => {
+        if (!validatesFields()) return;
         const value = resolved().values[name];
         // A translatable field asks about the locale that the user types in alone, whose errors the save names
         // `summary.vi`, so that a locale that they haven't reached yet shows none.
-        const field = fieldsOf().find((candidate) => candidate.name === name);
-        if (locale !== null && field && isTranslatable(field)) {
-            precognition().validate(`${name}.${locale}`, inLocaleOf(value, locale), refusals());
-            return;
-        }
-        precognition().validate(name, value, refusals());
+        const path = pathIn(name, shown);
+        precognition().validate(path, path === name ? value : inLocaleOf(value, shown!), refusals());
     };
 
     const submit: FormStore['submit'] = (method, url, visit, wrap) => {
@@ -629,10 +816,27 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         send({ method, url, options: visit, wrap });
     };
 
+    const saveWith: FormStore['saveWith'] = (button, visit) => {
+        const { endpoint } = options;
+        if (!endpoint) return;
+        autosaved = null;
+        send({
+            method: endpoint.method,
+            url: withParameter(endpoint.url, `_button=${encodeURIComponent(button.name)}`),
+            options: visit ?? endpoint.options,
+            wrap: endpoint.wrap,
+            button,
+        });
+    };
+
+    const retry = () => {
+        if (failedSave !== null && last) send(last);
+    };
+
     const saveAlone = (only: string[]) => {
         const { endpoint, operation } = options;
         if (!endpoint || operation !== 'edit') return;
-        send({ method: 'patch', url: `${endpoint.url}?_section=1`, options: endpoint.options, only });
+        send({ method: 'patch', url: withParameter(endpoint.url, '_section=1'), options: endpoint.options, only });
     };
 
     // Without a toast and where the page was scrolled, keeping what the user types meanwhile, unsaved. A failed one waits
@@ -644,27 +848,16 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             waitForAutosave();
             return;
         }
-        if (uploads > 0 || conflicts.length > 0 || sameValues(values, defaults)) return;
-        const finish = (status: AutosaveStatus) => {
-            autosaved = status;
-            emit();
-        };
-        finish('saving');
+        // An excepted field's change goes with another's, and never on its own, whatever set the delay off.
+        const isUnsaved = Object.keys(values).some(
+            (name) => !autosave.except?.has(name) && !sameJson(values[name], defaults[name]),
+        );
+        if (uploads > 0 || conflicts.length > 0 || !isUnsaved) return;
         send({
             method: 'patch',
-            url: `${endpoint.url}?_autosave=1`,
-            keep: true,
-            options: {
-                ...endpoint.options,
-                preserveScroll: true,
-                onSuccess: (page) => finish(failed(page) ? 'failed' : 'saved'),
-                onError: () => finish('failed'),
-                onHttpException: () => finish('failed'),
-                onNetworkError: () => {
-                    finish('failed');
-                    return false;
-                },
-            },
+            url: withParameter(endpoint.url, '_autosave=1'),
+            isAutosave: true,
+            options: { ...endpoint.options, preserveScroll: true, onNetworkError: () => false },
         });
     };
 
@@ -736,7 +929,7 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             const component = shown.get(name);
             if (!component || isFieldLocked(name)) continue;
             // A translatable field's suggestion is for the locale that the form shows as it comes.
-            const path = isTranslatable(component) && field === name && locale !== null ? `${name}.${locale}` : field;
+            const path = field === name ? pathIn(name, locale) : field;
             next[path] = { value: value as FormDataConvertible, label };
             over[path] = valueAt(values, path);
         }
@@ -752,7 +945,9 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         suggestedOver = kept(suggestedOver);
     };
 
-    const acceptSuggestion = (path: string) => {
+    const acceptSuggestion = (name: string) => acceptAt(pathIn(name, locale));
+
+    const acceptAt = (path: string) => {
         const suggestion = suggestions[path];
         if (!suggestion) return;
         forgetSuggestions([path]);
@@ -760,7 +955,9 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         emit();
     };
 
-    const dismissSuggestion = (path: string) => {
+    const dismissSuggestion = (name: string) => dismissAt(pathIn(name, locale));
+
+    const dismissAt = (path: string) => {
         forgetSuggestions([path]);
         emit();
     };
@@ -780,12 +977,13 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
 
     const readSnapshot = (): FormSnapshot => {
         const { components, operation, record, endpoint, t } = options;
-        const { states, unsettled, values: submitted } = resolved();
+        const { states, unsettled, values: submitted } = displayed();
         return {
             components,
             operation,
             record,
             siblings: [],
+            around: null,
             fields: fieldsOf(),
             values,
             states,
@@ -793,11 +991,11 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             submitted,
             // A field whose conditions never settle is left out of what the form submits, as the server rejects it.
             errors:
-                unsettled.length === 0 && !options.errors
+                unsettled.length === 0 && !pageErrors
                     ? errors
                     : {
                           ...Object.fromEntries(unsettled.map((name) => [name, t('forms.unsettled')])),
-                          ...options.errors,
+                          ...pageErrors,
                           ...errors,
                       },
             isDirty: !sameValues(values, defaults),
@@ -806,12 +1004,15 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             uploading: uploads > 0,
             validating,
             autosave: autosaved,
+            failure: failedSave,
+            saveButtons: offered(),
             conflicts,
             recordConflicts,
             suggestions,
             runningAction,
             locales: options.locales,
             locale,
+            secondLocale,
         };
     };
 
@@ -824,6 +1025,7 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
     const subscribe = (listener: () => void) => {
         listeners.add(listener);
         if (listeners.size === 1) {
+            if (leaving.signal.aborted) leaving = new AbortController();
             const stops = [subscribeToVisits(pump)];
             if (options.draftKey !== undefined) stops.push(followPage());
             stopFollowing = () => {
@@ -835,6 +1037,7 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             if (!listeners.delete(listener) || listeners.size > 0) return;
             stopFollowing?.();
             stopFollowing = undefined;
+            leaving.abort();
             clearTimeout(waiting?.timer);
             waiting = null;
             clearTimeout(draftTimer);
@@ -851,14 +1054,29 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
             errors,
             endpoint,
             actions,
+            saveButtons,
             locales,
             t,
-        }: FormSessionOptions) => [components, operation, record, errors, !!endpoint, actions?.states, locales, t];
+        }: FormSessionOptions) => [
+            components,
+            operation,
+            record,
+            errors,
+            !!endpoint,
+            actions?.states,
+            saveButtons,
+            locales,
+            t,
+        ];
         const isShown = !sameItems(shows(options), shows(next));
+        if (!sameJson(options.errors, next.errors)) pageErrors = next.errors;
         options = next;
         // A reload that no longer offers the locale shown starts again from the one that the page opens in.
         if (locale === null || !next.locales?.available.some(({ code }) => code === locale)) {
             locale = startingLocale(next.locales, next.address ?? '');
+        }
+        if (secondLocale === locale || !next.locales?.available.some(({ code }) => code === secondLocale)) {
+            secondLocale = null;
         }
         if (isShown) publish();
     };
@@ -873,8 +1091,13 @@ export function createFormSession(initial: FormSessionOptions): FormSession {
         ),
         setValue,
         setLocale,
+        setSecondLocale,
+        inLocale,
         setErrors: replaceErrors,
+        clearErrors,
         submit,
+        saveWith,
+        retry,
         saveAlone,
         updateState,
         flushState,
@@ -904,5 +1127,11 @@ function drafted(fields: FormField[], initial: FormValues, draft: FormValues): F
     return Object.keys(draft).reduce(
         (values, name) => ({ ...values, ...derivedValues(fields, following, name, values), ...draft }),
         { ...initial, ...draft },
+    );
+}
+
+export function collaborativeFields(components: Component[]): string[] {
+    return shownFields(components, 'edit').flatMap((field) =>
+        isBuiltin(field) && field.component === 'RichEditor' && field.collaborative ? [field.name] : [],
     );
 }

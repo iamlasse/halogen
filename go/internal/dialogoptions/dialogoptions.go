@@ -3,7 +3,6 @@
 package dialogoptions
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/upload"
-	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -32,7 +30,7 @@ func Bind[I any](transfer, label string, build func(in *I) []form.Component) (*b
 		return nil, fmt.Errorf("its options are a %s: take a struct that holds what the fields set", input)
 	}
 	probe, in := bind.NewProbe[I]()
-	bound, err := form.New(build(in)...).BindForm(probe)
+	bound, err := bind.Declared(func() (bind.Form, error) { return form.New(build(in)...).BindForm(probe) })
 	if err != nil {
 		return nil, fmt.Errorf("its options: %w", err)
 	}
@@ -42,6 +40,9 @@ func Bind[I any](transfer, label string, build func(in *I) []form.Component) (*b
 	for _, field := range bound.Inputs {
 		if upload.TakesUploads(field) {
 			problems = append(problems, fmt.Errorf("its options' %s field takes files, which the dialog uploads none of", field.Field.Column))
+		}
+		if field.CurrentPassword {
+			problems = append(problems, fmt.Errorf("its options' %s field takes the current password, which a queue doesn't keep", field.Field.Column))
 		}
 	}
 	options := &bind.DialogOptions{
@@ -60,16 +61,14 @@ func Bind[I any](transfer, label string, build func(in *I) []form.Component) (*b
 			return *chosen, err
 		},
 	}
-	options.Prepare = func(ctx context.Context, values map[string]jsontext.Value) (any, error) {
-		chosen, err := validate.Input[I](ctx, values, bound.Inputs)
-		return chosen, underMember(err)
-	}
+	options.NewInput = func() any { return new(I) }
 
 	return options, errors.Join(problems...)
 }
 
-// The dialog shows the options beside fields of its own.
-func underMember(err error) error {
+// UnderMember moves the errors of an invalid choice of options under
+// [Member], since the dialog shows the options beside fields of its own.
+func UnderMember(err error) error {
 	invalid, ok := errors.AsType[*web.InputError](err)
 	if !ok {
 		return err

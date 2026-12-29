@@ -1,6 +1,7 @@
 package form
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -73,8 +74,7 @@ type ToolbarButtonGroup struct {
 	labelKey *i18n.Label
 }
 
-// NewToolbarButtonGroup returns a dropdown named label, words or a catalog's
-// label, which reads in the request's locale, which holds tools:
+// NewToolbarButtonGroup returns a dropdown named label, which holds tools:
 //
 //	form.NewToolbarButtonGroup("Heading", schema.RichEditorToolH2, schema.RichEditorToolH3).TextualButtons()
 func NewToolbarButtonGroup[T i18n.Words](label T, tools ...schema.RichEditorTool) *ToolbarButtonGroup {
@@ -132,7 +132,7 @@ type RichEditor struct {
 	field[*RichEditor]
 
 	toolbar [][]schema.RichEditorToolbarItem
-	// The catalog's labels of the toolbar's dropdowns, by their words.
+	// The labels of the toolbar's dropdowns, by their words.
 	toolbarKeys     messages.Labels
 	floating        map[string][]schema.RichEditorTool
 	textColors      []*richcontent.TextColor
@@ -213,16 +213,24 @@ func (e *RichEditor) ToolbarItems(groups ...[]ToolbarItem) *RichEditor {
 	return e
 }
 
-// The toolbar's dropdowns and the merge tags named in the request's locale,
-// where a catalog names some.
+// The toolbar's dropdowns, the merge tags and the custom blocks named in the
+// request's language.
 func (e *RichEditor) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
-	if len(e.toolbarKeys) == 0 && len(e.mergeTagKeys) == 0 {
+	namedBlocks := len(e.blocks) > 0
+	if len(e.toolbarKeys) == 0 && len(e.mergeTagKeys) == 0 && !namedBlocks {
 		return nil
 	}
-	toolbar, keys, tags, tagKeys := e.toolbar, e.toolbarKeys, e.mergeTags, e.mergeTagKeys
+	toolbar, keys, tags, tagKeys, blocks := e.toolbar, e.toolbarKeys, e.mergeTags, e.mergeTagKeys, slices.Clone(e.blocks)
 
 	return func(ctx context.Context) (map[string]any, error) {
 		props := map[string]any{}
+		if namedBlocks {
+			named := make([]schema.RichEditorBlock, len(blocks))
+			for i, block := range blocks {
+				named[i] = schema.RichEditorBlock{ID: block.BlockID(), Label: block.BlockLabel().Message(ctx), Icon: block.BlockIcon()}
+			}
+			props["customBlocks"] = named
+		}
 		if len(tagKeys) > 0 {
 			labels, worded := tagKeys.In(ctx), slices.Clone(tags)
 			for i, tag := range worded {
@@ -389,14 +397,24 @@ func (e *RichEditor) Extension(extension richcontent.Extension) *RichEditor {
 }
 
 // Mentions lets the user mention a record of R by typing @, from the first
-// 50 records of R's resource in the panel whose title column, which labels
-// each, or one of searchable, holds what the user types. The content stores
-// a mention as the record's key and its label at the time:
+// 50 records of R's resource in the panel whose column that title returns,
+// which labels each, holds what the user types, or one of those that
+// searchable returns instead when it isn't nil. The content stores a mention
+// as the record's key and its label at the time:
 //
-//	form.NewRichEditor(&p.Content).Mentions[models.User]("name", "name", "email")
-func (e *RichEditor) Mentions[R any](title string, searchable ...string) *RichEditor {
-	records, err := bind.NewRecords(bind.Choices{Model: rows.ModelOf[R](), Title: title, Search: searchable})
-	if err != nil {
+//	form.NewRichEditor(&p.Content).Mentions(
+//		func(u *models.User) *string { return &u.Name },
+//		func(u *models.User) []any { return []any{&u.Name, &u.Email} },
+//	)
+func (e *RichEditor) Mentions[R, V any](title func(record *R) *V, searchable func(record *R) []any) *RichEditor {
+	column, titleErr := bind.ColumnBy(title)
+	var searched []string
+	var searchErr error
+	if searchable != nil {
+		searched, searchErr = bind.ColumnsBy(searchable)
+	}
+	records, err := bind.NewRecords(bind.Choices{Model: rows.ModelOf[R](), Title: column, Search: searched})
+	if err := cmp.Or(titleErr, searchErr, err); err != nil {
 		e.problems = append(e.problems, fmt.Errorf("its mentions: %w", err))
 	}
 	e.mentions = &bind.Mentions{Model: reflect.TypeFor[R](), Records: records}
@@ -405,9 +423,8 @@ func (e *RichEditor) Mentions[R any](title string, searchable ...string) *RichEd
 }
 
 // MergeTags lets the user insert tags by typing {{ or from the merge tags
-// tool, schema.RichEditorToolMergeTags, each a form.Option of its name and
-// its label, words or a catalog's label, which reads in the request's
-// locale. The content stores a tag by its name and keeps only these; a
+// tool, schema.RichEditorToolMergeTags, each a form.Option of its name and its
+// label. The content stores a tag by its name and keeps only these; a
 // renderer replaces each with its value.
 func (e *RichEditor) MergeTags(tags ...SelectOption) *RichEditor {
 	e.mergeTags, e.mergeTagKeys = make([]schema.MergeTag, len(tags)), nil
@@ -457,6 +474,16 @@ func (e *RichEditor) FileAttachmentsDirectory(directory string) *RichEditor {
 // minutes.
 func (e *RichEditor) FileAttachmentsVisibility(visibility schema.FileVisibility) *RichEditor {
 	e.upload.Storage.Visibility = visibility
+
+	return e
+}
+
+// WithoutDeletingFilesWithRecord keeps the attached images on their disk
+// when their record is deleted for good, such as those of content that the
+// application publishes elsewhere. Without it they go with the record, as
+// [FileUpload.WithoutDeletingFilesWithRecord] tells.
+func (e *RichEditor) WithoutDeletingFilesWithRecord() *RichEditor {
+	e.upload.KeptWithoutRecord = true
 
 	return e
 }
@@ -525,9 +552,10 @@ func (e *RichEditor) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 		editor.Extensions = append(editor.Extensions, extension.Name)
 	}
 	for _, color := range e.colors() {
-		problems = append(problems, color.Problems()...)
-		editor.TextColors = append(editor.TextColors, color.Schema())
-		rules.Colors = append(rules.Colors, color.Name())
+		offered, problem := color.BindTextColor()
+		problems = append(problems, problem)
+		editor.TextColors = append(editor.TextColors, offered)
+		rules.Colors = append(rules.Colors, offered.Name)
 	}
 	for _, tag := range e.mergeTags {
 		rules.MergeTags = append(rules.MergeTags, tag.Name)
@@ -536,7 +564,8 @@ func (e *RichEditor) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 		if slices.ContainsFunc(editor.CustomBlocks, func(b schema.RichEditorBlock) bool { return b.ID == block.BlockID() }) {
 			problems = append(problems, fmt.Errorf("the %s editor declares the custom block %s twice", column.Column, block.BlockID()))
 		}
-		editor.CustomBlocks = append(editor.CustomBlocks, schema.RichEditorBlock{ID: block.BlockID(), Label: block.BlockLabel(), Icon: block.BlockIcon()})
+		label := block.BlockLabel().Message(context.Background())
+		editor.CustomBlocks = append(editor.CustomBlocks, schema.RichEditorBlock{ID: block.BlockID(), Label: label, Icon: block.BlockIcon()})
 	}
 	input := resolved.input
 	input.Upload = new(e.upload)

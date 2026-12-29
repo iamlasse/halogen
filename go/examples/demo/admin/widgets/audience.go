@@ -2,34 +2,41 @@ package widgets
 
 import (
 	"context"
+	"strconv"
 	"time"
 
+	"go.laravel.com/db"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
+	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/form"
-	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/widgets"
 
-	"demo/admin/newsroom"
 	"demo/models"
 )
 
 func subscribed(s *models.Subscriber) *time.Time { return &s.CreatedAt }
 
 // NewSubscribers is the readers who subscribed each day of the filters'
-// days.
-type NewSubscribers struct{}
+// days, each a link to them in the list.
+type NewSubscribers struct {
+	Subscribers *halogen.Resource[models.Subscriber, models.User]
+}
 
 // Heading titles the chart, whose days the dashboard's filters show.
 func (NewSubscribers) Heading(ctx context.Context, _ *widgets.Context[models.User, DashboardFilters]) string {
-	return newsroom.Words.Message(ctx, "widgets.new_subscribers")
+	return lang.Get(ctx, "New subscribers")
 }
 
 // Content counts the readers per day, over the trend's own days unless the
 // filters set some.
-func (NewSubscribers) Content(ctx context.Context, c *widgets.Context[models.User, DashboardFilters]) (*widgets.Chart, error) {
-	days := widgets.NewTrend(c.Scope(model.Query[models.Subscriber]()), subscribed).Per(schema.IntervalDay)
+func (w NewSubscribers) Content(ctx context.Context, c *widgets.Context[models.User, DashboardFilters]) (*widgets.Chart, error) {
+	days := widgets.NewTrend(c.Scope(model.Query[models.Subscriber]()), subscribed).Per(schema.IntervalDay).
+		URLFunc(func(_ context.Context, day string) (*widgets.ListURL[models.Subscriber], error) {
+			return widgets.NewListURL(w.Subscribers).Filter(subscribed, day), nil
+		})
 	if filters := c.Filters(); filters.From != nil || filters.To != nil {
 		days = days.Between(filters.Days(ctx))
 	}
@@ -38,7 +45,7 @@ func (NewSubscribers) Content(ctx context.Context, c *widgets.Context[models.Use
 		return nil, err
 	}
 
-	return widgets.NewLineChart().Trend(newsroom.Words.Message(ctx, "widgets.subscribers"), trend), nil
+	return widgets.NewLineChart().Trend(lang.Get(ctx, "Subscribers"), trend), nil
 }
 
 // GrowthPeriod is the period that the audience's growth covers, which its
@@ -55,12 +62,12 @@ const (
 var growthPeriods = []GrowthPeriod{GrowthPeriodLastYear, GrowthPeriodYearly}
 
 // Label returns the period's label.
-func (p GrowthPeriod) Label() i18n.Label {
+func (p GrowthPeriod) Label() string {
 	if p == GrowthPeriodYearly {
-		return newsroom.Words.Label("widgets.by_year")
+		return "By year"
 	}
 
-	return newsroom.Words.Label("widgets.last_12_months")
+	return "Last 12 months"
 }
 
 // AudienceGrowth is above the subscribers list: the readers who subscribed
@@ -69,7 +76,7 @@ type AudienceGrowth struct{}
 
 // Heading leaves the period to the chart filter beside it.
 func (AudienceGrowth) Heading(ctx context.Context, _ *widgets.Context[models.User, struct{}]) string {
-	return newsroom.Words.Message(ctx, "widgets.audience_growth")
+	return lang.Get(ctx, "Audience growth")
 }
 
 // Content counts the readers per month, or per year when the chart filter
@@ -87,18 +94,19 @@ func (AudienceGrowth) Content(ctx context.Context, c *widgets.Context[models.Use
 		return nil, err
 	}
 
-	return widgets.NewAreaChart().Trend(newsroom.Words.Message(ctx, "widgets.subscribers"), buckets).Filter(period, growthPeriods...), nil
+	return widgets.NewAreaChart().Trend(lang.Get(ctx, "Subscribers"), buckets).Filter(period, growthPeriods...), nil
 }
 
 // SubscribersByStatus is above the subscribers list: the readers at each
 // place of the double opt-in, labelled as the list's statuses are.
 type SubscribersByStatus struct {
-	Statuses []form.SelectOption
+	Subscribers *halogen.Resource[models.Subscriber, models.User]
+	Statuses    []form.SelectOption
 }
 
 // Heading titles the pie above the subscribers list.
 func (SubscribersByStatus) Heading(ctx context.Context, _ *widgets.Context[models.User, struct{}]) string {
-	return newsroom.Words.Message(ctx, "widgets.subscribers_by_status")
+	return lang.Get(ctx, "Subscribers by status")
 }
 
 // Content counts the readers of each status in one query, with 0 for a status
@@ -108,12 +116,52 @@ func (w SubscribersByStatus) Content(ctx context.Context, c *widgets.Context[mod
 	for i, status := range w.Statuses {
 		statuses[i] = schema.SelectOption{Value: status.Value, Label: status.Label.Message(ctx)}
 	}
-	groups, err := widgets.NewValuesPartition(c.Scope(model.Query[models.Subscriber]()), func(s *models.Subscriber) *models.SubscriberStatus { return &s.Status }).
+	status := func(s *models.Subscriber) *models.SubscriberStatus { return &s.Status }
+	groups, err := widgets.NewValuesPartition(c.Scope(model.Query[models.Subscriber]()), status).
 		Options(statuses...).
+		URLFunc(func(_ context.Context, value string) (*widgets.ListURL[models.Subscriber], error) {
+			return widgets.NewListURL(w.Subscribers).Filter(status, value), nil
+		}).
 		Count(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return widgets.NewPieChart().Partition(newsroom.Words.Message(ctx, "widgets.subscribers"), groups), nil
+	return widgets.NewPieChart().Partition(lang.Get(ctx, "Subscribers"), groups), nil
+}
+
+// IssueReach is how a sent issue does above its page: the readers whom its
+// emails have reached, which fills while it goes out, and, once the
+// newsletter's provider reports on an issue that tracks its opens, how many
+// of them opened it.
+type IssueReach struct{}
+
+// Content is empty until the issue is sent.
+func (IssueReach) Content(ctx context.Context, c *widgets.Context[models.User, struct{}]) (*widgets.StatsOverview, error) {
+	key, err := strconv.ParseInt(c.RecordKey(), 10, 64)
+	if err != nil {
+		return widgets.NewStatsOverview(), nil
+	}
+	issue, err := model.Query[models.Issue]().Find(ctx, key)
+	if db.IsNotFound(err) {
+		return widgets.NewStatsOverview(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if issue.Reached == nil || issue.Readers == nil {
+		return widgets.NewStatsOverview(), nil
+	}
+	stats := []*widgets.Stat{widgets.NewStat(lang.Get(ctx, "Readers reached"), *issue.Reached).Target(*issue.Readers)}
+	if issue.TrackOpens != nil && *issue.TrackOpens {
+		delivery, err := model.Query[models.Delivery]().WhereEq("issue_id", issue.ID).First(ctx)
+		if err != nil && !db.IsNotFound(err) {
+			return nil, err
+		}
+		if err == nil {
+			stats = append(stats, widgets.NewStat(lang.Get(ctx, "Opened"), delivery.Opened).Target(delivery.Delivered))
+		}
+	}
+
+	return widgets.NewStatsOverview(stats...), nil
 }

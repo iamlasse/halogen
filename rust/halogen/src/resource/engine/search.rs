@@ -2,9 +2,11 @@ use laravel::db::{self, Condition, Expr};
 use serde_json::Value;
 
 use super::ResourceEngine;
-use super::conditions::{condition, related};
+use super::board::{lanes, on_board};
+use super::conditions::{condition, condition_among, relates_keys};
 use super::full_text::{Relevance, found, full_text_match, relevance};
 use super::model::ModelFacts;
+use super::order::ShownRelated;
 use super::query::ModelQuery;
 use super::viewer::ErasedUser;
 use crate::resource::TableQuery;
@@ -18,10 +20,12 @@ pub(crate) async fn filtered(
     table: &TableSpec,
     query: &TableQuery,
 ) -> laravel::Result<(ModelQuery, bool)> {
-    let (model, user) = (engine.model(), engine.viewer().user());
+    let (source, user) = (engine.query()?, engine.viewer().user());
+    let model = source.model();
+    let related = ShownRelated::read(model, engine.viewer()).await?;
     let (mut records, capped) = match &query.search {
-        Some(search) => found_by_search(model, engine.scoped(), table, search, user).await?,
-        None => (engine.scoped(), false),
+        Some(search) => found_by_search(model, source.scoped(), table, &related, search, user).await?,
+        None => (source.scoped(), false),
     };
     // A column's own search matches the text that it contains, through a trigram index in `Trigram` mode.
     let mode = match table.matching_search_mode() {
@@ -29,15 +33,13 @@ pub(crate) async fn filtered(
         _ => SearchMode::Contains,
     };
     for (columns, search) in table.individual_searches(query) {
-        records = searched(model, records, table, &columns, search, mode).await?;
+        records = searched(model, records, table, &related, &columns, search, mode).await?;
     }
     let mut trashed = None;
     for constraint in table.constraints(query.tab.as_deref(), &query.filters) {
         records = match constraint {
-            Constraint::Query(callback) => match user {
-                Some(user) => callback.apply(records, user)?,
-                None => nothing(model, records),
-            },
+            Constraint::Query(callback) if user.is_none() && callback.takes_user() => nothing(model, records),
+            Constraint::Query(callback) => callback.apply(records, user)?,
             Constraint::Keys(callback) => {
                 records.filter(model.key_column().is_in(callback.query(engine.slug(), user)?))
             }
@@ -46,9 +48,15 @@ pub(crate) async fn filtered(
                 records
             }
             Constraint::Related(name, keys) => records.filter_some(offered_condition(model, table, name, &keys, user)?),
-            Constraint::Untranslated(name, locale) => records.filter(model.untranslated(name, &locale)?),
-            constraint => records.filter_some(condition(model, constraint)),
+            Constraint::Untranslated(name, locale) => records.filter(model.untranslated(name, &locale)),
+            constraint => records.filter_some(condition_among(model, constraint, &related)),
         };
+    }
+    if let Some(board) = table.board_of(query) {
+        records = on_board(model, records, board, &lanes(engine, board).await?);
+    }
+    if let Some(calendar) = table.calendar_of(query) {
+        records = records.filter_some(calendar.constraint(query).and_then(|days| condition(model, days)));
     }
     Ok((trashed_scope(model, records, trashed), capped))
 }
@@ -57,25 +65,29 @@ async fn found_by_search(
     model: &ModelFacts,
     records: ModelQuery,
     table: &TableSpec,
+    related: &ShownRelated,
     search: &str,
     user: Option<ErasedUser<'_>>,
 ) -> laravel::Result<(ModelQuery, bool)> {
     let columns = table.searchable_columns();
     if let Some(callback) = table.search_callback(search) {
         let records = match user {
-            Some(user) => callback.apply(records, user)?,
+            Some(_) => callback.apply(records, user)?,
             None => nothing(model, records),
         };
-        let records = searched(model, records, table, &columns, search, SearchMode::Contains).await?;
+        let records = searched(model, records, table, related, &columns, search, SearchMode::Contains).await?;
         return Ok((records, false));
     }
     match table.matching_search_mode() {
         SearchMode::Engine => found_by_engine(model, records, table, search).await,
         SearchMode::FullText => Ok((
-            full_text_searched(model, records, table, &columns, search).await?,
+            full_text_searched(model, records, table, related, &columns, search).await?,
             false,
         )),
-        mode => Ok((searched(model, records, table, &columns, search, mode).await?, false)),
+        mode => Ok((
+            searched(model, records, table, related, &columns, search, mode).await?,
+            false,
+        )),
     }
 }
 
@@ -100,6 +112,7 @@ async fn searched(
     model: &ModelFacts,
     mut records: ModelQuery,
     table: &TableSpec,
+    related: &ShownRelated,
     columns: &[&str],
     search: &str,
     mode: SearchMode,
@@ -108,7 +121,9 @@ async fn searched(
         return Ok(records);
     }
     for term in table.search_terms(search) {
-        records = records.filter(db::any(term_conditions(model, table, columns, &term, mode).await?));
+        records = records.filter(db::any(
+            term_conditions(model, table, related, columns, &term, mode).await?,
+        ));
     }
     Ok(records)
 }
@@ -117,6 +132,7 @@ async fn searched(
 async fn term_conditions(
     model: &ModelFacts,
     table: &TableSpec,
+    related: &ShownRelated,
     columns: &[&str],
     term: &str,
     mode: SearchMode,
@@ -131,7 +147,7 @@ async fn term_conditions(
             }
             continue;
         }
-        conditions.extend(model.search_condition(name, term, folded, mode).await?);
+        conditions.extend(model.search_condition(name, term, folded, mode, related).await?);
     }
     Ok(conditions)
 }
@@ -142,6 +158,7 @@ async fn full_text_searched(
     model: &ModelFacts,
     records: ModelQuery,
     table: &TableSpec,
+    related: &ShownRelated,
     columns: &[&str],
     search: &str,
 ) -> laravel::Result<ModelQuery> {
@@ -154,7 +171,7 @@ async fn full_text_searched(
         .partition(|name| is_in_full_text_index(model, table, name));
     let mut elsewhere = Vec::with_capacity(terms.len());
     for term in &terms {
-        elsewhere.push(term_conditions(model, table, &others, term, SearchMode::Contains).await?);
+        elsewhere.push(term_conditions(model, table, related, &others, term, SearchMode::Contains).await?);
     }
     let indexed = full_text_match(model, table, &texts, &terms)?;
     Ok(records.filter(found(model, indexed, elsewhere).await?))
@@ -176,7 +193,7 @@ pub(super) fn table_relevance(
 }
 
 // The condition that the relation `name` of a relationship filter relates the record of one of `keys`, among those that
-// the filter's `query_with` offers the user when it narrows them. A guest, who is offered none, reaches no record.
+// the filter offers the user when it narrows them. A guest reaches no record through a `query_with`.
 fn offered_condition(
     model: &ModelFacts,
     table: &TableSpec,
@@ -185,10 +202,7 @@ fn offered_condition(
     user: Option<ErasedUser<'_>>,
 ) -> laravel::Result<Option<Condition>> {
     let Some(relation) = model.relation(name).filter(|_| table.narrows_relationship(name)) else {
-        return Ok(related(model, name, keys));
-    };
-    let Some(user) = user else {
-        return Ok(Some(db::any(Vec::<Condition>::new())));
+        return Ok(relates_keys(model, name, keys));
     };
     let keys = relation.decode_keys(keys);
     if keys.is_empty() {
@@ -222,10 +236,9 @@ fn nothing(model: &ModelFacts, records: ModelQuery) -> ModelQuery {
     records.filter(model.key_column().is_in(Vec::<Expr>::new()))
 }
 
-// The records without those whose route keys `except` names, which a selection of every matching record leaves out: at
-// most `limit` of them, beyond which none is left out.
-pub(crate) fn without_keys(model: &ModelFacts, records: ModelQuery, except: &[String], limit: u64) -> ModelQuery {
-    let keys = model.parse_route_keys(except.iter().take(limit as usize));
+// The records without those whose route keys `except` names, which a selection of every matching record leaves out.
+pub(crate) fn without_keys(model: &ModelFacts, records: ModelQuery, except: &[String]) -> ModelQuery {
+    let keys = model.parse_route_keys(except);
     if keys.is_empty() {
         records
     } else {
@@ -245,23 +258,15 @@ pub(crate) fn with_keys<'k>(
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Context, Poll, Waker};
 
     use laravel::db::Builder;
 
     use super::super::fixtures::{Article, articles};
     use super::*;
+    use crate::ready::ready;
     use crate::table::{Table, TextColumn};
-
-    fn ready<T>(future: impl Future<Output = T>) -> T {
-        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future isn't ready"),
-        }
-    }
 
     fn same(records: ModelQuery, expected: Builder<Article>) {
         assert_eq!(format!("{:?}", records.downcast::<Article>()), format!("{expected:?}"));
@@ -292,7 +297,8 @@ mod tests {
         let model = articles();
         let search = |is_admin| {
             let table = ready(table.for_user(Some(&Viewer { is_admin }))).unwrap();
-            ready(found_by_search(&model, model.query(), &table, "7", None)).unwrap()
+            let related = ShownRelated::default();
+            ready(found_by_search(&model, model.query(), &table, &related, "7", None)).unwrap()
         };
 
         // The writer's search looks in the votes alone.
@@ -341,9 +347,9 @@ mod tests {
             Article::query().filter(key().is_in([db::expr(7_i64)])),
         );
         same(
-            without_keys(&model, model.query(), &keys, 100),
+            without_keys(&model, model.query(), &keys),
             Article::query().filter(key().is_not_in([db::expr(7_i64)])),
         );
-        same(without_keys(&model, model.query(), &keys[1..], 100), Article::query());
+        same(without_keys(&model, model.query(), &keys[1..]), Article::query());
     }
 }

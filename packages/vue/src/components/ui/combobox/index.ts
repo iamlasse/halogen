@@ -16,3 +16,4 @@ export { default as ComboboxTrigger } from './combobox-trigger.vue';
 export function useComboboxAnchor() {
     return shallowRef<HTMLElement | ComponentPublicInstance | null>(null);
 }
+export { default as ComboboxSeparator } from './combobox-separator.vue';

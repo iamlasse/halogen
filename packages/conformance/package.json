@@ -1,7 +1,7 @@
 {
     "name": "@halogenhq/conformance",
-    "version": "0.5.0-dev.0",
-    "description": "Conformance suites for the renderers and plugins of Halogen, open-source admin panels for Laravel Rust and Laravel Go.",
+    "version": "0.10.0-dev.0",
+    "description": "Conformance suites for the renderers and plugins of Halogen, open-source admin panels for Laravel.",
     "keywords": [
         "admin-panel",
         "conformance",
@@ -58,22 +58,22 @@
         "test": "vitest run"
     },
     "dependencies": {
-        "@halogenhq/core": "0.5.0-dev.0"
+        "@halogenhq/core": "0.10.0-dev.0"
     },
     "devDependencies": {
-        "@inertiajs/core": "^3.11.0",
+        "@inertiajs/core": "^3.12.0",
         "@testing-library/dom": "^10.4.2",
         "@types/node": "^26.6.12",
         "ajv": "^8.20.0",
         "ajv-formats": "^3.0.1",
         "axe-core": "^4.14.1",
-        "jsdom": "^31.2.0",
+        "jsdom": "^31.3.0",
         "json-schema-to-typescript": "^16.0.0",
-        "oxfmt": "^0.82.0",
-        "oxlint": "^1.97.0",
-        "rolldown-plugin-dts": "^0.31.0",
+        "oxfmt": "^0.83.0",
+        "oxlint": "^1.98.0",
+        "rolldown-plugin-dts": "^0.31.1",
         "typescript": "^7.0.2",
-        "vite": "^8.4.2",
+        "vite": "^8.4.4",
         "vitest": "^5.1.2"
     },
     "peerDependencies": {

@@ -1,35 +1,49 @@
-import {
-    colorClass,
-    type ActionItem,
-    type RecordActionState,
-    type RenderHookProps,
-    type Resource,
-} from '@halogenhq/core';
+import { type ActionItem, type RecordActionState, type RenderHookProps, type Resource } from '@halogenhq/core';
 import { actionsOf } from '@halogenhq/core/action-run';
+import { blankListDescription, blankListIcon } from '@halogenhq/core/table';
 import { InboxIcon, SearchXIcon } from 'lucide-react';
 import { ResourceHeaderActions } from '@/components/actions/header-actions';
-import { CreateLink } from '@/components/create-link';
-import { controlSurface } from '@/components/fields/control-state';
+import { CreateButton } from '@/components/create-button';
 import { HostComponent } from '@/components/host-component';
 import { Icon } from '@/components/icon';
+import { EmptyState } from '@/components/patterns/empty-state';
 import { RenderHook } from '@/components/render-hook';
-import { Button } from '@/components/ui/button';
-import { cn } from '@/lib/cn';
+import { Button } from '@/components/patterns/button';
 import { useTranslator } from '@/lib/i18n';
+import { usePanel } from '@/lib/panel-context';
 
 type Props = {
     resource: Resource;
     // A search or a filter narrows the list, so records may exist but not match: it offers Reset instead.
     narrowed: boolean;
-    createUrl: string | null;
+    // The label of the tab that holds none, unless it is the one that the list opens on.
+    tab: string | undefined;
+    // The resource has no record yet, so its New button stands here rather than in the page's header.
+    isBlank: boolean;
+    canCreate: boolean;
+    isSimple: boolean;
+    // The page's address.
+    url: string;
     // The empty state offers those that the table names.
     headerActions: ActionItem[];
     states: Record<string, RecordActionState>;
     onReset: () => void;
 };
 
-export function DataTableEmpty({ resource, narrowed, createUrl, headerActions, states, onReset }: Props) {
+export function DataTableEmpty({
+    resource,
+    narrowed,
+    tab,
+    isBlank,
+    canCreate,
+    isSimple,
+    url,
+    headerActions,
+    states,
+    onReset,
+}: Props) {
     const t = useTranslator();
+    const panel = usePanel();
     const table = resource.table;
     const actions = actionsOf(headerActions)
         .filter((action) => table.emptyStateActions?.includes(action.name))
@@ -37,6 +51,7 @@ export function DataTableEmpty({ resource, narrowed, createUrl, headerActions, s
         .map((action) => ({ ...action, keyBindings: undefined }));
     const label = resource.pluralModelLabel;
     const component = table.emptyStateComponent;
+    const create = isBlank && canCreate && <CreateButton resource={resource} isSimple={isSimple} />;
 
     if (!narrowed && component) {
         return (
@@ -47,49 +62,49 @@ export function DataTableEmpty({ resource, narrowed, createUrl, headerActions, s
         );
     }
 
+    if (narrowed) {
+        return (
+            <EmptyState
+                icon={<SearchXIcon />}
+                title={t('table.no_results.heading', { label })}
+                titleAs="p"
+                description={t('table.no_results.description')}
+                actions={
+                    <Button variant="outline" onClick={onReset}>
+                        {t('table.no_results.clear')}
+                    </Button>
+                }
+            />
+        );
+    }
+
+    const heading = tab
+        ? t('table.empty_state.heading_in_tab', { label, tab })
+        : t(isBlank ? 'table.empty_state.heading_blank' : 'table.empty_state.heading', { label });
+    const icon = isBlank ? blankListIcon(resource, panel.navigation, url) : table.emptyStateIcon;
     return (
-        <div data-halogen-empty-state="" className="flex flex-col items-center gap-2 px-4 py-10 text-center">
-            <div className="mb-2 flex size-12 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                {narrowed ? (
-                    <SearchXIcon aria-hidden="true" className="size-6" />
-                ) : table.emptyStateIcon ? (
-                    <Icon name={table.emptyStateIcon} aria-hidden="true" className="size-6" />
+        <EmptyState
+            icon={icon ? <Icon name={icon} /> : <InboxIcon />}
+            title={table.emptyStateHeading ?? heading}
+            titleAs="p"
+            description={
+                table.emptyStateDescription ??
+                (create && !table.emptyStateHeading ? blankListDescription(t, resource, panel.locale) : undefined)
+            }
+            actions={
+                actions.length > 0 ? (
+                    <ResourceHeaderActions
+                        resource={resource}
+                        actions={actions}
+                        states={states}
+                        primary={create}
+                        className="w-full justify-center"
+                    />
                 ) : (
-                    <InboxIcon aria-hidden="true" className="size-6" />
-                )}
-            </div>
-            <p className="font-medium">
-                {narrowed
-                    ? t('table.no_results.heading', { label })
-                    : (table.emptyStateHeading ?? t('table.empty_state.heading', { label }))}
-            </p>
-            {(narrowed || table.emptyStateDescription) && (
-                <p className="max-w-sm text-sm text-muted-foreground">
-                    {narrowed ? t('table.no_results.description') : table.emptyStateDescription}
-                </p>
-            )}
-            {narrowed ? (
-                <Button variant="outline" className={cn('mt-2 h-control', controlSurface)} onClick={onReset}>
-                    {t('table.no_results.clear')}
-                </Button>
-            ) : (
-                (createUrl || actions.length > 0) && (
-                    <div className="mt-2 flex flex-wrap items-center justify-center gap-3">
-                        {actions.length > 0 && (
-                            <ResourceHeaderActions resource={resource} actions={actions} states={states} />
-                        )}
-                        {createUrl && (
-                            <Button
-                                className={cn('h-control', colorClass('primary', 'solid'))}
-                                render={<CreateLink href={createUrl} />}
-                            >
-                                {t('resources.actions.new', { label: resource.modelLabel })}
-                            </Button>
-                        )}
-                    </div>
+                    create
                 )
-            )}
-            {!narrowed && <RenderHook hook="tableEmptyStateEnd" />}
-        </div>
+            }
+            end={<RenderHook hook="tableEmptyStateEnd" />}
+        />
     );
 }

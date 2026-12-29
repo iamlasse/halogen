@@ -2,7 +2,7 @@
 // card names them and waits for his approval beside the page, and a published post's timeline tells it as his "via the
 // assistant". Publishing has no way back in the magazine, so this runs in the setup's teardown, after every scenario
 // that reads the seed's ready posts.
-import { fill, recordWords, words } from './backend';
+import { fill, translated, words } from './forge';
 import { audit, closingPattern, expect, openAssistant, ask, signIn, test } from './support';
 
 const vi = words('vi');
@@ -26,8 +26,8 @@ test('an editor publishes the ready posts through one card, once he approves', a
 
     // A published post's timeline tells the publish as Minh's, under the name that The Forge gives its staff, through the
     // assistant.
-    await page.goto(first!.replace(/\/edit$/, ''));
+    await page.goto(first!.split('?')[0].replace(/\/edit$/, ''));
     await page.getByRole('heading', { name: vi['activity.heading'], exact: true }).scrollIntoViewIfNeeded();
-    const actor = fill(vi['activity.via_assistant'], { name: `Minh Nguyen (${recordWords('vi')['staff.roles.editor']})` });
+    const actor = fill(vi['activity.via_assistant'], { name: `Minh Nguyen (${translated('vi', 'Editor')})` });
     await expect(page.getByText(actor).first()).toBeVisible();
 });

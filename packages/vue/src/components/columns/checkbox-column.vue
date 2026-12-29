@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import type { CheckboxColumn } from '@halogenhq/core';
-import type { ColumnCellProps } from '@/components/columns/column-cell';
-import CellControl from '@/components/columns/cell-control.vue';
-import { useCellWrite } from '@/components/columns/cell-write';
-import Checkbox from '@/components/ui/checkbox.vue';
+import type { CheckboxColumn, ResourceRecord } from '@halogenhq/core';
+import type { CellWrite } from '@halogenhq/core/table';
+import { CellControl, useCellWrite } from '@/components/columns/cell-write';
+import { Checkbox } from '@/components/ui/checkbox';
 
-const { column, value, write } = defineProps<ColumnCellProps<CheckboxColumn>>();
+const { column, value, write } = defineProps<{
+    column: CheckboxColumn;
+    value: unknown;
+    record: ResourceRecord;
+    write?: CellWrite | null;
+}>();
 
 const { error, save, disabled } = useCellWrite(() => write);
 </script>
@@ -17,7 +21,8 @@ const { error, save, disabled } = useCellWrite(() => write);
             :disabled="disabled"
             :aria-label="column.label"
             :aria-invalid="!!error"
-            @checked-change="(checked: string | boolean) => save(checked === true)"
+            class="transition-none"
+            @checked-change="(checked) => save(checked === true)"
         />
     </CellControl>
 </template>

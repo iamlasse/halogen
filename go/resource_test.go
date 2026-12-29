@@ -21,7 +21,7 @@ import (
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest"
-	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/langtest"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 )
@@ -121,7 +121,12 @@ func drafts(t *testing.T) *halogen.Resource[draft, user] {
 }
 
 func list(resource *halogen.Resource[draft, user], query string) schema.TableQuery {
-	return hooks(resource).Query(web.NewRequest(httptest.NewRequest(http.MethodGet, "/admin/drafts?"+query, nil)))
+	read, err := hooks(resource).Query(web.NewRequest(httptest.NewRequest(http.MethodGet, "/admin/drafts?"+query, nil)))
+	if err != nil {
+		panic(err)
+	}
+
+	return read
 }
 
 func TestAListWithoutASortTakesItsDefaultSort(t *testing.T) {
@@ -219,18 +224,38 @@ func TestAResourceRefusesKeyBindingsThatClashOnAPage(t *testing.T) {
 		IndexHeaderActions(action.NewResourceAction(sweep{p})).
 		CreateHeaderActions(action.NewResourceAction(sweep{action.NewKeyBinding(action.KeyS).Primary()})).
 		EditHeaderActions(action.NewRecordAction(archive{action.NewKeyBinding(action.KeyEnter)})).
-		ViewHeaderActions(action.NewRecordAction(archive{action.NewKeyBinding(action.KeyK).Primary()})).
-		ToolbarActions(action.NewResourceAction(sweep{p}))).Boot()
+		ViewHeaderActions(action.NewRecordAction(archive{action.NewKeyBinding(action.KeyK).Primary()}))).Boot()
 	for _, want := range []string{
 		"its list's actions archive and sweep both bind p: give each its own",
 		"its create page's sweep action binds mod+s, which saves the form: give it another key",
 		"its edit page's archive action binds enter, which also presses the focused button",
 		"its View page's archive action binds mod+k, which opens the command palette: give it another key",
-		"its toolbar's sweep action has key bindings, which no shortcut runs",
 	} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("the resource boots without %q: %v", want, err)
 		}
+	}
+}
+
+func TestAResourceKeepsTheKeysOfItsRecordNavigation(t *testing.T) {
+	entries := func() *halogen.Resource[entry, user] {
+		return panels.NewResource[entry]().
+			Policy(open[entry]()).
+			Table(func(e *entry) *table.Table { return table.New(table.NewTextColumn(&e.Title)) }).
+			EditHeaderActions(action.NewRecordAction(archive{action.NewKeyBinding(action.KeyJ)})).
+			ViewHeaderActions(action.NewRecordAction(archive{action.NewKeyBinding(action.KeyK)}))
+	}
+	err := hooks(entries()).Boot()
+	for _, want := range []string{
+		"its edit page's archive action binds j, which opens the next record: give it another key",
+		"its View page's archive action binds k, which opens the previous record: give it another key",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("the resource boots without %q: %v", want, err)
+		}
+	}
+	if err := hooks(entries().WithoutRecordNavigation()).Boot(); err != nil {
+		t.Errorf("a resource without record navigation refuses their keys to its actions: %v", err)
 	}
 }
 
@@ -406,20 +431,17 @@ func TestAFillHookChangesTheEditPageAndNotTheRecord(t *testing.T) {
 }
 
 func TestAListsLabelsFromACatalogReadInTheRequestsLocale(t *testing.T) {
-	ledger := i18n.NewCatalog("ledger", "entry").
-		Messages("en", []byte(`{"entry": "Entry"}`)).
-		Messages("vi", []byte(`{"entry": "Bút toán"}`))
+	ledger := langtest.Words{"Entry": "Bút toán"}
 	resource := panels.NewResource[entry]().
 		Policy(open[entry]()).
 		Table(func(e *entry) *table.Table {
-			return table.New(table.NewTextColumn(&e.Title).Label(ledger.Label("entry")))
+			return table.New(table.NewTextColumn(&e.Title).Label("Entry"))
 		})
 	if err := hooks(resource).Boot(); err != nil {
 		t.Fatal(err)
 	}
-	ctx := laraveltest.New(t, laravel.Options{}).Context()
 	for locale, want := range map[string]string{"en": `"Entry"`, "vi": `"Bút toán"`} {
-		declared, err := hooks(resource).Declared(i18n.WithLocale(ctx, locale))
+		declared, err := hooks(resource).Declared(ledger.In(t, locale))
 		if err != nil {
 			t.Fatal(err)
 		}

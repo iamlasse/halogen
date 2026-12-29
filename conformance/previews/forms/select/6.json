@@ -10,7 +10,7 @@
                 "boolean": true,
                 "name": "featured",
                 "label": "Featured",
-                "required": false
+                "required": true
             }
         ]
     },
@@ -140,5 +140,6 @@
                 "label": "Sport"
             }
         ]
-    }
+    },
+    "open": "featured"
 }

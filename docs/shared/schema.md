@@ -1,112 +1,161 @@
 ---
-title: "Schema structure, identifiers and versioning"
-description: Read a panel's JSON schema, derive identifiers and check which schema changes a renderer or plugin can accept.
-type: reference
-related:
-  - shared/pages
-  - shared/records
-  - shared/renderer-contract
-  - shared/support-policy
+title: Schema
+description: Read the data that describes a resource, name things as the server does, and evaluate the conditions of a field.
 ---
 
-Both editions use the same [wire contract](https://github.com/halogenhq/halogen/blob/main/contract/README.md) for the components a renderer draws, the [page props](pages.md) that carry them and the [records](records.md) they display.
+## Introduction
 
-## Structure
-
-| Definition | What the renderer reads |
-|---|---|
-| `Resource` | Schema version, slug, labels, form, table, infolist and page presentation |
-| `Page` | Schema version, slug, title, form and header actions for a schema page |
-| `Form`, `Infolist` | Fields or entries arranged by layout components |
-| `Table` | Columns, filters, sorting, grouping and actions |
-| `Component`, `Column`, `Filter` | A tagged union whose `component` property selects the definition |
-| `ActionItem` | An action or a group of actions |
-| `Widget` | A stats overview, chart, table or custom widget |
-| `Expr` | A [condition](expressions.md) the browser and server both evaluate |
-
-You'll find these definitions in `contract/v1/schema.schema.json`. The other files in `contract/v1/` describe the page context and related protocols. All use JSON Schema 2020-12 and omit `$id`. Each `$ref` resolves relative to its file, so you can load the contract offline.
-
-This is a complete one-column form. The Inertia page that carries it can supply a record separately.
+The schema is the part of a page that describes your resources, forms and tables. It says which columns a table has, which fields a form has, and when each of them shows. For example, this is a text field of a product:
 
 ```json
 {
-  "columns": { "default": 1 },
-  "components": [
-    { "component": "TextInput", "name": "name", "label": "Name", "required": false }
-  ]
+  "component": "TextInput",
+  "name": "name",
+  "label": "Name",
+  "required": true,
+  "maxLength": 255
 }
 ```
 
-Read `component` first. Here, `TextInput` determines which properties the field requires and which options it accepts. Each built-in has its own definition. A table's filter reads the same way: a `SelectFilter` carries its `options` and `multiple`, and a `QueryFilter` its `form` or its `toggle`.
+The definitions are JSON Schema files in the [contract](https://github.com/halogenhq/halogen/tree/main/contract/v1). If you write TypeScript, you don't have to read them, because `@halogenhq/core` exports a type for each one.
 
-```json
-{ "component": "SelectFilter", "name": "status", "label": "Status", "options": { "pending": "Pending", "shipped": "Shipped" }, "multiple": true }
-```
+## Reading the contract files
 
-## Property names and presence
+The files follow JSON Schema 2020-12. Load each one under its file name, and resolve every `$ref` from the file that holds it. The files have no `$id`.
 
-Schema properties and page props use camelCase. Record attributes keep their column names. Paginator metadata and [query string keys](query.md) use snake_case. For example, the URL uses `per_page` and the page returns `query.perPage`.
+These are the files, with what each one defines:
 
-An optional property can be absent. A nullable property can hold `null`. The list's `recordModal` prop permits both, so these two fragments of a partial response have different effects.
+| File | Defines |
+|---|---|
+| `schema` | Resources, pages, fields, columns, filters, actions and widgets. |
+| `pages`, `shared` | The props of each page, and the props that every page has. |
+| `records`, `paginator`, `query` | Rows, pages of rows, and the state of a list. |
+| `flash`, `errors` | Messages after a save, and answers that report a problem. |
+| `uploads` | Where a file goes, and the answer to it. |
+| `broadcast` | The events that reach an open page. |
+| `catalog`, `icons` | Translated messages and icons. |
+| `assistant`, `screens` | The assistant's conversations and the screens it builds. |
+| `api` | The HTTP API. |
 
-```json
-[
-  {},
-  { "recordModal": null }
-]
-```
+The [contract's README](https://github.com/halogenhq/halogen/blob/main/contract/README.md) explains how the files are written and how to change them.
 
-The first leaves the modal prop untouched. The second clears it. Preserve that distinction when you handle [deferred, optional and once props or partial reloads](pages.md#loading-modes). A required nullable property such as `query.search` must appear even when its value is `null`.
+## Reading a component
 
-Integers range from `-9007199254740991` to `9007199254740991`, inclusive. Counts can't be negative. Send larger [record keys](records.md) as strings.
+A resource or a page holds the forms, infolists, tables, actions and widgets that it uses. Each field, column and filter has a `component` property, which tells you what to draw.
+
+If the value is a built-in name, such as `TextInput`, the contract lists every property that the component may have. Any other name belongs to an application or a plugin. The contract calls these `OpenComponent`, `OpenColumn` and `OpenFilter`. Their own data is in `props`. The author of the component may describe it in a JSON Schema and [check it in a test](../customization/custom-components.md#testing-the-component). The server doesn't check it when it sends the page. A built-in name can't be used for a custom component.
+
+### Properties that are left out
+
+The server leaves out a property that has its default value. A flag is off when it is missing. For example, a table can only be reordered by hand if `reorderable` is there.
+
+Some features are on by default. Their flags start with `without`, so you turn the feature off when you see one. A repeater allows reordering unless `withoutReordering` is `true`.
+
+A missing property and a `null` don't mean the same thing. A guest still has an `auth.user`, and its value is `null`. The contract lists the properties that are always there under `required`.
+
+### Ranges of numbers
+
+A few properties accept only some numbers:
+
+| Property | Accepts |
+|---|---|
+| `firstDayOfWeek` | 0 for Sunday, through 6 for Saturday. |
+| Hour steps | 1 to 23. |
+| Minute and second steps | 1 to 59. |
+| Grid columns, numeric spans, `lineClamp`, the length of a one-time code | 1 or more. |
 
 ## Identifiers
 
-Resource slugs, action IDs, widget names and page and cluster slugs use lowercase ASCII letters and digits with single dashes between words. At boot, the panel rejects invalid identifiers and duplicates within the same scope.
+A resource, page, action or widget has an ID, which appears in URLs and in the schema. The server makes the ID from the name in the code, unless the developer sets one. Every language follows the same rule, so a panel keeps its URLs when it moves from one to another.
 
-Halogen starts with the declared name and leaves out package and module paths. Characters outside letters and digits separate words. A capital after a lowercase letter or digit starts a word. Consecutive capitals stay together unless the last one begins a word with lowercase letters. Digits stay with the preceding word.
+The rule splits a name into words, and writes them in lowercase:
 
-| Declared name | ID | Resource slug |
+1. Take the name without its package. For a page or a cluster, remove `Page` or `Cluster` from its end.
+2. Split where there is anything but a letter or a digit.
+3. Split before a capital letter that follows a lowercase letter or a digit.
+4. In a row of capitals, split before the last one if a lowercase letter follows it.
+
+These examples show the results:
+
+| Name | Used as | Result |
 |---|---|---|
-| `OrderItem` | `order-item` | `order-items` |
-| `HttpLog`, `HTTPLog` | `http-log` | `http-logs` |
-| `Category` | `category` | `categories` |
-| `Person` | `person` | `people` |
-| `Report2024` | `report2024` | `report2024s` |
+| `OrderItem` | Resource | `order-items` |
+| `HTTPLog` | Resource | `http-logs` |
+| `MarkAsShipped` | Action | `mark-as-shipped` |
+| `ReportsPage` | Page | `reports` |
+| `OrderItem` | Label of the model | `order item` |
 
-For a resource slug, Halogen pluralizes the last word using the contract's English rules. Uncountable words such as `staff` and `media` keep their spelling. You can override a derived ID or label by declaring it explicitly.
+A resource uses the plural of the last word. Actions, widgets, pages and clusters keep the name as it is. Labels join the words with spaces, and the menu shows the plural label with capital letters.
 
-Keys derived from labels identify parts of a page. They follow the same word boundaries and retain non-ASCII letters. A tab labelled **Open orders** gets the key `open-orders`. **Bài viết** gives `bài-viết`. Changing the label changes the key.
+An ID holds lowercase letters, digits and single hyphens. It must match `^[a-z0-9]+(-[a-z0-9]+)*$` and be the only one of its kind in its place. If a name can't become an ID, the application doesn't start until the developer sets one.
 
-## Extension points
+Some keys come from a label and not from a name, such as the key of a tab. They keep letters of any language, as in `bài-viết`, and change when the label changes.
 
-Contract objects are closed unless their definition allows extra properties. A built-in component, column or filter rejects unknown properties. `OpenComponent`, `OpenColumn` and `OpenFilter` accept registered names outside the reserved built-ins, with the props every component, column or filter has and props of their own beside them.
+The [naming cases](https://github.com/halogenhq/halogen/blob/main/conformance/vectors/names.json) list more names with their results.
 
-You define the `props` of a [custom field, entry, layout, column or filter](custom-components.md) in its `.schema.json` file. [Custom pages](custom-pages.md) also supply their own props. These extensions leave the surrounding built-in's requirements intact.
+## Versioning [#versioning]
 
-The contract also accepts application data in record attributes, stat values, option form records, rich editor block preview configuration and computed render hook values. Inertia can include protocol metadata alongside `component`, `props` and `url` in the page object.
+The schemas of resources, of dashboards and of the pages that a developer built have a version in `v`, which is `1`. This is a part of a resource:
 
-## Versioning
+```json
+{ "v": 1, "slug": "orders" }
+```
 
-Every resource and schema page carries `v: 1`. This integer identifies the schema independently of the package release and the [documentation line](support-policy.md#documentation-lines). The `0.x` docs cover the latest release and `main` covers development.
+Before Halogen 1.0, a minor release may change the contract without changing this number. Use the same release for the server and for the renderer, as the [support policy](../prologue/support-policy.md) explains.
 
-**Before 1.0**, a minor release can rename or remove properties within v1 without overlap. Matching `v` values alone don't guarantee compatibility. Use packages from the same release and check its upgrade guide. For example, [the 0.3 guide](../rust/upgrade/0-3.md#schema-flags) maps a repeater's `"addable": false` to `"withoutAdding": true`. Both forms use schema version 1.
+From 1.0, version 1 only grows. A release may add an optional property, and older renderers ignore it. Removing or renaming a property, requiring it, allowing fewer values or changing its meaning needs another version.
 
-**At 1.0**, the v1 corpus freezes. From then on, optional properties, additional built-ins and values in open sets can extend the same schema version. Removing or renaming a property, making it required, narrowing its type or changing its meaning requires the next schema version. That change ships in a major product release with its own contract directory, such as `contract/v2/`. Existing v1 cases and checksums stay intact.
+## Expressions [#expressions]
 
-| Participant | Schema versions |
+An expression is a condition that both the browser and the server can check. A field may have one in `visibleWhen`, `hiddenWhen`, `requiredWhen` or `disabledWhen`. This one is true when the product has at least one unit in stock:
+
+```json
+{ "op": "gte", "field": "stock", "than": { "value": 1 } }
+```
+
+`op` names the test, and `field` the field to read. A field that the form doesn't have counts as `null`. For a translatable field, read the text in the first content locale.
+
+These are the operators:
+
+| Operator | True when |
 |---|---|
-| Backend | Writes its own version. |
-| Renderer | Reads its own version, N, and the preceding version, N-1. The [frontend conformance suite](frontend-conformance.md) checks the corpus for each supported version. |
-| Plugin | Reads only its declared version. Its prebuilt bundle uses one release of `@halogenhq/core`. A bundle built for N-1 hasn't been tested against N output. |
+| `isTrue` | The value is `true`. |
+| `filled` | The value isn't `null`, [blank text](#comparing-values), an empty list or an empty object. `false` and `0` are filled. |
+| `eq` | The value equals `value`. |
+| `isIn` | The value is one of `values`. For a list, one of its items is. |
+| `gt` | The value is greater than `than`. |
+| `gte` | The value is greater than `than`, or equal to it. |
+| `lt` | The value is less than `than`. |
+| `lte` | The value is less than `than`, or equal to it. |
+| `contains` | The text contains `value`. |
+| `startsWith` | The text starts with `value`. |
+| `countGt` | The list has more than `count` items. |
+| `and`, `or` | All, or any, of `exprs` are true. |
+| `not` | `expr` is false. |
 
-A renderer built for N can draw pages from an N-1 backend during an upgrade. At boot, the panel checks the versions declared by the [renderer](renderer-contract.md#schema-version), each [plugin](support-policy.md#why-a-plugins-schema-version-must-equal-halogens) and each [asset module](asset-module-contract.md#declared-manifests). Plugin modules must declare a version. An application's own module can omit it. Any declared version that differs from the backend's prevents the panel from booting.
+### Comparing values
 
-The contract supplies the generated TypeScript types in `@halogenhq/core`. Presence cases check omission, `null` and supplied values. Builder parity checks each declaration against the schema corpus, and renderer conformance checks what each case draws.
+The four comparisons take `than`, which holds a fixed `value` or the name of another `field`. For example, an end date must come after its start date:
 
-## See also
+```json
+{ "op": "gt", "field": "ends_at", "than": { "field": "starts_at" } }
+```
 
-- [Declarations and renderers](../rust/concepts/schema-and-renderers.md) (explanation)
-- [Implement a renderer](write-a-renderer.md) (how-to)
-- [What plugins and themes rely on](support-policy.md#what-plugins-and-themes-rely-on) (reference)
-- [Frontend conformance](frontend-conformance.md) (testing)
+They compare numbers with numbers and dates with dates. If the two values are of different kinds, the test is false.
+
+- **Numbers.** A decimal may arrive as text, such as `"12.50"`. Compare it as a number, also in `eq` and `isIn`. The text may have a minus, digits and a decimal part.
+- **Lists and objects.** `eq` compares them item by item.
+- **Two texts.** `eq` and `isIn` compare them as they are, so `"1.0"` and `"1"` are different.
+- **Dates.** A date such as `2026-12-22` counts as midnight. A date with a time may have seconds with up to nine decimals, and a `Z` at the end. It can't have another offset.
+- **Text.** `contains` and `startsWith` tell capital letters from lowercase ones.
+- **Blank text.** A text is blank when it only has characters with the Unicode property `White_Space`. The `trim` method of JavaScript uses a slightly different set, so call `isBlankText` from core.
+
+### Applying the conditions of a form
+
+A field is hidden when its `visibleWhen` is false or its `hiddenWhen` is true. `requiredWhen` and `disabledWhen` don't hide it.
+
+A disabled field is never sent. A hidden field isn't sent either, unless it has `dehydratedWhenHidden`. A field that isn't sent counts as `null` for the other conditions, so hiding one field may hide another. Evaluate the form again until nothing changes.
+
+The conditions that hide or disable fields can't depend on each other in a circle. If they do, the application doesn't start, and the error names the fields. Your renderer still needs a limit, in case a form never settles. Stop after one round more than the form has fields. Then disable the fields that still change and leave them out. The server refuses such a save with a `422`.
+
+In core, `fieldState` evaluates the conditions of one field, and `createFormSession` applies them to the whole form. The shared cases for [expressions](https://github.com/halogenhq/halogen/blob/main/conformance/vectors/expr-cases.json) and for [whole forms](https://github.com/halogenhq/halogen/blob/main/conformance/vectors/field-state-cases.json) test them in every language.

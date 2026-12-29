@@ -1,0 +1,25 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Callout",
+                "heading": "Check the shipping address",
+                "description": "Confirm the ZIP code before buying a label.",
+                "status": "warning"
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 263,
+        "number": "10263"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

@@ -14,10 +14,20 @@ use crate::schema::props::{SavedView, TableState};
 /// A view is the user's own, or shared with the team. Each query that changes one view, by its
 /// `id`, fails with a `404` when the user owns no view of the list with that `id`, as when it is
 /// another user's, shared or not.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't keep the saved views of a `{U}`",
+    label = "derive `halogen::SavedViewStore` for this `#[model]`",
+    note = "add `#[derive(halogen::SavedViewStore)]` and `#[saved_view(user = {U})]` to `{Self}`, or run \
+            `halogen:install --saved-views`, which writes the model and its migration"
+)]
 pub trait SavedViewStore<U>: Send + Sync + 'static {
     /// The views of the list that the user may apply, their own first and then those that others
     /// share, each in name order. Their states are as stored, before the table's whitelist.
     fn views(user: &U, panel: &str, resource: &str) -> impl Future<Output = laravel::Result<Vec<SavedView>>> + Send;
+
+    /// The views of every list of the panel that the user may apply, each with the path of its list, in
+    /// the order of [`views`](Self::views).
+    fn all_views(user: &U, panel: &str) -> impl Future<Output = laravel::Result<Vec<(String, SavedView)>>> + Send;
 
     /// The view of the list that the user marked as their default, if any.
     fn default_view(
@@ -65,6 +75,7 @@ pub trait SavedViewStore<U>: Send + Sync + 'static {
 
 /// A view that a user saves.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct NewSavedView {
     /// The view's name.
     pub name: String,
@@ -76,8 +87,21 @@ pub struct NewSavedView {
     pub is_default: bool,
 }
 
+impl NewSavedView {
+    /// A view named `name` that is the user's own, and not their default.
+    pub fn new(name: impl Into<String>, state: TableState) -> Self {
+        Self {
+            name: name.into(),
+            state,
+            shared: false,
+            is_default: false,
+        }
+    }
+}
+
 /// What a user changes of one of their views: each `Some` field, and nothing else.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct SavedViewChanges {
     /// The view's new name.
     pub name: Option<String>,
@@ -91,6 +115,8 @@ pub struct SavedViewChanges {
 
 pub(crate) trait UserSavedViews<U>: Send + Sync {
     fn views<'a>(&self, user: &'a U, panel: &'a str, resource: &'a str) -> BoxFuture<'a, Vec<SavedView>>;
+
+    fn all_views<'a>(&self, user: &'a U, panel: &'a str) -> BoxFuture<'a, Vec<(String, SavedView)>>;
 
     fn default_view<'a>(&self, user: &'a U, panel: &'a str, resource: &'a str) -> BoxFuture<'a, Option<SavedView>>;
 
@@ -115,6 +141,10 @@ struct Store<S, U>(PhantomData<fn() -> (S, U)>);
 impl<S: SavedViewStore<U> + laravel::model::Model, U: Sync + 'static> UserSavedViews<U> for Store<S, U> {
     fn views<'a>(&self, user: &'a U, panel: &'a str, resource: &'a str) -> BoxFuture<'a, Vec<SavedView>> {
         Box::pin(S::views(user, panel, resource))
+    }
+
+    fn all_views<'a>(&self, user: &'a U, panel: &'a str) -> BoxFuture<'a, Vec<(String, SavedView)>> {
+        Box::pin(S::all_views(user, panel))
     }
 
     fn default_view<'a>(&self, user: &'a U, panel: &'a str, resource: &'a str) -> BoxFuture<'a, Option<SavedView>> {

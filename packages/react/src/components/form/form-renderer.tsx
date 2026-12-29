@@ -1,5 +1,4 @@
 import {
-    fieldState,
     hasError,
     isBuiltin,
     isContent,
@@ -11,7 +10,6 @@ import {
     isRelated,
     placement,
     shownComponents,
-    shownFields,
     unreachable,
     type Component,
     type BuiltinComponent,
@@ -25,52 +23,63 @@ import {
     type FieldState,
     type Flex,
     type FormField,
-    type FormSnapshot,
     type FormStore,
-    type FormValues,
     type LayoutComponent,
-    type Operation,
     type OptionLabels,
     type RelatedLayout,
     type ResponsiveCount,
-    type Tab,
 } from '@halogenhq/core';
-import { pageCards } from '@halogenhq/core/page-cards';
+import { inShownLocale, isTranslatable, onPage, shownLocales } from '@halogenhq/core/form-control';
+import {
+    flexItem,
+    fieldNames,
+    isCardHidden,
+    isHidden,
+    isToggleRow,
+    sectionHeadings,
+    tabCount,
+} from '@halogenhq/core/form-layout';
 import { gridColumns, gridItem, type PerSize } from '@halogenhq/core/grid';
+import { CARD_WIDTH, isSectionCard, pageCards, sharedZone, type PageCard } from '@halogenhq/core/page-cards';
+import { isBlank } from '@halogenhq/core/table';
+import type { FormFiles } from '@halogenhq/core/upload';
 import { router } from '@inertiajs/react';
-import { memo, type CSSProperties, type ReactNode, useEffect, useMemo, useRef } from 'react';
+import { Fragment, memo, type CSSProperties, type ReactNode, use, useEffect, useMemo, useRef } from 'react';
 import { Suspense } from '@/components/suspense';
 import { ActionsRow, FormActionsProvider } from '@/components/fields/form-actions';
+import { LabelsInside } from '@/components/fields/field-label';
 import { GridLayout } from '@/components/fields/grid';
 import * as section from '@/components/fields/section';
-import { chunks, entryChunk, preload } from '@/components/form/form-chunks';
+import { ZoneContext } from '@/components/fields/zone-context';
+import { chunks, preload } from '@/components/form/form-chunks';
 import {
     BuiltinField,
     HostField,
     inGroup,
     inlineLabel,
     ListField,
-    onPage,
     RangeField,
+    ZoneItem,
     type FormContext,
-    type FormFiles,
     type ListComponent,
 } from '@/components/form/form-field';
 import { UnknownComponent } from '@/components/host-component';
-import * as callout from '@/components/layouts/callout';
-import * as content from '@/components/layouts/content';
 import { CustomLayoutView } from '@/components/layouts/custom-layout';
 import * as fieldset from '@/components/layouts/fieldset';
-import * as flex from '@/components/layouts/flex';
+import { FlexLayout } from '@/components/layouts/flex';
 import * as fusedGroup from '@/components/layouts/fused-group';
+import { StaticContentView } from '@/components/layouts/static-content';
 import { TableOfContents } from '@/components/layouts/table-of-contents';
-import { SectionBody } from '@/components/patterns/section';
+import { ASIDE_COLUMN, CARD_COLUMN, InCard, SectionBody, SectionCard } from '@/components/patterns/section';
+import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useFocusFirstError } from '@/hooks/use-focus-first-error';
+import { HostFormProvider } from '@/hooks/use-form-context';
 import { useFormField, useFormSelector } from '@/hooks/use-form-store';
 import { useItemContext } from '@/hooks/use-item-context';
 import { useKept } from '@/hooks/use-kept';
 import { cn } from '@/lib/cn';
+import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
 import { chunks as pageChunks } from '@/lib/page-chunks';
 
@@ -98,6 +107,8 @@ type Props = {
     fillsPage?: boolean;
     // Focused in place of the schema's `autofocus` field, as the field the user was in before the bundle ran.
     autofocus?: string;
+    // A link at the end of a field's label line, by the field's name. It follows the field in the tab order.
+    labelLinks?: Record<string, ReactNode>;
     // One row that wraps instead of the form's grid, each field as wide as its control, as a page header's filters.
     row?: boolean;
 };
@@ -108,7 +119,7 @@ const formColumns: ResponsiveCount = { default: 1, md: 2 };
 const AiAccessContent = lazyExport(chunks.AiAccess, 'AiAccessContent');
 const TabsLayout = lazyExport(chunks.Tabs, 'TabsLayout');
 const WizardLayout = lazyExport(chunks.Wizard, 'WizardLayout');
-const EntryView = lazyExport(entryChunk, 'EntryView');
+const EntryView = lazyExport(chunks.entry, 'EntryView');
 // The assistant's suggestion for a field, which only a form that got one loads.
 const FieldSuggestion = lazyExport(() => import('@/components/form/suggestions'), 'FieldSuggestion');
 // Only a form with translatable fields shows it.
@@ -129,11 +140,13 @@ export function FormRenderer({
     tableOfContents,
     fillsPage,
     autofocus,
+    labelLinks,
     row = false,
 }: Props) {
     const components = useFormSelector(store, (form) => form.components);
     const operation = useFormSelector(store, (form) => form.operation);
-    const processing = useFormSelector(store, (form) => form.processing);
+    // The form's own save moves no focus, since the user goes on typing.
+    const submitting = useFormSelector(store, (form) => form.processing && form.autosave !== 'saving');
     const failed = useFormSelector(store, (form) => Object.keys(form.errors).length > 0);
     const focused = useFormSelector(store, (form) => form.fields.find((field) => field.autofocus)?.name);
     const translates = useFormSelector(store, (form) => form.locales !== undefined);
@@ -147,19 +160,25 @@ export function FormRenderer({
         files,
     });
     const context = useMemo<FormContext>(
-        () => ({ ...given, store, operation, renderItems }),
-        [given, store, operation],
+        () => ({ ...given, store, operation, labelLinks, renderItems }),
+        [given, store, operation, labelLinks],
     );
     const root = useRef<HTMLDivElement>(null);
-    useFocusFirstError(root, processing, failed);
+    const beside = use(InCard) === 'beside';
+    useFocusFirstError(root, submitting, failed);
     useAutofocus(operation === 'view' ? undefined : (autofocus ?? focused));
-    useEffect(() => preload(components, operation), [components, operation]);
+    useEffect(() => void preload(components, operation), [components, operation]);
     const fields = row ? (
-        <div ref={root} data-halogen-form="" className="flex min-w-0 flex-wrap items-end gap-x-field-x gap-y-field">
+        <div
+            ref={root}
+            data-halogen-form=""
+            data-operation={context.operation}
+            className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2"
+        >
             <Items components={components} columns={context.columns} fallback="full" context={context} wraps />
         </div>
     ) : (
-        <GridLayout ref={root} columns={context.columns} data-halogen-form="">
+        <GridLayout ref={root} columns={context.columns} data-halogen-form="" data-operation={context.operation}>
             {fillsPage ? (
                 <Cards components={components} context={context} />
             ) : (
@@ -167,12 +186,14 @@ export function FormRenderer({
             )}
         </GridLayout>
     );
-    // The translatable fields show one content locale at a time, which the switcher above them picks.
+    // The translatable fields show one content locale, or two side by side, which the switcher above them picks.
     const form = translates ? (
-        <div className="flex flex-col gap-field">
-            <Suspense fallback={<Skeleton className="h-control w-48" />}>
-                <LocaleSwitcher store={store} inAddress={fillsPage} />
-            </Suspense>
+        <div className="flex flex-col gap-3 sm:gap-5">
+            <div className={cn('empty:hidden', beside && CARD_COLUMN)}>
+                <Suspense fallback={<Skeleton className="h-7 w-48" />}>
+                    <LocaleSwitcher store={store} inAddress={fillsPage} />
+                </Suspense>
+            </div>
             {fields}
         </div>
     ) : (
@@ -180,16 +201,20 @@ export function FormRenderer({
     );
     return (
         <FormActionsProvider value={store}>
-            {tableOfContents ? (
-                <div className="@container/form">
-                    <div className="flex flex-col gap-sections">
-                        <Contents store={store} />
-                        {form}
-                    </div>
-                </div>
-            ) : (
-                form
-            )}
+            <HostFormProvider value={store}>
+                <LabelsInside value={row}>
+                    {tableOfContents ? (
+                        <div className="@container/form">
+                            <div className="flex flex-col gap-3 sm:gap-5">
+                                <Contents store={store} />
+                                {form}
+                            </div>
+                        </div>
+                    ) : (
+                        form
+                    )}
+                </LabelsInside>
+            </HostFormProvider>
         </FormActionsProvider>
     );
 }
@@ -197,7 +222,7 @@ export function FormRenderer({
 // A form whose sections sit beside each other in a row, from its flex's size, shows them all at once and hides it. It
 // stays in the form's chunk: a chunk of its own would cost Edit a request for about a kilobyte.
 function Contents({ store }: { store: FormStore }) {
-    const headings = useFormSelector(store, (form) => sectionHeadings(form.components, form, form.operation));
+    const headings = useFormSelector(store, (form, shown) => sectionHeadings(form.components, shown, form.operation));
     const row = useFormSelector(store, (form) =>
         form.components.find(
             (component): component is Extract<typeof component, { component: 'Flex' }> =>
@@ -210,9 +235,11 @@ function Contents({ store }: { store: FormStore }) {
 // In a grid of their own columns, one column each.
 function renderItems(components: Component[], columns: PerSize<number>, context: FormContext) {
     return (
-        <GridLayout columns={columns}>
-            <Items components={components} columns={columns} fallback={1} context={context} />
-        </GridLayout>
+        <HostFormProvider value={context.store}>
+            <GridLayout columns={columns}>
+                <Items components={components} columns={columns} fallback={1} context={context} />
+            </GridLayout>
+        </HostFormProvider>
     );
 }
 
@@ -227,6 +254,8 @@ const Items = memo(function Items({
     context,
     flex: row,
     wraps = false,
+    className: held,
+    toggleRows = false,
 }: {
     components: Component[];
     columns: PerSize<number>;
@@ -234,18 +263,33 @@ const Items = memo(function Items({
     context: FormContext;
     flex?: Flex;
     wraps?: boolean;
+    className?: string;
+    // Draws a toggle that spans the grid as a row of the card, its control at the end.
+    toggleRows?: boolean;
 }) {
     const placeOf = (component: Component): Place => {
-        if (wraps) return { className: 'min-w-column max-w-full' };
-        if (row) return { className: flex.flexItem(row, component as { grow?: boolean | null }) };
+        if (wraps) return { className: 'max-w-full' };
+        if (row) return { className: flexItem(row, component as { grow?: boolean | null }) };
         const { className, style } = gridItem(
             columns,
             isBuiltin(component) ? placement(component) : component,
             fallback,
         );
-        return { className, style: style as CSSProperties };
+        return {
+            className: cn(className, held, toggleRows && isToggleRow(component, fallback) && 'toggle-row'),
+            style: style as CSSProperties,
+        };
     };
-    return shownComponents(components, context.operation).map((component, index) => {
+    const zone = useMemo(
+        () => (row || wraps || context.operation === 'view' ? undefined : sharedZone(components, context.operation)),
+        [row, wraps, components, context.operation],
+    );
+    const zoneId = zone && `${context.idPrefix ?? ''}${zone.inputs[0].name}-time-zone`;
+    const shared = useMemo(
+        () => (zone ? { id: zoneId!, timezone: zone.inputs[0].timezone ?? null } : null),
+        [zone, zoneId],
+    );
+    const item = (component: Component, index: number) => {
         const place = placeOf(component);
         if (isCustomField(component)) {
             return <FieldItem key={component.name} component={component} place={place} context={context} />;
@@ -282,40 +326,88 @@ const Items = memo(function Items({
             default:
                 return <FieldItem key={component.name} component={component} place={place} context={context} />;
         }
+    };
+    const items = shownComponents(components, context.operation).flatMap((component, index) => {
+        const shown = item(component, index);
+        if (component !== zone?.after) return [shown];
+        const { className, style } = gridItem(columns, {}, fallback);
+        return [
+            shown,
+            <ZoneItem
+                key="time-zone"
+                id={zoneId!}
+                inputs={zone.inputs}
+                context={context}
+                className={cn('min-w-0', className)}
+                style={style as CSSProperties}
+            />,
+        ];
     });
+    return <ZoneContext value={shared}>{items}</ZoneContext>;
 });
 
 type ItemProps<C> = { component: C; place: Place; context: FormContext };
 
-function FieldItem({
-    component,
-    place,
-    context,
-}: ItemProps<CustomField | Exclude<FieldComponent, ListComponent | { component: 'Hidden' }>>) {
+type SingleField = CustomField | Exclude<FieldComponent, ListComponent | { component: 'Hidden' }>;
+
+// Fields joined into one control have no room for a second locale.
+function FieldItem(props: ItemProps<SingleField>) {
+    const { component, context } = props;
+    const second = useFormSelector(context.store, (form) =>
+        isTranslatable(component) && !context.fused ? form.secondLocale : null,
+    );
+    return second === null ? <OneField {...props} /> : <TwoLocales {...props} second={second} />;
+}
+
+function OneField({ component, place, context }: ItemProps<SingleField>) {
+    const t = useTranslator();
     const field = useFormField(context.store, component.name);
+    const locales = useFormSelector(context.store, shownLocales);
     const { state, error } = field;
+    const shown = <C extends SingleField>(given: C) =>
+        inGroup(inShownLocale(onPage(given, context.operation, state.required), locales, t), context);
     return (
         <FieldBox component={component} state={state} error={error} place={place} context={context}>
             {isCustomField(component) ? (
-                <HostField
-                    component={inGroup(onPage(component, context.operation, state.required), context)}
-                    field={field}
-                    context={context}
-                />
+                <HostField component={shown(component)} field={field} context={context} />
             ) : (
-                <BuiltinField
-                    component={inGroup(onPage(component, context.operation, state.required), context)}
-                    field={field}
-                    context={context}
-                />
+                <BuiltinField component={shown(component)} field={field} context={context} />
             )}
         </FieldBox>
     );
 }
 
+// The field in the form's locale and in the `second` one, side by side where the row has room for both. The row is the
+// form's whole width, whatever part of it the field takes alone.
+function TwoLocales({ component, place, context, second }: ItemProps<SingleField> & { second: string }) {
+    const { store, idPrefix = '' } = context;
+    const hidden = useFormSelector(store, (_, shown) => shown.getField(component.name).state.hidden);
+    const beside = useMemo(
+        () => ({ ...context, store: store.inLocale(second), idPrefix: `${idPrefix}${second}.` }),
+        [context, store, idPrefix, second],
+    );
+    return (
+        <div
+            hidden={hidden}
+            data-halogen-locales=""
+            className={cn('@container/locales min-w-0', place.className, 'col-span-full!')}
+            style={place.style}
+        >
+            <div className="grid items-start gap-x-4 gap-y-5 @lg/locales:grid-cols-2">
+                <OneField component={component} place={NO_PLACE} context={context} />
+                <FormActionsProvider value={beside.store}>
+                    <OneField component={component} place={NO_PLACE} context={beside} />
+                </FormActionsProvider>
+            </div>
+        </div>
+    );
+}
+
+const NO_PLACE: Place = {};
+
 function ListItem({ component, place, context }: ItemProps<ListComponent>) {
     const { store, operation } = context;
-    const state = useFormSelector(store, () => store.getField(component.name).state);
+    const state = useFormSelector(store, (_, shown) => shown.getField(component.name).state);
     const error = useFormSelector(store, (form) => form.errors[component.name]);
     const { required } = state;
     const shown = useMemo(
@@ -337,16 +429,18 @@ function FieldBox({
     context,
     children,
 }: ItemProps<FormField> & { state: FieldState; error?: string; children: ReactNode }) {
-    const suggested = useFormSelector(context.store, () => !!context.store.getField(component.name).suggestion);
+    const suggested = useFormSelector(context.store, (_, shown) => !!shown.getField(component.name).suggestion);
+    const link = context.labelLinks?.[component.name];
     return (
         <div
             hidden={state.hidden}
             data-halogen-field={component.component}
             data-halogen-state={error ? 'invalid' : 'valid'}
-            className={cn('min-w-0', inlineLabel(component, context), place.className)}
+            className={cn('min-w-0', link != null && 'relative', inlineLabel(component, context), place.className)}
             style={place.style}
         >
             {children}
+            {link != null && <span className="absolute end-0 top-0 flex h-5 items-center">{link}</span>}
             {suggested && (
                 <Suspense fallback={null}>
                     <FieldSuggestion
@@ -361,15 +455,15 @@ function FieldBox({
 }
 
 function EntryItem({ component, place, context }: ItemProps<EntryComponent | CustomEntry>) {
-    const value = useFormSelector(context.store, (form) => form.record?.[component.name]);
+    const record = useFormSelector(context.store, (form) => form.record);
     return (
         <div className={cn('min-w-0', place.className)} style={place.style}>
-            <Suspense fallback={<Skeleton className="h-control" />}>
+            <Suspense fallback={<Skeleton className="h-8" />}>
                 <EntryView
                     component={component}
-                    value={value}
+                    value={record?.[component.name]}
+                    values={record}
                     url={context.entryUrls[component.name]}
-                    inForm={context.operation !== 'view'}
                 />
             </Suspense>
         </div>
@@ -378,7 +472,7 @@ function EntryItem({ component, place, context }: ItemProps<EntryComponent | Cus
 
 function CustomLayoutItem({ component, place, context }: ItemProps<CustomLayout>) {
     const { store, operation } = context;
-    const hidden = useFormSelector(store, (form) => isHidden(component, form, operation));
+    const hidden = useFormSelector(store, (_, shown) => isHidden(component, shown, operation));
     // Each component it holds is a slot of its own, in a grid of one column.
     const slots = useMemo(
         () =>
@@ -398,7 +492,7 @@ function CustomLayoutItem({ component, place, context }: ItemProps<CustomLayout>
 // too.
 function LayoutItem({ component, place, context }: ItemProps<LayoutComponent>) {
     const { store, operation } = context;
-    const hidden = useFormSelector(store, (form) => isHidden(component, form, operation));
+    const hidden = useFormSelector(store, (_, shown) => isHidden(component, shown, operation));
     const inlines = 'inlineLabel' in component && !!component.inlineLabel;
     const inner = useMemo(() => (inlines ? { ...context, inlineLabel: true } : context), [inlines, context]);
     return (
@@ -427,7 +521,8 @@ function RelatedRecord({ component, context }: { component: RelatedLayout; conte
 }
 
 function ContentItem({ component, place, context }: ItemProps<ContentComponent>) {
-    const hidden = useFormSelector(context.store, (form) => isHiddenByConditions(component, form.submitted));
+    const { store, operation } = context;
+    const hidden = useFormSelector(store, (_, shown) => isHidden(component, shown, operation));
     return (
         <div hidden={hidden} className={cn('min-w-0', place.className)} style={place.style}>
             <Content component={component} />
@@ -436,34 +531,68 @@ function ContentItem({ component, place, context }: ItemProps<ContentComponent>)
 }
 
 // Core's `pageCards`: a component that draws its own card shows as it is, and each run of the others sits in a card of
-// its own, where a section is drawn flat.
+// its own, where a section is drawn flat. In a card that holds the whole form, a line parts them. Where the sections have
+// their titles beside that card, what is no section stands in its column.
 function Cards({ components, context }: { components: Component[]; context: FormContext }) {
-    const { operation, columns } = context;
+    const { store, operation, columns } = context;
     const cards = useMemo(() => pageCards(components, operation), [components, operation]);
     const nested = useNested(context);
-    return cards.map((card, index) =>
-        card.framed ? (
-            <Items key={index} components={card.components} columns={columns} fallback="full" context={context} />
-        ) : (
-            <Card key={index} components={card.components} context={nested} />
-        ),
+    const inCard = use(InCard);
+    const first = useFormSelector(store, (_, shown) =>
+        cards.findIndex((card) => !isCardHidden(card, shown, operation)),
+    );
+    return cards.map((card, index) => (
+        <Fragment key={index}>
+            {inCard && index > first && <CardSeparator card={card} context={context} />}
+            {inCard === 'beside' && isSectionCard(card) ? (
+                <Items components={card.components} columns={columns} fallback="full" context={context} />
+            ) : inCard === 'beside' && card.framed ? (
+                <div className={cn('col-span-full min-w-0', CARD_COLUMN)}>
+                    <InCard value>
+                        <GridLayout columns={columns}>
+                            <Items components={card.components} columns={columns} fallback="full" context={context} />
+                        </GridLayout>
+                    </InCard>
+                </div>
+            ) : card.framed ? (
+                <Items
+                    components={card.components}
+                    columns={columns}
+                    fallback="full"
+                    context={context}
+                    className={card.fills ? undefined : CARD_WIDTH}
+                />
+            ) : (
+                <Card card={card} context={nested} />
+            )}
+        </Fragment>
+    ));
+}
+
+function CardSeparator({ card, context }: { card: PageCard; context: FormContext }) {
+    const empty = useFormSelector(context.store, (_, shown) => isCardHidden(card, shown, context.operation));
+    const beside = use(InCard) === 'beside';
+    return empty ? null : (
+        <div className={cn('col-span-full', beside && ASIDE_COLUMN)}>
+            <Separator />
+        </div>
     );
 }
 
-function Card({ components, context }: { components: Component[]; context: FormContext }) {
-    const { store, operation, columns } = context;
-    const hidden = useFormSelector(store, (form) =>
-        components.every((component) => isHidden(component, form, operation)),
-    );
+function Card({ card, context }: { card: PageCard; context: FormContext }) {
+    const { components, fills } = card;
+    const { store, columns } = context;
+    const hidden = useFormSelector(store, (_, shown) => isCardHidden(card, shown, context.operation));
+    const beside = use(InCard) === 'beside';
     return (
-        <div hidden={hidden} className="col-span-full min-w-0">
-            <div data-halogen-card="" className="section-card">
+        <div hidden={hidden} className={cn('col-span-full min-w-0', beside ? CARD_COLUMN : !fills && CARD_WIDTH)}>
+            <SectionCard>
                 <SectionBody>
                     <GridLayout columns={columns}>
                         <Items components={components} columns={columns} fallback="full" context={context} />
                     </GridLayout>
                 </SectionBody>
-            </div>
+            </SectionCard>
         </div>
     );
 }
@@ -483,7 +612,7 @@ function Layout({ component, context }: { component: LayoutComponent; context: F
             return <OwnColumns components={component.children} columns={component.columns} context={context} />;
         case 'Flex':
             return (
-                <flex.FlexLayout component={component}>
+                <FlexLayout component={component} className="controls-fill">
                     <Items
                         components={component.children}
                         columns={context.columns}
@@ -491,7 +620,7 @@ function Layout({ component, context }: { component: LayoutComponent; context: F
                         context={context}
                         flex={component}
                     />
-                </flex.FlexLayout>
+                </FlexLayout>
             );
         case 'Fieldset':
             return (
@@ -520,10 +649,12 @@ function LaidOut({
     components,
     columns: own,
     context,
+    toggleRows,
 }: {
     components: Component[];
     columns?: ResponsiveCount;
     context: FormContext;
+    toggleRows?: boolean;
 }) {
     const columns = useMemo(
         () => (own && Object.keys(own).length > 0 ? gridColumns(own) : context.columns),
@@ -536,6 +667,7 @@ function LaidOut({
                 columns={columns}
                 fallback={columns === context.columns ? 'full' : 1}
                 context={context}
+                toggleRows={toggleRows}
             />
         </GridLayout>
     );
@@ -569,7 +701,12 @@ function FormSection({ component, context }: { component: SectionComponent; cont
             saving={saving}
             nested={context.nested}
         >
-            <LaidOut components={component.children} columns={component.columns} context={nested} />
+            <LaidOut
+                components={component.children}
+                columns={component.columns}
+                context={nested}
+                toggleRows={!!component.aside && operation !== 'view'}
+            />
         </section.SectionLayout>
     );
 }
@@ -580,10 +717,16 @@ function FormFusedGroup({ component, context }: { component: FusedGroupComponent
     const errors = useFormSelector(store, (form) =>
         names.flatMap((name) => (hasError(form.errors, name) ? [form.errors[name]] : [])),
     );
+    const blank = useFormSelector(store, (form) => names.every((name) => isBlank(form.values[name])));
     const columns = useMemo(() => fusedGroup.rowColumns(component), [component]);
     const fused = useMemo(() => ({ ...context, fused: true }), [context]);
     return (
-        <fusedGroup.FusedGroupLayout component={component} errors={errors}>
+        <fusedGroup.FusedGroupLayout
+            component={component}
+            errors={errors}
+            readOnly={operation === 'view'}
+            blank={blank}
+        >
             <OwnColumns components={component.children} columns={columns} context={fused} />
         </fusedGroup.FusedGroupLayout>
     );
@@ -593,7 +736,7 @@ function FormTabs({ component, context }: { component: TabsComponent; context: F
     const nested = useNested(context);
     const inner = (component.contained ?? true) ? nested : context;
     const tabs = useParts(component.children as Component[], isTab, context);
-    const counts = useFormSelector(context.store, (form) => tabs.map(({ part }) => badgeCount(part, form.values)));
+    const counts = useFormSelector(context.store, (form) => tabs.map(({ part }) => tabCount(part, form.values)));
     return (
         <Suspense fallback={<LayoutPlaceholder />}>
             <TabsLayout
@@ -648,33 +791,17 @@ function useParts<Part extends TabComponent | StepComponent>(
                 .map((part) => ({ part, fields: fieldNames(part.children, operation) })),
         [children, isPart, operation],
     );
-    const hidden = useFormSelector(store, (form) => parts.map(({ part }) => isHidden(part, form, operation)));
+    const hidden = useFormSelector(store, (_, shown) => parts.map(({ part }) => isHidden(part, shown, operation)));
     const errors = useFormSelector(store, (form) =>
         parts.map(({ fields }) => fields.filter((name) => hasError(form.errors, name)).length),
     );
     return parts.map((part, index) => ({ ...part, errors: errors[index] })).filter((_, index) => !hidden[index]);
 }
 
-function fieldNames(components: Component[], operation: Operation): string[] {
-    return shownFields(components, operation).map(({ name }) => name);
-}
-
 function Content({ component }: { component: ContentComponent }) {
     switch (component.component) {
-        case 'Callout':
-            return <callout.CalloutView component={component} />;
         case 'Actions':
             return <ActionsRow actions={component.actions} />;
-        case 'EmptyState':
-            return <content.EmptyStateView component={component} />;
-        case 'Text':
-            return <content.TextView component={component} />;
-        case 'Icon':
-            return <content.IconView component={component} />;
-        case 'Image':
-            return <content.ImageView component={component} />;
-        case 'UnorderedList':
-            return <content.UnorderedListView component={component} />;
         case 'AiAccess':
             return (
                 <Suspense fallback={null}>
@@ -682,48 +809,8 @@ function Content({ component }: { component: ContentComponent }) {
                 </Suspense>
             );
         default:
-            return unreachable(component);
+            return <StaticContentView component={component} />;
     }
-}
-
-// Over the values that the form submits.
-function isHiddenByConditions(component: LayoutComponent | CustomLayout | ContentComponent, values: FormValues) {
-    return 'visibleWhen' in component || 'hiddenWhen' in component ? fieldState(component, values).hidden : false;
-}
-
-// A layout every one of whose components hides is hidden too, so that no empty layout shows.
-function isHidden(component: Component, form: FormSnapshot, operation: Operation): boolean {
-    const { states, submitted } = form;
-    if (isCustomField(component)) return states.get(component.name)?.hidden ?? false;
-    if (isBuiltin(component) && isRelated(component)) {
-        return states.get(component.relationship.name)?.hidden ?? false;
-    }
-    if (isCustomLayout(component) || (isBuiltin(component) && isLayout(component))) {
-        if (isHiddenByConditions(component, submitted)) return true;
-        const children = shownComponents(component.children, operation);
-        return component.children.length > 0 && children.every((child) => isHidden(child, form, operation));
-    }
-    if (!isBuiltin(component) || isEntry(component)) return false;
-    if (isContent(component)) return isHiddenByConditions(component, submitted);
-    if (component.component === 'Hidden') return true;
-    return states.get(component.name)?.hidden ?? false;
-}
-
-// In the form's order, inside layouts or not, but not those of a related record, whose form is its own.
-function sectionHeadings(components: Component[], form: FormSnapshot, operation: Operation): string[] {
-    return shownComponents(components, operation).flatMap((component) => {
-        if (!isBuiltin(component) || !isLayout(component) || isRelated(component)) return [];
-        if (isHidden(component, form, operation)) return [];
-        const inner = sectionHeadings(component.children, form, operation);
-        return component.component === 'Section' ? [component.heading, ...inner] : inner;
-    });
-}
-
-// The relationship field that the tab's `badgeCount` names holds them, as the user picks them.
-function badgeCount(tab: Tab, values: FormValues) {
-    if (!tab.badgeCount) return undefined;
-    const value = values[tab.badgeCount];
-    return Array.isArray(value) ? value.length : 0;
 }
 
 // On a full load, and after a visit to the page, which otherwise focuses the page's heading.
@@ -739,7 +826,7 @@ function useAutofocus(name: string | undefined) {
 function LayoutPlaceholder() {
     return (
         <div aria-hidden="true" className="flex flex-col gap-4">
-            <Skeleton className="h-8 pointer-coarse:h-(--control-h)" />
+            <Skeleton className="h-8 pointer-coarse:h-11" />
             <Skeleton className="min-h-40" />
         </div>
     );

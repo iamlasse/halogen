@@ -1,9 +1,9 @@
 {
     "$schema": "./cases.schema.json",
-    "description": "Calls of the development server's tools on The Forge's seed, which each edition's Forge answers the same. A case's persona is the seeded staff member who first took that role, whose key is the call's `as`. Expected values match as those of `conformance/http` do, and `{\"$contains\": [..]}` matches a list that holds an item for each of its own.",
+    "description": "Calls of the development server's tools on The Forge's seed, which each Forge answers the same. A case's persona is the seeded staff member who first took that role, whose key is the call's `as`. Expected values match as those of `conformance/http` do, and `{\"$contains\": [..]}` matches a list that holds an item for each of its own.",
     "cases": [
         {
-            "description": "The staff's panel lists its resources with their pages, relation managers, policies and what the HTTP API opens of them.",
+            "description": "The staff's panel lists its resources with their pages, relation managers, policies and what AI and the HTTP API open of them: an AI client reads posts, updates them, runs Publish and tags them, and neither reaches the writer's fee.",
             "tool": "list-resources",
             "arguments": {},
             "answer": {
@@ -33,6 +33,13 @@
                                                 { "ability": "update", "method": "PostPolicy::update" },
                                                 { "ability": "delete", "method": "PostPolicy::delete" }
                                             ]
+                                        },
+                                        "aiAccess": {
+                                            "operations": ["read", "update"],
+                                            "actions": ["publish"],
+                                            "bulkActions": ["publish-selected"],
+                                            "relationManagers": ["tags"],
+                                            "excludedFields": ["fee"]
                                         },
                                         "apiAccess": {
                                             "operations": ["read", "update"],
@@ -215,9 +222,9 @@
                     "bulkActions": "$any"
                 }
             },
-            "go": {
-                "replace": { "/answer/jsonSchemas": "$absent" },
-                "note": "Go has no JSON Schema of a resource's inputs until T70.64."
+            "php": {
+                "replace": { "/answer/abilities/$contains/3/method": "PostPolicy::file_posts", "/answer/abilities/$contains/6/method": "PostPolicy::file_posts" },
+                "note": "PHP's `editableFor()` and `visibleFor()` name an ability of the resource's own policy, whose `filePosts` asks the sections' policy."
             }
         },
         {
@@ -386,7 +393,7 @@
             "error": "`as` must be a string."
         },
         {
-            "description": "The doctor finds nothing wrong with The Forge.",
+            "description": "The doctor finds nothing wrong with The Forge, whose panels have every word in Vietnamese.",
             "tool": "doctor",
             "arguments": {},
             "answer": {
@@ -396,7 +403,7 @@
                             "id": "admin",
                             "findings": [],
                             "plugins": { "$contains": [{ "id": "redirects", "$etc": true }] },
-                            "themes": [{ "id": "forge-theme", "contract": 1 }],
+                            "themes": [{ "id": "forge-theme", "contract": 3 }],
                             "iconSets": [],
                             "resources": {
                                 "$contains": [
@@ -415,10 +422,15 @@
                                     }
                                 ]
                             }
-                        }
+                        },
+                        { "id": "write", "findings": [], "untranslated": "$absent", "$etc": true }
                     ]
                 },
                 "problems": 0
+            },
+            "rust": {
+                "replace": { "/answer/panels/$contains/0/unnamed": ["the home dashboard"] },
+                "note": "A Rust dashboard names its own `authorize` with an `OWNER`, and the home dashboard of The Forge, which every staff member opens, has none."
             }
         },
         {
@@ -429,7 +441,7 @@
                 "matches": {
                     "$contains": [
                         {
-                            "page": "resources/soft-deletes",
+                            "page": "resources/deleting-records",
                             "title": "$any",
                             "heading": "$any",
                             "excerpt": "$any"
@@ -441,8 +453,8 @@
         {
             "description": "A page of the docs reads as Markdown.",
             "tool": "read-doc",
-            "arguments": { "page": "resources/soft-deletes" },
-            "answer": { "page": "resources/soft-deletes", "title": "$any", "markdown": "$any" }
+            "arguments": { "page": "resources/deleting-records" },
+            "answer": { "page": "resources/deleting-records", "title": "$any", "markdown": "$any" }
         }
     ]
 }

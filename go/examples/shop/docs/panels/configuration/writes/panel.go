@@ -1,8 +1,7 @@
-// Package admin holds the panel with its write defaults of the Go edition's
-// page "Panel configuration" (docs/go/panels/configuration.md).
+// Package admin holds the panel with its write defaults for
+// docs/reference/panel-methods.md.
 package admin
 
-//#region panels/configuration/2
 import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/react"
@@ -11,15 +10,14 @@ import (
 	"shop/policies"
 )
 
-// Panel writes in transactions, returns to the list after each create and
-// save, and asks before a user leaves unsaved changes.
+// Panel writes in transactions and returns to the list after each create and
+// save.
 func Panel() *halogen.Panel[models.User] {
 	return halogen.NewPanel("admin", policies.ViewPanel).
 		Renderer(react.New()).
+		//#region panels/configuration/2
 		DatabaseTransactions().
 		ResourceCreatePageRedirect(halogen.RedirectPageIndex).
-		ResourceEditPageRedirect(halogen.RedirectPageIndex).
-		UnsavedChangesAlerts()
+		ResourceEditPageRedirect(halogen.RedirectPageIndex)
+	//#endregion panels/configuration/2
 }
-
-//#endregion panels/configuration/2

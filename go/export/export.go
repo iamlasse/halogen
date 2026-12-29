@@ -6,7 +6,7 @@
 //	resource.Export(func(p *models.Post) *export.Exporter {
 //		return export.New(
 //			export.NewColumn(&p.CanonicalURL).Label("Original URL"),
-//			export.NewRelationshipColumn(&p.Tags, "name").Label("Tags").Separator("; "),
+//			export.NewColumn(&p.Category.Name).Label("Category"),
 //		)
 //	})
 package export
@@ -23,6 +23,7 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/dialogoptions"
 	"halogenhq.dev/halogen/internal/rows"
 )
@@ -67,6 +68,8 @@ type Cell = struct {
 // Exporter is a resource's export: the columns that it adds to its table's,
 // or changes, and the files that it writes.
 type Exporter struct {
+	exportBinding
+
 	columns    []*Column
 	formats    []Format
 	maxRows    int
@@ -81,8 +84,14 @@ type Exporter struct {
 // columns, which add to them or change the table's column of their name,
 // as a CSV file.
 func New(columns ...*Column) *Exporter {
-	return &Exporter{columns: columns, formats: []Format{CSV{}}, maxRows: MaxRows, timeout: Timeout}
+	e := &Exporter{columns: columns, formats: []Format{CSV{}}, maxRows: MaxRows, timeout: Timeout}
+	e.exportBinding = bind.Placed(e.bindExport)
+
+	return e
 }
+
+// Its own name keeps the binding's type out of the documentation.
+type exportBinding = bind.ExportBinding
 
 // Formats sets the kinds of file that the dialog offers, the first chosen
 // until the user picks another.
@@ -150,9 +159,7 @@ func (e *Exporter) Options[I any](build func(in *I) []form.Component) *Exporter 
 	return e
 }
 
-// BindExport resolves the export's columns over probe, a probe of the
-// resource's model.
-func (e *Exporter) BindExport(probe *bind.Probe) (bind.Exporter, error) {
+func (e *Exporter) bindExport(probe *bind.Probe) (bind.Exporter, error) {
 	bound := bind.Exporter{
 		MaxRows:    e.maxRows,
 		Timeout:    e.timeout,
@@ -185,16 +192,16 @@ func (e *Exporter) BindExport(probe *bind.Probe) (bind.Exporter, error) {
 	for _, column := range e.columns {
 		own, err := column.bind(probe, &bound)
 		if err != nil {
-			problems = append(problems, err)
+			problems = append(problems, column.site.At(err))
 			continue
 		}
 		for _, input := range []reflect.Type{column.stateInput, column.formatInput} {
 			if input != nil && (bound.Options != nil || e.options == nil) {
-				problems = append(problems, bound.Options.Problem("the export's "+own.Name+" column", input))
+				problems = append(problems, column.site.At(bound.Options.Problem("the export's "+own.Name+" column", input)))
 			}
 		}
 		if names[own.Name] {
-			problems = append(problems, fmt.Errorf("the export has two %s columns: keep one", own.Name))
+			problems = append(problems, column.site.At(fmt.Errorf("the export has two %s columns: keep one", own.Name)))
 			continue
 		}
 		names[own.Name] = true
@@ -211,25 +218,29 @@ const (
 	kindCount
 	kindSum
 	kindAvg
+	kindMax
+	kindMin
 )
 
 // Column is a column of an export's file: one that the table doesn't show,
 // or one of the table's that the file writes otherwise.
 type Column struct {
-	ptr     any
-	kind    columnKind
-	related string
-	label   i18n.Label
-	model   reflect.Type
-	state   func(ctx context.Context, record any) any
-	format  func(ctx context.Context, value any) string
+	site      callsite.Site
+	ptr       any
+	kind      columnKind
+	related   string
+	relatedBy bind.RelatedColumns
+	label     i18n.Label
+	model     reflect.Type
+	state     func(ctx context.Context, record any) any
+	format    func(ctx context.Context, value any) string
 	// The types of the options that the two below read.
 	stateInput, formatInput reflect.Type
 	stateOptions            func(ctx context.Context, record, options any) any
 	formatOptions           func(ctx context.Context, value, options any) string
 
-	prefix      string
-	suffix      string
+	prefix      i18n.Label
+	suffix      i18n.Label
 	limit       int
 	separator   *string
 	unprotected bool
@@ -237,43 +248,63 @@ type Column struct {
 
 // NewColumn returns a column that writes field, a pointer to the probe's
 // field of a column, or changes how the file writes the table's column of
-// it.
+// it. field may point into the record of a relationship to one, as in
+// export.NewColumn(&o.Customer.Email), which names the column after both,
+// customer__email.
 func NewColumn[V any](field *V) *Column {
-	return &Column{ptr: field}
+	return &Column{site: callsite.Here(), ptr: field}
 }
 
 // NewRelationshipColumn returns a column that writes column of the records
-// that relation, a pointer to the probe's field of a relationship, relates
-// to each record: a list of them, separated by ", " unless Separator says
-// otherwise, for a relationship to many. It is named after the relationship
-// and the column, tags__name.
-func NewRelationshipColumn[V any](relation *V, column string) *Column {
-	return &Column{ptr: relation, kind: kindRelated, related: column}
+// that relation, a pointer to the probe's field of a relationship to
+// several, relates to each record: a list of them, separated by ", " unless
+// Separator says otherwise. It is named after the relationship and the
+// column, tags__name.
+func NewRelationshipColumn[R, V any](relation *[]R, column func(record *R) *V) *Column {
+	return ofRelated(kindRelated, relation, bind.RelatedBy(column))
+}
+
+func ofRelated(kind columnKind, relation any, column bind.RelatedColumns) *Column {
+	return &Column{site: callsite.Here(), ptr: relation, kind: kind, related: column.Name(), relatedBy: column}
 }
 
 // NewCountColumn returns a column that writes how many records relation
 // relates to each record, which the model holds in its field tagged
 // model:"count", as a table's count column reads it.
 func NewCountColumn[V any](relation *V) *Column {
-	return &Column{ptr: relation, kind: kindCount}
+	return &Column{site: callsite.Here(), ptr: relation, kind: kindCount}
 }
 
 // NewSumColumn returns a column that writes the sum of column of the
 // records that relation relates to each record, which the model holds in
 // its field tagged model:"sum=relation.column".
-func NewSumColumn[V any](relation *V, column string) *Column {
-	return &Column{ptr: relation, kind: kindSum, related: column}
+func NewSumColumn[T, R, V any](relation *T, column func(record *R) *V) *Column {
+	return ofRelated(kindSum, relation, bind.RelatedBy(column))
 }
 
 // NewAvgColumn returns a column that writes the average of column of the
 // records that relation relates to each record, which the model holds in
 // its field tagged model:"avg=relation.column".
-func NewAvgColumn[V any](relation *V, column string) *Column {
-	return &Column{ptr: relation, kind: kindAvg, related: column}
+func NewAvgColumn[T, R, V any](relation *T, column func(record *R) *V) *Column {
+	return ofRelated(kindAvg, relation, bind.RelatedBy(column))
 }
 
-// Label sets the column's header in the dialog and in the file: words, or a
-// catalog's label, which reads in the locale of the user who exports.
+// NewMaxColumn returns a column that writes the largest value of column of
+// the records that relation relates to each record, which the model holds in
+// its field tagged model:"max=relation.column".
+func NewMaxColumn[T, R, V any](relation *T, column func(record *R) *V) *Column {
+	return ofRelated(kindMax, relation, bind.RelatedBy(column))
+}
+
+// NewMinColumn returns a column that writes the smallest value of column of
+// the records that relation relates to each record, which the model holds in
+// its field tagged model:"min=relation.column".
+func NewMinColumn[T, R, V any](relation *T, column func(record *R) *V) *Column {
+	return ofRelated(kindMin, relation, bind.RelatedBy(column))
+}
+
+// Label sets the column's header in the dialog and in the file, which reads in
+// the locale of the user who exports.
 func (c *Column) Label[T i18n.Words](label T) *Column {
 	c.label = i18n.LabelOf(label)
 
@@ -323,16 +354,18 @@ func (c *Column) FormatOptionsFunc[I any](format func(ctx context.Context, value
 	return c
 }
 
-// Prefix writes prefix before each cell that has a value.
-func (c *Column) Prefix(prefix string) *Column {
-	c.prefix = prefix
+// Prefix writes prefix, which reads in the export's locale, before each cell
+// that has a value.
+func (c *Column) Prefix[T i18n.Words](prefix T) *Column {
+	c.prefix = i18n.LabelOf(prefix)
 
 	return c
 }
 
-// Suffix writes suffix after each cell that has a value.
-func (c *Column) Suffix(suffix string) *Column {
-	c.suffix = suffix
+// Suffix writes suffix, which reads in the export's locale, after each cell
+// that has a value.
+func (c *Column) Suffix[T i18n.Words](suffix T) *Column {
+	c.suffix = i18n.LabelOf(suffix)
 
 	return c
 }
@@ -378,6 +411,15 @@ func (c *Column) bind(probe *bind.Probe, exporter *bind.Exporter) (bind.ExportCo
 		return column, fmt.Errorf("an export column's StateFunc reads a *%s, but the export writes %s: write it over *%s", c.model.Name(), probe.Model(), probe.Model())
 	}
 	if c.kind == kindField {
+		related, name, err := probe.Related(c.ptr)
+		if err != nil {
+			return column, fmt.Errorf("an export column: %w", err)
+		}
+		if related != nil {
+			c.kind, c.ptr, c.related = kindRelated, related, name
+		}
+	}
+	if c.kind == kindField {
 		field, err := probe.Resolve(c.ptr)
 		if err != nil {
 			return column, fmt.Errorf("an export column: %w", err)
@@ -389,6 +431,9 @@ func (c *Column) bind(probe *bind.Probe, exporter *bind.Exporter) (bind.ExportCo
 	relation, err := probe.Relation(c.ptr)
 	if err != nil {
 		return column, fmt.Errorf("an export column: %w", err)
+	}
+	if err := c.relatedBy.Check(relation.Related); err != nil {
+		return column, fmt.Errorf("the export's %s column: %w", relation.Name, err)
 	}
 	switch c.kind {
 	case kindRelated:
@@ -405,10 +450,7 @@ func (c *Column) bind(probe *bind.Probe, exporter *bind.Exporter) (bind.ExportCo
 		column.Name = field.Column
 		exporter.Aggregates = append(exporter.Aggregates, bind.Aggregate{Fn: "count", Relation: relation, Field: field})
 	default:
-		fn := map[columnKind]string{kindSum: "sum", kindAvg: "avg"}[c.kind]
-		if _, err := bind.ColumnOf(relation.Related, c.related); err != nil {
-			return column, fmt.Errorf("the export's %s column: %w", relation.Name, err)
-		}
+		fn := map[columnKind]string{kindSum: "sum", kindAvg: "avg", kindMax: "max", kindMin: "min"}[c.kind]
 		field, err := probe.Aggregate(relation, fn, c.related)
 		if err != nil {
 			return column, fmt.Errorf("an export column: %w", err)

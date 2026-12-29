@@ -1,25 +1,18 @@
 use std::collections::BTreeMap;
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
 
 use laravel::auth::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 
 use super::result::Redirect;
+use super::run::RunInput;
 use super::*;
 use crate::entries::{Infolist, TextEntry};
 use crate::form::{FileUpload, TextInput};
+use crate::ready::ready;
 use crate::resource::{ErasedRecord, RecordAbility};
 use crate::schema::{self, BuiltinActionName};
 use crate::{Badge, Color, Icon, ResourcePage};
-
-fn ready<F: Future>(future: F) -> F::Output {
-    match pin!(future).as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("the future waited"),
-    }
-}
 
 #[derive(Clone)]
 struct Note {
@@ -74,7 +67,9 @@ impl PublishInput {
     const NOTE: InputField<Self, String> = InputField::new("note");
 }
 
-impl Action<Notes> for Publish {
+impl Action for Publish {
+    type Model = Note;
+    type User = ();
     type Input = PublishInput;
 
     fn definition(definition: ActionDefinition<Note, PublishInput>) -> ActionDefinition<Note, PublishInput> {
@@ -104,7 +99,9 @@ impl ActionName for Archive {
     const NAME: &'static str = "archive";
 }
 
-impl Action<Notes> for Archive {
+impl Action for Archive {
+    type Model = Note;
+    type User = ();
     type Input = ();
 
     fn definition(definition: ActionDefinition<Note>) -> ActionDefinition<Note> {
@@ -157,13 +154,43 @@ fn actions_are_the_table_record_actions() {
 }
 
 #[test]
-#[should_panic(expected = "the action `assign`'s modal opens no other")]
-fn an_actions_modal_opens_no_option_form() {
+#[should_panic(expected = "the action `assign`'s modal opens no option form")]
+fn an_action_outside_a_resource_opens_no_option_form() {
     use crate::form::{Form, Select};
     use crate::model_column::fixtures::{Post, User};
 
     let form = Form::<Post>::new().components((Select::relationship(Post::ID, User::NAME).create_option_form(),));
     super::run::check_modal("assign", Some(&form.spec));
+    super::run::assert_no_option_forms("assign", Some(&form.spec));
+}
+
+#[test]
+fn an_action_of_a_model_fits_each_of_its_resources() {
+    struct Drafts;
+
+    impl ModelResource for Drafts {
+        type Model = Note;
+        type User = ();
+
+        async fn check(_user: &(), _note: &Note, _ability: RecordAbility) -> laravel::Result<Access> {
+            Ok(Access::allow())
+        }
+
+        async fn check_create(_user: &()) -> laravel::Result<Access> {
+            Ok(Access::allow())
+        }
+
+        fn page_url(_page: ResourcePage<'_, Note>) -> laravel::Result<String> {
+            Ok("/drafts".into())
+        }
+
+        async fn delete(_user: &(), _note: &Note) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    let drafts: ActionsSpec<()> = Actions::<Drafts>::new().add::<Publish>().into();
+    assert_eq!(json!(drafts.to_schema())[0], json!(actions().to_schema())[0]);
 }
 
 #[test]
@@ -185,7 +212,7 @@ fn an_unknown_action_is_not_found() {
 fn a_record_offers_an_action_that_its_closures_and_policy_allow() {
     let actions = actions();
     let (publish, archive) = (actions.find("publish").unwrap(), actions.find("archive").unwrap());
-    let state = |action: &RecordAction<()>, title: &str| ready(action.state(&(), &record(title))).unwrap();
+    let state = |action: &RecordAction<()>, title: &str| ready(action.state(&(), &record(title), None)).unwrap();
     assert_eq!(state(publish, "mine"), ActionState::Enabled);
     assert_eq!(state(publish, "hidden"), ActionState::Hidden);
     assert_eq!(state(publish, "theirs"), ActionState::Hidden);
@@ -211,12 +238,18 @@ fn a_run_validates_and_decodes_the_input() {
     let publish = actions.find("publish").unwrap();
     let mut note = record("mine");
     for invalid in [json!({ "note": "far too long" }), json!({})] {
-        let error = ready(publish.run(&(), &mut note, input(invalid), None)).unwrap_err();
+        let error = ready(publish.run(&(), &mut note, RunInput::new(input(invalid)), None)).unwrap_err();
         assert_eq!(error.status().as_u16(), 422);
     }
     assert_eq!(title_of(&note), "mine");
 
-    let _ = ready(publish.run(&(), &mut note, input(json!({ "note": "Done", "extra": 1 })), None)).unwrap();
+    let _ = ready(publish.run(
+        &(),
+        &mut note,
+        RunInput::new(input(json!({ "note": "Done", "extra": 1 }))),
+        None,
+    ))
+    .unwrap();
     assert_eq!(title_of(&note), "Done");
 }
 
@@ -283,7 +316,7 @@ fn a_resource_action_runs_on_no_record_beside_the_record_actions() {
     assert_eq!(actions.record_less_names(), ["tidy", "sweep"]);
 
     // The record's states hold the record-less actions' too, as the edit and View pages show both.
-    let states = ready(actions.states(&(), &record("mine"))).unwrap();
+    let states = ready(actions.states(&(), &record("mine"), None)).unwrap();
     assert_eq!(states["tidy"], schema::RecordActionState::default());
     assert_eq!(states["sweep"].tooltip.as_deref(), Some("Nothing to sweep."));
     assert!(states["sweep"].disabled);
@@ -300,9 +333,9 @@ fn a_resource_action_runs_on_no_record_beside_the_record_actions() {
         Some(404)
     );
     let tidy = actions.find_record_less("tidy").unwrap();
-    let error = ready(tidy.run(&(), input(json!({})), None)).unwrap_err();
+    let error = ready(tidy.run(&(), RunInput::new(input(json!({}))), None)).unwrap_err();
     assert_eq!(error.status().as_u16(), 422);
-    let ran = ready(tidy.run(&(), input(json!({ "note": "Swept" })), None)).unwrap();
+    let ran = ready(tidy.run(&(), RunInput::new(input(json!({ "note": "Swept" }))), None)).unwrap();
     assert_eq!(ran.notification, ActionResult::success("Swept").notification);
 
     let sweep = actions.find_record_less("sweep").unwrap();
@@ -364,13 +397,66 @@ fn the_export_and_the_import_are_placed_as_actions_and_run_at_their_own_endpoint
     );
 }
 
+#[test]
+fn an_export_and_an_import_take_words_of_their_own() {
+    let actions = ActionsSpec::from(
+        Actions::<Notes>::new()
+            .add_export_with(|definition| {
+                definition
+                    .label("Take the list home")
+                    .icon(Icon::Archive)
+                    .modal_description("The file holds personal data.")
+            })
+            .add_import_with(|definition| definition.modal_heading("Add notes from a file")),
+    );
+    assert_eq!(
+        serde_json::to_value(actions.to_schema()).unwrap(),
+        json!([
+            {
+                "name": "export",
+                "label": "Take the list home",
+                "icon": "archive",
+                "modalDescription": "The file holds personal data.",
+                "requiresConfirmation": false,
+                "resourceAction": true,
+            },
+            {
+                "name": "import",
+                "label": "Import",
+                "modalHeading": "Add notes from a file",
+                "requiresConfirmation": false,
+                "resourceAction": true,
+            },
+        ])
+    );
+}
+
+#[test]
+#[should_panic(expected = "the built-in action `export` runs from a dialog of its own")]
+fn an_export_takes_no_password_that_its_dialog_would_not_ask() {
+    let _ = Actions::<Notes>::new().add_export_with(ActionDefinition::requires_password_confirmation);
+}
+
+#[test]
+fn a_built_in_is_in_the_panels_words_until_the_host_words_it() {
+    let key = crate::action::builtin_label_key;
+    assert_eq!(key("force-delete", "Delete permanently"), Some("actions.force_delete"));
+    assert_eq!(key("export", "Export"), Some("table.export"));
+    assert_eq!(key("export", "Take the list home"), None);
+    assert_eq!(key("replicate", "Duplicate"), Some("actions.replicate"));
+    assert_eq!(key("replicate", "Copy to June"), None);
+    assert_eq!(key("publish", "Publish"), None);
+}
+
 struct Tally;
 
 impl ActionName for Tally {
     const NAME: &'static str = "tally";
 }
 
-impl Action<Notes> for Tally {
+impl Action for Tally {
+    type Model = Note;
+    type User = ();
     type Input = ();
 
     fn definition(definition: ActionDefinition<Note>) -> ActionDefinition<Note> {
@@ -424,7 +510,7 @@ fn a_resource_actions_badge_is_read_for_the_user_apart_from_its_state() {
     assert_eq!(schema[0]["countBadge"], json!(true));
     let states = ready(actions.record_less_states(&())).unwrap();
     assert_eq!(states["recount"].badge, None);
-    let badges = ready(actions.badges(&(), &states).read()).unwrap();
+    let badges = ready(actions.badges(&(), &states).read());
     assert_eq!(
         serde_json::to_value(&badges).unwrap(),
         json!({ "recount": { "label": "3", "color": "warning" } })
@@ -460,7 +546,7 @@ fn a_resource_url_action_opens_its_url_with_the_users_count_and_has_no_endpoint(
     assert_eq!(schema[0]["countBadge"], json!(true));
     let states = ready(actions.record_less_states(&())).unwrap();
     assert_eq!(states["waiting"].url.as_deref(), Some("/notes?tab=waiting"));
-    let badges = ready(actions.badges(&(), &states).read()).unwrap();
+    let badges = ready(actions.badges(&(), &states).read());
     assert_eq!(
         serde_json::to_value(&badges["waiting"]).unwrap(),
         json!({ "label": "2" })
@@ -545,7 +631,7 @@ fn a_url_action_has_no_endpoint() {
 #[test]
 fn each_record_gets_the_state_of_the_actions_it_shows() {
     let actions = grouped();
-    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title))).unwrap()).unwrap();
+    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title), None)).unwrap()).unwrap();
     assert_eq!(
         states("mine"),
         json!({
@@ -576,12 +662,10 @@ impl ActionName for Edit {
     const NAME: &'static str = "edit";
 }
 
-impl Action<Notes> for Edit {
+impl Action for Edit {
+    type Model = Note;
+    type User = ();
     type Input = ();
-
-    fn definition(definition: ActionDefinition<Note>) -> ActionDefinition<Note> {
-        definition
-    }
 
     async fn authorize(_user: &(), _note: &Note) -> laravel::Result<Access> {
         Ok(Access::allow())
@@ -614,7 +698,7 @@ fn the_builtin_page_actions_open_their_pages() {
     );
     assert_eq!(schema[1]["name"], json!("view"));
 
-    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title))).unwrap()).unwrap();
+    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title), None)).unwrap()).unwrap();
     assert_eq!(
         states("mine"),
         json!({
@@ -624,7 +708,7 @@ fn the_builtin_page_actions_open_their_pages() {
     );
 
     let edit = actions.find("edit").unwrap();
-    let (result, _) = ready(edit.run(&(), &mut record("mine"), Map::new(), None)).unwrap();
+    let (result, _) = ready(edit.run(&(), &mut record("mine"), RunInput::new(Map::new()), None)).unwrap();
     assert_eq!(result.redirect, Some(Redirect::Visit("/notes/mine/edit".into())));
 }
 
@@ -675,7 +759,7 @@ fn a_disabled_page_action_has_no_url() {
         Actions::<Notes>::new()
             .add_with::<EditAction>(|definition| definition.disabled_with(|note| note.title == "locked")),
     );
-    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title))).unwrap()).unwrap();
+    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title), None)).unwrap()).unwrap();
     assert_eq!(states("mine"), json!({ "edit": { "url": "/notes/mine/edit" } }));
     assert_eq!(states("locked"), json!({ "edit": { "disabled": true } }));
 }
@@ -741,7 +825,9 @@ impl RenameInput {
     const TITLE: InputField<Self, String> = InputField::new("title");
 }
 
-impl BulkAction<Notes> for RenameSelected {
+impl BulkAction for RenameSelected {
+    type Model = Note;
+    type User = ();
     type Input = RenameInput;
 
     fn definition(definition: ActionDefinition<Note, RenameInput>) -> ActionDefinition<Note, RenameInput> {
@@ -771,7 +857,9 @@ impl ActionName for ArchiveSelected {
     const NAME: &'static str = "archive-selected";
 }
 
-impl BulkAction<Notes> for ArchiveSelected {
+impl BulkAction for ArchiveSelected {
+    type Model = Note;
+    type User = ();
     type Input = ();
 
     fn definition(definition: ActionDefinition<Note, ()>) -> ActionDefinition<Note, ()> {
@@ -811,6 +899,56 @@ fn a_queued_atomic_run_is_one_job_over_the_whole_selection() {
         1,
         "an atomic run writes them all in one transaction"
     );
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealInput {
+    password: String,
+    note: String,
+}
+
+impl Input for SealInput {}
+
+struct SealSelected;
+
+impl ActionName for SealSelected {
+    const NAME: &'static str = "seal-selected";
+}
+
+impl BulkAction for SealSelected {
+    type Model = Note;
+    type User = ();
+    type Input = SealInput;
+
+    fn definition(definition: ActionDefinition<Note, SealInput>) -> ActionDefinition<Note, SealInput> {
+        definition.queued().schema((
+            TextInput::new(InputField::<SealInput, String>::new("password"))
+                .password()
+                .current_password()
+                .required(),
+            TextInput::new(InputField::<SealInput, String>::new("note")),
+        ))
+    }
+
+    async fn authorize(_user: &(), _note: &Note) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    async fn handle(_note: &mut Note, _user: &(), _input: &SealInput) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_queued_run_keeps_no_current_password() {
+    let actions: BulkActionsSpec<()> = BulkActions::<Notes>::new().add::<SealSelected>().into();
+    let run: QueuedRun = serde_json::from_value(json!({
+        "id": "run", "resource": "notes", "action": "seal-selected", "label": "Seal", "owner": "1", "kind": "Bulk",
+        "keys": ["1"], "versions": {}, "input": { "password": "secret", "note": "Soon" }, "chunk": 1,
+    }))
+    .unwrap();
+    let planned = serde_json::to_value(actions.find("seal-selected").unwrap().plan(run)).unwrap();
+    assert_eq!(planned["input"], json!({ "password": "", "note": "Soon" }));
 }
 
 fn bulk_actions() -> BulkActionsSpec<()> {
@@ -890,10 +1028,10 @@ fn a_record_allows_the_bulk_actions_that_its_closures_and_policy_allow() {
 fn a_bulk_run_validates_its_input_once_and_runs_on_each_record() {
     let actions = bulk_actions();
     let rename = actions.find("rename-selected").unwrap();
-    let error = ready(rename.prepare(&(), Map::new())).err().unwrap();
+    let error = ready(rename.prepare(&(), RunInput::new(Map::new()))).err().unwrap();
     assert_eq!(error.status().as_u16(), 422);
 
-    let run = ready(rename.prepare(&(), input(json!({ "title": "Done" })))).unwrap();
+    let run = ready(rename.prepare(&(), RunInput::new(input(json!({ "title": "Done" }))))).unwrap();
     let mut notes = [record("a"), record("b")];
     for note in &mut notes {
         ready(run.run(note)).unwrap();
@@ -907,7 +1045,9 @@ impl ActionName for Rename {
     const NAME: &'static str = "rename";
 }
 
-impl Action<Notes> for Rename {
+impl Action for Rename {
+    type Model = Note;
+    type User = ();
     type Input = PublishInput;
 
     fn definition(definition: ActionDefinition<Note, PublishInput>) -> ActionDefinition<Note, PublishInput> {
@@ -947,7 +1087,9 @@ impl DuplicateInput {
     const TITLE: InputField<Self, String> = InputField::new("title");
 }
 
-impl Action<Notes> for Duplicate {
+impl Action for Duplicate {
+    type Model = Note;
+    type User = ();
     type Input = DuplicateInput;
 
     fn definition(definition: ActionDefinition<Note, DuplicateInput>) -> ActionDefinition<Note, DuplicateInput> {
@@ -968,8 +1110,6 @@ impl Action<Notes> for Duplicate {
 }
 
 impl FooterAction<PublishInput> for Duplicate {
-    type Resource = Notes;
-
     fn fill(note: &Note, _user: &(), rename: PublishInput) -> DuplicateInput {
         DuplicateInput {
             title: format!("{} of {}", rename.note, note.title),
@@ -1048,7 +1188,7 @@ fn a_footer_action_runs_at_its_parents_endpoint_under_its_own_authorization() {
     let duplicate = actions.find("rename.duplicate").unwrap();
     assert_eq!(duplicate.name(), "duplicate");
     let mut note = record("draft");
-    let _ = ready(duplicate.run(&(), &mut note, input(json!({ "title": "Copy" })), None)).unwrap();
+    let _ = ready(duplicate.run(&(), &mut note, RunInput::new(input(json!({ "title": "Copy" }))), None)).unwrap();
     assert_eq!(title_of(&note), "Copy");
     let denial = ready(duplicate.authorize(&(), &record("sealed"))).unwrap_err();
     assert_eq!(denial.to_string(), "Sealed notes stay single.");
@@ -1062,7 +1202,9 @@ fn steps_lay_the_modal_out_as_a_wizard_that_a_run_validates_whole() {
         const NAME: &'static str = "rewrite";
     }
 
-    impl Action<Notes> for Rewrite {
+    impl Action for Rewrite {
+        type Model = Note;
+        type User = ();
         type Input = PublishInput;
 
         fn definition(definition: ActionDefinition<Note, PublishInput>) -> ActionDefinition<Note, PublishInput> {
@@ -1087,10 +1229,63 @@ fn steps_lay_the_modal_out_as_a_wizard_that_a_run_validates_whole() {
     assert_eq!(schema[0]["schema"][0]["children"][0]["label"], json!("Note"));
     let rewrite = actions.find("rewrite").unwrap();
     let mut note = record("draft");
-    let error = ready(rewrite.run(&(), &mut note, Map::new(), None)).unwrap_err();
+    let error = ready(rewrite.run(&(), &mut note, RunInput::new(Map::new()), None)).unwrap_err();
     assert_eq!(error.status().as_u16(), 422);
-    let _ = ready(rewrite.run(&(), &mut note, input(json!({ "note": "Done" })), None)).unwrap();
+    let _ = ready(rewrite.run(&(), &mut note, RunInput::new(input(json!({ "note": "Done" }))), None)).unwrap();
     assert_eq!(title_of(&note), "Done");
+}
+
+#[test]
+#[should_panic(expected = "of `refer` runs for a `u8`, but its resource's user is a `()`")]
+fn a_footer_action_runs_for_its_parents_user() {
+    struct Refer;
+    struct Forward;
+
+    impl ActionName for Refer {
+        const NAME: &'static str = "refer";
+    }
+
+    impl ActionName for Forward {
+        const NAME: &'static str = "forward";
+    }
+
+    impl Action for Refer {
+        type Model = Note;
+        type User = ();
+        type Input = PublishInput;
+
+        fn definition(definition: ActionDefinition<Note, PublishInput>) -> ActionDefinition<Note, PublishInput> {
+            definition.extra_footer_action::<Forward>()
+        }
+
+        async fn authorize(_user: &(), _note: &Note) -> laravel::Result<Access> {
+            Ok(Access::allow())
+        }
+
+        async fn handle(_note: &mut Note, _user: &(), _input: PublishInput) -> laravel::Result<ActionResult> {
+            Ok(ActionResult::none())
+        }
+    }
+
+    impl Action for Forward {
+        type Model = Note;
+        type User = u8;
+        type Input = ();
+
+        async fn authorize(_user: &u8, _note: &Note) -> laravel::Result<Access> {
+            Ok(Access::allow())
+        }
+
+        async fn handle(_note: &mut Note, _user: &u8, _input: ()) -> laravel::Result<ActionResult> {
+            Ok(ActionResult::none())
+        }
+    }
+
+    impl FooterAction<PublishInput> for Forward {
+        fn fill(_note: &Note, _user: &u8, _refer: PublishInput) {}
+    }
+
+    drop(Actions::<Notes>::new().add::<Refer>());
 }
 
 #[test]
@@ -1102,7 +1297,9 @@ fn a_fill_takes_the_resources_user() {
         const NAME: &'static str = "rename";
     }
 
-    impl Action<Notes> for Misfilled {
+    impl Action for Misfilled {
+        type Model = Note;
+        type User = ();
         type Input = PublishInput;
 
         fn definition(definition: ActionDefinition<Note, PublishInput>) -> ActionDefinition<Note, PublishInput> {
@@ -1131,12 +1328,10 @@ impl ActionName for Pin {
     const NAME: &'static str = "pin";
 }
 
-impl Action<Notes> for Pin {
+impl Action for Pin {
+    type Model = Note;
+    type User = ();
     type Input = ();
-
-    fn definition(definition: ActionDefinition<Note>) -> ActionDefinition<Note> {
-        definition
-    }
 
     async fn authorize(_user: &(), note: &Note) -> laravel::Result<Access> {
         Ok(match note.title.as_str() {
@@ -1174,7 +1369,7 @@ fn a_record_words_draws_and_badges_the_trigger_of_its_action() {
             })
             .badge_with(|note| (note.title == "pinned").then(|| crate::Badge::new(1)))
     }));
-    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title))).unwrap()).unwrap();
+    let states = |title: &str| serde_json::to_value(ready(actions.states(&(), &record(title), None)).unwrap()).unwrap();
     assert_eq!(
         states("pinned"),
         json!({ "pin": { "label": "Unpin", "icon": "pin-off", "color": "gray", "badge": { "label": "1" } } })
@@ -1194,7 +1389,7 @@ fn a_denial_shows_as_a_toast_or_a_tooltip_with_its_own_message_or_the_fallback()
     let notified =
         ActionsSpec::from(Actions::<Notes>::new().add_with::<Pin>(ActionDefinition::authorization_notification));
     let states = |actions: &ActionsSpec<()>, title: &str| {
-        serde_json::to_value(ready(actions.states(&(), &record(title))).unwrap()).unwrap()
+        serde_json::to_value(ready(actions.states(&(), &record(title), None)).unwrap()).unwrap()
     };
     assert_eq!(
         states(&notified, "theirs"),
@@ -1231,7 +1426,6 @@ fn a_group_holds_sections_of_its_own() {
                 .add::<Publish>()
                 .group(ActionGroup::new().label("Danger zone").add::<Archive>())
                 .dropdown_placement(schema::DropdownPlacement::TopEnd)
-                .dropdown_width(crate::Width::Small)
                 .max_height(240),
         ),
     );
@@ -1240,10 +1434,9 @@ fn a_group_holds_sections_of_its_own() {
     assert_eq!(schema[0]["group"][1]["label"], json!("Danger zone"));
     assert_eq!(schema[0]["group"][1]["group"][0]["name"], json!("archive"));
     assert_eq!(schema[0]["dropdownPlacement"], json!("top-end"));
-    assert_eq!(schema[0]["dropdownWidth"], json!("sm"));
     assert_eq!(schema[0]["maxHeight"], json!(240));
     assert!(actions.find("archive").is_ok());
-    let states = serde_json::to_value(ready(actions.states(&(), &record("mine"))).unwrap()).unwrap();
+    let states = serde_json::to_value(ready(actions.states(&(), &record("mine"), None)).unwrap()).unwrap();
     assert!(states.get("archive").is_some() && states.get("publish").is_some());
     let shown = serde_json::to_value(ready(actions.schema_for(&())).unwrap()).unwrap();
     assert_eq!(shown[0]["group"][1]["group"][0]["name"], json!("archive"));
@@ -1273,12 +1466,10 @@ impl ActionName for Republish {
     const NAME: &'static str = "publish";
 }
 
-impl Action<Notes> for Republish {
+impl Action for Republish {
+    type Model = Note;
+    type User = ();
     type Input = ();
-
-    fn definition(definition: ActionDefinition<Note>) -> ActionDefinition<Note> {
-        definition
-    }
 
     async fn authorize(_user: &(), _note: &Note) -> laravel::Result<Access> {
         Ok(Access::allow())
@@ -1295,12 +1486,10 @@ impl ActionName for RenameEach {
     const NAME: &'static str = "rename-selected";
 }
 
-impl BulkAction<Notes> for RenameEach {
+impl BulkAction for RenameEach {
+    type Model = Note;
+    type User = ();
     type Input = ();
-
-    fn definition(definition: ActionDefinition<Note>) -> ActionDefinition<Note> {
-        definition
-    }
 
     async fn authorize(_user: &(), _note: &Note) -> laravel::Result<Access> {
         Ok(Access::allow())

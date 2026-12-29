@@ -52,7 +52,7 @@ func (a *Accounts) MembersOnly(guard web.MiddlewareFunc) web.MiddlewareFunc {
 			response := next(r)
 			if response.Status == http.StatusForbidden && r.Method == http.MethodGet && !r.IsPrefetch() && !r.ExpectsJSON() {
 				if panelsession.IsReadOnly(r) {
-					return panelsession.Unauthenticated()
+					return panelsession.Unauthenticated(r)
 				}
 				return panelsession.Detour(r, a.services.Intended, web.Redirect(urls.To(r, a.services.Login)))
 			}
@@ -125,12 +125,13 @@ func (a *Accounts) GuestList(page pages.ResourcesIndex, simple bool) *web.Respon
 // GuestView renders a guest's View page of record with its infolist and
 // lazy sections alone, which entries fills, or, for a resource without an
 // infolist, with the form that form fills, read-only, with no action.
-func (a *Accounts) GuestView(r *web.Request, record any, attributes schema.ResourceRecord, entries, form func(*web.Request, any, *pages.ResourcesView) error) *web.Response {
+func (a *Accounts) GuestView(r *web.Request, record any, attributes schema.ResourceRecord, navigation *inertia.Prop, entries, form func(*web.Request, any, *pages.ResourcesView) error) *web.Response {
 	page := pages.ResourcesView{
-		Record:        attributes,
-		CanView:       true,
-		ActionStates:  pages.Value(map[string]schema.RecordActionState{}),
-		HeaderActions: pages.Value([]schema.ActionItem{}),
+		Record:           attributes,
+		CanView:          true,
+		ActionStates:     pages.Value(map[string]schema.RecordActionState{}),
+		HeaderActions:    pages.Value([]schema.ActionItem{}),
+		RecordNavigation: navigation,
 	}
 	if err := entries(r, record, &page); err != nil {
 		return web.Fail(err)
@@ -139,6 +140,9 @@ func (a *Accounts) GuestView(r *web.Request, record any, attributes schema.Resou
 		if err := form(r, record, &page); err != nil {
 			return web.Fail(err)
 		}
+	}
+	if page.EntryIcons != nil {
+		page.IconNodes = pages.Value(page.EntryIcons)
 	}
 
 	return inertia.RenderPage(page)

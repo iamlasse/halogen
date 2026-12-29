@@ -1,0 +1,24 @@
+<?php
+
+namespace {{ namespace }};
+
+{{ imports }}
+
+/** @extends {{ parent }}<{{ types }}> */
+class {{ class }} extends {{ parent }}
+{
+    public function ability(): string
+    {
+        return 'update';
+    }
+
+    public function definition(Definition $action): Definition
+    {
+        return $action{{ definition }};
+    }
+
+    public function handle({{ parameters }}): {{ result }}
+    {
+        {{ handle }}
+    }
+}

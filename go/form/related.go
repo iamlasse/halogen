@@ -39,7 +39,7 @@ type layoutContent struct {
 
 func (r *relatedRecord) bindIn(probe *bind.Probe, shown visibility, what, label string, components []Component) (layoutContent, error) {
 	if r == nil {
-		children, inputs, err := bindChildren(probe, shown, what, components)
+		children, inputs, err := bindChildren(probe, shown, components)
 		return layoutContent{children: children, inputs: inputs}, err
 	}
 	found, err := r.relation(probe)
@@ -61,7 +61,7 @@ func (r *relatedRecord) bindIn(probe *bind.Probe, shown visibility, what, label 
 	if err := errors.Join(problems...); err != nil {
 		return layoutContent{}, err
 	}
-	form, err := r.items.bind("the " + found.Name + " relationship's record")
+	form, err := r.items.bind(probe, found.Name, "the "+found.Name+" relationship's record")
 	if err != nil {
 		return layoutContent{}, err
 	}

@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use laravel::config::Config;
 use laravel::config::app::App;
 use laravel::view::Html;
@@ -93,7 +95,8 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         self
     }
 
-    /// The icon that browsers show in the panel's tabs, at `url`, such as `/favicon.svg`.
+    /// The icon that browsers show in the panel's tabs, at `url`, such as `/favicon.svg`, in place of the brand name's
+    /// initials.
     pub fn favicon(mut self, url: impl Into<Cow<'static, str>>) -> Self {
         self.checks.sets("favicon");
         self.branding.favicon = Some(url.into());
@@ -242,23 +245,6 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         self
     }
 
-    /// Shows every page light, without the user menu's theme choice, as Filament's `darkMode(false)`.
-    pub fn without_dark_mode(mut self) -> Self {
-        self.branding.theme.default_mode = ThemeMode::Light;
-        self.branding.theme.has_switcher = false;
-        self.checks.sets("default_theme_mode");
-        self
-    }
-
-    /// Shows every page dark, without the user menu's theme choice, as Filament's
-    /// `darkMode(isForced: true)`.
-    pub fn force_dark_mode(mut self) -> Self {
-        self.branding.theme.default_mode = ThemeMode::Dark;
-        self.branding.theme.has_switcher = false;
-        self.checks.sets("default_theme_mode");
-        self
-    }
-
     /// Leaves the theme choice out of the user menu, so that every page has the
     /// [`default_theme_mode`](Self::default_theme_mode), whatever a user chose before.
     pub fn without_theme_switcher(mut self) -> Self {
@@ -387,9 +373,11 @@ impl Branding {
     // client-side updates would remove them.
     pub(crate) fn head(&self, path: &str, dark: bool) -> Html {
         let mut head = String::new();
-        if let Some(favicon) = &self.favicon {
-            let _ = write!(head, r#"<link rel="icon" href="{}">"#, attribute(favicon));
-        }
+        let icon = self
+            .favicon
+            .clone()
+            .unwrap_or_else(|| brand_icon(self.name.as_deref().unwrap_or_default()).into());
+        let _ = write!(head, r#"<link rel="icon" href="{}">"#, attribute(&icon));
         if let Some(icon) = &self.touch_icon {
             let _ = write!(head, r#"<link rel="apple-touch-icon" href="{}">"#, attribute(icon));
         }
@@ -419,9 +407,34 @@ impl Branding {
         Html::raw(head)
     }
 
+    /// The rules of the colors that the panel registers beside the six, for a document that has the six's own.
+    pub(crate) fn registered_css(&self) -> Option<String> {
+        let palettes = self.colors.palettes.iter();
+        let registered = palettes.filter(|(color, _)| matches!(color, Color::Custom(_)));
+        Colors {
+            palettes: registered.cloned().collect(),
+        }
+        .rules(Vec::new())
+    }
+
     fn css(&self) -> Option<String> {
         self.colors.rules(self.fonts.declarations())
     }
+}
+
+// The tab's icon of a panel that sets none: the sidebar's mark of the brand name, whose initials core's `initials` gives.
+fn brand_icon(brand_name: &str) -> String {
+    let initials: String = brand_name
+        .split_whitespace()
+        .take(2)
+        .filter_map(|word| word.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect();
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#151713"/><text x="16" y="16" dy=".35em" fill="#ffffff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="16" font-weight="600" text-anchor="middle">{}</text></svg>"##,
+        attribute(&initials)
+    );
+    format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg))
 }
 
 fn style(css: &str) -> String {
@@ -568,19 +581,26 @@ impl Colors {
         let mut tokens = Vec::new();
         for (color, palette) in &self.palettes {
             let shades: &Shades = if dark { &palette.dark } else { &palette.light };
-            let name = token(*color);
-            let mut token =
-                |suffix: &str, color: Rgb| tokens.push((format!("--{name}{suffix}"), format!("#{color:x}")));
-            token("", shades.solid);
-            token("-foreground", shades.foreground);
-            token("-hover", shades.hover);
-            token("-subtle", shades.subtle);
-            token("-text", shades.text);
+            let mut token = |name: String, color: Rgb| tokens.push((format!("--{name}"), format!("#{color:x}")));
+            let name = match color {
+                Color::Primary => "primary".to_owned(),
+                Color::Gray => "gray".to_owned(),
+                Color::Success => "success".to_owned(),
+                Color::Warning => "warning".to_owned(),
+                // The components draw text in it, so it takes the one shade that reads.
+                Color::Danger => {
+                    token("destructive".to_owned(), shades.text);
+                    continue;
+                }
+                Color::Info => "info".to_owned(),
+                Color::Custom(name) => format!("custom-{name}"),
+            };
+            token(format!("{name}-foreground"), shades.foreground);
+            token(format!("{name}-text"), shades.text);
+            token(name, shades.solid);
             if *color == Color::Primary {
-                tokens.extend([
-                    ("--ring".to_owned(), format!("#{:x}", shades.ring)),
-                    ("--chart-1".to_owned(), format!("#{:x}", shades.chart)),
-                ]);
+                token("ring".to_owned(), shades.ring);
+                token("chart-1".to_owned(), shades.chart);
             }
         }
         tokens
@@ -604,24 +624,12 @@ impl Colors {
         let tones: String = self
             .registered()
             .map(|name| {
-                let tone = ["", "-foreground", "-hover", "-subtle", "-text"]
-                    .map(|suffix| format!("--tone{suffix}:var(--custom-{name}{suffix})"));
+                let tone =
+                    ["", "-foreground", "-text"].map(|suffix| format!("--tone{suffix}:var(--custom-{name}{suffix})"));
                 rule(&format!(".custom-color-{name}"), tone.to_vec())
             })
             .collect();
         (!root.is_empty()).then(|| format!("{}{}{tones}", rule(":root", root), rule(".dark", dark)))
-    }
-}
-
-fn token(color: Color) -> String {
-    match color {
-        Color::Primary => "primary".to_owned(),
-        Color::Gray => "gray".to_owned(),
-        Color::Success => "success".to_owned(),
-        Color::Warning => "warning".to_owned(),
-        Color::Danger => "danger".to_owned(),
-        Color::Info => "info".to_owned(),
-        Color::Custom(name) => format!("custom-{name}"),
     }
 }
 
@@ -790,23 +798,14 @@ mod tests {
         })
         .unwrap();
         let (root, dark) = css.split_once(".dark{").unwrap();
-        assert!(
-            root.starts_with(":root{--primary:#3654d5;--primary-foreground:#ffffff;"),
-            "{css}"
-        );
-        for token in ["primary-hover", "primary-subtle", "primary-text", "ring", "chart-1"] {
+        assert!(root.starts_with(":root{--primary-foreground:#ffffff;"), "{css}");
+        for token in ["primary", "primary-text", "ring", "chart-1"] {
             assert!(
                 root.contains(&format!(";--{token}:#")) && dark.contains(&format!("--{token}:#")),
                 "{css}"
             );
         }
-        for token in [
-            "warning",
-            "warning-foreground",
-            "warning-hover",
-            "warning-subtle",
-            "warning-text",
-        ] {
+        for token in ["warning", "warning-foreground"] {
             assert!(
                 root.contains(&format!(";--{token}:#")) && dark.contains(&format!(";--{token}:#")),
                 "{css}"
@@ -821,7 +820,7 @@ mod tests {
     #[test]
     fn a_color_set_twice_keeps_the_last() {
         let colors = Colors::new().danger("#dc2626").danger("#b91c1c");
-        assert_eq!(colors.tokens(false).len(), 5);
+        assert_eq!(colors.tokens(false).len(), 1);
     }
 
     #[test]
@@ -835,7 +834,7 @@ mod tests {
         .unwrap();
         let (root, rest) = css.split_once(".dark{").unwrap();
         let (dark, tones) = rest.split_once('}').unwrap();
-        for token in ["", "-foreground", "-hover", "-subtle", "-text"] {
+        for token in ["", "-foreground", "-text"] {
             let token = format!("--custom-teal{token}:#");
             assert!(root.contains(&token) && dark.contains(&token), "{css}");
         }
@@ -843,7 +842,6 @@ mod tests {
         assert_eq!(
             tones,
             ".custom-color-teal{--tone:var(--custom-teal);--tone-foreground:var(--custom-teal-foreground);\
-             --tone-hover:var(--custom-teal-hover);--tone-subtle:var(--custom-teal-subtle);\
              --tone-text:var(--custom-teal-text)}"
         );
     }
@@ -877,7 +875,7 @@ mod tests {
             .primary("royalblue")
             .success("rgb(22 163 74)")
             .info("hsl(192 91% 36%)");
-        assert_eq!(colors.tokens(false).len(), 17);
+        assert_eq!(colors.tokens(false).len(), 11);
     }
 
     #[test]
@@ -928,6 +926,31 @@ mod tests {
         assert!(problem.is_some_and(|problem| problem.contains("isn't a path of the public directory")));
         let problem = missing_theme(&PublicFile::new("/build/missing-theme.css"), &App::default());
         assert!(problem.is_some_and(|problem| problem.contains("isn't in the public directory")));
+    }
+
+    // `conformance/vectors/brand-icons.json` holds the cases that every language passes.
+    #[test]
+    fn a_tab_shows_the_brands_initials_unless_the_panel_sets_an_icon() {
+        let vectors: Value = serde_json::from_str(include_str!("../../../../../conformance/vectors/brand-icons.json"))
+            .expect("the icon vectors are JSON");
+        let cases = vectors["cases"].as_array().expect("the icon cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let text = |key: &str| case[key].as_str().expect("the name and the icon are text").to_owned();
+            let branding = Branding {
+                name: Some(text("brandName").into()),
+                ..Branding::default()
+            };
+            let icon = STANDARD.encode(text("svg"));
+            let link = format!(r#"<link rel="icon" href="data:image/svg+xml;base64,{icon}">"#);
+            assert_eq!(branding.head("/admin", false).to_string(), link);
+        }
+        let own = Branding {
+            favicon: Some("/favicon.svg".into()),
+            ..Branding::default()
+        };
+        let head = own.head("/admin", false).to_string();
+        assert_eq!(head, r#"<link rel="icon" href="/favicon.svg">"#);
     }
 
     #[test]

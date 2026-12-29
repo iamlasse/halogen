@@ -15,8 +15,6 @@ package oauth
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -29,6 +27,8 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/ai"
+	"halogenhq.dev/halogen/internal/credentials"
+	"halogenhq.dev/halogen/internal/dialect"
 )
 
 const (
@@ -52,15 +52,15 @@ type Server struct {
 
 // New returns the server that declared describes.
 func New(declared *ai.OAuthServer) *Server {
-	return &Server{store: store{declared.TablePrefix()}, Registration: declared.HasDynamicClientRegistration()}
+	settings := declared.BindOAuthServer()
+
+	return &Server{store: store{prefix: settings.TablePrefix}, Registration: settings.Registration}
 }
 
-// HashOf returns the SHA-256 of secret, in lowercase hex.
-func HashOf(secret string) string {
-	sum := sha256.Sum256([]byte(secret))
-
-	return hex.EncodeToString(sum[:])
-}
+// Among sets how the server tells the rows of another panel, which may keep
+// them in the same tables: by whether elsewhere holds for the URL of the
+// server that a consent, a code or a token is for.
+func (s *Server) Among(elsewhere func(resource string) bool) { s.store.elsewhere = elsewhere }
 
 // Error is an answer of the token, the revocation or the registration
 // endpoint (RFC 6749, section 5.2).
@@ -151,7 +151,7 @@ func (s *Server) HasTables(ctx context.Context) (bool, error) {
 // Prune deletes the codes and the tokens that expired or were revoked more
 // than a day ago, and returns how many.
 func (s *Server) Prune(ctx context.Context) (int, error) {
-	return s.store.prune(ctx, now(ctx).Add(-kept))
+	return s.store.prune(ctx, dialect.Now(ctx).Add(-kept))
 }
 
 // Connections returns user's consents, one for each client and server, the
@@ -189,8 +189,8 @@ func (s *Server) Authenticate(ctx context.Context, bearer string) (*Token, error
 	if len(bearer) != secretLength || strings.ContainsFunc(bearer, isNotAlphanumeric) {
 		return nil, nil
 	}
-	token, err := s.store.findToken(ctx, "token_hash", HashOf(bearer))
-	if err != nil || token == nil || !token.isActive(now(ctx)) {
+	token, err := s.store.findToken(ctx, "token_hash", credentials.Hash(bearer))
+	if err != nil || token == nil || !token.isActive(dialect.Now(ctx)) {
 		return nil, err
 	}
 
@@ -213,6 +213,7 @@ func (s *Server) Client(ctx context.Context, clientID string) (*Client, error) {
 			return nil, InvalidClient("the client's metadata document: " + refusal.reason)
 		}
 		if unavailable, ok := errors.AsType[*unavailableFetch](err); ok {
+			laravel.Report(ctx, err)
 			return nil, &Error{"temporarily_unavailable", "the client's metadata document: " + unavailable.reason}
 		}
 		return nil, err
@@ -225,7 +226,7 @@ func (s *Server) Client(ctx context.Context, clientID string) (*Client, error) {
 		return httpsOnly(*uri)
 	}
 	client := Client{
-		ClientID: clientID, Name: hostOf(clientID), ClientURI: shown(document.ClientURI), LogoURI: shown(document.LogoURI),
+		ClientID: clientID, Name: HostOf(clientID), ClientURI: shown(document.ClientURI), LogoURI: shown(document.LogoURI),
 		RedirectURIs: document.RedirectURIs,
 	}
 	if document.ClientName != nil {
@@ -280,7 +281,7 @@ func (s *Server) Allow(ctx context.Context, user string, client *Client, server 
 			return nil, err
 		}
 
-		return ai.ClientAuthorized{Actor: user, Client: client.ClientID, Grant: grant}, nil
+		return ai.ClientAuthorized{Actor: user, Client: client.ClientID, Grant: grant, Name: client.Name}, nil
 	}
 	consent := over(grant, earlier)
 	if same(consent, earlier) {
@@ -289,8 +290,8 @@ func (s *Server) Allow(ctx context.Context, user string, client *Client, server 
 	if err := s.store.saveConsent(ctx, user, client.ID, server, consent, nil); err != nil {
 		return nil, err
 	}
-	// The tokens that the client holds already reach the tenants that the user just took from it.
-	if !reachesNoFurther(earlier, consent) {
+	// The tokens that the client holds already reach the tenants or hold the scopes that the consent just lost.
+	if !earlier.IsWithin(consent) {
 		if err := s.store.revokeTokens(ctx, user, client.ID); err != nil {
 			return nil, err
 		}
@@ -300,7 +301,7 @@ func (s *Server) Allow(ctx context.Context, user string, client *Client, server 
 		return nil, nil
 	}
 
-	return ai.ScopeElevated{Actor: user, Client: client.ClientID, Added: added}, nil
+	return ai.ScopeElevated{Actor: user, Client: client.ClientID, Added: added, Name: client.Name}, nil
 }
 
 // IssueCode returns an authorization code of user for grant, which lasts five
@@ -308,9 +309,9 @@ func (s *Server) Allow(ctx context.Context, user string, client *Client, server 
 func (s *Server) IssueCode(ctx context.Context, user string, asked *Authorization, grant ai.Grant) (string, error) {
 	secret := str.Random(secretLength)
 
-	return secret, s.store.createCode(ctx, HashOf(secret), code{
+	return secret, s.store.createCode(ctx, credentials.Hash(secret), code{
 		User: user, Client: asked.Client, RedirectURI: asked.RedirectURI, CodeChallenge: asked.CodeChallenge,
-		Grant: grant, Resource: asked.Resource, ExpiresAt: now(ctx).Add(codeLifetime),
+		Grant: grant, Resource: asked.Resource, ExpiresAt: dialect.Now(ctx).Add(codeLifetime),
 	})
 }
 
@@ -323,7 +324,7 @@ type ConsentOf func(resource string) (string, bool)
 // section 4.1.3), which must be the code's. The code is spent before its
 // checks, so a failed exchange uses it up.
 func (s *Server) Exchange(ctx context.Context, client *Client, secret, redirectURI, verifier, resource string, consentOf ConsentOf) (*Tokens, error) {
-	code, err := s.store.takeCode(ctx, HashOf(secret))
+	code, err := s.store.takeCode(ctx, credentials.Hash(secret))
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +333,7 @@ func (s *Server) Exchange(ctx context.Context, client *Client, secret, redirectU
 		return nil, invalidGrant("the code is invalid or was used")
 	case code.Client != client.ID:
 		return nil, invalidGrant("the code was issued to another client")
-	case !code.ExpiresAt.After(now(ctx)):
+	case !code.ExpiresAt.After(dialect.Now(ctx)):
 		return nil, invalidGrant("the code expired")
 	case code.RedirectURI != redirectURI:
 		return nil, invalidGrant("the redirect URI isn't the authorization request's")
@@ -346,7 +347,7 @@ func (s *Server) Exchange(ctx context.Context, client *Client, secret, redirectU
 		return nil, InvalidTarget("the resource is no server of the panel")
 	}
 
-	return s.issue(ctx, code.User, client, code.Grant, resource, server, true)
+	return s.issue(ctx, code.User, client, code.Grant, resource, server, true, ai.Grant.IsWithin)
 }
 
 // Refresh trades a refresh token for new tokens (RFC 6749, section 6), for
@@ -354,7 +355,7 @@ func (s *Server) Exchange(ctx context.Context, client *Client, secret, redirectU
 // token's resource, which asked names again unless it's empty. One that is
 // used again revokes every token that client holds of its user.
 func (s *Server) Refresh(ctx context.Context, client *Client, secret string, scope ai.Grant, asked string, consentOf ConsentOf) (*Tokens, error) {
-	token, err := s.store.findToken(ctx, "refresh_token_hash", HashOf(secret))
+	token, err := s.store.findToken(ctx, "refresh_token_hash", credentials.Hash(secret))
 	if err != nil {
 		return nil, err
 	}
@@ -363,9 +364,11 @@ func (s *Server) Refresh(ctx context.Context, client *Client, secret string, sco
 		return nil, invalidGrant("the refresh token is invalid")
 	case token.Client != client.ID:
 		return nil, invalidGrant("the refresh token was issued to another client")
+	case s.store.isElsewhere(token.Resource):
+		return nil, invalidGrant("the refresh token was issued by another panel")
 	case token.RevokedAt != nil:
 		return nil, s.replayed(ctx, token)
-	case !token.isRefreshable(now(ctx)):
+	case !token.isRefreshable(dialect.Now(ctx)):
 		return nil, invalidGrant("the refresh token expired")
 	case asked != "" && asked != token.Resource:
 		return nil, InvalidTarget("the resource isn't the refresh token's")
@@ -391,7 +394,7 @@ func (s *Server) Refresh(ctx context.Context, client *Client, secret string, sco
 		return nil, s.replayed(ctx, token)
 	}
 
-	return s.held(ctx, token.User, client, server, rotated, grant, tokens)
+	return s.held(ctx, token.User, client, server, rotated, grant, ai.Grant.IsWithin, tokens)
 }
 
 func (s *Server) replayed(ctx context.Context, token *Token) error {
@@ -405,7 +408,7 @@ func (s *Server) replayed(ctx context.Context, token *Token) error {
 // Revoke ends the access or the refresh token of client (RFC 7009). An
 // unknown token, or another client's, is no error.
 func (s *Server) Revoke(ctx context.Context, client *Client, secret string) error {
-	hashed := HashOf(secret)
+	hashed := credentials.Hash(secret)
 	for _, column := range []string{"token_hash", "refresh_token_hash"} {
 		token, err := s.store.findToken(ctx, column, hashed)
 		if err != nil {
@@ -443,27 +446,31 @@ func (s *Server) IssueFor(ctx context.Context, user string, client *Client, gran
 		grant = WhereAllowed(grant, earlier.Scopes.V)
 	}
 
-	return s.issue(ctx, user, client, grant, resource, resource, false)
+	// The provider may grant scopes that the user's own consent lacks.
+	return s.issue(ctx, user, client, grant, resource, resource, false, reachesNoFurther)
 }
 
+// Whether a token's grant may stand on consent.
+type fits func(grant, consent ai.Grant) bool
+
 // The token works at resource and stands on the consent to the server whose URL is server.
-func (s *Server) issue(ctx context.Context, user string, client *Client, grant ai.Grant, resource, server string, refresh bool) (*Tokens, error) {
+func (s *Server) issue(ctx context.Context, user string, client *Client, grant ai.Grant, resource, server string, refresh bool, fits fits) (*Tokens, error) {
 	row, tokens := mint(ctx, client, grant, resource, refresh)
 	id, err := s.store.createToken(ctx, user, row)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.held(ctx, user, client, server, id, row.grant, tokens)
+	return s.held(ctx, user, client, server, id, row.grant, fits, tokens)
 }
 
 // Stored already, so a revocation that came meanwhile either revoked the token or left it without a consent.
-func (s *Server) held(ctx context.Context, user string, client *Client, server, id string, grant ai.Grant, tokens *Tokens) (*Tokens, error) {
+func (s *Server) held(ctx context.Context, user string, client *Client, server, id string, grant ai.Grant, fits fits, tokens *Tokens) (*Tokens, error) {
 	consent, err := s.store.consent(ctx, user, client.ID, server)
 	if err != nil {
 		return nil, err
 	}
-	if consent != nil && reachesNoFurther(grant, consent.Scopes.V) {
+	if consent != nil && fits(grant, consent.Scopes.V) {
 		return tokens, nil
 	}
 	if _, err := s.store.revokeToken(ctx, id); err != nil {
@@ -474,18 +481,18 @@ func (s *Server) held(ctx context.Context, user string, client *Client, server, 
 }
 
 func mint(ctx context.Context, client *Client, grant ai.Grant, resource string, refresh bool) (newToken, *Tokens) {
-	at := now(ctx)
+	at := dialect.Now(ctx)
 	tokens := &Tokens{
 		AccessToken: str.Random(secretLength), TokenType: "Bearer",
 		ExpiresIn: int(accessTokenLifetime.Seconds()), Scope: grant.String(),
 	}
 	row := newToken{
-		client: client.ID, tokenHash: HashOf(tokens.AccessToken), grant: grant, resource: resource,
+		client: client.ID, tokenHash: credentials.Hash(tokens.AccessToken), grant: grant, resource: resource,
 		expiresAt: at.Add(accessTokenLifetime),
 	}
 	if refresh {
 		tokens.RefreshToken = str.Random(secretLength)
-		row.refreshTokenHash = new(HashOf(tokens.RefreshToken))
+		row.refreshTokenHash = new(credentials.Hash(tokens.RefreshToken))
 		row.refreshExpiresAt = new(at.Add(refreshTokenLifetime))
 	}
 
@@ -498,8 +505,9 @@ func (s *Server) SaveClient(ctx context.Context, client Client) (*Client, error)
 	return s.store.saveClient(ctx, client)
 }
 
-// The host without its port, in lowercase, or "" for what isn't a URL.
-func hostOf(address string) string {
+// HostOf returns the host of the URL address without its port, in lowercase,
+// or "" for what isn't a URL.
+func HostOf(address string) string {
 	parsed, err := url.Parse(address)
 	if err != nil {
 		return ""

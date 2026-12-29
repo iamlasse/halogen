@@ -5,9 +5,10 @@ use laravel::auth::Access;
 use serde_json::{Map, Value};
 
 use crate::action::Input;
-use crate::form::{FieldAccess, FormSpec, Operation, download_urls, file_urls, item_form_fields};
+use crate::form::item_passwords::{ItemPasswords, leave_item_passwords_out};
+use crate::form::{FieldAccess, FormSpec, Operation, download_urls, file_details, file_urls, item_form_fields};
 use crate::resource::{ErasedRecord, RecordOptions};
-use crate::schema::props::FileUrls;
+use crate::schema::props::{FileDetailsByPath, FileUrls};
 
 // A page's data has no table, and only a resource's form serves its selects' modals.
 pub(super) fn field_problems(name: &str, form: &FormSpec) -> Vec<String> {
@@ -22,9 +23,9 @@ pub(super) fn field_problems(name: &str, form: &FormSpec) -> Vec<String> {
                 "a `unique` rule needs a table: name the column it checks with `unique_in`"
             } else if options.is_some_and(|options| options.model().is_none()) {
                 "its related model is unknown, so no resource can serve its options"
-            } else if options.is_some_and(RecordOptions::opens_option_form) {
+            } else if field.record_options().any(RecordOptions::opens_option_form) {
                 "a page serves no option form: create and edit the record on its resource's pages"
-            } else if options.is_some_and(RecordOptions::has_table_select) {
+            } else if field.record_options().any(RecordOptions::has_table_select) {
                 "a page serves no table to choose from: drop `table_select`, and let the select search its options"
             } else {
                 return None;
@@ -52,6 +53,7 @@ pub(crate) struct MountedRecord {
     pub(crate) record: Map<String, Value>,
     pub(crate) file_urls: FileUrls,
     pub(crate) download_urls: FileUrls,
+    pub(crate) file_details: Option<FileDetailsByPath>,
     pub(crate) entry_urls: BTreeMap<String, String>,
 }
 
@@ -74,19 +76,26 @@ pub(crate) async fn mounted_record<D: Input + Sync>(
             }
         }
     }
-    let entries = form.entry_states(operation, &ErasedRecord::new("", &data), &attributes)?;
+    let mut entries = form.entry_states(operation, &ErasedRecord::new("", &data), &attributes, access)?;
+    leave_item_passwords_out(form.fields(), &mut entries.values);
+    let passwords = ItemPasswords::of(form.fields())?.map(|passwords| (passwords, attributes.clone()));
     let fields: Vec<&str> = form.fields().map(|field| field.name()).collect();
     let shown = attributes
         .into_iter()
         .filter(|(name, _)| fields.contains(&name.as_str()))
         .collect();
     let mut record = object(form.format_states(Value::Object(shown))?)?;
+    if let Some((passwords, stored)) = &passwords {
+        passwords.hide(&mut record, stored);
+    }
     record.extend(entries.values);
-    access.hide_in(&mut record);
+    access.unseen().leave_out_of(&mut record);
+    access.unseen().leave_out_of_urls(&mut entries.urls);
     let shown = Value::Object(record.clone());
     Ok(MountedRecord {
         file_urls: file_urls(form.fields(), &shown, true).await?,
         download_urls: download_urls(form.fields(), &shown, true).await?,
+        file_details: file_details(form.fields(), &shown, true).await?,
         record,
         entry_urls: entries.urls,
     })

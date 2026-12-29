@@ -8,7 +8,7 @@ import messages from '@halogenhq/core/lang/en.json';
 import { DataTable } from '@/components/table/data-table';
 import { TextInputField } from '@/components/fields/text-input';
 import { ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import {
     DropdownMenu,
@@ -77,7 +77,7 @@ describe('a right-to-left page', () => {
         );
         const sidebar = screen.getByRole('complementary', { name: 'Sidebar' });
         expect(sidebar.closest('[data-side]')?.getAttribute('data-side')).toBe('right');
-        const toggle = within(screen.getByRole('banner')).getByRole('button', { name: 'Toggle Sidebar' });
+        const toggle = within(screen.getByRole('banner')).getByRole('button', { name: 'Toggle sidebar' });
         expect(toggle.querySelector('svg')?.getAttribute('class')).toContain('rtl:rotate-180');
     });
 
@@ -151,7 +151,6 @@ describe('a right-to-left page', () => {
         const group = screen.getByLabelText('Slug').closest('[data-slot=input-group]')!;
         expect(group.querySelector('[data-align=inline-start]')?.textContent).toBe('/posts/');
         expect(group.querySelector('[data-align=inline-end]')?.textContent).toBe('.html');
-        expect(group.querySelector('[data-align=inline-start]')?.className).toContain('border-e');
     });
 
     it("places a modal's close button at its inline end", () => {

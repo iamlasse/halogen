@@ -6,7 +6,7 @@ use serde_json::json;
 use super::file_upload::{FileRules, FileStorage, FileVisibility, Upload};
 use super::rich_editor::Content;
 use crate::form::rules::text_rules;
-use crate::form::{Field, field, json_schema};
+use crate::form::{DefaultWith, Field, field, json_schema};
 use crate::model_column::{ModelColumn, Text};
 use crate::panel::css_length;
 use crate::schema::{self, MarkdownEditorTool};
@@ -113,11 +113,15 @@ impl<M> MarkdownEditor<M> {
     }
 
     /// Sets the value the create page starts with for the user who opens it, which `default` gives,
-    /// as in `default_with(|user: &User| user.signature.clone())`. A create also writes it when the input leaves
-    /// the field out, as with [`default`](Self::default).
+    /// as in `default_with(async |user: &User| Ok(user.signature.clone()))`. A create also writes
+    /// it when the input leaves the field out, as with [`default`](Self::default).
     ///
-    /// A value that isn't one the column takes is a server error when the page opens.
-    pub fn default_with<U, S>(mut self, default: impl Fn(&U) -> S + Send + Sync + 'static) -> Self
+    /// A value that isn't one the column takes is a server error when the page opens. An error of
+    /// `default` answers the page.
+    pub fn default_with<U, S>(
+        mut self,
+        default: impl for<'a> DefaultWith<'a, U, Value = S> + Send + Sync + 'static,
+    ) -> Self
     where
         U: Send + Sync + 'static,
         S: Into<String>,
@@ -172,6 +176,15 @@ impl<M> MarkdownEditor<M> {
     /// under the server's upload limit, 16 MB unless `LimitUploads` raises it.
     pub fn file_attachments_max_size(mut self, kilobytes: u32) -> Self {
         self.spec.attachments.rules.max_size = Some(kilobytes);
+        self.spec.settle_attachments();
+        self
+    }
+
+    /// Keeps the attached images on their disk when their record is deleted for good, such as those of content that
+    /// the application publishes elsewhere. Without it they go with the record, as
+    /// [`FileUpload::without_deleting_files_with_record`](crate::form::FileUpload::without_deleting_files_with_record) tells.
+    pub fn without_deleting_files_with_record(mut self) -> Self {
+        self.spec.attachments.without_deleting_with_record = true;
         self.spec.settle_attachments();
         self
     }

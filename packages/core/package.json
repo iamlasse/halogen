@@ -1,7 +1,7 @@
 {
     "name": "@halogenhq/core",
-    "version": "0.5.0-dev.0",
-    "description": "Framework-free frontend code for Halogen, open-source admin panels for Laravel Rust and Laravel Go.",
+    "version": "0.10.0-dev.0",
+    "description": "Framework-free frontend code for Halogen, open-source admin panels for Laravel.",
     "keywords": [
         "admin-panel",
         "halogen",
@@ -53,6 +53,16 @@
             "types": "./dist/rich-content.d.ts",
             "import": "./dist/rich-content.js"
         },
+        "./rich-editor": {
+            "@halogenhq/source": "./src/rich-editor.ts",
+            "types": "./dist/rich-editor.d.ts",
+            "import": "./dist/rich-editor.js"
+        },
+        "./rich-editor-collaboration": {
+            "@halogenhq/source": "./src/rich-editor-collaboration.ts",
+            "types": "./dist/rich-editor-collaboration.d.ts",
+            "import": "./dist/rich-editor-collaboration.js"
+        },
         "./database-notifications": {
             "@halogenhq/source": "./src/database-notifications.ts",
             "types": "./dist/database-notifications.d.ts",
@@ -78,6 +88,16 @@
             "types": "./dist/chart.d.ts",
             "import": "./dist/chart.js"
         },
+        "./chart-shape": {
+            "@halogenhq/source": "./src/chart-shape.ts",
+            "types": "./dist/chart-shape.d.ts",
+            "import": "./dist/chart-shape.js"
+        },
+        "./chart-layout": {
+            "@halogenhq/source": "./src/chart-layout.ts",
+            "types": "./dist/chart-layout.d.ts",
+            "import": "./dist/chart-layout.js"
+        },
         "./formatted-date": {
             "@halogenhq/source": "./src/formatted-date.ts",
             "types": "./dist/formatted-date.d.ts",
@@ -87,6 +107,21 @@
             "@halogenhq/source": "./src/formatted-value.ts",
             "types": "./dist/formatted-value.d.ts",
             "import": "./dist/formatted-value.js"
+        },
+        "./files": {
+            "@halogenhq/source": "./src/files.ts",
+            "types": "./dist/files.d.ts",
+            "import": "./dist/files.js"
+        },
+        "./fit": {
+            "@halogenhq/source": "./src/fit.ts",
+            "types": "./dist/fit.d.ts",
+            "import": "./dist/fit.js"
+        },
+        "./error-page": {
+            "@halogenhq/source": "./src/error-page.ts",
+            "types": "./dist/error-page.d.ts",
+            "import": "./dist/error-page.js"
         },
         "./filters": {
             "@halogenhq/source": "./src/filters.ts",
@@ -133,6 +168,11 @@
             "types": "./dist/import.d.ts",
             "import": "./dist/import.js"
         },
+        "./mcp-screen": {
+            "@halogenhq/source": "./src/mcp-screen.ts",
+            "types": "./dist/mcp-screen.d.ts",
+            "import": "./dist/mcp-screen.js"
+        },
         "./screens": {
             "@halogenhq/source": "./src/screens.ts",
             "types": "./dist/screens.d.ts",
@@ -143,15 +183,35 @@
             "types": "./dist/side-panel.d.ts",
             "import": "./dist/side-panel.js"
         },
+        "./board": {
+            "@halogenhq/source": "./src/board.ts",
+            "types": "./dist/board.d.ts",
+            "import": "./dist/board.js"
+        },
+        "./calendar": {
+            "@halogenhq/source": "./src/calendar.ts",
+            "types": "./dist/calendar.d.ts",
+            "import": "./dist/calendar.js"
+        },
         "./sortable": {
             "@halogenhq/source": "./src/sortable.ts",
             "types": "./dist/sortable.d.ts",
             "import": "./dist/sortable.js"
         },
-        "./stepper": {
-            "@halogenhq/source": "./src/stepper.ts",
-            "types": "./dist/stepper.d.ts",
-            "import": "./dist/stepper.js"
+        "./tree-sortable": {
+            "@halogenhq/source": "./src/tree-sortable.ts",
+            "types": "./dist/tree-sortable.d.ts",
+            "import": "./dist/tree-sortable.js"
+        },
+        "./icon-grid": {
+            "@halogenhq/source": "./src/icon-grid.ts",
+            "types": "./dist/icon-grid.d.ts",
+            "import": "./dist/icon-grid.js"
+        },
+        "./dashboard-layout": {
+            "@halogenhq/source": "./src/dashboard-layout.ts",
+            "types": "./dist/dashboard-layout.d.ts",
+            "import": "./dist/dashboard-layout.js"
         },
         "./rows": {
             "@halogenhq/source": "./src/rows.ts",
@@ -163,6 +223,11 @@
             "types": "./dist/table.d.ts",
             "import": "./dist/table.js"
         },
+        "./record-summaries": {
+            "@halogenhq/source": "./src/record-summaries.ts",
+            "types": "./dist/record-summaries.d.ts",
+            "import": "./dist/record-summaries.js"
+        },
         "./heading": {
             "@halogenhq/source": "./src/heading.ts",
             "types": "./dist/heading.d.ts",
@@ -172,6 +237,11 @@
             "@halogenhq/source": "./src/action-run.ts",
             "types": "./dist/action-run.d.ts",
             "import": "./dist/action-run.js"
+        },
+        "./action-items": {
+            "@halogenhq/source": "./src/action-items.ts",
+            "types": "./dist/action-items.d.ts",
+            "import": "./dist/action-items.js"
         },
         "./action-link": {
             "@halogenhq/source": "./src/action-link.ts",
@@ -188,10 +258,40 @@
             "types": "./dist/form-session.d.ts",
             "import": "./dist/form-session.js"
         },
+        "./form-layout": {
+            "@halogenhq/source": "./src/form-layout.ts",
+            "types": "./dist/form-layout.d.ts",
+            "import": "./dist/form-layout.js"
+        },
+        "./form-control": {
+            "@halogenhq/source": "./src/form-control.ts",
+            "types": "./dist/form-control.d.ts",
+            "import": "./dist/form-control.js"
+        },
+        "./list-fields": {
+            "@halogenhq/source": "./src/list-fields.ts",
+            "types": "./dist/list-fields.d.ts",
+            "import": "./dist/list-fields.js"
+        },
+        "./choices": {
+            "@halogenhq/source": "./src/choices.ts",
+            "types": "./dist/choices.d.ts",
+            "import": "./dist/choices.js"
+        },
         "./content-locales": {
             "@halogenhq/source": "./src/content-locales.ts",
             "types": "./dist/content-locales.d.ts",
             "import": "./dist/content-locales.js"
+        },
+        "./progress": {
+            "@halogenhq/source": "./src/progress.ts",
+            "types": "./dist/progress.d.ts",
+            "import": "./dist/progress.js"
+        },
+        "./sparkline": {
+            "@halogenhq/source": "./src/sparkline.ts",
+            "types": "./dist/sparkline.d.ts",
+            "import": "./dist/sparkline.js"
         },
         "./page-cards": {
             "@halogenhq/source": "./src/page-cards.ts",
@@ -208,15 +308,55 @@
             "types": "./dist/markdown.d.ts",
             "import": "./dist/markdown.js"
         },
+        "./markdown-edit": {
+            "@halogenhq/source": "./src/markdown-edit.ts",
+            "types": "./dist/markdown-edit.d.ts",
+            "import": "./dist/markdown-edit.js"
+        },
         "./multi-factor-authentication": {
             "@halogenhq/source": "./src/multi-factor-authentication.ts",
             "types": "./dist/multi-factor-authentication.d.ts",
             "import": "./dist/multi-factor-authentication.js"
         },
+        "./idle": {
+            "@halogenhq/source": "./src/idle.ts",
+            "types": "./dist/idle.d.ts",
+            "import": "./dist/idle.js"
+        },
+        "./password-confirmation": {
+            "@halogenhq/source": "./src/password-confirmation.ts",
+            "types": "./dist/password-confirmation.d.ts",
+            "import": "./dist/password-confirmation.js"
+        },
+        "./ai-access": {
+            "@halogenhq/source": "./src/ai-access.ts",
+            "types": "./dist/ai-access.d.ts",
+            "import": "./dist/ai-access.js"
+        },
+        "./activity": {
+            "@halogenhq/source": "./src/activity.ts",
+            "types": "./dist/activity.d.ts",
+            "import": "./dist/activity.js"
+        },
         "./number-input": {
             "@halogenhq/source": "./src/number-input.ts",
             "types": "./dist/number-input.d.ts",
             "import": "./dist/number-input.js"
+        },
+        "./codes": {
+            "@halogenhq/source": "./src/codes.ts",
+            "types": "./dist/codes.d.ts",
+            "import": "./dist/codes.js"
+        },
+        "./tags": {
+            "@halogenhq/source": "./src/tags.ts",
+            "types": "./dist/tags.d.ts",
+            "import": "./dist/tags.js"
+        },
+        "./phone": {
+            "@halogenhq/source": "./src/phone.ts",
+            "types": "./dist/phone.d.ts",
+            "import": "./dist/phone.js"
         },
         "./collaboration": {
             "@halogenhq/source": "./src/collaboration.ts",
@@ -228,9 +368,21 @@
             "types": "./dist/realtime.d.ts",
             "import": "./dist/realtime.js"
         },
+        "./cn": {
+            "@halogenhq/source": "./src/cn.ts",
+            "types": "./dist/cn.d.ts",
+            "import": "./dist/cn.js"
+        },
+        "./value-look": {
+            "@halogenhq/source": "./src/value-look.ts",
+            "types": "./dist/value-look.d.ts",
+            "import": "./dist/value-look.js"
+        },
         "./lang/en.json": "./lang/en.json",
+        "./lang/vi.json": "./lang/vi.json",
         "./tokens.css": "./css/tokens.css",
         "./preset.css": "./css/preset.css",
+        "./controls.css": "./css/controls.css",
         "./fonts.css": "./css/fonts.css",
         "./plugin.css": "./css/plugin.css"
     },
@@ -243,38 +395,57 @@
         "lint": "oxlint --deny-warnings",
         "format": "oxfmt",
         "contract:types": "node scripts/contract-types.mjs",
-        "check": "oxfmt --check && oxlint --deny-warnings && npm run contract:types && git diff --exit-code -- src/contract.gen.ts",
+        "cn:tables": "cn build --full --css css/preset.css --config cn.config.mjs --out src/cn-tables.gen.ts --quiet",
+        "check": "oxfmt --check && oxlint --deny-warnings && npm run contract:types && npm run cn:tables && git diff --exit-code -- src/contract.gen.ts src/cn-tables.gen.ts",
         "test": "vitest run",
         "prepublishOnly": "npm run build"
     },
     "dependencies": {
-        "@fontsource-variable/inter": "^5.3.1",
+        "@fontsource-variable/inter": "^5.3.2",
         "@fontsource-variable/jetbrains-mono": "^5.3.1",
-        "@ui-sdk/core": "0.1.0-beta.25",
+        "@tiptap/core": "^3.35.3",
+        "@tiptap/extension-collaboration": "^3.35.3",
+        "@tiptap/extension-collaboration-caret": "^3.35.3",
+        "@tiptap/extension-details": "^3.35.3",
+        "@tiptap/extension-highlight": "^3.35.3",
+        "@tiptap/extension-image": "^3.35.3",
+        "@tiptap/extension-mention": "^3.35.3",
+        "@tiptap/extension-subscript": "^3.35.3",
+        "@tiptap/extension-superscript": "^3.35.3",
+        "@tiptap/extension-table": "^3.35.3",
+        "@tiptap/extension-text-align": "^3.35.3",
+        "@tiptap/extensions": "^3.35.3",
+        "@tiptap/pm": "^3.35.2",
+        "@tiptap/starter-kit": "^3.35.3",
+        "@tiptap/suggestion": "^3.35.2",
+        "@tiptap/y-tiptap": "^3.3.3",
+        "@ui-sdk/core": "0.1.0-beta.26",
+        "cn": "^0.5.2",
         "dompurify": "^3.5.1",
         "eventsource-parser": "^4.1.3",
-        "laravel-precognition": "^2.1.1",
-        "marked": "^18.4.1",
+        "laravel-precognition": "^2.2.0",
+        "libphonenumber-js": "^1.13.19",
+        "marked": "^18.4.2",
         "pusher-js": "^8.6.0",
         "shadcn": "^4.24.1",
         "tailwindcss": "^4.3.5",
-        "tw-animate-css": "^1.4.0",
+        "tw-animate-css": "^1.5.0",
         "uqr": "^0.1.3",
         "y-protocols": "^1.0.7",
         "yjs": "^13.6.33"
     },
     "devDependencies": {
-        "@inertiajs/core": "^3.11.0",
+        "@inertiajs/core": "^3.12.0",
         "@types/culori": "^4.0.1",
         "@types/node": "^26.6.12",
         "culori": "^4.0.2",
-        "jsdom": "^31.2.0",
+        "jsdom": "^31.3.0",
         "json-schema-to-typescript": "^16.0.0",
-        "oxfmt": "^0.82.0",
-        "oxlint": "^1.97.0",
-        "rolldown-plugin-dts": "^0.31.0",
+        "oxfmt": "^0.83.0",
+        "oxlint": "^1.98.0",
+        "rolldown-plugin-dts": "^0.31.1",
         "typescript": "^7.0.2",
-        "vite": "^8.4.2",
+        "vite": "^8.4.4",
         "vitest": "^5.1.2"
     },
     "peerDependencies": {

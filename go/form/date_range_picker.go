@@ -13,6 +13,7 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/schema"
@@ -22,9 +23,10 @@ import (
 // and times, from its start to its end: a control over two pickers, each of
 // which writes its own column.
 type DateRangePicker struct {
-	start, end *DateTimePicker
-	label      string
-	labelKey   *i18n.Label
+	start, end  *DateTimePicker
+	label       string
+	labelKey    *i18n.Label
+	hiddenLabel bool
 	// The first column, whose name labels a range that sets no label, as the
 	// range binds it.
 	attribute     string
@@ -46,21 +48,29 @@ func NewDateRangePicker[S, E Moment](start *S, end *E) *DateRangePicker {
 	return &DateRangePicker{start: NewDateTimePicker(start), end: NewDateTimePicker(end)}
 }
 
+func (d *DateRangePicker) declaredAt() callsite.Site { return d.start.site }
+
 func (d *DateRangePicker) pickers() []*DateTimePicker {
 	return []*DateTimePicker{d.start, d.end}
 }
 
-// Label sets the range's label, which names its group of inputs, in place
-// of the start's: words, or a catalog's label, which reads in the request's
-// locale.
+// Label sets the range's label, which names its group of inputs, in place of
+// the start's.
 func (d *DateRangePicker) Label[T i18n.Words](label T) *DateRangePicker {
 	d.label, d.labelKey = messages.WordsOf(label)
 
 	return d
 }
 
-// StartLabel labels the range's first end in place of its column's name:
-// words, or a catalog's label, which reads in the request's locale.
+// HiddenLabel reads the range's label out to screen readers alone, where its
+// ends say enough.
+func (d *DateRangePicker) HiddenLabel() *DateRangePicker {
+	d.hiddenLabel = true
+
+	return d
+}
+
+// StartLabel labels the range's first end in place of its column's name.
 func (d *DateRangePicker) StartLabel[T i18n.Words](label T) *DateRangePicker {
 	d.start.Label(label)
 
@@ -74,8 +84,7 @@ func (d *DateRangePicker) EndLabel[T i18n.Words](label T) *DateRangePicker {
 	return d
 }
 
-// HelperText sets the text under the inputs: words, or a catalog's label,
-// which reads in the request's locale.
+// HelperText sets the text under the inputs.
 func (d *DateRangePicker) HelperText[T i18n.Words](text T) *DateRangePicker {
 	d.helperText, d.helperTextKey = messages.WordsOf(text)
 
@@ -174,40 +183,11 @@ func (d *DateRangePicker) FirstDayOfWeek(day time.Weekday) *DateRangePicker {
 	return d
 }
 
-// DefaultFocusedDate opens the calendar on day while the range is empty.
-func (d *DateRangePicker) DefaultFocusedDate(day date.Date) *DateRangePicker {
-	for _, picker := range d.pickers() {
-		picker.DefaultFocusedDate(day)
-	}
-
-	return d
-}
-
-// HoursStep makes each end's hour a multiple of step, as
-// [DateTimePicker.HoursStep] does.
-func (d *DateRangePicker) HoursStep(step int) *DateRangePicker {
-	for _, picker := range d.pickers() {
-		picker.HoursStep(step)
-	}
-
-	return d
-}
-
 // MinutesStep makes each end's minute a multiple of step, as
 // [DateTimePicker.MinutesStep] does.
 func (d *DateRangePicker) MinutesStep(step int) *DateRangePicker {
 	for _, picker := range d.pickers() {
 		picker.MinutesStep(step)
-	}
-
-	return d
-}
-
-// SecondsStep makes each end's second a multiple of step, as
-// [DateTimePicker.SecondsStep] does.
-func (d *DateRangePicker) SecondsStep(step int) *DateRangePicker {
-	for _, picker := range d.pickers() {
-		picker.SecondsStep(step)
 	}
 
 	return d
@@ -337,6 +317,9 @@ func (d *DateRangePicker) bind(probe *bind.Probe) (schema.Component, []bind.Inpu
 		Label:       label,
 		VisibleWhen: first.Conditions.VisibleWhen,
 	}
+	if d.hiddenLabel {
+		rangePicker.HiddenLabel = new(true)
+	}
 	if d.helperText != "" {
 		rangePicker.HelperText = new(d.helperText)
 	}
@@ -374,7 +357,7 @@ func (d *DateRangePicker) bindWithin(probe *bind.Probe, outer visibility) (schem
 	return shownWithin(component, inputs, outer)
 }
 
-// Each end reads its label from a catalog in the request's locale, and
+// Each end reads its label in the request's language, and
 // follows the panel's seconds unless the range sets them.
 func (d *DateRangePicker) finishEnds(component *schema.Component, inputs []bind.Input, outer visibility) error {
 	var children []schema.Component

@@ -1,25 +1,31 @@
 import {
-    cellState,
-    isColor,
     type ActionGroup,
     type Alignment,
-    type Color,
     type Column,
-    type RecordActionState,
     type ResourceRecord,
     isPanelUrl,
     sameJson,
 } from '@halogenhq/core';
-import { isEditableColumn, type RowTarget, type Selection } from '@halogenhq/core/table';
+import type { SelectedRecords } from '@halogenhq/core/action-items';
+import {
+    cellUrl,
+    isEditableColumn,
+    isRowClick,
+    isWithoutClick,
+    leadsToRecord,
+    recordLinkColumn,
+    type CellEdit,
+    type RowTarget,
+    type Selection,
+    type RowState,
+} from '@halogenhq/core/table';
 import { config, Link } from '@inertiajs/react';
 import { CheckboxIndicator, Checkbox as CheckboxRoot } from '@ui-sdk/react/checkbox';
 import { ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon, CheckIcon, MinusIcon } from 'lucide-react';
 import { createContext, use, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import type { MenuTarget } from '@/components/actions/action-group-menu';
-import type { SelectedRecords } from '@/components/actions/record-actions';
-import type { CellEdit } from '@/components/columns/cell-write';
 import { ColumnCell } from '@/components/columns/column-cell';
-import { fieldSurface } from '@/components/fields/control-state';
+import { TreeCell } from '@/components/table/tree-cell';
 import { Checkbox } from '@/components/ui/checkbox';
 import { WithSnapshot } from '@/hooks/use-snapshot';
 import { cn } from '@/lib/cn';
@@ -28,34 +34,10 @@ import { useTranslator } from '@/lib/i18n';
 // The cells of a list's rows and cards: a schema column's, which holds its row's link, the selection's checkboxes and
 // the row's actions, which read their record through `RowContext` and what the rows share through `RowsContext`.
 
-export const SELECT = 'select';
-export const EXPAND = 'expand';
-export const ACTIONS = 'actions';
-// In pixels, where a pinned column after it starts.
-export const SELECT_WIDTH = 40;
-
 const TITLE_ALIGNMENTS: Record<Alignment, string> = {
     start: '-mx-1',
     center: 'mx-auto',
     end: 'ms-auto -me-1',
-};
-
-// What a row or a card shows of its record, as values that compare as JSON, so that a visit renders the rows it
-// changed. A row that moves by its handle leads nowhere, and takes no click, edit or action.
-export type RowState = {
-    key: string;
-    record: ResourceRecord;
-    // The record's, which its actions run under.
-    url: string;
-    target: RowTarget | null;
-    actions: Record<string, RecordActionState>;
-    // The endpoint of the row's action that runs.
-    running: string | null;
-    canSelect: boolean;
-    canUpdate: boolean;
-    // Whether a click does more than follow the row's link.
-    clicks: boolean;
-    expanded: boolean;
 };
 export const RowContext = createContext<RowState | null>(null);
 
@@ -72,28 +54,34 @@ export type RowsContextValue = {
     // With `range`, the rows from the one clicked last to `key`, as a shift-click selects them.
     selectRow: (key: string, selected: boolean, range: boolean) => void;
     choosesOne: boolean;
-    // Best first (see `rowLinkColumns`).
+    // Best first (core's `tableColumns`).
     linkColumns: string[];
     title: string | undefined;
+    // The column whose cell carries the tree's levels, and what opens and closes a branch. `focusable` while the rows
+    // move, which take no focus themselves.
+    tree: { column: string | undefined; toggle: (key: string, open: boolean) => void; focusable: boolean } | null;
     // In a modal that chooses a record, a link would leave the form that the modal fills.
     withoutLinks: boolean;
-    // `inline` on a card's first line, which its triggers keep to.
-    actions: (row: RowState, inline?: boolean) => ReactNode;
+    // `inline` on a card's first line, which its triggers keep to, and `primary` and `menu` where a card holds them apart.
+    actions: (row: RowState, place?: 'inline' | 'primary' | 'menu') => ReactNode;
+    // What the host's render hooks put beside a row's actions, for a place that holds the actions in a menu.
+    hooks: (row: RowState) => ReactNode;
+    // Whether any row shows the action that stands beside the menu.
+    hasPrimaryAction: boolean;
     // The menus that the rows' actions open, and what each shows on a row.
     menus: ActionGroup[];
     menuItems: (row: RowState, group: ActionGroup, trigger: MenuTarget['trigger']) => ReactNode;
     panelPath: string;
     // A card's links take the focus themselves, since a card has no row to take it.
     focusableLinks: boolean;
-    newTab: boolean;
     // `null` where the user may not change the record.
-    edit: (row: RowState, column: Column) => CellEdit | null;
+    edit: (row: RowState, column: string) => CellEdit | null;
     columnAction: (row: RowState, name: string, selected?: SelectedRecords) => ColumnAction | null;
     readsSelection: (action: string) => boolean;
-    expands: boolean;
     expandToggle: (row: RowState, inline?: boolean) => ReactNode;
     expansion: (row: RowState) => ReactNode;
-    tint: (record: ResourceRecord, index: number) => string | undefined;
+    // Behind the whole row, or over the opaque surface that a pinned cell or a row that moves has of its own.
+    tint: (record: ResourceRecord, index: number, surface?: 'row' | 'pinned') => string | undefined;
     // As the table's `recordClick` says: it follows the row's link by default.
     click: (event: ReactMouseEvent<HTMLElement>, row: RowState) => void;
 };
@@ -110,9 +98,33 @@ export function WithSelected({ children }: { children: (selected: SelectedRecord
     );
 }
 
-type DataCellProps = { column: Column; value: unknown; truncate?: boolean };
+// A `card` gives its title its own room, which a table's cell takes from its column.
+type DataCellProps = {
+    column: Column;
+    value: unknown;
+    truncate?: boolean;
+    card?: boolean;
+    withoutDescription?: boolean;
+};
 
 export function DataCell(props: DataCellProps) {
+    const { tree } = use(RowsContext)!;
+    const row = use(RowContext)!;
+    const cell = <LinkedCell {...props} />;
+    if (!tree || !row.tree || tree.column !== props.column.name) return cell;
+    return (
+        <TreeCell
+            place={row.tree}
+            title={row.title}
+            onToggle={(open) => tree.toggle(row.key, open)}
+            focusable={tree.focusable}
+        >
+            {cell}
+        </TreeCell>
+    );
+}
+
+function LinkedCell(props: DataCellProps) {
     const rows = use(RowsContext)!;
     const row = use(RowContext)!;
     const name = 'action' in props.column && typeof props.column.action === 'string' ? props.column.action : undefined;
@@ -125,13 +137,13 @@ export function DataCell(props: DataCellProps) {
 
 // The row takes the focus, and Enter on it follows the link that the row's link column holds, as a click does.
 function valueCell(
-    { column, value, truncate }: DataCellProps,
+    { column, value, truncate, card, withoutDescription }: DataCellProps,
     row: RowState,
     rows: RowsContextValue,
     action: ColumnAction | null,
 ) {
     const { record, target } = row;
-    const url = rows.withoutLinks ? undefined : cellState(record, column.name)?.url;
+    const url = rows.withoutLinks ? undefined : cellUrl(record, column.name);
     const wrap = url
         ? (content: ReactNode) => (
               <CellLink url={url} newTab={'openUrlInNewTab' in column && column.openUrlInNewTab === true}>
@@ -151,39 +163,46 @@ function valueCell(
             )
           : target && column.name === recordLinkColumn(rows.linkColumns, record)
             ? (content: ReactNode) => (
-                  <RowLink
-                      target={target}
-                      panelPath={rows.panelPath}
-                      focusable={rows.focusableLinks}
-                      newTab={rows.newTab}
-                  >
+                  <RowLink target={target} panelPath={rows.panelPath} focusable={rows.focusableLinks}>
                       {content}
                   </RowLink>
               )
             : undefined;
     const editable = isEditableColumn(column);
-    const title = column.name === rows.title;
-    const ownClick = withoutClick(column) || editable || !!url;
+    const title = !card && column.name === rows.title;
+    const ownClick = isWithoutClick(column) || editable || !!url;
+    const related = !card && !title && leadsToRecord(record, column, rows.panelPath);
     const cell = (
         <ColumnCell
             column={column}
             value={value}
             record={record}
             link={wrap}
-            edit={editable ? rows.edit(row, column) : undefined}
-            truncate={truncate || title}
+            edit={editable ? rows.edit(row, column.name) : undefined}
+            truncate={truncate || title || related}
+            withoutDescription={withoutDescription}
         />
     );
-    const kept = ownClick ? <div data-without-click="">{cell}</div> : cell;
+    const kept = ownClick ? (
+        <div data-without-click="" className="max-w-full min-w-0">
+            {cell}
+        </div>
+    ) : (
+        cell
+    );
+    // It repeats from row to row, so it leaves the room to the record's own columns. The padding holds its focus ring.
+    if (related) return <div className="-m-1 p-1 group-data-fluid/cell:max-w-46">{kept}</div>;
     if (!title) return kept;
     // The title's width keeps to the side of the cell that the column aligns its content to, as its header does, and
     // its text cuts itself with an ellipsis, which a box around its lines can't draw. The padding holds the outline of a
     // link in it. Its measure is what it asks of the table, and it fills the share that the table then gives its column:
-    // a percentage's minimum counts for nothing as a table sizes its columns.
+    // a percentage's minimum counts for nothing as a table sizes its columns. A table that would scroll takes the measure
+    // back to its least first (`useTableFit`).
     return (
         <div
+            data-title-measure=""
             className={cn(
-                '-my-1 max-w-50 min-w-full overflow-hidden p-1 @xl:max-w-72 @3xl:max-w-82',
+                '-my-1 max-w-[var(--title-measure,--spacing(50))] min-w-full overflow-hidden p-1 @xl:max-w-[var(--title-measure,--spacing(72))] @3xl:max-w-[var(--title-measure,19rem)]',
                 TITLE_ALIGNMENTS[column.alignment ?? 'start'],
             )}
         >
@@ -192,8 +211,14 @@ function valueCell(
     );
 }
 
+// Draws the menu that moves a row in place of its actions, from the chunk of the rows that move.
+export const RowMovesContext = createContext<((row: RowState) => ReactNode) | null>(null);
+
 export function ActionsCell() {
-    return use(RowsContext)!.actions(use(RowContext)!);
+    const rows = use(RowsContext)!;
+    const row = use(RowContext)!;
+    const moves = use(RowMovesContext);
+    return moves ? moves(row) : rows.actions(row);
 }
 
 export function ExpandCell() {
@@ -202,8 +227,7 @@ export function ExpandCell() {
 
 // The registry's checkbox draws a partial selection as its check on no fill, which reads as a disabled checked box, so
 // the page's checkbox takes UI SDK's parts in the registry's look, filled with a dash while some rows are selected.
-// With `id`, a label of its own names it.
-export function SelectPageCheckbox({ id }: { id?: string }) {
+export function SelectPageCheckbox() {
     const t = useTranslator();
     const { selection, choosesOne } = use(RowsContext)!;
     if (choosesOne) return <span className="sr-only">{t('table.selection.select_row')}</span>;
@@ -211,13 +235,12 @@ export function SelectPageCheckbox({ id }: { id?: string }) {
         <WithSnapshot source={selection} select={({ page }) => page}>
             {(page) => (
                 <CheckboxRoot
-                    id={id}
-                    aria-label={id ? undefined : t('table.selection.select_page')}
+                    data-select-page=""
+                    aria-label={t('table.selection.select_page')}
                     checked={page === 'some' ? 'indeterminate' : page === 'all'}
                     onCheckedChange={(next) => selection.togglePage(next === true)}
                     className={cn(
-                        'relative flex size-4 shrink-0 items-center justify-center rounded-sm border border-input transition-colors outline-none after:absolute after:-inset-x-3 after:-inset-y-2 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50',
-                        fieldSurface,
+                        'relative flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-input outline-none after:absolute after:-inset-x-3 after:-inset-y-2 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50',
                         'data-checked:border-primary data-checked:bg-primary data-checked:text-primary-foreground data-indeterminate:border-primary data-indeterminate:bg-primary data-indeterminate:text-primary-foreground dark:data-checked:bg-primary dark:data-indeterminate:bg-primary',
                     )}
                 >
@@ -239,16 +262,16 @@ export function SelectPageCheckbox({ id }: { id?: string }) {
 export function SelectRowCheckbox() {
     const t = useTranslator();
     const { selection, selectRow } = use(RowsContext)!;
-    const { key, canSelect } = use(RowContext)!;
+    const { key, title, canSelect } = use(RowContext)!;
     if (!canSelect) return null;
     return (
         <WithSnapshot source={selection} select={({ keys }) => keys.has(key)}>
             {(checked) => (
                 <Checkbox
-                    aria-label={t('table.selection.select_row')}
-                    className={fieldSurface}
+                    aria-label={t('table.selection.select_record', { title })}
                     checked={checked}
                     onCheckedChange={(next, details) => selectRow(key, next === true, isShiftEvent(details.event))}
+                    className="transition-none print:hidden"
                 />
             )}
         </WithSnapshot>
@@ -259,14 +282,12 @@ function isShiftEvent(event: Event | undefined) {
     return event instanceof MouseEvent || event instanceof KeyboardEvent ? event.shiftKey : false;
 }
 
-// The horizontal padding of a cell, which a column's fixed width includes.
-const CELL_PADDING = 24;
-
-// A cell grows to fit its content, so the content of a column of a fixed width is cut at that width.
+// A cell grows to fit its content, so the content of a column of a fixed width, which includes the cell's padding, is cut
+// at that width.
 export function Fixed({ width, children }: { width: number | undefined; children: ReactNode }) {
     if (width === undefined) return children;
     return (
-        <div className="truncate" style={{ maxWidth: width - CELL_PADDING }}>
+        <div className="truncate" style={{ maxWidth: `calc(${width}px - 2 * var(--cell-padding))` }}>
             {children}
         </div>
     );
@@ -275,7 +296,7 @@ export function Fixed({ width, children }: { width: number | undefined; children
 function CellLink({ url, newTab, children }: { url: string; newTab: boolean; children: ReactNode }) {
     const rows = use(RowsContext)!;
     const className =
-        'relative hit-area rounded-sm underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring';
+        'relative hit-area rounded-sm pointer-coarse:z-1 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring';
     if (newTab)
         return (
             <a href={url} target="_blank" rel="noopener noreferrer" className={className}>
@@ -293,78 +314,27 @@ function CellLink({ url, newTab, children }: { url: string; newTab: boolean; chi
     );
 }
 
-// A cell with its own button can't hold a link, nor can rendered HTML, whose own links a link can't hold.
-function isLinkable(column: Column) {
-    return (
-        !('copyable' in column && column.copyable === true) &&
-        !('tooltip' in column && column.tooltip) &&
-        !('html' in column && column.html === true) &&
-        !('action' in column && column.action) &&
-        !withoutClick(column) &&
-        !isEditableColumn(column)
-    );
-}
-
-function withoutClick(column: Column) {
-    return 'withoutClick' in column && column.withoutClick === true;
-}
-
-// Best first, so that a screen reader names each row's one link after its record.
-export function rowLinkColumns(columns: Column[], titleAttribute: string | null | undefined) {
-    const linkable = columns.filter(isLinkable);
-    const everywhere = linkable.filter((column) => !column.visibleFrom);
-    const rank = (column: Column) => (column.name === titleAttribute ? 0 : column.component === 'TextColumn' ? 1 : 2);
-    return [
-        ...[...everywhere].sort((a, b) => rank(a) - rank(b)),
-        ...linkable.filter((column) => column.visibleFrom),
-    ].map((column) => column.name);
-}
-
-// A cell's own URL takes the place of the row's link in it, so the row's link moves to the next column, where a click
-// elsewhere in the row still finds it.
-export function recordLinkColumn(candidates: string[], record: ResourceRecord) {
-    return candidates.find((name) => !cellState(record, name)?.url);
-}
-
-const CONTROLS = 'a[href], button, input, select, textarea, label, [role=button], [role=checkbox], [tabindex]';
-
 // The whole row is a pointer's target while assistive technology lists one link (Inclusive Components' redundant
 // click): the press prefetches, and the release follows an Inertia link, as Inertia's `prefetch="click"` does.
 export function forwardToRowLink(event: ReactMouseEvent<HTMLElement>) {
-    if (!isRowClick(event)) return;
+    if (!isRowClick(event.currentTarget, event)) return;
     event.currentTarget.querySelector('a[data-row-link]')?.dispatchEvent(new MouseEvent(event.type, event.nativeEvent));
-}
-
-export function isRowClick(event: ReactMouseEvent<HTMLElement>) {
-    const row = event.currentTarget;
-    const target = event.target as Element;
-    const cell = target.closest('[data-column]');
-    const control = target.closest(CONTROLS);
-    if (!cell || !row.contains(cell) || (control && cell.contains(control))) return false;
-    if (target.closest('[data-without-click]')) return false;
-    return event.type === 'mousedown' || document.getSelection()?.isCollapsed !== false;
 }
 
 type RowLinkProps = {
     target: RowTarget;
     panelPath: string;
     focusable: boolean;
-    newTab: boolean;
     children: ReactNode;
 };
 
 // Out of the tab order where the row takes the focus. A panel link prefetches on mousedown, which a pointer sweeping
 // across the rows never starts; any other may lead to a page that isn't Inertia's, so it is a plain link.
-function RowLink({ target, panelPath, focusable, newTab, children }: RowLinkProps) {
+function RowLink({ target, panelPath, focusable, children }: RowLinkProps) {
     const tabIndex = focusable ? undefined : -1;
-    if (newTab || !isPanelUrl(target.url, panelPath))
+    if (!isPanelUrl(target.url, panelPath))
         return (
-            <a
-                href={target.url}
-                tabIndex={tabIndex}
-                data-row-link=""
-                {...(newTab ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
-            >
+            <a href={target.url} tabIndex={tabIndex} data-row-link="">
                 {children}
             </a>
         );
@@ -400,15 +370,7 @@ function RowLink({ target, panelPath, focusable, newTab, children }: RowLinkProp
 export function SortIcon({ direction }: { direction: false | 'asc' | 'desc' }) {
     if (direction === 'asc') return <ArrowUpIcon />;
     if (direction === 'desc') return <ArrowDownIcon />;
-    // A column that sorts shows its arrows as the pointer or the focus reaches it, and always on a touch screen.
     return (
-        <ArrowUpDownIcon className="text-muted-foreground opacity-0 group-hover/button:opacity-100 group-focus-visible/button:opacity-100 pointer-coarse:opacity-100" />
+        <ArrowUpDownIcon className="text-muted-foreground opacity-0 group-hover/button:opacity-100 group-focus-visible/button:opacity-100" />
     );
-}
-
-const RECORD_COLOR = '$color';
-
-export function recordColor(record: ResourceRecord): Color | undefined {
-    const color = record[RECORD_COLOR];
-    return isColor(color) ? color : undefined;
 }

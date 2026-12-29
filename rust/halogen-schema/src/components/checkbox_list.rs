@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{FieldBase, OptionGroup, Relationship, Responsive, SelectOption, is_false};
+use crate::Icon;
 
 /// A choice of several options shown as checkboxes, or of several records of a related model. The
 /// wire carries the chosen options' values as a list.
@@ -25,19 +26,26 @@ pub struct CheckboxList {
     pub columns: Responsive<u8>,
     /// The order the options fill the columns in. It defaults to across, row by row.
     pub grid_direction: Option<GridDirection>,
-    /// Whether the list offers to check or uncheck every option at once.
+    /// Whether the list offers to check or uncheck every option at once, and those of each group.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bulk_toggleable: bool,
-    /// Whether a search box above the options shows only those whose label holds what is typed.
+    /// Whether a search box above the options shows only those whose label, description or heading holds
+    /// each word that is typed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub searchable: bool,
     /// The text shown under an option's label, keyed by the option's value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub descriptions: BTreeMap<String, String>,
+    /// Whether each option is drawn as a card, with its icon beside its label and its description under it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cards: bool,
+    /// The icon on an option's card, keyed by the option's value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, Icon>,
     /// The values of the options that show but can't be checked, which the server refuses too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_options: Vec<String>,
-    /// The fewest options that may be checked, when any is.
+    /// The fewest options to check. An empty list falls short of it too.
     pub min_items: Option<u32>,
     /// The most options that may be checked. The renderer stops offering more once they are.
     pub max_items: Option<u32>,

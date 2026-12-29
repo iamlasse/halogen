@@ -26,11 +26,14 @@ import (
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/safeurl"
+	"halogenhq.dev/halogen/internal/sparkline"
 	"halogenhq.dev/halogen/schema"
 )
 
 // Its own name keeps the embedded form.Component's type unexported.
 type carrier = form.Entry
+
+type binds = func(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error)
 
 var operations = []schema.Operation{schema.OperationCreate, schema.OperationEdit, schema.OperationView}
 
@@ -44,18 +47,22 @@ const (
 	sourceComputed
 	// A count, a sum, an average or the existence of the records that a relationship relates to the record.
 	sourceAggregate
+	// What a sparkline draws of the records that a relationship relates to the record.
+	sourceTrend
 	// A plugin's related value, which a field of the record that no column holds keeps.
 	sourceRelated
 )
 
-type entry[C any] struct {
+type entry[Self any] struct {
 	carrier
-	self C
+	self Self
 
 	source    source
 	ptr       any
 	column    string
+	relatedBy bind.RelatedColumns
 	aggregate string
+	trend     *sparkline.Trend
 	name      string
 	model     reflect.Type
 	computed  reflect.Type
@@ -78,40 +85,66 @@ type entry[C any] struct {
 	placeholder  string
 	helperText   string
 	tooltip      string
-	// The catalog's labels of the entry's texts by their prop, which each request reads in its locale.
+	// The labels of the entry's texts by their prop, which each request reads in its locale.
 	texts           map[string]*i18n.Label
 	alignment       schema.Alignment
-	url             func(record any) string
+	url             func(ctx context.Context, record any) (string, error)
 	urlModel        reflect.Type
 	openURLInNewTab bool
 	columnSpan      *schema.Responsive[schema.ColumnSpan]
 	columnStart     *schema.Responsive[int]
 	columnOrder     *schema.Responsive[int]
 	suffixAction    reflect.Type
-	suffixURLAction interface {
-		BindAction(target bind.ActionTarget) (bind.ActionItem, error)
+	suffixURLAction bind.ActionBinder
+	problems        []error
+}
+
+func (e *entry[Self]) of(self Self, binding binds, field any) {
+	e.self, e.source, e.ptr = self, sourceField, field
+	e.Binds(binding)
+}
+
+func (e *entry[Self]) ofRelated(self Self, binding binds, field any) {
+	e.self, e.source, e.ptr = self, sourceRelated, field
+	e.Binds(binding)
+}
+
+func (e *entry[Self]) ofRelationship(self Self, binding binds, relation any) {
+	e.self, e.source, e.ptr = self, sourceRelationship, relation
+	e.Binds(binding)
+}
+
+func (e *entry[Self]) ofAggregate(self Self, binding binds, relation any, fn string) {
+	e.self, e.source, e.ptr, e.aggregate = self, sourceAggregate, relation, fn
+	e.Binds(binding)
+}
+
+// The related model's column that the constructor's function names.
+func (e *entry[Self]) relates(column bind.RelatedColumns) {
+	e.column, e.relatedBy = column.Name(), column
+}
+
+// A pointer into a related record, such as &p.Author.Name, shows the relationship's column.
+func (e *entry[Self]) relate(probe *bind.Probe) error {
+	if e.source != sourceField {
+		return nil
 	}
-	problems []error
+	relation, column, err := probe.Related(e.ptr)
+	if relation != nil {
+		e.source, e.ptr, e.column = sourceRelationship, relation, column
+	}
+
+	return err
 }
 
-func (e *entry[C]) of(self C, binder bind.EntryBinder, field any) {
-	e.self, e.carrier, e.source, e.ptr = self, form.BindEntry(binder), sourceField, field
+func (e *entry[Self]) ofTrend(self Self, binding binds, trend *sparkline.Trend) {
+	e.self, e.source, e.trend = self, sourceTrend, trend
+	e.Binds(binding)
 }
 
-func (e *entry[C]) ofRelated(self C, binder bind.EntryBinder, field any) {
-	e.self, e.carrier, e.source, e.ptr = self, form.BindEntry(binder), sourceRelated, field
-}
-
-func (e *entry[C]) ofRelationship(self C, binder bind.EntryBinder, relation any, column string) {
-	e.self, e.carrier, e.source, e.ptr, e.column = self, form.BindEntry(binder), sourceRelationship, relation, column
-}
-
-func (e *entry[C]) ofAggregate(self C, binder bind.EntryBinder, relation any, fn, column string) {
-	e.self, e.carrier, e.source, e.ptr, e.aggregate, e.column = self, form.BindEntry(binder), sourceAggregate, relation, fn, column
-}
-
-func ofLoaded[M any, K comparable, V, C any](e *entry[C], self C, binder bind.EntryBinder, name string, key func(record *M) K, load func(ctx context.Context, keys []K) (map[K]V, error)) {
-	e.self, e.carrier, e.source, e.name = self, form.BindEntry(binder), sourceComputed, name
+func ofLoaded[M any, K comparable, V, Self any](e *entry[Self], self Self, binding binds, name string, key func(record *M) K, load func(ctx context.Context, keys []K) (map[K]V, error)) {
+	e.self, e.source, e.name = self, sourceComputed, name
+	e.Binds(binding)
 	e.model, e.computed = reflect.TypeFor[M](), reflect.TypeFor[V]()
 	e.load = func(ctx context.Context, record any) (any, error) {
 		at := key(rows.As[M](record))
@@ -127,21 +160,21 @@ func ofLoaded[M any, K comparable, V, C any](e *entry[C], self C, binder bind.En
 	}
 }
 
-func ofComputed[M, V, C any](e *entry[C], self C, binder bind.EntryBinder, name string, state func(ctx context.Context, record *M) V) {
-	e.self, e.carrier, e.source, e.name = self, form.BindEntry(binder), sourceComputed, name
+func ofComputed[M, V, Self any](e *entry[Self], self Self, binding binds, name string, state func(ctx context.Context, record *M) V) {
+	e.self, e.source, e.name = self, sourceComputed, name
+	e.Binds(binding)
 	e.model, e.computed = reflect.TypeFor[M](), reflect.TypeFor[V]()
 	e.compute = func(ctx context.Context, record any) any { return state(ctx, rows.As[M](record)) }
 }
 
-// Label sets the label, words or a catalog's key, which defaults to the
-// entry's name in words.
-func (e *entry[C]) Label[T i18n.Words](label T) C {
+// Label sets the label, which defaults to the entry's name in words.
+func (e *entry[Self]) Label[T i18n.Words](label T) Self {
 	e.label, e.labelKey = messages.WordsOf(label)
 
 	return e.self
 }
 
-func (e *entry[C]) setText(prop string, label *i18n.Label) {
+func (e *entry[Self]) setText(prop string, label *i18n.Label) {
 	if e.texts == nil {
 		e.texts = map[string]*i18n.Label{}
 	}
@@ -149,28 +182,28 @@ func (e *entry[C]) setText(prop string, label *i18n.Label) {
 }
 
 // HiddenLabel reads the label out to screen readers alone.
-func (e *entry[C]) HiddenLabel() C {
+func (e *entry[Self]) HiddenLabel() Self {
 	e.hiddenLabel = true
 
 	return e.self
 }
 
 // InlineLabel puts the label beside the value rather than above it.
-func (e *entry[C]) InlineLabel() C {
+func (e *entry[Self]) InlineLabel() Self {
 	e.inlineLabel = true
 
 	return e.self
 }
 
 // HiddenOn leaves the entry out of the pages of operations.
-func (e *entry[C]) HiddenOn(operations ...schema.Operation) C {
+func (e *entry[Self]) HiddenOn(operations ...schema.Operation) Self {
 	e.hiddenOn = append(e.hiddenOn, operations...)
 
 	return e.self
 }
 
 // VisibleOn shows the entry only on the pages of operations.
-func (e *entry[C]) VisibleOn(operations ...schema.Operation) C {
+func (e *entry[Self]) VisibleOn(operations ...schema.Operation) Self {
 	e.visibleOn = append(e.visibleOn, operations...)
 
 	return e.self
@@ -180,7 +213,7 @@ func (e *entry[C]) VisibleOn(operations ...schema.Operation) C {
 // policy's function without a record. For any other user the View page
 // leaves it out, with its value. An infolist's entry alone takes it: a
 // form's entry hides with a layout's VisibleFor.
-func (e *entry[C]) VisibleFor[U any, A ~func() auth.Ability[U]](ability A) C {
+func (e *entry[Self]) VisibleFor[U any, A ~func() auth.Ability[U]](ability A) Self {
 	e.visibleFor = bind.AbilityOf(ability)
 
 	return e.self
@@ -192,16 +225,15 @@ func (e *entry[C]) VisibleFor[U any, A ~func() auth.Ability[U]](ability A) C {
 // where the user reaches no related record. A representation of the HTTP API
 // asks no visible where the user can't read one of them, or of an entry in a
 // lens's row expansion, and leaves the entry's name out.
-func (e *entry[C]) VisibleFunc[M any](visible func(record *M) bool) C {
+func (e *entry[Self]) VisibleFunc[M any](visible func(record *M) bool) Self {
 	e.visibleModel = reflect.TypeFor[M]()
 	e.visible = func(record any) bool { return visible(rows.As[M](record)) }
 
 	return e.self
 }
 
-// Placeholder sets the text shown when the entry has no value: words, or a
-// catalog's label, which reads in the request's locale.
-func (e *entry[C]) Placeholder[T i18n.Words](placeholder T) C {
+// Placeholder sets the text shown when the entry has no value.
+func (e *entry[Self]) Placeholder[T i18n.Words](placeholder T) Self {
 	var key *i18n.Label
 	e.placeholder, key = messages.WordsOf(placeholder)
 	e.setText("placeholder", key)
@@ -209,9 +241,8 @@ func (e *entry[C]) Placeholder[T i18n.Words](placeholder T) C {
 	return e.self
 }
 
-// HelperText sets the text shown under the value: words, or a catalog's
-// label.
-func (e *entry[C]) HelperText[T i18n.Words](text T) C {
+// HelperText sets the text shown under the value.
+func (e *entry[Self]) HelperText[T i18n.Words](text T) Self {
 	var key *i18n.Label
 	e.helperText, key = messages.WordsOf(text)
 	e.setText("helperText", key)
@@ -219,9 +250,8 @@ func (e *entry[C]) HelperText[T i18n.Words](text T) C {
 	return e.self
 }
 
-// Tooltip sets the text shown on hover or focus of the value: words, or a
-// catalog's label.
-func (e *entry[C]) Tooltip[T i18n.Words](tooltip T) C {
+// Tooltip sets the text shown on hover or focus of the value.
+func (e *entry[Self]) Tooltip[T i18n.Words](tooltip T) Self {
 	var key *i18n.Label
 	e.tooltip, key = messages.WordsOf(tooltip)
 	e.setText("tooltip", key)
@@ -230,7 +260,7 @@ func (e *entry[C]) Tooltip[T i18n.Words](tooltip T) C {
 }
 
 // Alignment aligns the value.
-func (e *entry[C]) Alignment(alignment schema.Alignment) C {
+func (e *entry[Self]) Alignment(alignment schema.Alignment) Self {
 	e.alignment = alignment
 
 	return e.self
@@ -238,16 +268,16 @@ func (e *entry[C]) Alignment(alignment schema.Alignment) C {
 
 // URLFunc links the value to the URL that url gives a record of M. A URL
 // that is empty, or isn't relative nor over the web, mail or the phone,
-// links nowhere.
-func (e *entry[C]) URLFunc[M any](url func(record *M) string) C {
+// links nowhere, and an error fails the page.
+func (e *entry[Self]) URLFunc[M any](url func(ctx context.Context, record *M) (string, error)) Self {
 	e.urlModel = reflect.TypeFor[M]()
-	e.url = func(record any) string { return url(rows.As[M](record)) }
+	e.url = func(ctx context.Context, record any) (string, error) { return url(ctx, rows.As[M](record)) }
 
 	return e.self
 }
 
 // OpenURLInNewTab opens the entry's URL in a new tab.
-func (e *entry[C]) OpenURLInNewTab() C {
+func (e *entry[Self]) OpenURLInNewTab() Self {
 	e.openURLInNewTab = true
 
 	return e.self
@@ -259,7 +289,7 @@ func (e *entry[C]) OpenURLInNewTab() C {
 // fails to boot when the resource offers no A:
 //
 //	entries.NewTextEntry(&p.PublishedAt).SuffixAction[Publish]()
-func (e *entry[C]) SuffixAction[A any]() C {
+func (e *entry[Self]) SuffixAction[A any]() Self {
 	e.suffixAction = bind.TypeOf(new(A))
 
 	return e.self
@@ -268,21 +298,21 @@ func (e *entry[C]) SuffixAction[A any]() C {
 // SuffixURLAction shows action after the value, with the URL that it opens
 // on the record that the View page shows. An infolist's entry alone takes
 // it.
-func (e *entry[C]) SuffixURLAction[M any](action *action.URLAction[M]) C {
+func (e *entry[Self]) SuffixURLAction[M any](action *action.URLAction[M]) Self {
 	e.suffixURLAction = action
 
 	return e.self
 }
 
 // ColumnSpan spans columns of its parent's grid, from 1 to 255.
-func (e *entry[C]) ColumnSpan(columns int) C {
+func (e *entry[Self]) ColumnSpan(columns int) Self {
 	e.columnSpan = &schema.Responsive[schema.ColumnSpan]{Default: new(schema.NewColumnSpan(columns))}
 
 	return e.self
 }
 
 // ColumnSpanFull spans every column of its parent's grid.
-func (e *entry[C]) ColumnSpanFull() C {
+func (e *entry[Self]) ColumnSpanFull() Self {
 	e.columnSpan = &schema.Responsive[schema.ColumnSpan]{Default: new(schema.ColumnSpanFull)}
 
 	return e.self
@@ -290,14 +320,14 @@ func (e *entry[C]) ColumnSpanFull() C {
 
 // ResponsiveColumnSpan spans columns of its parent's grid by the container's
 // size.
-func (e *entry[C]) ResponsiveColumnSpan(span schema.Responsive[schema.ColumnSpan]) C {
+func (e *entry[Self]) ResponsiveColumnSpan(span schema.Responsive[schema.ColumnSpan]) Self {
 	e.columnSpan = &span
 
 	return e.self
 }
 
 // ColumnStart sets the column of its parent's grid that it starts at.
-func (e *entry[C]) ColumnStart(start schema.Responsive[int]) C {
+func (e *entry[Self]) ColumnStart(start schema.Responsive[int]) Self {
 	e.columnStart = new(grid.Counts(start))
 
 	return e.self
@@ -305,7 +335,7 @@ func (e *entry[C]) ColumnStart(start schema.Responsive[int]) C {
 
 // ColumnOrder sets where it sits in its parent's grid's order: before the
 // others below zero, after them above it.
-func (e *entry[C]) ColumnOrder(order schema.Responsive[int]) C {
+func (e *entry[Self]) ColumnOrder(order schema.Responsive[int]) Self {
 	e.columnOrder = &order
 
 	return e.self
@@ -319,7 +349,7 @@ type bound struct {
 	relation *bind.Relation
 }
 
-func (e *entry[C]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error) {
+func (e *entry[Self]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error) {
 	var b bound
 	problems := slices.Clone(e.problems)
 	switch e.source {
@@ -340,6 +370,12 @@ func (e *entry[C]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error)
 			return b, err
 		}
 		b.relation, b.entry.Relations = &relation, []bind.Relation{relation}
+		if !place.Infolist {
+			return b, fmt.Errorf("the %s entry shows related records, which the View page loads with its record: put it in the resource's Infolist", relation.Name)
+		}
+		if err := e.relatedBy.Check(relation.Related); err != nil {
+			return b, fmt.Errorf("the %s relationship's column: %w", relation.Name, err)
+		}
 		// A repeatable entry repeats the related records themselves.
 		if e.column == "" {
 			b.entry.Name = relation.Name
@@ -360,26 +396,29 @@ func (e *entry[C]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error)
 		if err != nil {
 			return b, err
 		}
-		if e.column != "" {
-			if _, err := bind.ColumnOf(relation.Related, e.column); err != nil {
-				return b, err
-			}
+		if err := e.relatedBy.Check(relation.Related); err != nil {
+			return b, fmt.Errorf("the %s relationship's column: %w", relation.Name, err)
 		}
-		var field bind.Field
-		if e.aggregate == "count" {
-			field, err = probe.Count(relation)
-		} else {
-			field, err = probe.Aggregate(relation, e.aggregate, e.column)
-		}
+		aggregate, err := probe.AggregateOf(relation, e.aggregate, e.relatedBy)
 		if err != nil {
 			return b, err
 		}
+		field := aggregate.Field
 		if !place.Infolist {
 			return b, fmt.Errorf("the %s entry aggregates related records, which the View page loads with its record: put it in the resource's Infolist", field.Column)
 		}
 		b.field, b.entry.Name = field.Type, field.Column
 		b.entry.State = attribute(field.Column)
-		b.entry.Aggregate = &bind.Aggregate{Fn: e.aggregate, Column: e.column, Relation: relation, Field: field}
+		b.entry.Aggregate = &aggregate
+	case sourceTrend:
+		trend, err := e.trend.Bind(probe)
+		if err != nil {
+			return b, err
+		}
+		if !place.Infolist {
+			return b, fmt.Errorf("the %s entry draws related records, which the View page loads with its record: put it in the resource's Infolist", trend.Field.Column)
+		}
+		b.field, b.entry.Name, b.entry.Trend = trend.Field.Type, trend.Field.Column, &trend
 	case sourceComputed:
 		if e.model != probe.Type() {
 			return b, fmt.Errorf("the %s entry computes its value from a *%s, but it shows the records of %s: write its function over *%s", e.name, e.model.Name(), probe.Model(), probe.Model())
@@ -406,10 +445,17 @@ func (e *entry[C]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error)
 			b.entry.HiddenOn = append(b.entry.HiddenOn, operation)
 		}
 	}
-	b.entry.Lazy = place.Lazy
+	// The panel's boot names an operation that isn't one, so the schema keeps it.
+	for _, operation := range slices.Concat(e.hiddenOn, e.visibleOn) {
+		if !slices.Contains(operations, operation) {
+			b.entry.HiddenOn = append(b.entry.HiddenOn, operation)
+		}
+	}
+	b.entry.Lazy, b.entry.Conditional = place.Lazy, place.Conditional
 	if !place.Infolist && (e.visibleFor != nil || e.visible != nil || e.suffixAction != nil || e.suffixURLAction != nil) {
 		problems = append(problems, fmt.Errorf("the %s entry's VisibleFor, VisibleFunc and suffix action apply on the View page: put it in the resource's Infolist, or hide it from the form with a layout's VisibleFor", name))
 	}
+	problems = append(problems, e.visibleFor.Problem("the "+name+" entry's VisibleFor"))
 	b.entry.VisibleFor = bind.AllOf(append(slices.Clone(place.VisibleFor), e.visibleFor)...)
 	visibleOn := slices.Clone(place.VisibleOn)
 	if e.visible != nil {
@@ -433,11 +479,16 @@ func (e *entry[C]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error)
 			problems = append(problems, fmt.Errorf("the %s entry's URLFunc reads a *%s, but it shows the records of %s: write it over *%s", name, e.urlModel.Name(), probe.Model(), probe.Model()))
 		}
 		link := e.url
-		b.entry.URL = func(record any) string {
-			if location := link(record); location != "" && safeurl.IsSafe(location) {
-				return location
+		b.entry.URL = func(ctx context.Context, record any) (string, error) {
+			location, err := link(ctx, record)
+			if err != nil {
+				return "", fmt.Errorf("the %s entry's URL: %w", name, err)
 			}
-			return ""
+			if !safeurl.IsSafe(location) {
+				return "", nil
+			}
+
+			return location, nil
 		}
 	}
 	b.entry.SuffixAction = e.suffixAction
@@ -468,11 +519,15 @@ func (e *entry[C]) bind(probe *bind.Probe, place bind.EntryPlace) (bound, error)
 	if b.base.Label == "" {
 		b.base.Label, e.attribute = localize.ColumnWords(name), name
 	}
+	b.entry.Label, b.entry.LabelKey = b.base.Label, e.labelKey
+	if b.entry.LabelKey == nil && e.attribute != "" {
+		b.entry.LabelKey = new(i18n.AttributeLabel(e.attribute))
+	}
 
 	return b, errors.Join(problems...)
 }
 
-func (e *entry[C]) props() func(ctx context.Context) (map[string]any, error) {
+func (e *entry[Self]) props() func(ctx context.Context) (map[string]any, error) {
 	labels := map[string]i18n.Label{}
 	switch {
 	case e.labelKey != nil:
@@ -498,8 +553,8 @@ func (e *entry[C]) props() func(ctx context.Context) (map[string]any, error) {
 	}
 }
 
-// withLabels returns props with the entry's labels, shown, in which those of
-// a catalog, keys, read in the request's locale.
+// withLabels returns props with the entry's labels, shown, in the request's
+// language, by keys.
 func withLabels(props func(ctx context.Context) (map[string]any, error), shown []schema.ValueLabel, keys messages.Labels) func(ctx context.Context) (map[string]any, error) {
 	if len(keys) == 0 {
 		return props
@@ -519,7 +574,16 @@ func withLabels(props func(ctx context.Context) (map[string]any, error), shown [
 	}
 }
 
-func (e *entry[C]) finish(probe *bind.Probe, b bound, component schema.BuiltinComponent, err error) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
+// One press can't both open a file and follow a link.
+func (e *entry[Self]) linkProblem(name string) error {
+	if e.url == nil {
+		return nil
+	}
+
+	return fmt.Errorf("the %s entry opens its files and links to a URL: remove its URLFunc", name)
+}
+
+func (e *entry[Self]) finish(probe *bind.Probe, b bound, component schema.BuiltinComponent, err error) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
 	converted, convertErr := schema.ComponentOf(component)
 	if err = errors.Join(err, convertErr); err != nil {
 		return converted, nil, err

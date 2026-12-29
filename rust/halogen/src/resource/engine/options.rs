@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use laravel::db::{self, Direction};
 use laravel::pagination::Paginator;
@@ -15,7 +15,8 @@ use crate::form::OPTIONS_LIMIT;
 use crate::macro_support::table_for;
 use crate::resource::{BoxFuture, Choices, RecordOptions, Resource};
 use crate::schema::{self, SelectOption};
-use crate::table::{SearchMode, TableSpec};
+use crate::table::TableSpec;
+use crate::table::search::Place;
 
 /// The page of the records that a relationship offers the viewer, as `options` asks for it.
 pub fn record_options<'a>(
@@ -23,9 +24,9 @@ pub fn record_options<'a>(
     options: &'a RecordOptions,
 ) -> BoxFuture<'a, Paginator<SelectOption>> {
     Box::pin(async move {
-        let model = engine.model();
+        let model = engine.query()?.model();
         // The key after the title keeps the pages apart when two records share a title.
-        let (records, page) = searched(model, offered(&*engine, options)?, options)?
+        let (records, page) = searched(&*engine, offered(&*engine, options)?, options)?
             .order_by(model.column(options.title()).order(Direction::Asc))
             .order_by(model.key_column().order(Direction::Asc))
             .page(options.limit(), options.page())
@@ -47,8 +48,9 @@ pub fn record_options_for<'a>(
     keys: &'a [Value],
 ) -> BoxFuture<'a, Vec<Option<SelectOption>>> {
     Box::pin(async move {
-        let (model, slug) = (engine.model(), engine.slug());
-        let asked: Vec<_> = keys.iter().map(|key| model.key_text(key)).collect();
+        let (model, slug) = (engine.query()?.model(), engine.slug());
+        let facts = model.record();
+        let asked: Vec<_> = keys.iter().map(|key| facts.key_text(key)).collect();
         let wanted: HashMap<&str, _> = asked
             .iter()
             .zip(keys)
@@ -61,13 +63,71 @@ pub fn record_options_for<'a>(
                 .get()
                 .await?;
             for record in records.iter(slug) {
-                let json = model.json(&record)?;
-                if let Some(key) = model.key_text(&json[model.key]) {
-                    found.insert(key, options.option(&record, &json, model.key));
+                let json = facts.json(&record)?;
+                if let Some(key) = facts.key_text(&json[facts.key]) {
+                    found.insert(key, options.option(&record, &json, facts.key));
                 }
             }
         }
         Ok(asked.iter().map(|key| found.get(key.as_deref()?).cloned()).collect())
+    })
+}
+
+/// The titles that the resource's write events give the records whose keys are `keys`, by key, in the viewer's scope.
+pub fn reported_titles<'a>(
+    engine: Box<dyn ResourceEngine + 'a>,
+    keys: &'a [Value],
+) -> BoxFuture<'a, Vec<SelectOption>> {
+    Box::pin(async move {
+        let query = engine.query()?;
+        let model = query.model();
+        let facts = model.record();
+        let wanted: Vec<_> = keys.iter().filter_map(|key| model.decode_key(key)).collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let records = trashed_scope(model, query.scoped(), None)
+            .filter(model.key_column().is_in(wanted))
+            .get()
+            .await?;
+        let mut titles = Vec::new();
+        for record in records.iter(engine.slug()) {
+            let key = facts.key_text(&facts.json(&record)?[facts.key]);
+            if let (Some(key), Some(title)) = (key, engine.reported_title(&record)?) {
+                titles.push(SelectOption::new(key, title));
+            }
+        }
+        Ok(titles)
+    })
+}
+
+/// Those of `keys`, as text, that no record of the model has, whatever the resource's query scope.
+pub fn missing_keys<'a>(engine: Box<dyn ResourceEngine + 'a>, keys: &'a [Value]) -> BoxFuture<'a, Vec<String>> {
+    Box::pin(async move {
+        let model = engine.query()?.model();
+        let facts = model.record();
+        let wanted: Vec<_> = keys
+            .iter()
+            .filter_map(|key| Some((facts.key_text(key)?, model.decode_key(key)?)))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let column = model.key_column();
+        let records = model
+            .query()
+            .filter(column.is_in(wanted.iter().map(|(_, key)| key.clone())))
+            .get()
+            .await?;
+        let mut held = HashSet::new();
+        for record in records.iter(engine.slug()) {
+            held.extend(facts.key_text(&facts.json(&record)?[facts.key]));
+        }
+        Ok(wanted
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| !held.contains(key))
+            .collect())
     })
 }
 
@@ -79,7 +139,7 @@ pub fn can_choose<'a>(
     keys: &'a [String],
 ) -> BoxFuture<'a, bool> {
     Box::pin(async move {
-        let model = engine.model();
+        let model = engine.query()?.model();
         let offered = offered(&*engine, options)?;
         let Some(keys) = model.parse_keys(keys) else {
             return Ok(false);
@@ -102,7 +162,7 @@ pub fn linkable(
     related: Option<ModelQuery>,
     options: &RecordOptions,
 ) -> laravel::Result<ModelQuery> {
-    let key = engine.model().key_column();
+    let key = engine.query()?.model().key_column();
     let records = match related {
         Some(related) => records.filter(!key.clone().is_in(related.select_column(key))),
         None => records,
@@ -117,8 +177,8 @@ pub fn link_options<'a>(
     options: &'a RecordOptions,
 ) -> BoxFuture<'a, Vec<SelectOption>> {
     Box::pin(async move {
-        let model = engine.model();
-        let records = searched(model, records, options)?
+        let model = engine.query()?.model();
+        let records = searched(&*engine, records, options)?
             .order_by(model.column(options.title()).order(Direction::Asc))
             .limit(options.limit())
             .get()
@@ -165,7 +225,7 @@ pub(super) fn choosable(
     matching: ModelQuery,
     choices: &Choices,
 ) -> laravel::Result<ModelQuery> {
-    let (model, options) = (engine.model(), &choices.options);
+    let (model, options) = (engine.query()?.model(), &choices.options);
     let offered = match &choices.linkable {
         Some(linkable) => linkable.clone(),
         None if options.modifies_query() => offered(engine, options)?,
@@ -175,10 +235,11 @@ pub(super) fn choosable(
     Ok(matching.filter(key.clone().is_in(offered.select_column(key))))
 }
 
-// The records of the viewer's scope that a relationship offers: as its `modify_query` narrows them, without the record
+// The records of the viewer's scope that a relationship offers: as it narrows them, without the record
 // being edited when it ignores it.
 fn offered(engine: &dyn ResourceEngine, options: &RecordOptions) -> laravel::Result<ModelQuery> {
-    narrowed(engine, selectable(engine.model(), engine.scoped(), options), options)
+    let query = engine.query()?;
+    narrowed(engine, selectable(query.model(), query.scoped(), options), options)
 }
 
 fn selectable(model: &ModelFacts, records: ModelQuery, options: &RecordOptions) -> ModelQuery {
@@ -190,20 +251,26 @@ fn selectable(model: &ModelFacts, records: ModelQuery, options: &RecordOptions) 
 }
 
 fn narrowed(engine: &dyn ResourceEngine, records: ModelQuery, options: &RecordOptions) -> laravel::Result<ModelQuery> {
-    match engine.viewer().user() {
-        Some(user) => options.modify_query(records, user),
-        None => Ok(records),
-    }
+    options.modify_query(records, engine.viewer().user())
 }
 
-fn searched(model: &ModelFacts, records: ModelQuery, options: &RecordOptions) -> laravel::Result<ModelQuery> {
+fn searched(engine: &dyn ResourceEngine, records: ModelQuery, options: &RecordOptions) -> laravel::Result<ModelQuery> {
     let Some(term) = options.search() else {
         return Ok(records);
     };
+    let (model, table) = (engine.query()?.model(), engine.table());
     let conditions = options
         .search_columns()
         .iter()
-        .map(|name| model.text_matches(&model.qualified(name), term, true, SearchMode::Contains))
+        .map(|name| {
+            model.text_matches(
+                model.column(name),
+                term,
+                true,
+                table.column_search_mode(name),
+                Place::Within,
+            )
+        })
         .collect::<laravel::Result<Vec<_>>>()?;
     Ok(records.filter(db::any(conditions)))
 }
@@ -213,9 +280,9 @@ pub(super) fn labelled(
     records: &Records,
     options: &RecordOptions,
 ) -> laravel::Result<Vec<SelectOption>> {
-    let model = engine.model();
+    let facts = engine.source().record();
     records
         .iter(engine.slug())
-        .map(|record| Ok(options.option(&record, &model.json(&record)?, model.key)))
+        .map(|record| Ok(options.option(&record, &facts.json(&record)?, facts.key)))
         .collect()
 }

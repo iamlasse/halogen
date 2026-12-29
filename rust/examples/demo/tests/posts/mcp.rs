@@ -2,7 +2,8 @@
 //! publishes a post once she confirms it. A change since she read it blocks the publish even after
 //! confirmation. Without the version she read, the agent never asks her to confirm.
 
-use app::models::{Post, PostPolicy, Role, Stage, User};
+use app::admin::resources::PostResource;
+use app::models::{Post, PostPolicy, Role, Stage, Tag, User};
 use halogen::ai::{AiAccess, Scope, Tool};
 use halogen::form::{Form, Select, TextInput};
 use halogen::table::{Table, TextColumn};
@@ -41,7 +42,7 @@ async fn needs_review_lists_only_posts_in_review_without_a_reviewer(app: Applica
         .tenant(&forge)
         .mcp(&editor)
         .scopes([Scope::Read, Scope::Actions]);
-    let arguments = json!({ "resource": "posts", "read": "needs_review", "per_page": 5 });
+    let arguments = json!({ "resource": "posts", "tab": "needs_review", "per_page": 5 });
     let seeded = mcp.tool(Tool::ListRecords, arguments.clone()).await;
     assert_eq!(seeded.assert_ok().structured()["records"], json!([]));
 
@@ -77,7 +78,7 @@ async fn an_editor_s_agent_lists_the_posts_that_have_waited_in_review_for_a_week
     let listed = mcp
         .tool(
             Tool::ListRecords,
-            json!({ "resource": "posts", "read": "needs_review", "filters": { "submitted_at": format!("..{week_ago}") } }),
+            json!({ "resource": "posts", "tab": "needs_review", "filters": { "submitted_at": format!("..{week_ago}") } }),
         )
         .await;
     listed.assert_ok().assert_structured(json!({
@@ -127,6 +128,215 @@ async fn an_editor_s_agent_publishes_a_post_once_she_confirms_it(app: Applicatio
         "outcomes": [{ "key": post.id.to_string(), "title": "Async traits, a year on", "outcome": "succeeded" }],
     }));
     assert!(Post::find_or_fail(post.id).await?.published);
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_agent_reads_what_publish_does_in_the_newsroom_s_words(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let mcp = app
+        .halogen()
+        .tenant(&forge)
+        .mcp(&editor)
+        .scopes([Scope::Read, Scope::Actions]);
+    mcp.tool(Tool::DescribeResources, json!({ "resource": "posts" }))
+        .await
+        .assert_ok()
+        .assert_structured(json!({
+            "resources": [{
+                "actions": [{
+                    "name": "publish",
+                    "description": "Publishes the post for readers: now, or at `published_at` when the editor gives a time.",
+                    "input": { "properties": { "published_at": { "format": "date-time" } } },
+                }],
+            }],
+        }));
+    Ok(())
+}
+
+/// The keys of `post`'s tags.
+async fn tagged(post: &Post) -> laravel::Result<Vec<i64>> {
+    Ok(post.tags().query().get().await?.iter().map(|tag| tag.id).collect())
+}
+
+#[laravel::test]
+async fn an_editor_s_agent_tags_a_post_and_takes_a_tag_off_once_she_confirms_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let writer = staff(Role::Author).await?;
+    let post = draft(&writer, "Async traits, a year on").await?;
+    let rust = create!(Tag {
+        publication: &forge,
+        name: "Rust",
+        handle: "rust"
+    })
+    .await?;
+    let mcp = app
+        .halogen()
+        .tenant(&forge)
+        .mcp(&editor)
+        .scopes([Scope::Read, Scope::Write]);
+
+    let described = mcp.tool(Tool::DescribeResources, json!({ "resource": "posts" })).await;
+    described.assert_ok().assert_structured(json!({
+        "resources": [{
+            "relationships": [{ "name": "tags", "relatedResource": "tags", "actions": ["attach", "detach"], "input": null }],
+        }],
+    }));
+    let tag = json!({
+        "resource": "posts",
+        "relationship": "tags",
+        "record": post.id,
+        "action": "attach",
+        "keys": [rust.id],
+    });
+    mcp.tool(Tool::RunAction, tag)
+        .await
+        .assert_ok()
+        .assert_structured(json!({
+            "resource": "posts",
+            "action": "attach",
+            "outcomes": [{ "key": rust.id.to_string(), "outcome": "succeeded" }],
+        }));
+    assert_eq!(tagged(&post).await?, [rust.id]);
+
+    let untag = json!({
+        "resource": "posts",
+        "relationship": "tags",
+        "record": post.id,
+        "action": "detach",
+        "keys": [rust.id],
+    });
+    let asked = mcp.tool(Tool::RunAction, untag).await;
+    assert_eq!(
+        asked.assert_input_required(),
+        "Remove “Rust” (Post “Async traits, a year on”, Tags)?"
+    );
+    assert_eq!(tagged(&post).await?, [rust.id], "nothing runs before she answers");
+    let untagged = mcp.accept(&asked).await;
+    untagged.assert_ok();
+    // The tags' own resource may keep their titles from an agent.
+    assert_eq!(untagged.structured()["outcomes"][0]["title"], Value::Null);
+    assert!(tagged(&post).await?.is_empty());
+    assert_eq!(
+        Tag::query().filter(Tag::id.eq(rust.id)).count().await?,
+        1,
+        "the tag itself stays"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_detach_names_nothing_that_the_client_can_t_read(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let post = draft(&editor, "Async traits, a year on").await?;
+    let tag = async |name: &'static str, handle: &'static str| {
+        create!(Tag {
+            publication: &forge,
+            name: name,
+            handle: handle
+        })
+        .await
+    };
+    let (linked, other) = (tag("Rust", "rust").await?, tag("Embargoed", "embargoed").await?);
+    post.tags().attach(&linked).await?;
+    let detach = |key: i64| {
+        json!({
+            "resource": "posts",
+            "relationship": "tags",
+            "record": post.id,
+            "action": "detach",
+            "keys": [key],
+        })
+    };
+
+    let mcp = app
+        .halogen()
+        .tenant(&forge)
+        .mcp(&editor)
+        .scopes([Scope::Read, Scope::Write]);
+    let refused = mcp.tool(Tool::RunAction, detach(other.id)).await;
+    refused.assert_tool_error("not_found");
+    assert!(!refused.text().contains("Embargoed"), "{}", refused.text());
+
+    let writer = app.halogen().tenant(&forge).mcp(&editor).scopes([Scope::Write]);
+    let asked = writer.tool(Tool::RunAction, detach(linked.id)).await;
+    assert_eq!(
+        asked.assert_input_required(),
+        format!("Remove “{}” (Post “{}”, Tags)?", linked.id, post.id)
+    );
+    Ok(())
+}
+
+// The client sends the state back, and a request has a limit.
+#[laravel::test]
+async fn a_question_s_state_is_small_whatever_it_is_about(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let post = draft(&editor, "Async traits, a year on").await?;
+    let mut keys = Vec::new();
+    for number in 0..200 {
+        let tag = create!(Tag {
+            publication: &forge,
+            name: format!("Topic {number}"),
+            handle: format!("topic-{number}")
+        })
+        .await?;
+        post.tags().attach(&tag).await?;
+        keys.push(tag.id.to_string());
+    }
+    let mcp = app
+        .halogen()
+        .tenant(&forge)
+        .mcp(&editor)
+        .scopes([Scope::Read, Scope::Write]);
+    let detach = json!({
+        "resource": "posts",
+        "relationship": "tags",
+        "record": post.id,
+        "action": "detach",
+        "keys": keys,
+    });
+
+    let asked = mcp.tool(Tool::RunAction, detach).await;
+    asked.assert_input_required();
+    assert!(asked.request_state().len() < 1024, "{}", asked.request_state());
+    mcp.accept(&asked).await.assert_ok();
+    assert!(tagged(&post).await?.is_empty());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_read_token_tags_nothing(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let post = draft(&editor, "Async traits, a year on").await?;
+    let rust = create!(Tag {
+        publication: &forge,
+        name: "Rust",
+        handle: "rust"
+    })
+    .await?;
+    let mcp = app.halogen().tenant(&forge).mcp(&editor).scopes([Scope::Read]);
+    let tag = json!({
+        "resource": "posts",
+        "relationship": "tags",
+        "record": post.id,
+        "action": "attach",
+        "keys": [rust.id],
+    });
+    let refused = mcp.tool(Tool::RunAction, tag).await;
+    refused.assert_status(403);
+    let challenge = refused.header("www-authenticate").unwrap_or_default();
+    assert!(
+        challenge.contains("error=\"insufficient_scope\"") && challenge.contains("write"),
+        "{challenge}"
+    );
+    assert!(tagged(&post).await?.is_empty());
     Ok(())
 }
 
@@ -258,6 +468,35 @@ async fn an_admin_s_agent_reads_the_desk_by_stage_and_sums_no_fee(app: Applicati
     mcp.tool(Tool::ListRecords, json!({ "resource": "posts", "group": "fee" }))
         .await
         .assert_tool_error("invalid");
+    Ok(())
+}
+
+/// A credential for the posts alone learns of no other resource, and one that only reads, of no action.
+#[laravel::test]
+async fn a_description_names_what_the_credential_reaches_alone(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let described = async |mcp: TestMcp<'_, User, _>| {
+        let described = mcp.tool(Tool::DescribeResources, json!({ "resource": "posts" })).await;
+        described.assert_ok();
+        described.structured()["resources"][0].clone()
+    };
+    let related = |posts: &Value| {
+        let fields = posts["fields"].as_array().into_iter().flatten();
+        let mut related: Vec<String> = fields
+            .filter_map(|field| field["relatedResource"].as_str().map(str::to_owned))
+            .collect();
+        related.sort();
+        related.dedup();
+        related
+    };
+
+    let posts = described(app.halogen().tenant(&forge).mcp(&editor)).await;
+    assert!(related(&posts).contains(&"categories".to_owned()), "{posts}");
+    assert_eq!(posts["actions"], json!([]));
+
+    let posts = described(app.halogen().tenant(&forge).mcp(&editor).only::<PostResource>()).await;
+    assert!(!related(&posts).contains(&"categories".to_owned()), "{posts}");
     Ok(())
 }
 

@@ -1,0 +1,66 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Wizard",
+                "children": [
+                    {
+                        "component": "Step",
+                        "children": [
+                            {
+                                "component": "Select",
+                                "name": "customer_id",
+                                "label": "Customer",
+                                "required": true,
+                                "relationship": {
+                                    "titleAttribute": "name"
+                                }
+                            }
+                        ],
+                        "key": "customer",
+                        "label": "Customer"
+                    },
+                    {
+                        "component": "Step",
+                        "children": [
+                            {
+                                "component": "TextInput",
+                                "name": "total",
+                                "label": "Total",
+                                "required": true,
+                                "prefix": "$",
+                                "inputMode": "decimal"
+                            }
+                        ],
+                        "key": "review",
+                        "label": "Review"
+                    }
+                ],
+                "skippableOn": [
+                    "edit"
+                ],
+                "startStep": "review",
+                "completedIcon": "circle-check"
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 263,
+        "number": "10263",
+        "status": "shipped",
+        "total": "378.00",
+        "customer_id": 2,
+        "shipping_country": "United States"
+    },
+    "props": {
+        "optionLabels": {
+            "customer_id": "Ethan Carter"
+        }
+    },
+    "options": {}
+}

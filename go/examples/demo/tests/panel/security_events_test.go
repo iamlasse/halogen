@@ -121,15 +121,15 @@ func TestStaffHearOnceOfAPasswordGuessedAtEitherLogin(t *testing.T) {
 	notifications := notificationtest.New(client)
 	author, moderator := tests.Staff(t, ctx, models.RoleAuthor), tests.Staff(t, ctx, models.RoleModerator)
 
-	for _, guessed := range []struct{ path, email, ip string }{
-		{"/login", author.Email, "203.0.113.7"},
-		{"/admin/login", moderator.Email, "203.0.113.8"},
-		{"/login", "nobody@example.com", "203.0.113.9"},
+	for _, guessed := range []struct{ path, email, ip, refusal string }{
+		{"/login", author.Email, "203.0.113.7", "credentials"},
+		{"/admin/login", moderator.Email, "203.0.113.8", "login details"},
+		{"/login", "nobody@example.com", "203.0.113.9", "credentials"},
 	} {
 		guest := client.Client.NewBrowser().WithIP(guessed.ip)
 		for range 5 {
 			guest.PostJSON(guessed.path, map[string]any{"email": guessed.email, "password": "guess"}).
-				AssertInvalidMessage("email", "credentials")
+				AssertInvalidMessage("email", guessed.refusal)
 		}
 		// The right password waits too, and a second attempt sends no second warning.
 		for range 2 {
@@ -138,9 +138,11 @@ func TestStaffHearOnceOfAPasswordGuessedAtEitherLogin(t *testing.T) {
 		}
 	}
 
-	for member, ip := range map[*models.User]string{author: "203.0.113.7", moderator: "203.0.113.8"} {
+	// Each reads the warning in their own language: the moderator in Vietnamese.
+	warned := map[*models.User][2]string{author: {"203.0.113.7", "Your login was held off"}, moderator: {"203.0.113.8", "Đăng nhập của bạn đã bị tạm chặn"}}
+	for member, warning := range warned {
 		halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, member, func(n schema.Notification) bool {
-			return n.Title == "Your login was held off" && n.Body != nil && strings.Contains(*n.Body, ip)
+			return n.Title == warning[1] && n.Body != nil && strings.Contains(*n.Body, warning[0])
 		})
 	}
 	notifications.AssertSentTimes[*halogen.Notification](2)

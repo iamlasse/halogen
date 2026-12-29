@@ -24,7 +24,7 @@ func PhotosCollection() spatie.Collection {
 // MediaLibrary is Spatie's package with the meetups' photos in the meetup's
 // profile, which the plugin's own package gives way to, so that the Photos
 // page's Regenerate conversions and media-library:regenerate know them, with
-// their thumbnails made on the media queue, as in the Rust edition. change
+// their thumbnails made on the media queue, as in the Rust Forge. change
 // adjusts the configuration after that.
 func MediaLibrary(change ...func(*spatie.Config)) *spatie.Package {
 	return spatie.New(append([]func(*spatie.Config){func(cfg *spatie.Config) {
@@ -35,19 +35,15 @@ func MediaLibrary(change ...func(*spatie.Config)) *spatie.Package {
 
 // meetupPhotos are the photos as a meetup's form, its page and its list read
 // them: a dozen at most, in the organiser's order, each cropped as the
-// announcement needs.
+// announcement needs. A photo of another meetup's night may be one of them,
+// copied.
 func meetupPhotos() *medialibrary.MediaCollection[models.Meetup] {
 	return medialibrary.NewMediaCollection[models.Meetup](PhotosCollection()).
 		Preview("thumb").
 		MaxFiles(12).
 		Reorderable().
-		ImageEditor()
-}
-
-// thumbnails are the first three photos of each meetup of a page of the
-// list, read with one query.
-func thumbnails() *medialibrary.Thumbnails[models.Meetup] {
-	return medialibrary.NewThumbnails(meetupPhotos()).Limit(3)
+		ImageEditor().
+		ExistingMedia()
 }
 
 // photosPlugin is the Photos page at the Events desk, after the topics,

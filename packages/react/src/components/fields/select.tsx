@@ -1,35 +1,42 @@
-import { errorId, type FieldProps, type OptionLabels, type Select, type SelectOption } from '@halogenhq/core';
+import {
+    fieldQuery,
+    fieldUrl,
+    type FieldProps,
+    type OptionLabels,
+    type Select,
+    type SelectOption,
+} from '@halogenhq/core';
+import { toKey, toKeys, toList } from '@halogenhq/core/choices';
+import { codeName, codeOptions } from '@halogenhq/core/codes';
+import { hasRoomForLabel } from '@halogenhq/core/form-control';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { useAsyncOptions } from '@ui-sdk/react/async-options';
 import { SelectClear } from '@ui-sdk/react/select';
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { useLabelInside } from '@/components/fields/field-label';
 import {
-    Affixes,
     Chips,
     ClearButton,
     isLocked,
-    labelOf,
     listData,
     Options,
-    Reorder,
     SearchInput,
     SelectOptions,
     Trigger,
+    useSelectedLabel,
 } from '@/components/fields/select-parts';
 import { type Related, RelationshipMultiple, RelationshipSingle } from '@/components/fields/select-relationship';
 import { Combobox, useComboboxAnchor } from '@/components/ui/combobox';
-import { Field, FieldDescription, FieldError } from '@/components/ui/field';
+import { FieldDescription } from '@/components/ui/field';
 import { Select as SelectRoot, SelectContent, SelectValue } from '@/components/ui/select';
 import { useListAnnouncement } from '@/hooks/use-list-announcement';
 import { getJson } from '@/lib/http';
-import { useTranslator } from '@/lib/i18n';
+import { useLanguage, useTranslator } from '@/lib/i18n';
 
 // `optionsUrl` is the URL of the form's owner, such as a resource or an action, under which a relationship or dependent
 // select loads its options. `optionLabel` names the records that the value starts with, which the edit page preloads.
 // `parentValue` is the value that a dependent select's options depend on, or the list of those that its `optionsFrom`
-// names, and `parentLabel` the first of those fields' label. `recordKey` goes with the searches of a relationship select
-// that ignores the record being edited.
+// names, and `parentLabel` the first of those fields' label. `recordKey` names the record that the form edits.
 type Props = FieldProps<Select> & {
     // The field's path in the form's schema, which its option searches name it by: its name, or in a list's items, a
     // path such as `sections.story.post_id`, which every item shares.
@@ -41,17 +48,14 @@ type Props = FieldProps<Select> & {
     recordKey?: string;
 };
 
-// `label` is empty for options without a heading.
+// `label` is empty for options without a heading, which a line sets apart from a group before them.
 export type Group = { label: string; items: SelectOption[] };
 
 // The field's own, or else the catalog's.
 type Messages = {
     loading: string;
-    searching: string;
     failed: string;
-    noOptions: string;
-    noSearchResults: string;
-    searchPrompt?: string;
+    empty: string;
 };
 
 export type Choice = {
@@ -61,23 +65,30 @@ export type Choice = {
     options: SelectOption[];
     // When some options have a heading.
     groups: Group[] | null;
+    // Whose values are codes, such as a country's, which a search finds too.
+    codes: boolean;
+    // A chosen value's, which may be one that the options leave out.
+    label: (key: string) => string;
     // They show but can't be chosen.
     disabledOptions: string[];
     // What a multiple select holds at most.
     maxItems: number | null;
+    // The user orders the choices.
+    reorderable: boolean;
     required: boolean;
     clearable: boolean;
     disabled: boolean;
     readOnly: boolean;
-    placeholder?: string;
+    placeholder: string;
     // Disabled until the field that it depends on has a value, which its placeholder asks for.
     waiting?: boolean;
     invalid: boolean;
     describedBy?: string;
+    // The label that its control draws, in a row of filters.
+    labelInside?: string;
+    affixes?: Pick<Select, 'prefix' | 'prefixIcon' | 'suffix' | 'suffixIcon'>;
     onBlur?: () => void;
     messages: Messages;
-    // Wraps an option's label rather than cut it short.
-    wrap: boolean;
     // When the field sets one.
     side?: 'top' | 'bottom';
 };
@@ -87,10 +98,11 @@ export function SelectField(props: Props) {
     const { component, value, onBlur, id, ariaDescribedBy, error, disabled, optionLabel, parentValue, parentLabel } =
         props;
     const { name, required, placeholder, searchable, multiple, relationship, optionsFrom, boolean } = component;
+    const { optionsSource } = component;
     // A relationship select's records, and a search-results select's options, come from the server as the user types.
     const remote = !!relationship || !!component.searchResults;
-    const field = encodeURIComponent(props.path ?? name);
-    const url = `${props.optionsUrl}/fields/${field}/options`;
+    const ask = (asked: string, record?: string) => fieldUrl(props.optionsUrl, props.path ?? name, asked, record);
+    const url = ask('options', props.recordKey);
     // A boolean select sends `true` and `false` rather than their keys.
     const onChange = (next: FormDataConvertible) =>
         props.onChange(boolean && typeof next === 'string' ? next === 'true' : next);
@@ -99,17 +111,21 @@ export function SelectField(props: Props) {
     // A search for the options of other fields' values has nothing to find while one of them has none.
     const searchesNothing = remote && !!optionsFrom && parents === null;
     const t = useTranslator();
+    const language = useLanguage();
+    const codes = useMemo(() => optionsSource && codeOptions(optionsSource, language), [optionsSource, language]);
     const ungrouped: SelectOption[] = boolean
         ? [
               { value: 'true', label: t('values.true') },
               { value: 'false', label: t('values.false') },
           ]
-        : (dependent?.options ?? component.options ?? []);
-    const optionGroups = component.optionGroups ?? [];
+        : (dependent?.options ?? codes?.preferred ?? component.options ?? []);
+    const optionGroups = codes ? [{ label: '', options: codes.others }] : (component.optionGroups ?? []);
+    const options = [...ungrouped, ...optionGroups.flatMap((group) => group.options)];
+    const labelInside = useLabelInside(component) && hasRoomForLabel(component);
     const choice: Choice = {
         name,
         id,
-        options: [...ungrouped, ...optionGroups.flatMap((group) => group.options)],
+        options,
         groups:
             optionGroups.length === 0
                 ? null
@@ -117,8 +133,17 @@ export function SelectField(props: Props) {
                       ...(ungrouped.length > 0 ? [{ label: '', items: ungrouped }] : []),
                       ...optionGroups.map((group) => ({ label: group.label, items: group.options })),
                   ],
+        codes: !!codes,
+        label: (key) => {
+            const option = options.find((option) => option.value === key);
+            return (
+                option?.label ??
+                (optionsSource ? codeName(optionsSource.kind, key, language, optionsSource.codes) : key)
+            );
+        },
         disabledOptions: component.disabledOptions ?? [],
         maxItems: component.maxItems ?? null,
+        reorderable: !!component.reorderable && !relationship,
         required,
         clearable: !!component.nullable && !required && !component.withoutSelectablePlaceholder,
         disabled: disabled || !!dependent?.loading || searchesNothing,
@@ -126,44 +151,43 @@ export function SelectField(props: Props) {
         placeholder:
             searchesNothing && !disabled && parentLabel
                 ? t('forms.fields.select.waiting', { label: parentLabel })
-                : (placeholder ?? undefined),
+                : (placeholder ?? (disabled || component.readOnly ? '—' : t('forms.fields.select.placeholder'))),
         waiting: searchesNothing && !disabled && !!parentLabel,
         invalid: !!error,
         describedBy: ariaDescribedBy,
+        labelInside: labelInside ? component.label : undefined,
+        affixes: component,
         onBlur,
         messages: {
-            loading: component.loadingMessage ?? t('forms.fields.select.searching'),
-            searching: component.searchingMessage ?? t('forms.fields.select.searching'),
+            loading: t('forms.fields.select.searching'),
             failed: t('forms.fields.select.failed'),
-            noOptions: component.noOptionsMessage ?? t('forms.fields.select.empty'),
-            noSearchResults: component.noSearchResultsMessage ?? t('forms.fields.select.empty'),
-            searchPrompt: component.searchPrompt ?? undefined,
+            empty: component.emptyMessage ?? t('forms.fields.select.empty'),
         },
-        wrap: !component.withoutOptionLabelWrapping,
         side: component.position ?? undefined,
     };
     // Until its options first load, a dependent select shows no choice rather than the bare value.
     const shown = dependent && !dependent.loaded ? null : value;
     const single = { choice, value: toKey(shown), onChange: (key: string | null) => onChange(key) };
     const list = { choice, value: toList(shown), onChange: (keys: string[]) => onChange(keys) };
+    // A polymorphic relation's record select opens the modals of the type that its type field holds.
+    const kind = component.typeModals && typeof parents === 'string' ? parents : null;
+    const modals = component.typeModals ? (kind === null ? undefined : component.typeModals[kind]) : component;
     const related: Related = {
         url,
         preload: !!relationship?.preload,
-        params: {
-            ...(relationship?.ignoreRecord && props.recordKey !== undefined ? { record: props.recordKey } : {}),
-            ...(remote && optionsFrom && parents !== null ? { parent: parents } : {}),
-        },
+        params: remote && optionsFrom && parents !== null ? { parent: parents } : {},
         debounce: component.searchDebounce ?? undefined,
         optionForm: {
-            url: `${props.optionsUrl}/fields/${field}/option-form`,
-            create: !!component.createOptionForm && !disabled && !component.readOnly,
-            edit: !!component.editOptionForm && !disabled && !component.readOnly,
+            url: ask('option-form'),
+            query: fieldQuery({ record: props.recordKey, parent: kind ?? undefined }),
+            create: !!modals?.createOptionForm && !disabled && !component.readOnly,
+            edit: !!modals?.editOptionForm && !disabled && !component.readOnly,
             label: component.label,
             titleAttribute: relationship?.titleAttribute,
         },
         table: {
-            url: `${props.optionsUrl}/fields/${field}/table`,
-            show: !!component.tableSelect && !disabled && !component.readOnly,
+            url: ask('table', props.recordKey),
+            show: !!modals?.tableSelect && !disabled && !component.readOnly,
             label: component.label,
         },
     };
@@ -172,42 +196,35 @@ export function SelectField(props: Props) {
     const search = JSON.stringify(related.params);
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
-            <Affixes component={component}>
-                {remote && multiple ? (
-                    <RelationshipMultiple
-                        key={search}
-                        {...list}
-                        labels={Array.isArray(optionLabel) ? optionLabel : []}
-                        related={related}
-                    />
-                ) : remote ? (
-                    <RelationshipSingle
-                        key={search}
-                        {...single}
-                        label={typeof optionLabel === 'string' ? optionLabel : undefined}
-                        related={related}
-                    />
-                ) : multiple ? (
-                    searchable ? (
-                        <SearchableMultiple {...list} />
-                    ) : (
-                        <PlainMultiple {...list} />
-                    )
-                ) : searchable ? (
-                    <SearchableSingle {...single} />
+        <>
+            {remote && multiple ? (
+                <RelationshipMultiple
+                    key={search}
+                    {...list}
+                    labels={Array.isArray(optionLabel) ? optionLabel : []}
+                    related={related}
+                />
+            ) : remote ? (
+                <RelationshipSingle
+                    key={search}
+                    {...single}
+                    label={typeof optionLabel === 'string' ? optionLabel : undefined}
+                    related={related}
+                />
+            ) : multiple ? (
+                // Its chips are what the user orders, which a select without a search doesn't draw.
+                searchable || choice.reorderable ? (
+                    <SearchableMultiple {...list} />
                 ) : (
-                    <PlainSingle {...single} />
-                )}
-            </Affixes>
-            {component.reorderable && multiple && !relationship && (
-                <Reorder choice={choice} value={list.value} onChange={list.onChange} />
+                    <PlainMultiple {...list} />
+                )
+            ) : searchable ? (
+                <SearchableSingle {...single} />
+            ) : (
+                <PlainSingle {...single} />
             )}
-            <FieldHelperText component={component} id={id} value={value} />
             {dependent?.failed && <FieldDescription role="alert">{t('forms.fields.select.failed')}</FieldDescription>}
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </Field>
+        </>
     );
 }
 
@@ -274,20 +291,6 @@ function offered(value: FormDataConvertible, options: SelectOption[]): FormDataC
     return key === null || isOffered(key) ? value : null;
 }
 
-export function toKey(value: unknown) {
-    return value === null || value === undefined || value === '' ? null : String(value);
-}
-
-// `null` when one of the values has no key.
-export function toKeys(values: unknown): string[] | null {
-    const keys = Array.isArray(values) ? values.map(toKey) : [];
-    return keys.length > 0 && keys.every((key) => key !== null) ? (keys as string[]) : null;
-}
-
-export function toList(value: unknown) {
-    return Array.isArray(value) ? value.map(String) : [];
-}
-
 export type SingleProps = { choice: Choice; value: string | null; onChange: (key: string | null) => void };
 
 export type ListProps = { choice: Choice; value: string[]; onChange: (keys: string[]) => void };
@@ -304,17 +307,17 @@ function PlainSingle({ choice, value, onChange }: SingleProps) {
             virtualFocus
             name={choice.name}
             items={listData(choice, isDisabled)}
-            // A nullable column with no value reads as a dash, unless the field has a placeholder of its own.
-            placeholder={choice.placeholder ?? (choice.clearable ? '—' : undefined)}
+            itemToLabel={choice.label}
+            placeholder={choice.placeholder}
             required={choice.required}
             disabled={choice.disabled}
             readOnly={choice.readOnly}
             value={value}
             onValueChange={onChange}
         >
-            <div className="relative">
-                <Trigger choice={choice}>
-                    <SelectValue className={clears && value !== null ? 'pe-8' : undefined} />
+            <div data-slot="select" className="relative @md:max-w-96">
+                <Trigger choice={choice} clears={clears && value !== null}>
+                    <ChosenValue choice={choice} />
                 </Trigger>
                 {clears && <SelectClear render={<ClearButton />} />}
             </div>
@@ -322,6 +325,19 @@ function PlainSingle({ choice, value, onChange }: SingleProps) {
                 <SelectOptions choice={choice} isDisabled={isDisabled} />
             </SelectContent>
         </SelectRoot>
+    );
+}
+
+// The server that renders the page may name a code otherwise than the browser.
+function ChosenValue({ choice }: { choice: Choice }) {
+    return (
+        <SelectValue className="min-w-0">
+            {(state) => (
+                <span className="truncate" suppressHydrationWarning={choice.codes}>
+                    {state.placeholder ? choice.placeholder : state.label}
+                </span>
+            )}
+        </SelectValue>
     );
 }
 
@@ -337,6 +353,7 @@ function PlainMultiple({ choice, value, onChange }: ListProps) {
             virtualFocus
             name={choice.name}
             items={listData(choice, isDisabled)}
+            itemToLabel={choice.label}
             placeholder={choice.placeholder}
             required={choice.required}
             disabled={choice.disabled}
@@ -345,7 +362,7 @@ function PlainMultiple({ choice, value, onChange }: ListProps) {
             onValueChange={onChange}
         >
             <Trigger choice={choice}>
-                <SelectValue />
+                <ChosenValue choice={choice} />
             </Trigger>
             <SelectContent side={choice.side} alignItemWithTrigger={choice.side === undefined}>
                 <SelectOptions choice={choice} isDisabled={isDisabled} />
@@ -356,12 +373,15 @@ function PlainMultiple({ choice, value, onChange }: ListProps) {
 
 function SearchableSingle({ choice, value, onChange }: SingleProps) {
     const announcement = useListAnnouncement();
+    const anchor = useComboboxAnchor();
+    const { input, ...selected } = useSelectedLabel();
     const isDisabled = (key: string) => choice.disabledOptions.includes(key);
     return (
         <Combobox
+            {...selected}
             announcement={announcement}
             items={listData(choice, isDisabled)}
-            itemToLabel={(key) => labelOf(choice.options, key)}
+            itemToLabel={choice.label}
             name={choice.name}
             required={choice.required}
             disabled={choice.disabled}
@@ -369,8 +389,8 @@ function SearchableSingle({ choice, value, onChange }: SingleProps) {
             value={value}
             onValueChange={onChange}
         >
-            <SearchInput choice={choice} />
-            <Options choice={choice} options={choice.options} isDisabled={isDisabled} />
+            <SearchInput ref={input} anchor={anchor} choice={choice} />
+            <Options choice={choice} options={choice.options} isDisabled={isDisabled} anchor={anchor} />
         </Combobox>
     );
 }
@@ -378,7 +398,6 @@ function SearchableSingle({ choice, value, onChange }: SingleProps) {
 function SearchableMultiple({ choice, value, onChange }: ListProps) {
     const anchor = useComboboxAnchor();
     const isDisabled = (key: string) => choice.disabledOptions.includes(key);
-    const label = (key: string) => labelOf(choice.options, key);
     const announcement = useListAnnouncement();
 
     return (
@@ -386,7 +405,7 @@ function SearchableMultiple({ choice, value, onChange }: ListProps) {
             multiple
             announcement={announcement}
             items={listData(choice, isDisabled)}
-            itemToLabel={label}
+            itemToLabel={choice.label}
             maxSelected={choice.maxItems ?? undefined}
             name={choice.name}
             required={choice.required}
@@ -395,7 +414,13 @@ function SearchableMultiple({ choice, value, onChange }: ListProps) {
             value={value}
             onValueChange={onChange}
         >
-            <Chips choice={choice} anchor={anchor} label={label} placeholder={choice.placeholder} />
+            <Chips
+                choice={choice}
+                anchor={anchor}
+                label={choice.label}
+                placeholder={choice.placeholder}
+                onReorder={choice.reorderable ? onChange : undefined}
+            />
             <Options choice={choice} options={choice.options} isDisabled={isDisabled} anchor={anchor} />
         </Combobox>
     );

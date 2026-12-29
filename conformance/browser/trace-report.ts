@@ -1,11 +1,11 @@
-// Gathers what `trace.spec.ts` measured in `test-results/trace-{backend}.json`, for a comparison of two commits, and in
-// a table, in the job's summary or on the terminal.
+// Gathers what `trace.spec.ts` measured in `test-results/trace-{language}.json`, for a comparison of two commits, and
+// in a table, in the job's summary or on the terminal.
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import type { Reporter, TestCase, TestResult } from '@playwright/test/reporter';
 
-import { backend } from './backend';
+import { forge } from './forge';
 import type { Interaction, PageLoad } from './trace';
 
 const results = fileURLToPath(new URL('test-results/', import.meta.url));
@@ -13,11 +13,6 @@ const results = fileURLToPath(new URL('test-results/', import.meta.url));
 const row = (cells: unknown[]) => `| ${cells.join(' | ')} |`;
 const table = (headers: string[], rows: unknown[][]) =>
     [row(headers), row(headers.map(() => '---')), ...rows.map(row)].join('\n');
-
-const within = (count: number, budget?: number) => {
-    if (budget === undefined) return count;
-    return count > budget ? `**${count} / ${budget}**` : `${count} / ${budget}`;
-};
 
 // Event Timing leaves out an event under 16 ms.
 const duration = (milliseconds = 0) => (milliseconds ? Math.round(milliseconds) : 'under 16');
@@ -40,25 +35,22 @@ export default class TraceReport implements Reporter {
         const commit = process.env.GITHUB_SHA;
         mkdirSync(results, { recursive: true });
         writeFileSync(
-            `${results}trace-${backend.name}.json`,
-            `${JSON.stringify({ backend: backend.name, commit, loads, interactions }, null, 4)}\n`,
+            `${results}trace-${forge.language}.json`,
+            `${JSON.stringify({ language: forge.language, commit, loads, interactions }, null, 4)}\n`,
         );
-        const summary = `## The Forge's trace (${backend.name})${commit ? ` at ${commit.slice(0, 9)}` : ''}
-
-Each count beside its budget, one over it in bold. The milliseconds have no budget, nor do most counts of a page that
-the server renders (\`INERTIA_SSR\`).
+        const summary = `## The Forge's trace (${forge.language})${commit ? ` at ${commit.slice(0, 9)}` : ''}
 
 ${table(
     ['Page', 'Load', 'Rendered by', 'Rounds until shown', 'Until usable', 'In all', 'Requests', 'kB'],
-    loads.map(({ page, load, renderedBy, counts, budget }) => [
+    loads.map(({ page, load, renderedBy, counts }) => [
         page,
         load,
         `the ${renderedBy}`,
-        within(counts.shown, budget.shown),
-        within(counts.usable, budget.usable),
-        within(counts.complete, budget.complete),
-        within(counts.requests, budget.requests),
-        within(counts.kB, budget.kB),
+        counts.shown,
+        counts.usable,
+        counts.complete,
+        counts.requests,
+        counts.kB,
     ]),
 )}
 

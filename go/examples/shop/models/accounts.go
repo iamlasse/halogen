@@ -1,6 +1,6 @@
 package models
 
-//#region users-and-access/email-change/2
+//#region users-and-access/profile/email-change-2
 import (
 	"context"
 
@@ -14,7 +14,7 @@ func (u *User) ChangeEmail(ctx context.Context, email string) error {
 	return model.Update(ctx, u, db.Values{"email": email, "email_verified_at": date.Now(ctx)})
 }
 
-//#endregion users-and-access/email-change/2
+//#endregion users-and-access/profile/email-change-2
 
 //#region users-and-access/impersonation/1
 
@@ -24,3 +24,12 @@ func (u *User) CanImpersonate() bool {
 }
 
 //#endregion users-and-access/impersonation/1
+
+//#region users-and-access/impersonation/can-be-impersonated
+
+// CanBeImpersonated lets an admin act as the staff alone.
+func (u *User) CanBeImpersonated() bool {
+	return u.Role == RoleStaff
+}
+
+//#endregion users-and-access/impersonation/can-be-impersonated

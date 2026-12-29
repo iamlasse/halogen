@@ -1,7 +1,7 @@
 import { layoutSlot, type CustomLayout, type CustomLayoutProps } from '@halogenhq/core';
 import { registeredElement } from '@halogenhq/core/registry';
 import type { ReactNode } from 'react';
-import { AfterModuleOf, HostComponent } from '@/components/host-component';
+import { AfterModuleOf, HostBoundary, HostComponent } from '@/components/host-component';
 import { HostElement } from '@/components/host-element';
 import { Suspense } from '@/components/suspense';
 import { useIsHydrated } from '@/hooks/use-hydrated';
@@ -13,14 +13,16 @@ export function CustomLayoutView({ component, slots }: { component: CustomLayout
         return (
             <HostComponent<CustomLayoutProps<unknown, ReactNode>>
                 name={component.component}
-                props={{ component, slots }}
+                props={{ component, props: component.props, slots }}
             />
         );
     }
     return (
-        <AfterModuleOf name={component.component} fallback={null}>
-            <RegisteredLayout component={component} slots={slots} />
-        </AfterModuleOf>
+        <HostBoundary name={component.component}>
+            <AfterModuleOf name={component.component} fallback={null}>
+                <RegisteredLayout component={component} slots={slots} />
+            </AfterModuleOf>
+        </HostBoundary>
     );
 }
 
@@ -29,7 +31,7 @@ function RegisteredLayout({ component, slots }: { component: CustomLayout; slots
         const slotNames = slots.map((_, index) => layoutSlot(index));
         return (
             <Suspense fallback={null}>
-                <HostElement name={component.component} props={{ component, slotNames }}>
+                <HostElement name={component.component} props={{ component, props: component.props, slotNames }}>
                     {slots.map((slot, index) => (
                         <div key={slotNames[index]} slot={slotNames[index]} className="min-w-0">
                             {slot}
@@ -40,6 +42,9 @@ function RegisteredLayout({ component, slots }: { component: CustomLayout; slots
         );
     }
     return (
-        <HostComponent<CustomLayoutProps<unknown, ReactNode>> name={component.component} props={{ component, slots }} />
+        <HostComponent<CustomLayoutProps<unknown, ReactNode>>
+            name={component.component}
+            props={{ component, props: component.props, slots }}
+        />
     );
 }

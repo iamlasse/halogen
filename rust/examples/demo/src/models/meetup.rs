@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
-use halogen::i18n::Catalog;
 use halogen_tags::spatie_tags::{HasTags, Tag};
 use laravel::auth::{Access, policy};
 use laravel::db::Json;
-use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, model};
+use laravel::lang;
+use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, MorphMany, create, factory, model};
 use laravel::time::{Dates, Timestamp, ToSpan, Unit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::models::{AgendaItem, Records, User, Venue};
+use crate::models::{AgendaItem, Issue, User, Venue};
 
 /// What happens at a meetup, with the color and icon of its button in the form, named from the staff's catalog.
 #[derive(
@@ -28,15 +28,15 @@ use crate::models::{AgendaItem, Records, User, Venue};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum MeetupKind {
-    #[label(Records::Talk)]
+    #[label("Talk")]
     #[color(Primary)]
     #[icon(Presentation)]
     Talk,
-    #[label(Records::Workshop)]
+    #[label("Workshop")]
     #[color(Warning)]
     #[icon(Hammer)]
     Workshop,
-    #[label(Records::Social)]
+    #[label("Social")]
     #[color(Success)]
     #[icon(Coffee)]
     Social,
@@ -49,16 +49,16 @@ pub enum MeetupKind {
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     /// Anyone.
-    #[label(Records::OpenToAll)]
+    #[label("Open to all")]
     Open,
-    #[label(Records::Beginner)]
+    #[label("Beginner")]
     Beginner,
-    #[label(Records::Intermediate)]
+    #[label("Intermediate")]
     Intermediate,
-    #[label(Records::Advanced)]
+    #[label("Advanced")]
     Advanced,
     /// By invitation only.
-    #[label(Records::Masterclass)]
+    #[label("Masterclass")]
     Masterclass,
 }
 
@@ -78,17 +78,15 @@ pub enum Level {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Audience {
-    #[label(Records::AudienceBeginners)]
-    #[description(Records::AudienceBeginnersDescription)]
+    #[label("Beginners")]
+    #[description("New to the topic")]
     Beginners,
-    #[label(Records::AudienceExperts)]
-    #[description(Records::AudienceExpertsDescription)]
+    #[label("Experts")]
+    #[description("Shipping it in production")]
     Experts,
-    #[label(Records::AudienceStudents)]
-    #[description(Records::AudienceStudentsDescription)]
+    #[label("Students")]
     Students,
-    #[label(Records::AudienceTeams)]
-    #[description(Records::AudienceTeamsDescription)]
+    #[label("Teams")]
     Teams,
 }
 
@@ -177,6 +175,9 @@ pub struct Meetup {
     /// The programme, in order, which the meetup form writes.
     #[has_many]
     pub agenda_items: HasMany<AgendaItem>,
+    /// The newsletter's issues that lead with the meetup.
+    #[morph_many(Issue::lead)]
+    pub issues: MorphMany<Issue>,
 }
 
 /// The community team organises meetups; everyone reads them. The agenda is the editors' (see
@@ -197,6 +198,11 @@ impl MeetupPolicy {
         organises(user)
     }
 
+    /// Next month's meetup follows one that went ahead, so one that was called off has no copy.
+    pub fn replicate(_user: &User, meetup: &Meetup) -> bool {
+        meetup.cancelled_at.is_none()
+    }
+
     /// Deleting a meetup deletes its agenda with it, so it asks what removing each slot asks: the
     /// editors set the programme, and a confirmed slot is never removed.
     pub async fn delete(user: &User, meetup: &Meetup) -> laravel::Result<Access> {
@@ -207,12 +213,12 @@ impl MeetupPolicy {
         let agenda = AgendaItem::query().filter(AgendaItem::meetup_id.eq(meetup.id));
         if agenda.clone().filter(AgendaItem::confirmed.eq(true)).exists().await? {
             return Ok(Access::deny(
-                "Its agenda has a confirmed slot, which can't be removed, only rescheduled.",
+                "Its agenda has a confirmed slot, which can't be removed, only rescheduled",
             ));
         }
         if !user.role.can_edit() && agenda.exists().await? {
             return Ok(Access::deny(
-                "The editors set the programme: they clear its agenda first.",
+                "The editors set the programme: they clear its agenda first",
             ));
         }
         Ok(Access::allow())
@@ -240,7 +246,7 @@ fn organises(user: &User) -> Access {
     if user.role.can_moderate() {
         Access::allow()
     } else {
-        Access::deny(Records::CommunityOrganisesMeetups.message())
+        Access::deny(lang::get!("The community team organises meetups"))
     }
 }
 

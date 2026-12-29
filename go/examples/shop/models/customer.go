@@ -40,6 +40,8 @@ func (n Newsletter) Label() string {
 	}
 }
 
+//#region resources/enums/descriptions
+
 // NewsletterDescriptions returns what each newsletter sends, by its value,
 // as a choice's descriptions take them.
 func NewsletterDescriptions() map[string]string {
@@ -49,6 +51,8 @@ func NewsletterDescriptions() map[string]string {
 		string(NewsletterBackInStock): "A product the customer looked at is in stock again.",
 	}
 }
+
+//#endregion resources/enums/descriptions
 
 //#region infolists/repeatable-entry/3
 //#region forms/repeater/2
@@ -84,6 +88,8 @@ const (
 // them.
 var ContactChannels = []ContactChannel{ContactChannelEmail, ContactChannelSMS, ContactChannelPhone}
 
+//#region resources/enums/labels
+
 // Label returns the channel as the panel shows it.
 func (c ContactChannel) Label() string {
 	switch c {
@@ -95,6 +101,8 @@ func (c ContactChannel) Label() string {
 		return "Email"
 	}
 }
+
+//#endregion resources/enums/labels
 
 // Icon returns the icon the panel shows for the channel.
 func (c ContactChannel) Icon() schema.Icon {
@@ -140,16 +148,22 @@ type Customer struct {
 	// their orders.
 	ContactChannels *db.JSON[[]ContactChannel] `json:"contact_channels"`
 
-	//#region tutorial/orders/4
+	//#region getting-started/tutorial-orders/4
 	Orders []Order `json:"orders,omitzero" model:"has_many"`
 	// OrdersCount is how many orders the customer has placed, which the list
 	// loads.
 	OrdersCount *int64 `json:"orders_count,omitzero" model:"count"`
-	//#endregion tutorial/orders/4
+	//#endregion getting-started/tutorial-orders/4
 	// OrdersSumTotal is what the customer has spent over every order, and
 	// OrdersAvgTotal what they spend on an order.
 	OrdersSumTotal *float64 `json:"orders_sum_total,omitzero" model:"sum=orders.total"`
 	OrdersAvgTotal *float64 `json:"orders_avg_total,omitzero" model:"avg=orders.total"`
+	// OrdersMinPlacedAt is when the customer placed their first order, and
+	// OrdersMaxPlacedAt their last.
+	OrdersMinPlacedAt *time.Time `json:"orders_min_placed_at,omitzero" model:"min=orders.placed_at"`
+	OrdersMaxPlacedAt *time.Time `json:"orders_max_placed_at,omitzero" model:"max=orders.placed_at"`
 	// OrdersExists is whether the customer has placed an order at all.
 	OrdersExists *bool `json:"orders_exists,omitzero" model:"exists=orders"`
+	// Items are what the customer bought: the items of their orders.
+	Items []OrderItem `json:"items,omitzero" model:"has_many_through,through=orders.items"`
 }

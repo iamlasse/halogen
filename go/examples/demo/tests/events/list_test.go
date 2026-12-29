@@ -1,6 +1,7 @@
 package events
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -125,7 +126,7 @@ func TestTheListShowsUpcomingMeetupsByStart(t *testing.T) {
 	}
 }
 
-func TestAStreamedMeetupsWhereCellOpensItsStream(t *testing.T) {
+func TestAStreamedMeetupsWhereCellOpensItsStreamAndItsFooterCountsThem(t *testing.T) {
 	client := tests.New(t)
 	streamed := models.Meetup{Title: "Rust night", StartsAt: time.Now().Add(7 * 24 * time.Hour), Online: true, StreamURL: new("https://stream.example/rust-night")}
 	inTheRoom := models.Meetup{Title: "Go night", StartsAt: time.Now().Add(14 * 24 * time.Hour), StreamURL: new("https://stream.example/go-night")}
@@ -144,9 +145,15 @@ func TestAStreamedMeetupsWhereCellOpensItsStream(t *testing.T) {
 	if where := column(t, list, "online"); where["openUrlInNewTab"] != true {
 		t.Errorf("the Where column is %v", where)
 	}
+	// The column's footer counts the meetups that stream and those in the
+	// room alone: the new two beside the seed's three upcoming ones.
+	list.ReloadOnly("allSummaries").AssertProp("allSummaries.online", map[string]any{
+		"count": float64(5),
+		"icons": []any{map[string]any{"value": true, "count": float64(1)}, map[string]any{"value": false, "count": float64(4)}},
+	})
 }
 
-func TestTheListColorsAMeetupsCapacityAsTheSponsorsTakeItsSeats(t *testing.T) {
+func TestTheListFillsABarAsTheSponsorsTakeAMeetupsSeats(t *testing.T) {
 	client := tests.New(t)
 	soon := time.Now().Add(24 * time.Hour)
 	full := models.Meetup{Title: "Full house", StartsAt: soon, Capacity: new(int32(20)), ReservedSeats: 20}
@@ -156,22 +163,20 @@ func TestTheListColorsAMeetupsCapacityAsTheSponsorsTakeItsSeats(t *testing.T) {
 	createMeetups(t, client, &full, &half, &open, &unlimited)
 
 	shown, _ := rows(tests.As(t, client, models.RoleViewer).Get("/admin/forge/meetups?per_page=100").AssertOK())
-	capacity := func(title string) any {
-		cells, _ := shown[title]["$cells"].(map[string]any)
-
-		return cells["capacity"]
-	}
-	for title, want := range map[string]map[string]any{
-		"Full house":     {"color": "danger", "description": "20 for sponsors"},
-		"Half sponsored": {"color": "warning", "description": "10 for sponsors"},
+	limited := map[string]any{"reserved_seats": 20.0}
+	for title, want := range map[string]struct {
+		reserved   float64
+		max, cells any
+	}{
+		"Full house":     {20, limited, nil},
+		"Half sponsored": {10, limited, nil},
+		"Open seats":     {0, limited, nil},
+		// A meetup without a limit fills nothing, and says so.
+		"Unlimited seats": {0, nil, map[string]any{"reserved_seats": map[string]any{"description": "Unlimited"}}},
 	} {
-		if got, _ := capacity(title).(map[string]any); got["color"] != want["color"] || got["description"] != want["description"] || len(got) != 2 {
-			t.Errorf("the capacity of %s shows %v", title, capacity(title))
-		}
-	}
-	for _, title := range []string{"Open seats", "Unlimited seats"} {
-		if got := capacity(title); got != nil {
-			t.Errorf("the capacity of %s shows %v", title, got)
+		row := shown[title]
+		if row["reserved_seats"] != want.reserved || !reflect.DeepEqual(row["$maxValues"], want.max) || !reflect.DeepEqual(row["$cells"], want.cells) {
+			t.Errorf("the seats of %s show %v of %v, with %v", title, row["reserved_seats"], row["$maxValues"], row["$cells"])
 		}
 	}
 }

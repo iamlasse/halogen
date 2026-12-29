@@ -15,6 +15,7 @@ import (
 
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/pages"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
@@ -123,6 +124,7 @@ func (pg *schemaPage) bootParts(form bind.Form) []error {
 	for i, place := range []string{"header widget", "footer widget"} {
 		widgets, widgetProblems := bindWidgets(pg.widgets[i], target, place)
 		pg.boundWidgets[i], problems = widgets, append(problems, widgetProblems...)
+		problems = append(problems, hiddenByDefaultProblems(widgets, "a dashboard")...)
 		for _, widget := range widgets {
 			if len(widget.Pages) > 0 {
 				problems = append(problems, fmt.Errorf("its %s %s is placed on a resource's page with On, but a page shows each of its widgets: leave On to a resource's header and footer widgets", place, widget.Name))
@@ -135,7 +137,7 @@ func (pg *schemaPage) bootParts(form bind.Form) []error {
 		}
 	}
 	for i, problem := range problems {
-		problems[i] = fmt.Errorf("%s: %w", pg.place(pg.slug), problem)
+		problems[i] = callsite.Within(pg.place(pg.slug), problem)
 	}
 
 	return problems
@@ -152,6 +154,12 @@ func (pg *schemaPage) partRoutes(p *panel, route *routing.Router) {
 	precognitive(route).Post(path+"/actions/{action}", run).Name(name + ".actions")
 	reading(route).Post(path+"/actions/{action}/form-state", modalState(run)).Name(name + ".actions.form-state")
 	reading(route).Get(path+"/actions/{action}/fields/{field}/options", modalOptions(run)).Name(name + ".actions.fields.options")
+	route.Get(path+"/actions/downloads/{token}", func(r *web.Request) *web.Response {
+		if err := pg.allows(r); err != nil {
+			return web.Fail(err)
+		}
+		return headerDownload(p, r, pg.boundHeader, pg.path())
+	}).Name(name + ".actions.downloads")
 	if pg.submit == nil {
 		return
 	}
@@ -247,17 +255,15 @@ func (pg *schemaPage) options(p *panel, r *web.Request) *web.Response {
 	}
 	field := r.PathValue("field")
 	owner, _, _ := strings.Cut(field, ".")
-	for path, input := range optionFields(pg.inputs) {
-		if path != field {
-			continue
-		}
-		if operation == schema.OperationView || !reach.isShown(owner) || !reach.isWritable(owner) {
-			return web.Abort(http.StatusForbidden)
-		}
-		return p.selectOptions(r, input)
+	input, ok := fieldAt(pg.inputs, field, operation)
+	if !ok {
+		return web.Abort(http.StatusNotFound)
+	}
+	if operation == schema.OperationView || !reach.isShown(owner) || !reach.isWritable(owner) {
+		return web.Abort(http.StatusForbidden)
 	}
 
-	return web.Abort(http.StatusNotFound)
+	return p.inputOptions(r, input)
 }
 
 func (pg *schemaPage) reach(ctx context.Context, operation schema.Operation) (reach, error) {
@@ -289,15 +295,11 @@ func (pg *schemaPage) formActionStates(r *web.Request, operation schema.Operatio
 				return nil, err
 			}
 			if denial != nil {
-				message, ok := denialMessage(denial)
-				switch {
-				case ok && action.Denied == bind.DeniedTooltip:
-					state = schema.RecordActionState{Disabled: new(true), Tooltip: &message}
-				case ok && action.Denied == bind.DeniedNotification:
-					state = schema.RecordActionState{AuthorizationNotification: &message}
-				default:
+				denied := deniedState(denial, action.Denied, action.DeniedMessage(r))
+				if denied == nil {
 					continue
 				}
+				state = *denied
 			}
 		}
 		states[action.Schema.Name] = state
@@ -321,12 +323,11 @@ func (pg *schemaPage) showParts(p *panel, r *web.Request, data any, operation sc
 			page.SubmitLabel = &label
 		}
 	}
-	header, err := actionSchema(r, pg.boundHeader)
-	if err != nil {
+	var err error
+	if props.ActionStates, err = headerActionStates(p, r, pg.boundHeader); err != nil {
 		return nil, err
 	}
-	page.HeaderActions = header
-	if props.ActionStates, err = headerActionStates(p, r, pg.boundHeader); err != nil {
+	if page.HeaderActions, err = headerSchema(r, pg.boundHeader, props.ActionStates); err != nil {
 		return nil, err
 	}
 	props.ActionBadges = actionBadges(pg.boundHeader, props.ActionStates)

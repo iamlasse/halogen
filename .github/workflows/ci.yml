@@ -1,111 +1,161 @@
 name: ci
 
-# The checks of every pull request and of every push to main and to a release branch, reported by the `ci` job, the
-# only required check (D73). A pull request runs the jobs of the areas it changes; a push runs them all. Each night on
-# main, each push to a release branch and a dispatch with `full` add the full matrix (full.yml), so a night tests what a
-# release waits for through `ci`, on one commit.
+# A pull request, and a push to main, run the jobs of the areas that they change. A push to a line such as release/0.6
+# runs them all, and so does nightly.yml for a release, which calls this file. The browser suite runs on a pull request
+# here, and each night. `ci` is the only required check (D97).
 
 on:
   pull_request:
-    # `labeled`, for the `e2e` label, and `closed`, whose run cancels the one in progress and does nothing.
-    types: [opened, synchronize, reopened, labeled, closed]
   push:
-    branches: [main, 'release/**']
-  schedule:
-    - cron: '0 3 * * *'
-  workflow_dispatch:
-    inputs:
-      full:
-        description: Run the full matrix too
-        type: boolean
-        default: false
+    branches: [main, 'release/[0-9]+.[0-9]+']
+  workflow_call:
 
 permissions: {}
 
-# Pushes to main share a group, so the run in progress ends and the newest one waits in place of those between.
+# A new commit replaces a pull request's run. On a branch the run in progress ends, and the newest push waits. A workflow
+# that calls this file has a group for each run, since github.workflow is the caller's name here.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.workflow == 'ci' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The areas that a pull request changes, against its merge base. A change to CI itself runs everything.
   changes:
-    if: github.event.action != 'closed'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
+      actions: read
+      contents: read
       pull-requests: read
+    env:
+      ON_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     outputs:
-      frontend: ${{ github.event_name != 'pull_request' || steps.areas.outputs.workflow == 'true' || steps.frontend.outputs.frontend == 'true' }}
-      rust: ${{ github.event_name != 'pull_request' || steps.areas.outputs.workflow == 'true' || steps.areas.outputs.rust == 'true' }}
-      cargo: ${{ github.event_name != 'pull_request' || steps.areas.outputs.workflow == 'true' || steps.areas.outputs.cargo == 'true' }}
-      go: ${{ github.event_name != 'pull_request' || steps.areas.outputs.workflow == 'true' || steps.areas.outputs.go == 'true' }}
-      gomod: ${{ github.event_name != 'pull_request' || steps.areas.outputs.workflow == 'true' || steps.areas.outputs.gomod == 'true' }}
-      docs: ${{ github.event_name != 'pull_request' || steps.areas.outputs.workflow == 'true' || steps.areas.outputs.docs == 'true' }}
+      # Every job where no paths decide.
+      jobs: ${{ steps.paths.outputs.changes || '["copies", "frontend", "rust-lint", "rust-test", "go-lint", "go-test", "php-lint", "php-test", "docs"]' }}
+      renderers: ${{ steps.renderers.outputs.changes || '[]' }}
     steps:
-      # The frontend's checks read the whole tree (the neutrality gate, Knip, the docs' and skills' words), and the
-      # copies feed every backend's tests, so every change but the roadmap's and CI's own runs them.
-      - id: frontend
-        if: github.event_name == 'pull_request'
+      - if: env.ON_MAIN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Main's last green commit, so that an area stays in the runs until it passes, whatever a newer push replaced.
+      - if: env.ON_MAIN == 'true'
+        id: green
+        run: |
+          sha=$(gh run list --workflow ci.yml --branch main --event push --status success --limit 1 --json headSha --jq '.[0].headSha // empty')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+      # A filter has the name of its job.
+      - id: paths
+        if: github.event_name == 'pull_request' || env.ON_MAIN == 'true'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
-          predicate-quantifier: every
+          base: ${{ steps.green.outputs.sha }}
           filters: |
-            frontend:
-              - '**'
-              - '!roadmap/**'
-              - '!.github/**'
-              - '!art/**'
-      - id: areas
-        if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        with:
-          filters: |
-            workflow:
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/e2e.yml'
+            workflow: &workflow
+              - '.github/workflows/{ci,browser}.yml'
               - '.github/actions/**'
-            # What Rust's tests read, the copies of the frontend among them; `cargo`, what its lints read.
-            rust:
-              - 'rust/**'
+            # What every backend's tests read in place, and the sources of its copies.
+            shared: &shared
+              - *workflow
               - 'contract/**'
-              - 'conformance/**'
+              - 'conformance/!(browser)/**'
+              - 'examples/**'
               - 'packages/**'
               - 'package.json'
               - 'package-lock.json'
+              - 'plugins/{*.mjs,*/ui/**}'
               - 'scripts/**'
-            cargo:
+            copies:
+              - *shared
+              - 'conformance/browser/**'
+              - '{rust,go,php,plugins}/**'
+            frontend:
+              - *shared
+              - 'conformance/browser/**'
+              - '{.oxlintrc.json,knip.jsonc,.node-version}'
+            rust-lint:
+              - *workflow
+              - 'examples/**'
+              - 'plugins/*/rust/**'
               - 'rust/**'
-            gomod:
+              - 'rustfmt.toml'
+            rust-test:
+              - *shared
+              - 'plugins/*/rust/**'
+              - 'rust/**'
+            go-lint:
+              - *workflow
+              - '.golangci.yml'
               - 'go/**'
-            go:
+              - 'plugins/*/go/**'
+            go-test:
+              - *shared
               - 'go/**'
-              - 'contract/**'
-              - 'conformance/**'
-              - 'packages/**'
-              - 'package.json'
-              - 'package-lock.json'
-              - 'scripts/**'
-              - 'rust/examples/demo/resources/**'
-              - 'rust/examples/demo/vite.halogen.config.ts'
-              - 'rust/halogen-react/stubs/**'
+              - 'plugins/*/go/**'
+            php-lint:
+              - *workflow
+              - 'php/**'
+              - &php-plugins 'plugins/{*,*/composer.json,*/php/**}'
+            php-test:
+              - *shared
+              - 'php/**'
+              - *php-plugins
             docs:
+              - *workflow
               - 'docs/**'
               - '**/README.md'
               - 'CHANGELOG.md'
-              - 'SECURITY.md'
-              - '.github/CONTRIBUTING.md'
-              - 'lychee.toml'
-              - 'rust/examples/shop/**'
-              - 'go/examples/shop/**'
+              - '.changes/**'
+              - '.changie.yaml'
+              - '.github/{SECURITY,CONTRIBUTING}.md'
+              - 'examples/shop/**'
+              - '{rust,go,php}/examples/shop/**'
+              - 'packages/*/samples/**'
+              - 'packages/*/package.json'
+              - 'scripts/**'
+              - 'package-lock.json'
+      # The renderers that the browser suite draws the Rust Forge with. A filter has the name of its renderer, and React
+      # stands for them all where the change is in none.
+      - id: renderers
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            react:
+              - &every
+                - '.github/workflows/{ci,browser}.yml'
+                - '.github/actions/**'
+                - 'contract/**'
+                - 'conformance/browser/**'
+                - 'packages/core/**'
+                - 'package-lock.json'
+              - 'packages/react/**'
+              - 'plugins/*/{ui,rust}/**'
+              - 'examples/forge/!(frontend)/**'
+              - 'examples/forge/frontend/{*,react/**}'
+              - 'rust/examples/demo/{database,plugins,public,resources,src,themes}/**'
+              - 'rust/halogen/src/http/**'
+              - 'rust/halogen/src/csp.rs'
+              - 'rust/halogen-{macros,react,schema}/**'
+            vue:
+              - *every
+              - 'packages/vue/**'
+              - 'examples/forge/frontend/vue/**'
+              - 'rust/halogen-vue/**'
+            svelte:
+              - *every
+              - 'packages/svelte/**'
+              - 'examples/forge/frontend/svelte/**'
+              - 'rust/halogen-svelte/**'
 
-  # The npm workspaces' checks, and the copies of the bundle, the catalogs, the stubs and the docs that every backend job
-  # below tests with, built once from this commit's sources.
-  frontend:
+  # The bundle, the catalogs, the stubs and the docs that every backend's tests embed, built from this commit.
+  copies:
     needs: changes
-    if: needs.changes.outputs.frontend == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'copies')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -115,31 +165,76 @@ jobs:
       - uses: ./.github/actions/build-copies
       - run: npm run copies:check
       # The Redirects plugin's stylesheet is committed with its sources, which the build above rebuilt it from.
-      - run: git diff --exit-code -- rust/examples/demo/plugins/redirects/dist
+      - run: git diff --exit-code -- examples/forge/plugins/redirects/dist
+
+  frontend:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'frontend')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node
+      - run: npm ci
+      - run: npm run copies
       - run: npm run check
+      - if: ${{ !cancelled() }}
+        run: npm run bundle:check --workspaces --if-present
       - if: ${{ !cancelled() }}
         run: npm run types:check
       - if: ${{ !cancelled() }}
         run: npm test
-      # The workspace resolves the packages to their sources, so a plugin outside it, on the tarballs, shows what an
-      # author installs.
+      # The workspace resolves the packages to their sources, so only their tarballs show what an author and a host install.
       - if: ${{ !cancelled() }}
         name: Run a plugin's element cases on the packages that npm gets
         run: | # zizmor: ignore[adhoc-packages] the tarballs are this commit's, and the rest is what an author resolves
           npm pack --workspace @halogenhq/core --workspace @halogenhq/conformance --pack-destination "$RUNNER_TEMP"
-          cp -R rust/examples/demo/plugins/redirects "$RUNNER_TEMP/plugin"
+          cp -R examples/forge/plugins/redirects "$RUNNER_TEMP/plugin"
           cd "$RUNNER_TEMP/plugin"
           npm install "$RUNNER_TEMP"/halogenhq-*.tgz
           npm test
+      # tsc and vue-tsc read the packages' declarations whole, so that one that names a missing file fails. svelte-check
+      # skips them, since Inertia's for Svelte have an error of their own.
       - if: ${{ !cancelled() }}
-        run: npm run size --workspace @halogenhq/react
-      # The library that npm publishes, which no other job reads.
-      - if: ${{ !cancelled() }}
-        run: npm run build:lib --workspace @halogenhq/react
+        name: Build a host's extensions on the packages that npm gets
+        run: | # zizmor: ignore[adhoc-packages] the tarballs are this commit's, and the rest is what a host resolves
+          npm run build:lib --workspace @halogenhq/react --workspace @halogenhq/vue --workspace @halogenhq/svelte
+          mkdir "$RUNNER_TEMP/forge"
+          cp -R examples/forge/{frontend,schemas} "$RUNNER_TEMP/forge"
+          npm pack --workspace @halogenhq/core --workspace @halogenhq/react --workspace @halogenhq/vue --workspace @halogenhq/svelte --pack-destination "$RUNNER_TEMP/forge/frontend"
+          cd "$RUNNER_TEMP/forge/frontend"
+          npm install ./halogenhq-*.tgz typescript@6 vue-tsc svelte-check @types/react @types/react-dom
+          npx tsc --noEmit --jsx react-jsx react/halogen-extensions.ts
+          npx vue-tsc --noEmit vue/halogen-extensions.ts
+          npx tsc --noEmit node_modules/@halogenhq/svelte/dist/index.d.ts
+          echo '{ "compilerOptions": { "module": "esnext", "moduleResolution": "bundler", "skipLibCheck": true }, "files": ["svelte/halogen-extensions.ts"] }' > tsconfig.svelte.json
+          npx svelte-check --tsconfig ./tsconfig.svelte.json --fail-on-warnings
+          node --input-type=module --eval "await import('@halogenhq/react'); await import('@halogenhq/vue')"
+          npm run build
+          imports() {
+            for module in "${@:2}"; do
+              if ! grep -rqF "\"$module\"" "$1"; then
+                echo "::error::$1 doesn't import $module, which the panel's import map gives it."
+                exit 1
+              fi
+            done
+          }
+          imports dist/halogen-extensions @halogenhq/core/registry @halogenhq/react react/jsx-runtime
+          imports dist/vue/halogen-extensions @halogenhq/core/registry @halogenhq/vue vue
+          imports dist/svelte/halogen-extensions @halogenhq/core/registry @halogenhq/svelte svelte/internal/client
+          if grep -rlF -e react.transitional.element -e __v_skip -e svelte.dev/e/ -e '"@ui-sdk/' dist/{,vue/,svelte/}halogen-extensions; then
+            echo "::error::An extension bundles its framework or imports UI SDK, which the panel's import map leaves out."
+            exit 1
+          fi
 
+  # It compiles what the crates embed, and a renderer's first copies are on main only after the build workflow.
   rust-lint:
-    needs: changes
-    if: needs.changes.outputs.cargo == 'true'
+    needs: [changes, copies]
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'rust-lint')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -154,18 +249,20 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache: lint
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1
           fallback: none
       - run: cargo fmt --all --check
-      # Two units at a time: Shop's docs crates and the previews' targets expand up to about 20 resources each, and four
-      # of them at once could outgrow a hosted runner's memory.
-      - run: cargo clippy --workspace --all-targets --locked --jobs 2 -- -D warnings
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/use-copies
+      # Shop's docs crates and the previews expand up to about 20 resources each: four at once outgrow the runner's memory.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --jobs 2 -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo clippy -p halogen --no-default-features --lib --tests --locked -- -D warnings
       - if: ${{ !cancelled() }}
-        run: cargo machete
+        run: cargo machete . ../plugins
       - if: ${{ !cancelled() }}
         run: cargo doc --no-deps -p halogen -p halogen-schema -p halogen-macros --features laravel-rust/database-postgres --locked
         env:
@@ -174,14 +271,23 @@ jobs:
         run: cargo deny check advisories licenses sources
       - if: ${{ !cancelled() }}
         run: cargo deny --manifest-path halogen/Cargo.toml --all-features --exclude-dev --config deny.toml check bans
+      # cargo-deny gives a plugin the features that The Forge turns on, its drivers' among them. Cargo resolves each alone.
+      - if: ${{ !cancelled() }}
+        name: Check that no plugin picks the database driver
+        run: |
+          for plugin in ../plugins/*/rust; do
+            crates=$(cargo tree --manifest-path "$plugin/Cargo.toml" --edges no-dev --prefix none --locked)
+            if grep -E '^(tokio-postgres|mysql_async|rusqlite) ' <<< "$crates"; then
+              echo "::error::$plugin depends on a database driver, which the application picks."
+              exit 1
+            fi
+          done
 
-  # Each leg builds the tests of its own packages: one build of the whole workspace's tests outgrows a hosted runner, and
-  # the Shop leg builds its docs crates one at a time. The backends' tests run whatever the frontend's checks find, since
-  # they need only the copies that its job uploads first.
+  # A build of the whole workspace's tests outgrows the runner, so each leg builds its own packages.
   rust-test:
     name: rust-test (${{ matrix.name }})
-    needs: [changes, frontend]
-    if: ${{ !cancelled() && needs.changes.outputs.rust == 'true' }}
+    needs: [changes, copies]
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'rust-test')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
@@ -191,23 +297,15 @@ jobs:
       matrix:
         include:
           - name: the crates
-            packages: -p halogen -p halogen-macros -p halogen-schema -p halogen-react -p halogen-redirects -p halogen-forge-theme
-            doc: true
-            dev-mcp: true
-            postgres: public.ecr.aws/docker/library/postgres:19
-            url: postgres://postgres:password@127.0.0.1:5432/halogen
-          - name: Shop and its docs samples
+            packages: --workspace --exclude halogen-demo --exclude halogen-shop* --features halogen/dev-mcp,halogen/search
+          - name: Shop
             packages: -p halogen-shop
-            docs: true
-            postgres: public.ecr.aws/docker/library/postgres:19
-            url: postgres://postgres:password@127.0.0.1:5432/halogen
-          - name: The Forge on PostgreSQL
+          - name: The Forge
             packages: -p halogen-demo
-            postgres: public.ecr.aws/docker/library/postgres:19
-            url: postgres://postgres:password@127.0.0.1:5432/halogen
-    services:
+    # PostgreSQL's Debian image orders text by its en_US.utf8 locale, as a production server does and the sorts expect (D41).
+    services: &postgres
       postgres:
-        image: ${{ matrix.postgres || '' }}
+        image: postgres:19
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: halogen
@@ -216,7 +314,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      DATABASE_URL: ${{ matrix.url }}
+      DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/halogen
       PACKAGES: ${{ matrix.packages }}
     defaults:
       run:
@@ -226,24 +324,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/use-copies
-      # The generators' tests format what they write with rustfmt.
       - uses: ./.github/actions/setup-rust
         with:
           cache: tests
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@0.9.152
           fallback: none
-      # trybuild's compile-fail cases run here too, on the toolchain that rust-toolchain.toml pins.
       - run: cargo nextest run $PACKAGES --cargo-profile ci --locked --no-fail-fast
-      # The compile-fail cases expect the errors of the default features, which leave out the development server.
-      - if: ${{ !cancelled() && matrix.dev-mcp }}
-        run: cargo nextest run -p halogen --lib --features dev-mcp --cargo-profile ci --locked --no-fail-fast
-      - if: ${{ !cancelled() && matrix.doc }}
+      - if: ${{ !cancelled() && matrix.name == 'the crates' }}
         run: cargo test $PACKAGES --doc --profile ci --locked
-      # Shop's docs crates expand up to about 20 resources each, which together outgrow a hosted runner, so each builds
-      # in a run of its own. The previews' crate reads the others and runs last, two of its targets at a time.
-      - if: ${{ !cancelled() && matrix.docs }}
+      # Together Shop's docs crates outgrow the runner. The previews' crate reads the others, so it runs last.
+      - if: ${{ !cancelled() && matrix.name == 'Shop' }}
         run: |
           status=0
           for manifest in examples/shop/docs/*/Cargo.toml; do
@@ -252,30 +344,28 @@ jobs:
               || status=1
           done
           exit "$status"
-      - if: ${{ !cancelled() && matrix.docs }}
+      - if: ${{ !cancelled() && matrix.name == 'Shop' }}
         run: cargo nextest run -p halogen-shop-docs-previews --cargo-profile ci --locked --no-fail-fast --build-jobs 2
 
   go-lint:
-    needs: changes
-    if: needs.changes.outputs.gomod == 'true'
+    needs: [changes, copies]
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'go-lint')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
     env:
-      MODULES: go go/examples/shop go/examples/demo go/examples/demo/plugins/redirects
+      MODULES: go go/examples/shop go/examples/demo go/examples/demo/plugins/redirects plugins/*/go
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-go
-      - run: test -z "$(gofmt -l go)"
-      # The icon constants, written again from the contract, match the committed ones.
-      - run: (cd go && go generate ./schema) && test -z "$(git status --porcelain -- go)"
+      - run: test -z "$(gofmt -l go plugins)"
+      - name: Check that the icon constants match the contract
+        run: (cd go && go generate ./schema) && test -z "$(git status --porcelain -- go)"
+      - uses: ./.github/actions/use-copies
       - run: for module in $MODULES; do (cd "$module" && go mod tidy -diff) || exit 1; done
-      # The Forge's catalogs, which the Go Forge embeds, as the copies that the test jobs download write them.
-      - run: rm -rf go/examples/demo/resources/lang && cp -R rust/examples/demo/resources/lang go/examples/demo/resources/lang
-      # go-test lints Shop.
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/golangci-lint
         with:
@@ -288,18 +378,19 @@ jobs:
         uses: ./.github/actions/golangci-lint
         with:
           module: go/examples/demo/plugins/redirects
+      # The action leaves the linter on the path.
+      - if: ${{ !cancelled() }}
+        run: for module in plugins/*/go; do (cd "$module" && golangci-lint run ./...) || exit 1; done
       - if: ${{ !cancelled() }}
         run: >-
           for module in $MODULES; do
           (cd "$module" && go tool -modfile="$GITHUB_WORKSPACE/go/tools/go.mod" govulncheck ./...) || exit 1;
           done
 
-  # The module's tests, The Forge's and its Redirects plugin's on both engines, and Shop's, whose docs samples build more
-  # than a hundred packages: whole on SQLite, and the smoke cases on PostgreSQL.
   go-test:
     name: go-test (${{ matrix.name }})
-    needs: [changes, frontend]
-    if: ${{ !cancelled() && needs.changes.outputs.go == 'true' }}
+    needs: [changes, copies]
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'go-test')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -307,31 +398,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: the module and The Forge on SQLite
-            module: true
-            forge: true
-            raced: demo/tests/assistant
-            url: 'sqlite::memory:'
-            cache: save
-          - name: Shop and its docs samples
-            shop: ./...
-            url: 'sqlite::memory:'
-          - name: The Forge on PostgreSQL
-            forge: true
-            shop: ./tests/smoke
-            postgres: public.ecr.aws/docker/library/postgres:19
-            url: postgres://postgres:password@127.0.0.1:5432/halogen
-    services:
-      postgres:
-        image: ${{ matrix.postgres || '' }}
-        env:
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: halogen
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+        name: [the module and The Forge, Shop]
+    services: *postgres
+    env:
+      FORGE_URL: postgres://postgres:password@127.0.0.1:5432/halogen
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,112 +409,167 @@ jobs:
       - uses: ./.github/actions/use-copies
       - uses: ./.github/actions/setup-go
         with:
-          cache: ${{ matrix.cache || 'restore' }}
+          save: ${{ matrix.name != 'Shop' }}
       # The module's own tests register no driver, and a DATABASE_URL stops each application that they boot.
-      - if: matrix.module
+      - if: matrix.name != 'Shop'
         run: go test ./...
         working-directory: go
-      # Only a build with the tag has the command.
-      - if: ${{ !cancelled() && matrix.module }}
+      - if: ${{ !cancelled() && matrix.name != 'Shop' }}
         run: go test -tags halogen_dev_mcp ./console
         working-directory: go
-      - if: ${{ !cancelled() && matrix.shop }}
-        run: go test "$PACKAGES"
-        working-directory: go/examples/shop
-        env:
-          DATABASE_URL: ${{ matrix.url }}
-          PACKAGES: ${{ matrix.shop }}
-      # The linter reads the types of every package that it lints from a build, which the tests leave for it.
-      - if: ${{ !cancelled() && matrix.shop == './...' && needs.changes.outputs.gomod == 'true' }}
-        uses: ./.github/actions/golangci-lint
-        with:
-          module: go/examples/shop
-      - if: ${{ !cancelled() && matrix.forge }}
-        run: |
-          set -o pipefail
-          go list ./... | grep -vx "$RACED" | xargs go test
+      - if: ${{ !cancelled() && matrix.name != 'Shop' }}
+        run: go test ./...
         working-directory: go/examples/demo
         env:
-          DATABASE_URL: ${{ matrix.url }}
-          RACED: ${{ matrix.raced }}
-      # The assistant's run answers from several goroutines, which one job runs under the race detector.
-      - if: ${{ !cancelled() && matrix.raced }}
-        run: go test -race "$RACED"
+          DATABASE_URL: ${{ env.FORGE_URL }}
+      # The docs that halogen:mcp reads are in a build with its tag alone.
+      - if: ${{ !cancelled() && matrix.name != 'Shop' }}
+        run: go test -tags halogen_dev_mcp -run '^TestEachToolAnswersAsEveryImplementationDoes$' ./tests/panel
         working-directory: go/examples/demo
         env:
-          DATABASE_URL: ${{ matrix.url }}
-          RACED: ${{ matrix.raced }}
-      - if: ${{ !cancelled() && matrix.forge }}
+          DATABASE_URL: ${{ env.FORGE_URL }}
+      - if: ${{ !cancelled() && matrix.name != 'Shop' }}
         run: go test ./...
         working-directory: go/examples/demo/plugins/redirects
         env:
-          DATABASE_URL: ${{ matrix.url }}
+          DATABASE_URL: ${{ env.FORGE_URL }}
+      - if: ${{ !cancelled() && matrix.name != 'Shop' }}
+        run: |
+          status=0
+          for module in plugins/*/go; do (cd "$module" && go test ./...) || status=1; done
+          exit "$status"
+        env:
+          DATABASE_URL: ${{ env.FORGE_URL }}
+      - if: matrix.name == 'Shop'
+        run: go test ./...
+        working-directory: go/examples/shop
+        env:
+          DATABASE_URL: 'sqlite::memory:'
+      - if: ${{ !cancelled() && matrix.name == 'Shop' }}
+        run: go test ./tests/smoke
+        working-directory: go/examples/shop
+        env:
+          DATABASE_URL: ${{ env.FORGE_URL }}
+      # Here rather than in go-lint, since the linter reads the build of more than a hundred packages that the tests leave.
+      - if: ${{ !cancelled() && matrix.name == 'Shop' && contains(fromJSON(needs.changes.outputs.jobs), 'go-lint') }}
+        uses: ./.github/actions/golangci-lint
+        with:
+          module: go/examples/shop
 
-  # The links of the docs, the READMEs, the changelog and the community files, offline (full.yml checks the web's), and
-  # the pages' structure, includes and anchors, which lychee can't read from the site's custom heading IDs.
-  docs:
+  php-lint:
     needs: changes
-    if: needs.changes.outputs.docs == 'true'
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'php-lint')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: php
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-php
+      - run: vendor/bin/pint --test
+      - name: The package
+        if: ${{ !cancelled() }}
+        run: composer validate --strict && vendor/bin/phpstan analyse --no-progress && composer audit
+      # Each fault there names the error that it must give, and PHPStan refuses a name that nothing gives.
+      - name: The faults
+        if: ${{ !cancelled() }}
+        run: vendor/bin/phpstan analyse --configuration=tests/Fixtures/Faults/phpstan.neon --no-progress
+      - name: The Forge
+        if: ${{ !cancelled() }}
+        run: composer validate --strict && vendor/bin/phpstan analyse --no-progress && composer audit
+        working-directory: php/examples/demo
+      - name: Shop
+        if: ${{ !cancelled() }}
+        run: composer validate --strict && vendor/bin/phpstan analyse --no-progress && composer audit
+        working-directory: php/examples/shop
+      - name: The plugins
+        if: ${{ !cancelled() }}
+        run: |
+          for manifest in composer.json */composer.json; do composer validate --strict "$manifest" || exit 1; done
+          vendor/bin/pint --test && vendor/bin/phpstan analyse --no-progress && composer audit
+        working-directory: plugins
+
+  php-test:
+    needs: [changes, copies]
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'php-test')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+    services: *postgres
+    env:
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_DATABASE: halogen
+      DB_USERNAME: postgres
+      DB_PASSWORD: password
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/use-copies
+      - uses: ./.github/actions/setup-php
+      # Pest alone leaves the processes on one database where Testbench is installed, as it is beside the package and Shop.
+      - run: vendor/bin/testbench package:test --parallel
+        working-directory: php
+      - name: The Forge
+        if: ${{ !cancelled() }}
+        run: vendor/bin/pest --parallel
+        working-directory: php/examples/demo
+      - name: Shop
+        if: ${{ !cancelled() }}
+        run: php artisan test --parallel
+        working-directory: php/examples/shop
+      # A process for each, since Laravel migrates once in a process and the plugins' tables differ.
+      - name: The plugins
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          for tests in WordsTest.php */php/tests; do vendor/bin/phpunit "$tests" || status=1; done
+          exit "$status"
+        working-directory: plugins
+
+  # The structure, samples, links and anchors of each language's pages. `nightly.yml` reads the links on the web.
+  docs:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'docs')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
-        with:
-          lycheeVersion: v0.24.2
-          args: >-
-            --config lychee.toml --offline
-            --remap 'https://github.com/halogenhq/halogen/blob/main file://${{ github.workspace }}'
-            --remap 'https://github.com/halogenhq/halogen/tree/main file://${{ github.workspace }}'
-            'docs/**/*.md' README.md CHANGELOG.md SECURITY.md .github/CONTRIBUTING.md
-            contract/README.md 'packages/*/README.md' 'rust/halogen*/README.md' go/README.md
-            rust/examples/demo/README.md rust/examples/demo/plugins/redirects/README.md
-            rust/examples/demo/themes/forge/README.md rust/examples/shop/README.md
-            go/examples/demo/README.md go/examples/demo/plugins/redirects/README.md go/examples/shop/README.md
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache: tests
-          save: false
-      - run: cargo test -p halogen-shop --test docs_pages --profile ci --locked
-        working-directory: rust
+      - uses: ./.github/actions/setup-node
+      - run: npm ci --ignore-scripts
+      - run: npm run test:docs
+      - run: node scripts/docs.mjs
+      - run: npm run changelog:check
 
-  e2e:
-    needs: frontend
-    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e')
+  browser:
+    needs: [changes, copies]
+    if: needs.changes.outputs.renderers != '[]'
     permissions:
       contents: read
-    uses: ./.github/workflows/e2e.yml
+    uses: ./.github/workflows/browser.yml
     with:
-      copies: copies
-
-  full:
-    if: github.event_name == 'schedule' || inputs.full || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/'))
-    permissions:
-      contents: read
-    uses: ./.github/workflows/full.yml
+      languages: '["rust"]'
+      renderers: ${{ needs.changes.outputs.renderers }}
 
   ci:
-    if: always() && github.event.action != 'closed'
-    needs:
-      - changes
-      - frontend
-      - rust-lint
-      - rust-test
-      - go-lint
-      - go-test
-      - docs
-      - e2e
-      - full
+    if: always()
+    needs: [changes, copies, frontend, rust-lint, rust-test, go-lint, go-test, php-lint, php-test, docs, browser]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions: {}
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          allowed-skips: >-
-            frontend, rust-lint, rust-test, go-lint, go-test, docs, e2e, full
+          allowed-skips: copies, frontend, rust-lint, rust-test, go-lint, go-test, php-lint, php-test, docs, browser
           jobs: ${{ toJSON(needs) }}

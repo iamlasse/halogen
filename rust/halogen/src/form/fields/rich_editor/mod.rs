@@ -14,10 +14,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub(crate) use self::sanitize::{
-    Piece, escape, html_builder, is_tag, node_type, opening_tag, pieces, rewrite_images, sanitize_html, settle_nodes,
-    tag_attributes,
+    Piece, escape, is_tag, node_type, opening_tag, pieces, rewrite_images, sanitize_html, sanitize_html_with,
+    tag_attributes, text_of, unescape,
 };
-use self::sanitize::{attach, attachment_ids, sanitize};
+use self::sanitize::{attach, attachment_ids, detach, sanitize};
 use super::file_upload::{FileRules, FileStorage, FileVisibility, Upload};
 use crate::form::{Field, field, json_schema};
 use crate::i18n::Label;
@@ -297,6 +297,15 @@ impl Content {
         }
     }
 
+    // Without its attached images.
+    pub(crate) fn detach(&self, value: &mut Value, base: Option<&str>) {
+        match (self.format, value) {
+            (ContentFormat::Markdown, Value::String(text)) => markdown::detach(text, base.unwrap_or_default()),
+            (ContentFormat::Markdown, _) => {}
+            (format, value) => detach(format, &self.rules(), value),
+        }
+    }
+
     pub(crate) fn block(&self, id: &str) -> Option<Arc<dyn BlockType>> {
         self.rules().block(id).cloned()
     }
@@ -316,6 +325,7 @@ impl Content {
 
 /// A node that a floating toolbar shows beside, by the node the cursor is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RichEditorNode {
     /// A paragraph.
     Paragraph,
@@ -400,6 +410,7 @@ impl ToolbarButtonGroup {
 /// A button of a rich editor's toolbar, or a dropdown of buttons, which
 /// [`toolbar_buttons`](RichEditor::toolbar_buttons) takes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ToolbarItem {
     /// A button.
     Tool(RichEditorTool),
@@ -538,7 +549,7 @@ fn css_color(color: &'static str) -> &'static str {
 }
 
 /// A rich text editor, built on TipTap, for a text column, which it writes HTML into, or a
-/// `Json<Value>` column, which it writes TipTap's JSON document into.
+/// `serde_json::Value` column, which it writes TipTap's JSON document into.
 ///
 /// The server sanitizes the content of every save against an allow-list of the elements, attributes
 /// and URL schemes that the editor writes, so the stored content is safe whatever the browser sends:
@@ -797,7 +808,7 @@ impl<M, V> RichEditor<M, V> {
 
     /// Lets the user insert `tags` by typing `{{` or from the merge tags tool
     /// ([`RichEditorTool::MergeTags`]), each a value of a type whose serde form is its name, with its
-    /// label, words or a catalog's key, which reads in the request's locale, as
+    /// label, as
     /// `merge_tags(SubscriberTag::options())` gives them. The content stores a tag by its name, and
     /// keeps only these; the renderer replaces each with its value (see
     /// [`RichContentRenderer::merge_tags_with`](crate::rich_content::RichContentRenderer::merge_tags_with)).
@@ -868,6 +879,14 @@ impl<M, V> RichEditor<M, V> {
     /// under the server's upload limit, 16 MB unless `LimitUploads` raises it.
     pub fn file_attachments_max_size(mut self, kilobytes: u32) -> Self {
         self.spec.upload_mut().rules.max_size = Some(kilobytes);
+        self
+    }
+
+    /// Keeps the attached images on their disk when their record is deleted for good, such as those of content that
+    /// the application publishes elsewhere. Without it they go with the record, as
+    /// [`FileUpload::without_deleting_files_with_record`](crate::form::FileUpload::without_deleting_files_with_record) tells.
+    pub fn without_deleting_files_with_record(mut self) -> Self {
+        self.spec.upload_mut().without_deleting_with_record = true;
         self
     }
 }

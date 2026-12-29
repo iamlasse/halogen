@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { CalendarDay as CalendarDayPrimitive, type CalendarDayState } from '@ui-sdk/vue/calendar';
 import type { HTMLAttributes } from 'vue';
-import { buttonVariants } from '@/components/ui/button.vue';
+import { buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 
 const { class: className, value } = defineProps<{ class?: HTMLAttributes['class']; value: string }>();

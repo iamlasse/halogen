@@ -1,28 +1,45 @@
-import { Progress, ProgressIndicator, ProgressTrack } from '@ui-sdk/react/progress';
+import { type Color, colorClass } from '@halogenhq/core';
+import type { CSSProperties } from 'react';
+import { Progress, ProgressIndicator, ProgressTrack } from '@/components/ui/progress';
 
-// A thin bar of a task's progress, from 0 to 100, on UI SDK's Progress: named by `label`, and read as `valueText` where
-// the percentage says too little. The indicator sets its own width; the bar takes its width from `className`.
+// The registry's indicator is the primary's, so another colour takes its place in the bar alone.
+const barStyle = (color?: Color) =>
+    color ? ({ '--primary': colorClass(color, 'chart') } as CSSProperties) : undefined;
+
+// A task's progress in percent, or `value` toward `max`: named by `label`, and read as `valueText` where the percentage
+// says too little. The bar takes its width from `className`.
 export function ProgressBar({
     value,
+    max,
     label,
     valueText,
+    color,
     className,
 }: {
     value: number;
+    max?: number;
     label: string;
     valueText?: string;
+    color?: Color;
     className?: string;
 }) {
     return (
         <Progress
             value={value}
+            max={max}
             aria-label={label}
             getValueLabel={valueText === undefined ? undefined : () => valueText}
             className={className}
-        >
-            <ProgressTrack className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                <ProgressIndicator className="h-full bg-primary transition-all duration-(--duration-fast)" />
-            </ProgressTrack>
-        </Progress>
+            style={barStyle(color)}
+        />
+    );
+}
+
+// The bar alone, inside a progress that names it.
+export function BarTrack({ color, className }: { color?: Color; className?: string }) {
+    return (
+        <ProgressTrack className={className} style={barStyle(color)}>
+            <ProgressIndicator />
+        </ProgressTrack>
     );
 }

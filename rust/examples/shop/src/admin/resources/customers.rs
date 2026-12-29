@@ -6,14 +6,12 @@ use halogen::form::{
 };
 use halogen::import::{ImportAction, ImportColumn};
 use halogen::table::{FontWeight, Table, TernaryFilter, TextColumn, TextSize};
-use halogen::{HasColor, HasDescription, HasOptions, Icon};
+use halogen::{HasDescription, Icon};
 use laravel::db::Builder;
 use laravel::validation::Rule;
 
 use crate::admin::Department;
-use crate::models::{
-    Address, Customer, CustomerPolicy, Newsletter, Order, OrderStatus, User,
-};
+use crate::models::{Address, Customer, CustomerPolicy, Newsletter, Order, User};
 
 /// The people who buy from the shop: a list that searches them by name and finds those
 /// who never ordered, and the form that writes how to reach them, the discount a loyal
@@ -29,7 +27,6 @@ use crate::models::{
     record_title_attribute = Customer::name
 )]
 impl halogen::ResourceHooks for CustomerResource {
-    //#region resources/imports/1
     fn import(action: ImportAction<Customer>) -> ImportAction<Customer> {
         action
             .columns([
@@ -49,7 +46,6 @@ impl halogen::ResourceHooks for CustomerResource {
             ])
             .resolve_record(Customer::email)
     }
-    //#endregion resources/imports/1
 
     fn form(form: Form<Customer>) -> Form<Customer> {
         form.components((
@@ -120,8 +116,8 @@ impl halogen::ResourceHooks for CustomerResource {
                     TextEntry::new(Order::number).prefix("#"),
                     TextEntry::new(Order::status)
                         .badge()
-                        .labels(OrderStatus::options())
-                        .colors(OrderStatus::colors()),
+                        .enum_labels()
+                        .enum_colors(),
                     TextEntry::new(Order::total).money("USD"),
                     TextEntry::new(Order::placed_at).date(),
                 ))
@@ -151,7 +147,6 @@ impl halogen::ResourceHooks for CustomerResource {
                     TextEntry::new(Address::city),
                     TextEntry::new(Address::country),
                 ))
-                .without_max_items_for_processing()
                 .column_span_full(),
         ))
     }
@@ -172,7 +167,7 @@ impl halogen::ResourceHooks for CustomerResource {
                     .date()
                     .sortable(),
             ))
-            .filters((TernaryFilter::query("has_orders")
+            .filters([TernaryFilter::query("has_orders")
                 .label("Has ordered")
                 .true_label("Has ordered")
                 .false_label("Never ordered")
@@ -182,6 +177,6 @@ impl halogen::ResourceHooks for CustomerResource {
                     } else {
                         query.doesnt_have(Customer::orders)
                     }
-                }),))
+                })])
     }
 }

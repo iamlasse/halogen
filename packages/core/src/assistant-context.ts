@@ -1,12 +1,14 @@
+/** @module @internal */
+
 // `@halogenhq/core/assistant-context`: what a page offers to share with a message, which the pages make as they show,
 // apart from the shell's entry, and the assistant's composer reads.
 import type { FormField } from './components';
-import type { EditSuggestions, RecordKey, SharedContext } from './contract.gen';
+import type { EditSuggestions, RecordKey, Resource, SharedContext, SavedScreen } from './contract.gen';
 import type { FormValues } from './form-values';
 import { isSecret } from './remember';
 
 // What a page offers to share with a message, which the composer shows as a chip.
-export type ContextOffer = {
+type ContextOffer = {
     type: SharedContext['type'];
     // What it is of: a resource's slug, and a record's key or a screen's ID. The user's choice to share it holds for
     // these alone.
@@ -19,6 +21,19 @@ export type ContextOffer = {
     // A form's: shows the assistant's suggested values beside its fields.
     suggest?: (suggestions: EditSuggestions['suggestions']) => void;
 };
+
+// Where the assistant finds the resource of a page, or nothing for one that isn't open to it, whose pages offer nothing.
+// The slug of a nested resource's page is its path, as `meetups/12/agenda-items`, which names its parent's record.
+export function sharedPlace({
+    slug,
+    openToAi,
+}: Pick<Resource, 'slug' | 'openToAi'>): { resource: string; parent?: RecordKey } | undefined {
+    if (!openToAi) return undefined;
+    const segments = slug.split('/');
+    if (segments.length < 3) return { resource: slug };
+    const [parent, resource] = segments.slice(-2) as [string, string];
+    return { resource, parent: decodeURIComponent(parent) };
+}
 
 let offers: readonly ContextOffer[] = [];
 const listeners = new Set<() => void>();
@@ -68,6 +83,25 @@ export function subscribeToContextOffers(listener: () => void): () => void {
     return () => listeners.delete(listener);
 }
 
+let question: string | undefined;
+let composer: ((text: string) => void) | undefined;
+
+// Puts a question into the assistant's composer, which may still be on its way.
+export function draftQuestion(text: string): void {
+    if (composer) composer(text);
+    else question = text;
+}
+
+// The composer that shows takes the questions, until the function that this returns runs.
+export function takeQuestions(take: (text: string) => void): () => void {
+    composer = take;
+    if (question !== undefined) take(question);
+    question = undefined;
+    return () => {
+        if (composer === take) composer = undefined;
+    };
+}
+
 const suggested = new Set<string>();
 
 // Gives the suggestions of the call `call` to the form of their record, while it shows. A stream replays its message
@@ -95,4 +129,36 @@ export function sharedFormValues(fields: FormField[], values: FormValues): FormV
     return Object.fromEntries(
         shared.flatMap((field) => (Object.hasOwn(values, field.name) ? [[field.name, values[field.name]]] : [])),
     );
+}
+
+// What a page shares: a list as it is filtered and sorted, a record, or a saved screen.
+export function offerOf(
+    component: string,
+    place: ReturnType<typeof sharedPlace>,
+    key: string | undefined,
+    label: string | undefined,
+    screen: SavedScreen | undefined,
+): ContextOffer | undefined {
+    if (!label) return undefined;
+    if (component === 'Halogen/Resources/Index' && place) {
+        return {
+            type: 'list',
+            resource: place.resource,
+            label,
+            read: () => ({ type: 'list', ...place, query: window.location.search.slice(1) }),
+        };
+    }
+    if ((component === 'Halogen/Resources/Edit' || component === 'Halogen/Resources/View') && place && key) {
+        return {
+            type: 'record',
+            resource: place.resource,
+            key,
+            label,
+            read: () => ({ type: 'record', ...place, key }),
+        };
+    }
+    if (component === 'Halogen/Screens/Show' && screen) {
+        return { type: 'screen', key: screen.id, label, read: () => ({ type: 'screen', id: screen.id }) };
+    }
+    return undefined;
 }

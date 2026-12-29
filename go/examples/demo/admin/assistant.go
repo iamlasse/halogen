@@ -12,10 +12,11 @@ import (
 	"strconv"
 	"strings"
 
+	"go.laravel.com/lang"
+
 	"halogenhq.dev/halogen/assistant"
 	"halogenhq.dev/halogen/i18n"
 
-	"demo/admin/newsroom"
 	"demo/models"
 )
 
@@ -29,35 +30,56 @@ var Screens = assistant.NewScreens("halogen_screens")
 
 // The questions that the public demo's assistant answers without a model, a
 // copy of conformance/assistant/script.json, which both Forges answer alike,
-// with words that the newsroom catalog holds in each language.
+// in the words of each language's lang file.
 //
 //go:embed script.json
 var scriptJSON []byte
 
+// What the script says at a step.
+type step struct {
+	Say string `json:"say"`
+	// One is what it says in the singular, and Count the {n/pointer} of the
+	// number that picks between the two.
+	One   string `json:"one"`
+	Count string `json:"count"`
+}
+
 type script struct {
 	Questions []struct {
-		Key newsroom.Key `json:"key"`
 		// Ask is the question in English, which a message matches in any
 		// language.
 		Ask string `json:"ask"`
 		// Roles are those that may run the question and are offered it.
 		Roles []models.Role `json:"roles"`
 		Steps []struct {
-			Key newsroom.Key `json:"key"`
-			// Count is the {n/pointer} of the number whose plural form
-			// the words take.
-			Count string `json:"count"`
+			step
 			Calls []struct {
-				Tool  string         `json:"tool"`
+				Tool string `json:"tool"`
+				// When is the {n/pointer} of a number that leaves the call out
+				// at 0, as the count of an empty list.
+				When  string         `json:"when"`
 				Input jsontext.Value `json:"input"`
 			} `json:"calls"`
+			// None is what the script says in place of the step, and ends with,
+			// once each of its calls is left out.
+			None string `json:"none"`
 		} `json:"steps"`
 	} `json:"questions"`
-	Otherwise     newsroom.Key `json:"otherwise"`
-	OtherwiseNone newsroom.Key `json:"otherwiseNone"`
-	Failed        newsroom.Key `json:"failed"`
-	Declined      newsroom.Key `json:"declined"`
-	DeclinedSome  newsroom.Key `json:"declinedSome"`
+	// Discussion is the one question that the script answers in a record's
+	// discussion, where it has no tools.
+	Discussion struct {
+		Ask       string `json:"ask"`
+		Say       string `json:"say"`
+		None      string `json:"none"`
+		Otherwise string `json:"otherwise"`
+	} `json:"discussion"`
+	Otherwise     string `json:"otherwise"`
+	OtherwiseNone string `json:"otherwiseNone"`
+	// Failed is the answer to a failed call, by the code of its error, or
+	// else under default.
+	Failed       map[string]string `json:"failed"`
+	Declined     string            `json:"declined"`
+	DeclinedSome string            `json:"declinedSome"`
 }
 
 // Scripted is the demo's provider: it answers the questions of its script
@@ -87,21 +109,26 @@ func (s *Scripted) StreamStep(ctx context.Context, request assistant.StepRequest
 		text := ""
 		var calls []assistant.ToolCall
 		switch {
+		case len(request.Tools) == 0:
+			text = s.discuss(ctx, request.Messages)
 		case read.asked < 0 && read.users > 0:
 			text = s.otherwise(ctx)
 		case read.asked < 0:
-		case read.failure != "":
-			text = newsroom.Words.MessageWith(ctx, s.script.Failed, map[string]string{"error": read.failure})
+		case read.failed:
+			text = lang.Get(ctx, s.failure(read.failure))
 		case read.declined > 0 && read.declined == read.answered:
-			text = newsroom.Words.Message(ctx, s.script.Declined)
+			text = lang.Get(ctx, s.script.Declined)
 		case read.declined > 0:
-			text = newsroom.Words.Message(ctx, s.script.DeclinedSome)
+			text = lang.Get(ctx, s.script.DeclinedSome)
 		case read.taken < len(s.script.Questions[read.asked].Steps):
 			step := s.script.Questions[read.asked].Steps[read.taken]
-			if step.Key != "" {
-				text = fill(stepWords(ctx, step.Key, step.Count, read.outputs), read.outputs)
+			if step.Say != "" {
+				text = fill(step.words(ctx, read.outputs), read.outputs)
 			}
 			for i, call := range step.Calls {
+				if count, ok := lookUp(call.When, read.outputs); ok && count == 0.0 {
+					continue
+				}
 				arguments, err := resolve(ctx, call.Input, read.outputs)
 				if err != nil {
 					yield(nil, err)
@@ -109,6 +136,9 @@ func (s *Scripted) StreamStep(ctx context.Context, request assistant.StepRequest
 				}
 				// Each step numbers its calls from 0 again, as some endpoints do: the panel names the calls itself.
 				calls = append(calls, assistant.ToolCall{ID: fmt.Sprintf("call_%d", i), Name: call.Tool, Arguments: arguments})
+			}
+			if len(step.Calls) > 0 && len(calls) == 0 {
+				text = lang.Get(ctx, step.None)
 			}
 		}
 		reason := assistant.FinishReasonStop
@@ -133,8 +163,10 @@ func (s *Scripted) StreamStep(ctx context.Context, request assistant.StepRequest
 
 // Live is a model, whose step the script answers once the model refuses it
 // as rate-limited, out of credits, overloaded or unreachable, as
-// assistant.IsFailoverable reads it, and as the Rust edition's SDK fails over.
-// The turn's first such step opens with a line that says so.
+// assistant.IsFailoverable reads it, and as the Rust Forge's SDK fails over.
+// The turn's first such step opens with a line that says so. A turn whose
+// steps the model had begun ends there instead, with a line that asks for the
+// question again in a minute.
 type Live struct {
 	model  assistant.TextProvider
 	script *Scripted
@@ -148,7 +180,7 @@ func NewLive(model assistant.TextProvider, script *Scripted) *Live {
 // StreamStep asks the model, or the script once the model refused the step
 // before it answered anything. A wait that the provider asks for before it
 // tries again is such a refusal too: the script answers at once, as the Rust
-// edition's SDK fails over without the wait.
+// Forge's SDK fails over without the wait.
 func (l *Live) StreamStep(ctx context.Context, request assistant.StepRequest) iter.Seq2[assistant.StepEvent, error] {
 	return func(yield func(assistant.StepEvent, error) bool) {
 		answered := false
@@ -168,9 +200,10 @@ func (l *Live) StreamStep(ctx context.Context, request assistant.StepRequest) it
 
 // busy yields the script's step in the model's place: the turn read from the
 // script's own steps once it answers the turn, or else from its question,
-// under the line that says that the model is busy.
+// under the line that says that the model is busy. A turn whose steps the
+// model had begun gets that line and a request to ask again in a minute.
 func (l *Live) busy(ctx context.Context, request assistant.StepRequest, yield func(assistant.StepEvent, error) bool) {
-	note := newsroom.Words.Message(ctx, "assistant.busy")
+	note := lang.Get(ctx, "The live model is busy, so the demo's script answers this one.")
 	if scripted, ok := scriptedSince(request.Messages, note); ok {
 		request.Messages = scripted
 		for event, err := range l.script.StreamStep(ctx, request) {
@@ -180,7 +213,15 @@ func (l *Live) busy(ctx context.Context, request assistant.StepRequest, yield fu
 		}
 		return
 	}
-	request.Messages = turnOf(request.Messages)
+	asked := turnOf(request.Messages)
+	if len(asked) < len(request.Messages) {
+		text := note + "\n\n" + lang.Get(ctx, "The model had already started on this question, so ask it again in a minute for its full answer.")
+		if yield(assistant.TextDelta{Delta: text}, nil) {
+			yield(assistant.StepResponse{Text: text, FinishReason: assistant.FinishReasonStop}, nil)
+		}
+		return
+	}
+	request.Messages = asked
 	l.noted(ctx, request, note, yield)
 }
 
@@ -257,11 +298,12 @@ func textOf(message assistant.Message) string {
 }
 
 // asked is what the conversation's messages tell the script: the question of the last user message, the steps that
-// its answer took, the outputs of its calls in order, the error of the first one that failed, how many calls the last
+// its answer took, the outputs of its calls in order, whether one failed and its error's code, how many calls the last
 // step made and how many of them the user declined, and how many user messages there are.
 type asked struct {
 	asked, taken, users int
 	outputs             []jsontext.Value
+	failed              bool
 	failure             string
 	answered, declined  int
 }
@@ -279,7 +321,10 @@ func (s *Scripted) read(ctx context.Context, messages []assistant.Message) asked
 		return read
 	}
 	for i, question := range s.script.Questions {
-		words := strings.TrimSpace(newsroom.Words.Message(ctx, question.Key))
+		if !slices.Contains(question.Roles, s.role) {
+			continue
+		}
+		words := strings.TrimSpace(lang.Get(ctx, question.Ask))
 		for _, part := range messages[last].Content {
 			text, ok := part.(assistant.TextPart)
 			said := strings.TrimSpace(strings.SplitN(text.Text, "\n\n<context>", 2)[0])
@@ -300,8 +345,8 @@ func (s *Scripted) read(ctx context.Context, messages []assistant.Message) asked
 					read.answered++
 					if result.Denied {
 						read.declined++
-					} else if result.Failed && read.failure == "" {
-						read.failure = errorOf(result.Output)
+					} else if result.Failed && !read.failed {
+						read.failed, read.failure = true, codeOf(result.Output)
 					}
 				}
 			}
@@ -334,16 +379,55 @@ func Screen(ctx context.Context, title string) (jsontext.Value, bool) {
 	return nil, false
 }
 
-func (s *Scripted) otherwise(ctx context.Context) string {
+// discuss lists what a record's discussion asks, by its question marks.
+func (s *Scripted) discuss(ctx context.Context, messages []assistant.Message) string {
+	script := s.script.Discussion
+	if len(messages) == 0 {
+		return ""
+	}
+	question, thread, _ := strings.Cut(textOf(messages[len(messages)-1]), "\n\n<context>\n")
+	question = strings.TrimSpace(question)
+	for _, name := range []string{lang.Get(ctx, "Assistant"), "Assistant"} {
+		if mention := "@" + name; len(question) >= len(mention) && strings.EqualFold(question[:len(mention)], mention) {
+			question = strings.TrimLeft(question[len(mention):], " ,:")
+			break
+		}
+	}
+	if !strings.EqualFold(question, lang.Get(ctx, script.Ask)) && !strings.EqualFold(question, script.Ask) {
+		return lang.Get(ctx, script.Otherwise)
+	}
 	var asks []string
-	for _, key := range s.questionsOf(s.role) {
-		asks = append(asks, newsroom.Words.Message(ctx, key))
+	for line := range strings.Lines(thread) {
+		var said struct {
+			Author *string `json:"author"`
+			Text   string  `json:"text"`
+		}
+		if json.Unmarshal([]byte(line), &said) != nil || !strings.Contains(said.Text, "?") {
+			continue
+		}
+		author := lang.Get(ctx, "Former user")
+		if said.Author != nil {
+			author = *said.Author
+		}
+		asks = append(asks, "- **"+author+"**: "+said.Text)
 	}
 	if len(asks) == 0 {
-		return newsroom.Words.Message(ctx, s.script.OtherwiseNone)
+		return lang.Get(ctx, script.None)
 	}
 
-	return newsroom.Words.MessageWith(ctx, s.script.Otherwise, map[string]string{"questions": "- " + strings.Join(asks, "\n- ")})
+	return lang.Get(ctx, script.Say, "messages", strings.Join(asks, "\n"))
+}
+
+func (s *Scripted) otherwise(ctx context.Context) string {
+	var asks []string
+	for _, ask := range s.questionsOf(s.role) {
+		asks = append(asks, lang.Get(ctx, ask))
+	}
+	if len(asks) == 0 {
+		return lang.Get(ctx, s.script.OtherwiseNone)
+	}
+
+	return lang.Get(ctx, s.script.Otherwise, "questions", "- "+strings.Join(asks, "\n- "))
 }
 
 // For is the provider that answers user, whose fallback lists the questions
@@ -365,46 +449,57 @@ func (s *Scripted) QuestionsFor(user *models.User) []i18n.Label {
 		return nil
 	}
 	var questions []i18n.Label
-	for _, key := range s.questionsOf(user.Role) {
-		questions = append(questions, newsroom.Words.Label(key))
+	for _, ask := range s.questionsOf(user.Role) {
+		questions = append(questions, i18n.LabelOf(ask))
 	}
 
 	return questions
 }
 
-func (s *Scripted) questionsOf(role models.Role) []newsroom.Key {
-	var keys []newsroom.Key
+func (s *Scripted) questionsOf(role models.Role) []string {
+	var asks []string
 	for _, question := range s.script.Questions {
 		if slices.Contains(question.Roles, role) {
-			keys = append(keys, question.Key)
+			asks = append(asks, question.Ask)
 		}
 	}
 
-	return keys
+	return asks
 }
 
-// stepWords are a step's words in the language of ctx, in the plural form of
-// the number at count when it names one.
-func stepWords(ctx context.Context, key newsroom.Key, count string, outputs []jsontext.Value) string {
-	if count == "" {
-		return newsroom.Words.Message(ctx, key)
+// words are the step's words in the language of ctx, in the plural form of
+// the number at its count when it names one.
+func (s step) words(ctx context.Context, outputs []jsontext.Value) string {
+	if s.Count == "" {
+		return lang.Get(ctx, s.Say)
 	}
-	number, _ := lookUp(count, outputs)
+	number, _ := lookUp(s.Count, outputs)
 	n, _ := number.(float64)
 
-	return newsroom.Words.MessageCount(ctx, key, int(n), nil)
+	return lang.Choice(ctx, int(n), s.One, s.Say)
 }
 
-// errorOf is a failed call's message, which its JSON holds, or its text.
-func errorOf(output string) string {
+// codeOf is the code of a failed call's error, which its JSON holds, or
+// nothing. Its message is the panel's words for the model, which the answer
+// never quotes.
+func codeOf(output string) string {
 	var failed struct {
-		Message string `json:"message"`
+		Error string `json:"error"`
 	}
-	if json.Unmarshal([]byte(output), &failed) == nil && failed.Message != "" {
-		return failed.Message
+	if json.Unmarshal([]byte(output), &failed) != nil {
+		return ""
 	}
 
-	return output
+	return failed.Error
+}
+
+// failure is the answer to a call that failed with code.
+func (s *Scripted) failure(code string) string {
+	if words, ok := s.script.Failed[code]; ok {
+		return words
+	}
+
+	return s.script.Failed["default"]
 }
 
 var placeholder = regexp.MustCompile(`\{(\d+)(/[^}]*)\}`)
@@ -457,8 +552,8 @@ func resolveValue(ctx context.Context, value any, outputs []jsontext.Value) (any
 		}
 		return current, nil
 	case map[string]any:
-		if key, ok := current["$words"].(string); ok {
-			return newsroom.Words.Message(ctx, newsroom.Key(key)), nil
+		if words, ok := current["$words"].(string); ok {
+			return lang.Get(ctx, words), nil
 		}
 		if each, ok := current["$each"].(string); ok {
 			key, _ := current["key"].(string)

@@ -1,4 +1,4 @@
-//! The samples of docs/rust/extending/themes.md.
+//! The samples of docs/customization/themes.md.
 
 pub mod layer_theme_crate {
     mod acme_halogen_soft_theme {
@@ -9,11 +9,10 @@ pub mod layer_theme_crate {
 
         impl Theme for Soft {
             const ID: &'static str = "acme-halogen-soft-theme";
-            const CONTRACT: u32 = 1;
+            const CONTRACT: u32 = 3;
             const ASSETS: Embedded = laravel::embed!("../../public");
         }
     }
-    //#region extending/themes/2
     use halogen::{Colors, Panel};
     use halogen_react::React;
 
@@ -23,14 +22,14 @@ pub mod layer_theme_crate {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
+            //#region extending/themes/2
             .theme_preset::<acme_halogen_soft_theme::Soft>()
             .colors(Colors::new().primary("#1447e6"))
+        //#endregion extending/themes/2
     }
-    //#endregion extending/themes/2
 }
 
-pub mod compile_custom_theme {
-    //#region extending/themes/4
+pub mod load_own_stylesheet {
     use halogen::Panel;
     use halogen_react::React;
 
@@ -40,9 +39,26 @@ pub mod compile_custom_theme {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
-            .theme("/build/halogen/theme.css")
+            //#region extending/themes/own
+            .stylesheet("/brand/theme.css")
+        //#endregion extending/themes/own
     }
-    //#endregion extending/themes/4
+}
+
+pub mod compile_custom_theme {
+    use halogen::Panel;
+    use halogen_react::React;
+
+    use crate::models::User;
+    use crate::policies::AdminPolicy;
+
+    pub fn panel() -> Panel<User> {
+        Panel::new(AdminPolicy::view_panel)
+            .renderer::<React>()
+            //#region extending/themes/4
+            .theme("/build/halogen/theme.css")
+        //#endregion extending/themes/4
+    }
 }
 
 pub mod write_theme_crate {
@@ -57,7 +73,7 @@ pub mod write_theme_crate {
 
     impl Theme for Soft {
         const ID: &'static str = "acme-halogen-soft-theme";
-        const CONTRACT: u32 = 1;
+        const CONTRACT: u32 = 3;
         const ASSETS: Embedded = FILES;
         const DENSITY: Option<Density> = Some(Density::Compact);
 

@@ -14,10 +14,12 @@ mod bulk_actions;
 mod collaboration;
 mod conflicts;
 mod crud;
+mod discussion_answers;
 mod discussions;
 mod editable_cells;
 mod export;
 mod fields;
+mod filter_fields;
 mod form;
 mod grants;
 mod import;
@@ -27,10 +29,12 @@ mod mcp;
 mod notifications;
 mod option_forms;
 mod page_actions;
+mod page_fields;
 mod policy_calls;
 mod query_counts;
 mod read_only;
 mod realtime;
+mod record_navigation;
 mod records;
 mod redirects;
 mod relation_managers;
@@ -46,15 +50,3 @@ mod view;
 mod website;
 mod widgets;
 mod write_events;
-
-use app::models::Post;
-use halogen::testing::FormData;
-
-/// The post form's input for an edit of `post`, which carries the values the form requires:
-/// the title is required, and so are the excerpt of a ready post and the rights to a cover.
-fn edit_of(post: &Post) -> FormData<Post> {
-    FormData::new()
-        .set(Post::title, post.title.as_str())
-        .set(Post::excerpt, post.excerpt.clone())
-        .set(Post::cover_licensed, post.cover_licensed)
-}

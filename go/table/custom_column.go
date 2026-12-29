@@ -23,11 +23,12 @@ import (
 type CustomColumn struct {
 	column[*CustomColumn]
 
-	component   string
-	hostProps   any
-	tooltip     string
-	description any
-	cells       cells
+	component     string
+	hostProps     any
+	hostPropsFunc func(ctx context.Context) (any, error)
+	tooltip       string
+	description   any
+	cells         cells
 }
 
 // NewCustomColumn returns a column of field's column, a pointer to a field
@@ -41,13 +42,27 @@ func NewCustomColumn[V any](field *V, component string) *CustomColumn {
 	return c
 }
 
+// NewComputedCustomColumn returns a column named name of what state computes
+// from each record for the request on ctx, whose cells the component
+// registered as component draws. The list sorts by the columns that
+// SortableBy names and searches through those that SearchableBy names:
+//
+//	table.NewComputedCustomColumn("place", "MapPreview", func(_ context.Context, v *models.Venue) place { return placeOf(v) })
+func NewComputedCustomColumn[M, V any](name, component string, state func(ctx context.Context, record *M) V) *CustomColumn {
+	c := &CustomColumn{component: component}
+	c.column = newColumn(c, nil)
+	c.kind, c.name, c.model, c.computed = kindComputed, name, reflect.TypeFor[M](), reflect.TypeFor[V]()
+	c.state = func(ctx context.Context, record any) any { return state(ctx, rows.As[M](record)) }
+
+	return c
+}
+
 // NewRelatedCustomColumn returns a column of what value, a plugin's
 // form.RelatedValue, loads for the records of a page, under name, whose
 // cells the component registered as component draws, such as a media
-// collection's thumbnails or a type of tags that the plugin keeps in rows of
-// its own:
+// collection as a strip, which the plugin keeps in rows of its own:
 //
-//	table.NewRelatedCustomColumn[models.Meetup, []string]("photos", "MediaThumbnails", photos)
+//	table.NewRelatedCustomColumn[models.Meetup, []string]("photos", "PhotoStrip", photos)
 //
 // The column is lazy, as [NewRelatedTextColumn]'s is: the cell shows a
 // placeholder until the table shows and asks for its page's values, which
@@ -75,8 +90,16 @@ func (c *CustomColumn) Props(props any) *CustomColumn {
 	return c
 }
 
-// Tooltip shows tooltip on hover or focus of each cell, around the
-// component: words, or a catalog's label.
+// PropsFunc computes the host's own props for the request on ctx, in place of
+// Props, such as from what [halogenhq.dev/halogen.PluginOf] gives. Its error
+// fails the request.
+func (c *CustomColumn) PropsFunc(props func(ctx context.Context) (any, error)) *CustomColumn {
+	c.hostPropsFunc = props
+
+	return c
+}
+
+// Tooltip shows tooltip on hover or focus of each cell, around the component.
 func (c *CustomColumn) Tooltip[T i18n.Words](tooltip T) *CustomColumn {
 	var key *i18n.Label
 	c.tooltip, key = messages.WordsOf(tooltip)
@@ -113,6 +136,24 @@ func (c *CustomColumn) DescriptionFunc[M any](description func(ctx context.Conte
 	return c
 }
 
+// SortableBy lets a computed column's header sort the table by it, which
+// orders the records by the model's columns of fields, pointers to fields
+// of the probe, in turn.
+func (c *CustomColumn) SortableBy(fields ...any) *CustomColumn {
+	c.sortableBy(fields)
+
+	return c
+}
+
+// SearchableBy makes the table's search look in a computed column through
+// the model's columns of fields, pointers to fields of the probe, that it
+// is computed from.
+func (c *CustomColumn) SearchableBy(fields ...any) *CustomColumn {
+	c.searchableBy(fields)
+
+	return c
+}
+
 // SearchableIndividually gives the column a search of its own under its
 // header, ?search_columns[name]=, beside the table's search. It makes the
 // column searchable.
@@ -144,7 +185,7 @@ func (c *CustomColumn) bind(probe *bind.Probe) (bound, error) {
 	if err != nil {
 		return bound{}, err
 	}
-	encoded, requestProps, err := messages.Props(c.hostProps)
+	encoded, requestProps, err := messages.Props(c.hostProps, c.hostPropsFunc)
 	if err != nil {
 		return bound{}, fmt.Errorf("the %s column's props: %w", shown.field.Column, err)
 	}

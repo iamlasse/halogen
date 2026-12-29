@@ -1,14 +1,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{IconNodes, Notification};
+use crate::{IconNodes, Notification, UndoneRun};
 
 /// The flash data a page receives after a redirect, by key.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Flash {
-    /// The toasts to show, in the order the request sent them, such as a save's "Created." and the
+    /// The toasts to show, in the order the request sent them, such as a save's "Created" and the
     /// toast of the resource's `after_create` hook beside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toasts: Vec<Notification>,
@@ -25,6 +25,20 @@ pub struct Flash {
     /// The recovery codes that setting app authentication up, or replacing the codes, just made,
     /// which the page shows this once.
     pub recovery_codes: Option<Vec<String>>,
+    /// The assistant's call whose run the request undid, which the open conversation marks.
+    pub undone: Option<UndoneCall>,
+}
+
+/// A call of the assistant whose run the user undid.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoneCall {
+    /// The conversation that the call belongs to.
+    pub conversation_id: String,
+    /// The call, as its message names it.
+    pub tool_call_id: String,
+    /// What the undo did with the records of the call's run.
+    pub undone: UndoneRun,
 }
 
 /// A save that another user's save overtook: nothing was written, and the form merges the current
@@ -57,19 +71,20 @@ mod tests {
             duration: None,
             actions: Vec::new(),
             icon_nodes: IconNodes::new(),
+            request_id: None,
         }
     }
 
     #[test]
     fn the_toasts_keep_their_order_and_leave_out_an_empty_body() {
         let toasts = round_trip(Flash {
-            toasts: vec![toast("Created."), toast("Confirmation email sent")],
+            toasts: vec![toast("Created"), toast("Confirmation email sent")],
             ..Flash::default()
         });
         assert_eq!(
             toasts,
             json!({ "toasts": [
-                { "title": "Created.", "status": "success" },
+                { "title": "Created", "status": "success" },
                 { "title": "Confirmation email sent", "status": "success" },
             ] })
         );

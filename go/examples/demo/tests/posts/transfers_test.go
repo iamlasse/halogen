@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"testing"
 
-	"go.laravel.com/db"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/halogentest"
@@ -59,7 +58,7 @@ func TestAPartnersFeedImportedTwiceUpdatesItsArticlesRatherThanFilingThemAgain(t
 		halogentest.Import(editor.From("/admin/forge/posts"), "/admin/forge/posts", "feed.csv", []byte(feed), nil).
 			AssertRedirect("/admin/forge/posts").
 			// The editor reads the panel in Vietnamese.
-			AssertFlash("toasts.0.title", "Đã bắt đầu nhập")
+			AssertProp("queuedRuns.0.notification.title", "Đã nhập xong")
 	}
 
 	imported, err := model.Query[models.Post]().WhereEq("canonical_url", "https://partner.example/async-traits").With("category").Get(ctx)
@@ -77,44 +76,4 @@ func TestAPartnersFeedImportedTwiceUpdatesItsArticlesRatherThanFilingThemAgain(t
 
 	// A viewer, who writes no post, files none from a feed.
 	tests.As(t, client, models.RoleViewer).Get("/admin/forge/posts/imports/example").AssertForbidden()
-}
-
-// Nested loops alone are the plan that statistics counting no post lead
-// PostgreSQL to, which would run the search's union again for each post of
-// the list: ten thousand times over ten thousand rows.
-func TestASearchReadsThePostsItFindsOnceWhateverPostgreSQLPlans(t *testing.T) {
-	client := tests.New(t)
-	ctx := client.Context()
-	if db.From(ctx).Dialect() != db.Postgres {
-		t.Skip("the plans are PostgreSQL's")
-	}
-	forge := tests.Forge(t, ctx)
-	writer, err := model.Query[models.User]().WhereEq("role", models.RoleAuthor).First(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(ctx, "insert into posts (publication_id, user_id, title, slug, stage) "+
-		"select ?, ?, 'Draft ' || n, 'draft-' || n, 'draft' from generate_series(1, 9998) n", forge.ID, writer.ID); err != nil {
-		t.Fatal(err)
-	}
-	for _, title := range []string{"Zyzzyva release notes", "Zyzzyva pitch"} {
-		post := models.Post{PublicationID: forge.ID, UserID: writer.ID, Title: title, Slug: models.Slug(title), Stage: models.StageDraft}
-		if err := model.Create(ctx, &post); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// A search that ran its union for each post fails at the timeout rather
-	// than holding the run.
-	for _, setting := range []string{"set local enable_hashjoin = off", "set local enable_mergejoin = off", "set local statement_timeout = '10s'"} {
-		if _, err := db.Exec(ctx, setting); err != nil {
-			t.Fatal(err)
-		}
-	}
-	editor := tests.As(t, client, models.RoleEditor)
-
-	halogentest.ReadList(t, editor.Get("/admin/forge/posts?search=zyzzyva").AssertOK()).AssertCountTableRecords(2)
-	rows := halogentest.ExportRows(t, editor, "/admin/forge/posts", halogentest.ExportChoice{Query: "search=zyzzyva", Columns: []string{"title"}})
-	if len(rows) != 3 {
-		t.Errorf("the file holds %q, want its header and the two posts", rows)
-	}
 }

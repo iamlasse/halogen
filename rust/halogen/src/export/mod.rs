@@ -31,7 +31,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::ExactDuration;
 
 pub use bulk::ExportBulkAction;
 pub use column::{ExportColumn, IntoExportColumns, SEPARATOR, Sheet};
@@ -57,7 +57,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How many records an export reads with each query, which loads the relations that its columns show
 /// with them, whether it streams or a job of a queued export reads its range.
-pub const CHUNK_SIZE: u64 = 500;
+pub(crate) const CHUNK_SIZE: u64 = 500;
 
 /// The export of a resource's list, which its `fn export` configures.
 ///
@@ -146,8 +146,8 @@ impl<M: Send + Sync + 'static> ExportAction<M> {
 
     /// Sets how long a streamed export may take, [`TIMEOUT`] by default. The download stops when it
     /// runs out, and the browser marks it as failed rather than saving a file that looks complete.
-    pub fn timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        self.spec.timeout = crate::time::exact(timeout);
+    pub fn timeout(mut self, timeout: impl Into<ExactDuration>) -> Self {
+        self.spec.timeout = *timeout.into();
         self
     }
 
@@ -200,9 +200,9 @@ impl<M: Send + Sync + 'static> ExportAction<M> {
     ///
     /// ```ignore
     /// action
-    ///     .columns((ExportColumn::new(Subscriber::email)
-    ///         .state_with_options(|reader: &Subscriber, options: &ReportOptions| reader.address(options.masked)),))
-    ///     .options::<ReportOptions>((Toggle::new(ReportOptions::masked).label("Mask the addresses"),))
+    ///     .columns([ExportColumn::new(Subscriber::email)
+    ///         .state_with_options(|reader: &Subscriber, options: &ReportOptions| reader.address(options.masked))])
+    ///     .options::<ReportOptions>([Toggle::new(ReportOptions::masked).label("Mask the addresses")])
     /// ```
     ///
     /// # Panics

@@ -5,26 +5,30 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
+use std::net::IpAddr;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use laravel::Application;
-use laravel::auth::Authenticatable;
+use laravel::auth::{Authenticatable, ResetPasswordEmail, VerificationEmail};
 use laravel::db::{Decode, IntoExpr};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::client::Attachment;
+use laravel::mail;
 use laravel::model::{Column, Model};
 use laravel::testing::{MakesHttpRequests, TestRequest, TestResponse};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::PassesMultiFactorChallenges;
 use super::contract::{Wire, assert_contract};
+use crate::icon_nodes;
 use crate::model_column::table_rows;
 
 type Login = dyn Fn(TestRequest, String) -> Pin<Box<dyn Future<Output = TestRequest>>> + Send + Sync;
@@ -64,7 +68,7 @@ impl fmt::Debug for HttpCases {
 
 impl HttpCases {
     /// Reads every case under `directory`, `conformance/http`, and checks each one against the
-    /// format's `case.schema.json` there, with the `contract-checks` feature.
+    /// format's `case.schema.json` there.
     ///
     /// # Panics
     ///
@@ -75,7 +79,6 @@ impl HttpCases {
         let directory = directory.as_ref();
         let mut files = Vec::new();
         collect(directory, &mut files);
-        #[cfg(feature = "contract-checks")]
         let format = {
             let path = directory.join("case.schema.json");
             let schema: Value = fs::read_to_string(&path)
@@ -97,7 +100,6 @@ impl HttpCases {
                     .unwrap_or_else(|error| panic!("the case {} can't be read: {error}", path.display()));
                 let json: Value =
                     serde_json::from_str(&text).unwrap_or_else(|error| panic!("the case {name} isn't JSON: {error}"));
-                #[cfg(feature = "contract-checks")]
                 if let Some(error) = format.iter_errors(&json).next() {
                     panic!(
                         "the case {name} isn't what case.schema.json describes, at {}: {error}",
@@ -338,7 +340,10 @@ impl HttpCase {
         let case: Case =
             serde_json::from_value(json).unwrap_or_else(|error| panic!("the case {name} isn't one: {error}"));
         for (index, step) in case.steps.iter().enumerate() {
-            for accepted in [&step.response.rust, &step.response.go].into_iter().flatten() {
+            for accepted in [&step.response.rust, &step.response.go, &step.response.php]
+                .into_iter()
+                .flatten()
+            {
                 assert!(
                     !accepted.note.trim().is_empty(),
                     "the case {name}, step {}, accepts a difference without a note",
@@ -374,6 +379,14 @@ impl HttpCase {
         let mut last = LastPage::default();
         let mut renderer: Option<String> = None;
         let mut captured = BTreeMap::new();
+        let mut device = Device::default();
+        let mut answered: Option<Value> = None;
+        let emails = self
+            .case
+            .steps
+            .iter()
+            .any(|step| step.response.reset_link.is_some() || step.response.verification_link.is_some())
+            .then(mail::fake);
         for (index, step) in self.case.steps.iter().enumerate() {
             let at = format!("the case {}, step {}", self.name, index + 1);
             let persona = step.request.persona.as_deref().or(self.case.persona.as_deref());
@@ -382,7 +395,16 @@ impl HttpCase {
                 .request
                 .path(renderer.as_deref(), &captured)
                 .map_err(|problem| format!("{at} {problem}"))?;
-            let mut request = step.request.build(app, path, before, &last, &captured, &at);
+            if let Some(seconds) = step.request.travel {
+                app.travel(Duration::from_secs(seconds));
+            }
+            let credential = device
+                .answer(step.request.passkey, answered.as_ref())
+                .map_err(|problem| format!("{at} {problem}"))?;
+            let mut request = step
+                .request
+                .build(app, path, before, &last, &captured, credential)
+                .map_err(|problem| format!("{at} {problem}"))?;
             if let Some(persona) = persona {
                 let login = login.ok_or_else(|| {
                     format!("{at} acts as {persona}: name the users that personas stand for with `acting_as_first`")
@@ -390,10 +412,20 @@ impl HttpCase {
                 request = login(request, persona.to_owned()).await;
             }
             let response = request.await;
-            let (problems, page) = step
-                .response
-                .expected()
-                .check(app, &step.request, &response, &mut captured);
+            let expected = step.response.expected();
+            let (mut problems, page) = expected.check(app, &step.request, &response, &mut captured);
+            if let (Some(want), Some(emails)) = (&expected.reset_link, &emails) {
+                match emails.queued::<ResetPasswordEmail>().last() {
+                    Some(sent) => capture(want, &Value::String(sent.mailable().url.clone()), &mut captured),
+                    None => problems.push("no password reset email was queued".to_owned()),
+                }
+            }
+            if let (Some(want), Some(emails)) = (&expected.verification_link, &emails) {
+                match emails.queued::<VerificationEmail>().last() {
+                    Some(sent) => capture(want, &Value::String(sent.mailable().url.clone()), &mut captured),
+                    None => problems.push("no verification email was queued".to_owned()),
+                }
+            }
             if !problems.is_empty() {
                 let mut message = format!("{at} ({}):", self.case.description);
                 for problem in problems {
@@ -403,6 +435,7 @@ impl HttpCase {
             }
             last = page.unwrap_or(last);
             renderer = renderer_of(&response.text()).map(str::to_owned).or(renderer);
+            answered = serde_json::from_str(&response.text()).ok();
             before.push(response);
         }
         Ok(())
@@ -446,6 +479,8 @@ struct Request {
     #[serde(default)]
     headers: BTreeMap<String, String>,
     from: Option<String>,
+    ip: Option<IpAddr>,
+    travel: Option<u64>,
     json: Option<Value>,
     form: Option<Map<String, Value>>,
     body: Option<String>,
@@ -459,6 +494,52 @@ struct Request {
     partial: Option<Partial>,
     #[serde(default)]
     follow_redirects: bool,
+    passkey: Option<Ceremony>,
+}
+
+// The ceremony that the case's authenticator answers, with the options of the step before, into the body's
+// `credential`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Ceremony {
+    Create,
+    Get,
+}
+
+// The case's one passkey, which the authenticator makes and then signs with, its counter growing with each use.
+#[derive(Default)]
+struct Device {
+    #[cfg(all(any(test, feature = "testing"), feature = "passkeys"))]
+    authenticator: super::FakeAuthenticator,
+    #[cfg(all(any(test, feature = "testing"), feature = "passkeys"))]
+    counter: u32,
+}
+
+impl Device {
+    #[cfg(all(any(test, feature = "testing"), feature = "passkeys"))]
+    fn answer(&mut self, ceremony: Option<Ceremony>, options: Option<&Value>) -> Result<Option<String>, String> {
+        let Some(ceremony) = ceremony else {
+            return Ok(None);
+        };
+        let options = options.ok_or("answers a passkey's ceremony after a step that answered no JSON")?;
+        Ok(Some(match ceremony {
+            Ceremony::Create => self.authenticator.create(options),
+            Ceremony::Get => {
+                self.counter += 1;
+                self.authenticator.get(options, self.counter)
+            }
+        }))
+    }
+
+    #[cfg(not(all(any(test, feature = "testing"), feature = "passkeys")))]
+    fn answer(&mut self, ceremony: Option<Ceremony>, _: Option<&Value>) -> Result<Option<String>, String> {
+        match ceremony {
+            Some(_) => {
+                Err("answers a passkey's ceremony, which needs halogen's `testing` and `passkeys` features".into())
+            }
+            None => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -507,8 +588,8 @@ impl Request {
         previous: &[TestResponse],
         last: &LastPage,
         captured: &BTreeMap<String, Value>,
-        at: &str,
-    ) -> TestRequest {
+        credential: Option<String>,
+    ) -> Result<TestRequest, String> {
         if !self.query.is_empty() {
             let mut query = form_urlencoded::Serializer::new(String::new());
             for (key, value) in &self.query {
@@ -525,7 +606,7 @@ impl Request {
             "PUT" => app.put(&path),
             "PATCH" => app.patch(&path),
             "DELETE" => app.delete(&path),
-            method => panic!("{at} sends {method}, which the runner doesn't"),
+            method => return Err(format!("sends {method}, which the runner doesn't")),
         };
         for response in previous {
             request = request.with_cookies_from(response);
@@ -533,14 +614,21 @@ impl Request {
         if let Some(from) = &self.from {
             request = request.from(from);
         }
+        if let Some(ip) = self.ip {
+            request = request.with_ip(ip);
+        }
         if let Some(json) = &self.json {
-            request = request.json(filled_in(json, captured));
+            let mut json = filled_in(json, captured);
+            if let (Some(credential), Value::Object(fields)) = (credential, &mut json) {
+                fields.insert("credential".to_owned(), credential.into());
+            }
+            request = request.json(json);
         }
         if let Some(form) = &self.form {
             let fields: Vec<(&str, String)> = form
                 .iter()
                 .map(|(key, value)| match value {
-                    Value::String(text) => (key.as_str(), text.clone()),
+                    Value::String(text) => (key.as_str(), filled(text, captured)),
                     other => (key.as_str(), other.to_string()),
                 })
                 .collect();
@@ -553,10 +641,12 @@ impl Request {
             let attachment = match (file.width, file.height, &file.content) {
                 (Some(width), Some(height), None) => Attachment::fake_image(file.name.clone(), width, height),
                 (None, None, Some(content)) => Attachment::from_data(content.clone().into_bytes(), file.name.clone()),
-                _ => panic!(
-                    "{at} uploads {}, which is an image's width and height or a text's content",
-                    file.name
-                ),
+                _ => {
+                    return Err(format!(
+                        "uploads {}, which is an image's width and height or a text's content",
+                        file.name
+                    ));
+                }
             };
             request = request.attach(field, attachment);
         }
@@ -568,7 +658,7 @@ impl Request {
             // The client sends its version with every request, and a redirect it follows is a visit.
             let version = self.version.as_deref().or(last.version.as_deref());
             if version.is_none() && (self.method == "GET" || self.follow_redirects) {
-                panic!("{at} is an Inertia visit before any page: start the case with a full visit");
+                return Err("is an Inertia visit before any page: start the case with a full visit".into());
             }
             if let Some(version) = version {
                 request = request.header("x-inertia-version", version);
@@ -592,7 +682,7 @@ impl Request {
         if self.follow_redirects {
             request = request.follow_redirects();
         }
-        request
+        Ok(request)
     }
 }
 
@@ -603,7 +693,7 @@ struct Expected {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    redirect: Option<String>,
+    redirect: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     component: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -615,11 +705,19 @@ struct Expected {
     #[serde(skip_serializing_if = "Option::is_none")]
     json: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<Value>,
+    #[serde(rename = "resetLink", skip_serializing_if = "Option::is_none")]
+    reset_link: Option<Value>,
+    #[serde(rename = "verificationLink", skip_serializing_if = "Option::is_none")]
+    verification_link: Option<Value>,
     #[serde(default, skip_serializing)]
     rust: Option<Accepted>,
     #[serde(default, skip_serializing)]
     go: Option<Accepted>,
+    #[serde(default, skip_serializing)]
+    php: Option<Accepted>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -682,22 +780,34 @@ impl Expected {
                 }
             }
         }
-        if let Some(redirect) = &self.redirect {
+        if let Some(want) = &self.redirect {
             let location = response.header("location").unwrap_or_default();
             let root = app.config().app.url.trim_end_matches('/');
             let relative = location.strip_prefix(root).unwrap_or(location);
-            if relative != redirect && location != redirect {
-                problems.push(format!("the redirect is to {location:?}, not {redirect:?}"));
+            if want.is_object() {
+                let (url, query) = location.split_once('?').unwrap_or((location, ""));
+                let query: BTreeMap<_, _> = form_urlencoded::parse(query.as_bytes()).collect();
+                let location = json!({ "url": url, "query": query });
+                matches(want, &location, "redirect", &mut problems);
+                capture(want, &location, captured);
+            } else if want != relative && want != location {
+                problems.push(format!("the redirect is to {location:?}, not {want}"));
             }
         }
         if let Some(json) = &self.json {
             match serde_json::from_str::<Value>(&response.text()) {
                 Ok(body) => {
+                    check_drawings(&body, "json", &mut problems);
                     matches(json, &body, "json", &mut problems);
                     capture(json, &body, captured);
                 }
                 Err(_) => problems.push(format!("the body isn't JSON: {}", response.text())),
             }
+        }
+        if let Some(body) = &self.body
+            && response.text() != *body
+        {
+            problems.push(format!("the body is {:?}, not {body:?}", response.text()));
         }
         if let Some(want) = &self.stream {
             match read_stream(&response.text()) {
@@ -706,6 +816,7 @@ impl Expected {
                         assert_contract(Wire::MessageChunk, &format!("the stream's chunk {index}"), chunk);
                     }
                     let chunks = Value::Array(chunks);
+                    check_drawings(&chunks, "stream", &mut problems);
                     matches(want, &chunks, "stream", &mut problems);
                     capture(want, &chunks, captured);
                 }
@@ -723,6 +834,7 @@ impl Expected {
         {
             problems.push(format!("the component is {}, not {component}", page.component));
         }
+        check_drawings(&json!([page.props, page.flash]), "page", &mut problems);
         let mut props = page.props.clone();
         let errors = props.remove("errors").unwrap_or_else(|| Value::Object(Map::new()));
         if let Some(want) = &self.props {
@@ -748,6 +860,17 @@ impl Expected {
             once_props: page.metadata.once_props.keys().cloned().collect(),
         };
         (problems, Some(last))
+    }
+}
+
+// A renderer draws an icon from the drawing that comes with its name, and from nowhere else.
+fn check_drawings(answer: &Value, what: &str, problems: &mut Vec<String>) {
+    let undrawn = icon_nodes::undrawn(answer);
+    if !undrawn.is_empty() {
+        problems.push(format!(
+            "the {what} names icons without their drawings: {}",
+            undrawn.join(", ")
+        ));
     }
 }
 
@@ -836,6 +959,7 @@ fn capture(want: &Value, actual: &Value, captured: &mut BTreeMap<String, Value>)
     }
 }
 
+// Adapted from Filament's conformance tests, under the license in LICENSE-filament.
 pub(super) fn matches(want: &Value, actual: &Value, at: &str, problems: &mut Vec<String>) {
     match (want, actual) {
         (Value::String(any), _) if any == "$any" => {}
@@ -881,8 +1005,6 @@ pub(super) fn matches(want: &Value, actual: &Value, at: &str, problems: &mut Vec
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]

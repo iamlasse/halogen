@@ -1,0 +1,60 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Grid",
+                "children": [
+                    {
+                        "component": "TextInput",
+                        "name": "name",
+                        "label": "Name",
+                        "required": true
+                    },
+                    {
+                        "component": "TextInput",
+                        "name": "email",
+                        "label": "Email",
+                        "required": true,
+                        "type": "email"
+                    },
+                    {
+                        "component": "TextInput",
+                        "name": "phone",
+                        "label": "Phone",
+                        "required": false,
+                        "nullable": true,
+                        "inputMode": "tel"
+                    },
+                    {
+                        "component": "TextInput",
+                        "name": "country",
+                        "label": "Country",
+                        "required": true
+                    }
+                ],
+                "columns": {
+                    "default": 1,
+                    "sm": 2,
+                    "xl": 4
+                }
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 3,
+        "name": "Ethan Carter",
+        "email": "ethan.carter@example.com",
+        "phone": "+1 415 555 0142",
+        "region": "California",
+        "country": "United States"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

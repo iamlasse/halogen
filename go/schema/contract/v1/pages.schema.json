@@ -46,20 +46,45 @@
             ],
             "type": "object"
         },
+        "AccountDeletionState": {
+            "additionalProperties": false,
+            "description": "The profile's section that deletes the user's account, which a recent confirmation of the user's\npassword or second factor comes before.",
+            "properties": {
+                "denial": {
+                    "description": "Why the user may not delete their account, which the section shows in place of its button: the\npolicy's reason, or that the user acts as another. Absent when they may.",
+                    "type": "string"
+                },
+                "url": {
+                    "description": "The profile's own URL, where a `DELETE` deletes the account, then logs the user out and leads to\nthe login page.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "url"
+            ],
+            "type": "object"
+        },
         "ActivityChange": {
             "additionalProperties": false,
-            "description": "A field that an entry changed, as the viewer may see it now, or what an action reported that it changed beyond the record's columns.",
+            "description": "A field that an entry changed, as the viewer may see it now, what a relation manager attached and detached, or what an action reported that it changed beyond the record's columns.",
             "properties": {
                 "component": {
                     "$ref": "./schema.schema.json#/$defs/Component",
                     "description": "The form's field, which formats both values as the record's View page would."
                 },
                 "field": {
-                    "description": "The field's name, or the name of what an action reported.",
+                    "description": "The field's name, the relation manager's prop, as `relationManager:tags`, whose values are the keys that it attached in `new` and those that it detached in `old`, or the name of what an action reported.",
                     "type": "string"
                 },
+                "itemKeys": {
+                    "additionalProperties": {
+                        "type": "string"
+                    },
+                    "description": "What the items of a list of related records hold their record's key under, by the list's path, as `slots.cues`. Two items with one key are the same item before and after the write. A related record that the write left as it was may hold its key alone. A list that a column holds has no entry here.",
+                    "type": "object"
+                },
                 "label": {
-                    "description": "The field's label, or the one that the action gave what it reported.",
+                    "description": "The field's label, the relation manager's title, or the label that the action gave what it reported.",
                     "type": "string"
                 },
                 "masked": {
@@ -73,6 +98,14 @@
                 "old": {
                     "description": "The value before the write, `null` for a create.",
                     "tsType": "unknown"
+                },
+                "optionLabels": {
+                    "$ref": "./schema.schema.json#/$defs/OptionLabels",
+                    "description": "The titles of the records that either value names, by `field` or by the path of a select in a list's items. A record whose title the viewer may not see has none, so its key shows."
+                },
+                "restorable": {
+                    "description": "Whether Restore puts the field's old value back for the viewer: the resource is `restorable`, the viewer may write the field, and the log kept its old value, which it keeps of no secret, relationship or file.",
+                    "type": "boolean"
                 }
             },
             "required": [
@@ -109,7 +142,7 @@
                     "type": "string"
                 },
                 "event": {
-                    "description": "The event: `created`, `updated` or `deleted`, an action's wire name, `page_saved`, or a security\nevent's, such as `logged_in`.",
+                    "description": "The event: `created`, `updated` or `deleted`, `values_restored` for a restore, `reorder` for a\nreordering, an action's wire name, `page_saved`, or a security event's, such as `logged_in`.",
                     "type": "string"
                 },
                 "id": {
@@ -137,12 +170,16 @@
                     "type": "string"
                 },
                 "resource": {
-                    "description": "The slug of the resource or of the page that the entry happened on, when it has one: a record's resource, a saved page, or the resource or page whose action ran on no record.",
+                    "description": "The slug of the resource or of the page that the entry happened on, when it has one, a nested resource's under its parent's, as `meetups/agenda-items`: a record's resource, a saved page, or the resource or page whose action ran on no record.",
                     "type": "string"
                 },
-                "resourceLabel": {
-                    "description": "What one record of the resource is called, such as \"post\", or the title of the page.",
+                "restoreUrl": {
+                    "description": "Where Restore previews the entry's restorable changes, `GET` with `field` for one of them, and puts their old values back, `POST` with an `ActivityRestoreWrite`: present when the viewer may restore one of them.",
                     "type": "string"
+                },
+                "restoredFrom": {
+                    "$ref": "#/$defs/ActivityRestoredFrom",
+                    "description": "The entry whose old values this one put back, while the log keeps it."
                 }
             },
             "required": [
@@ -156,7 +193,7 @@
             "type": "object"
         },
         "ActivityIndexProps": {
-            "description": "The props of the panel's activity log, `Halogen/Activity/Index`: its entries in a table, newest\nfirst, which filters them by actor, resource, event and date, searches them by record key, and\nexpands each to its changes.",
+            "description": "The props of the panel's activity log, `Halogen/Activity/Index`: its entries in a table, newest\nfirst, which filters them by actor, resource, event and date, leaves out the logins until a filter asks\nfor them, searches them by the record's title or key, and expands each to its changes.",
             "type": "object",
             "allOf": [
                 {
@@ -172,6 +209,10 @@
                         "query": {
                             "$ref": "./query.schema.json#/$defs/TableQuery",
                             "description": "The table's search, sort, filters and page."
+                        },
+                        "recordIconNodes": {
+                            "$ref": "./icons.schema.json#/$defs/IconNodes",
+                            "description": "The drawings of the icons that the fields of the entries' changes name."
                         },
                         "recordUrls": {
                             "$ref": "./records.schema.json#/$defs/RecordUrls",
@@ -275,10 +316,80 @@
                         "$ref": "#/$defs/ActivityEntry"
                     },
                     "type": "array"
+                },
+                "iconNodes": {
+                    "$ref": "./icons.schema.json#/$defs/IconNodes",
+                    "description": "The drawings of the icons that the changes' fields name. Absent without one."
                 }
             },
             "required": [
                 "data"
+            ],
+            "type": "object"
+        },
+        "ActivityRestorePreview": {
+            "additionalProperties": false,
+            "description": "What Restore would write on the record as it stands, which `GET {restoreUrl}` answers as a write's preview tells it: each field whose value it changes, with its value now as `old` and the value it puts back as `new`, and the record's version, which the restore sends back.",
+            "properties": {
+                "changes": {
+                    "description": "The fields that the restore changes, in the form's order: none when the record holds their old values already.",
+                    "items": {
+                        "$ref": "#/$defs/ActivityChange"
+                    },
+                    "type": "array"
+                },
+                "iconNodes": {
+                    "$ref": "./icons.schema.json#/$defs/IconNodes",
+                    "description": "The drawings of the icons that the changes' fields name. Absent without one."
+                },
+                "version": {
+                    "$ref": "./records.schema.json#/$defs/RecordVersion",
+                    "description": "The record's version as the preview read it: none for a resource that checks no versions."
+                }
+            },
+            "required": [
+                "changes"
+            ],
+            "type": "object"
+        },
+        "ActivityRestoreWrite": {
+            "additionalProperties": false,
+            "description": "The JSON body of a restore, `POST {restoreUrl}`: the fields whose old values it puts back, and the version that its preview read.",
+            "properties": {
+                "fields": {
+                    "description": "The fields, as the entry's changes name them, such as `title` or a locale's `summary.vi`.",
+                    "items": {
+                        "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                },
+                "version": {
+                    "$ref": "./records.schema.json#/$defs/RecordVersion",
+                    "description": "The version that the preview gave, which a save since refuses."
+                }
+            },
+            "required": [
+                "fields"
+            ],
+            "type": "object"
+        },
+        "ActivityRestoredFrom": {
+            "additionalProperties": false,
+            "description": "The entry whose old values a restore put back.",
+            "properties": {
+                "createdAt": {
+                    "description": "When it happened, in RFC 3339.",
+                    "type": "string"
+                },
+                "id": {
+                    "description": "The entry's ID, a ULID.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "id",
+                "createdAt"
             ],
             "type": "object"
         },
@@ -550,57 +661,7 @@
                     "$ref": "./shared.schema.json#/$defs/SharedProps"
                 },
                 {
-                    "type": "object",
-                    "properties": {
-                        "cancelUrl": {
-                            "description": "The page that the user returns to without confirming: the one the action ran from.",
-                            "type": "string"
-                        },
-                        "hasPassword": {
-                            "description": "Whether the user has a password, which the page asks for without a second factor. With neither, the\npage offers to log in again, since a recent login then confirms it's them.",
-                            "type": "boolean"
-                        },
-                        "hasRecovery": {
-                            "description": "Whether the user may answer with one of their recovery codes instead.",
-                            "type": "boolean"
-                        },
-                        "passkeyOptions": {
-                            "description": "The options of the passkey ceremony, which the browser passes to `navigator.credentials.get`,\nwhen the provider is a passkey.",
-                            "tsType": "unknown"
-                        },
-                        "provider": {
-                            "description": "The second factor that the page asks for, by its ID, when the user has one.",
-                            "type": [
-                                "string",
-                                "null"
-                            ]
-                        },
-                        "providers": {
-                            "description": "The second factors that the user turned on, in the panel's order, which the page asks for\ninstead of the password, and offers a choice between when there are several. None asks for the\npassword.",
-                            "items": {
-                                "$ref": "#/$defs/MultiFactorChallengeProvider"
-                            },
-                            "type": "array"
-                        },
-                        "resendUrl": {
-                            "description": "Where \"Send a new code\" posts, when the provider sends its codes, as email authentication does.",
-                            "type": [
-                                "string",
-                                "null"
-                            ]
-                        },
-                        "url": {
-                            "description": "Where the answer posts, as `{ password }`, or `{ provider, code }` or `{ recovery_code }` for a\nsecond factor.",
-                            "type": "string"
-                        }
-                    },
-                    "required": [
-                        "url",
-                        "providers",
-                        "cancelUrl",
-                        "hasPassword",
-                        "hasRecovery"
-                    ]
+                    "$ref": "#/$defs/PasswordConfirmation"
                 }
             ],
             "unevaluatedProperties": false
@@ -639,7 +700,20 @@
                     "properties": {
                         "form": {
                             "$ref": "./schema.schema.json#/$defs/Form",
-                            "description": "The login form: the panel's login page's, its login, password and \"Remember me\" unless the page\nsets others."
+                            "description": "The login form: the panel's login page's, its login, password and \"Remember me\" unless the page\nsets others. Absent with `url` on a panel without a password login, which shows its other buttons alone."
+                        },
+                        "idleTimeout": {
+                            "description": "The panel's limit in seconds, which logged the user out because they weren't active for as long. Only\nuntil the next login.",
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                        },
+                        "passkeyLoginUrl": {
+                            "description": "Where a passkey signs the user in, when the panel offers it: a `GET` answers the WebAuthn request\noptions as JSON, `{\"publicKey\": ..}`, and a `POST` takes the assertion as `credential` with\n`remember`.",
+                            "type": [
+                                "string",
+                                "null"
+                            ]
                         },
                         "registrationUrl": {
                             "description": "The sign-up page, when the panel has a registration.",
@@ -663,14 +737,18 @@
                             "type": "array"
                         },
                         "url": {
-                            "description": "Where the form posts.",
+                            "description": "Where the form posts. Absent without `form`.",
                             "type": "string"
                         }
                     },
-                    "required": [
-                        "form",
-                        "url"
-                    ]
+                    "dependentRequired": {
+                        "form": [
+                            "url"
+                        ],
+                        "url": [
+                            "form"
+                        ]
+                    }
                 }
             ],
             "unevaluatedProperties": false
@@ -943,7 +1021,7 @@
             "type": "object"
         },
         "DashboardProps": {
-            "description": "The props of a dashboard's page, `Halogen/Dashboard`: the panel's home page without a dashboard\nsends the shared ones alone.",
+            "description": "The props of a dashboard's page, `Halogen/Dashboard`. The panel's home page without a dashboard sends no `dashboard`,\nand `guide` or `hiddenResources` where they apply.",
             "type": "object",
             "allOf": [
                 {
@@ -1002,6 +1080,17 @@
                                 "null"
                             ]
                         },
+                        "guide": {
+                            "$ref": "#/$defs/HomeGuide",
+                            "description": "The first steps in a panel that registers no resource and no page, beside the profile and a tenant's own. Absent once\nit registers one, whoever reads the page, and on the page of a dashboard."
+                        },
+                        "hiddenResources": {
+                            "description": "The resources that the menu leaves out because the user may not list their records, only while the application runs\nin its framework's debug mode. Absent when it leaves out none, when the host builds the menu itself, and on the page\nof a dashboard.",
+                            "items": {
+                                "$ref": "#/$defs/HiddenResource"
+                            },
+                            "type": "array"
+                        },
                         "optionLabels": {
                             "anyOf": [
                                 {
@@ -1035,6 +1124,74 @@
             ],
             "unevaluatedProperties": false
         },
+        "Device": {
+            "additionalProperties": false,
+            "description": "A session that the user is logged in with.",
+            "properties": {
+                "browser": {
+                    "description": "The browser's name, such as `Firefox`, by the rules of `conformance/vectors/user-agents.json`.\nAbsent when they name none.",
+                    "type": "string"
+                },
+                "ipAddress": {
+                    "description": "The address of the session's last request.",
+                    "type": "string"
+                },
+                "isCurrent": {
+                    "description": "Whether the session is the one that asks.",
+                    "type": "boolean"
+                },
+                "kind": {
+                    "$ref": "#/$defs/DeviceKind",
+                    "description": "What the device is. Absent when its user agent doesn't say."
+                },
+                "lastActiveAt": {
+                    "description": "When the user last opened a page or saved something with it, as an RFC 3339 instant. What a page\nloads by itself doesn't count.",
+                    "type": "string"
+                },
+                "system": {
+                    "description": "The operating system's name, such as `Windows`, by the same rules. Absent when they name none.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "isCurrent",
+                "lastActiveAt"
+            ],
+            "type": "object"
+        },
+        "DeviceKind": {
+            "description": "A computer, or a phone or a tablet.",
+            "enum": [
+                "desktop",
+                "mobile"
+            ],
+            "type": "string"
+        },
+        "DevicesState": {
+            "additionalProperties": false,
+            "description": "The profile's section of the devices that the user is logged in on.",
+            "properties": {
+                "items": {
+                    "description": "The devices, this one first and then the last active. At most 50. Absent when the panel can't tell\nthem, such as when the sessions aren't in the database.",
+                    "items": {
+                        "$ref": "#/$defs/Device"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                },
+                "logoutUrl": {
+                    "description": "Where a `DELETE` with the user's `password` logs out every device but this one. Absent for a user\nwithout a password.",
+                    "type": "string"
+                },
+                "more": {
+                    "description": "How many devices `items` leaves out.",
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                }
+            },
+            "type": "object"
+        },
         "Discussion": {
             "additionalProperties": false,
             "description": "What a record's View and edit pages, and a page with a discussion, tell its Discussion button: where\nthe discussion answers, and the newest message, which a new message changes. In a panel that\nbroadcasts, the prop is live on the context's channel, which carries the IDs of the messages alone.",
@@ -1062,28 +1219,102 @@
             ],
             "type": "object"
         },
+        "DiscussionAnswer": {
+            "additionalProperties": false,
+            "description": "What makes a message an answer of the assistant's, whose `author` is the user who asked. The page renders its Markdown from `body` by the assistant's rules, where an image is text and only an address of the panel is a link.",
+            "properties": {
+                "read": {
+                    "$ref": "#/$defs/DiscussionAnswerRead",
+                    "description": "What it was made of, once it completed."
+                },
+                "status": {
+                    "$ref": "#/$defs/DiscussionAnswerStatus"
+                }
+            },
+            "required": [
+                "status"
+            ],
+            "type": "object"
+        },
+        "DiscussionAnswerRead": {
+            "additionalProperties": false,
+            "description": "What the model read for an answer in a discussion, as it was then: a field that is renamed or named later changes no earlier answer.",
+            "properties": {
+                "fields": {
+                    "description": "The labels of the record's fields, in the language of the user who asked.",
+                    "items": {
+                        "type": "string"
+                    },
+                    "type": "array"
+                },
+                "messages": {
+                    "description": "How many messages of the discussion, the question included.",
+                    "minimum": 1,
+                    "type": "integer"
+                }
+            },
+            "required": [
+                "fields",
+                "messages"
+            ],
+            "type": "object"
+        },
+        "DiscussionAnswerStatus": {
+            "description": "Where an answer in a discussion is: every reader sees that one is `running`, and only the user who asked sees that theirs `failed`.",
+            "enum": [
+                "running",
+                "completed",
+                "failed"
+            ],
+            "type": "string"
+        },
+        "DiscussionAssistant": {
+            "additionalProperties": false,
+            "description": "The assistant in a discussion, for a reader who may ask it.",
+            "properties": {
+                "isAnswering": {
+                    "description": "Whether it answers in the discussion at the moment. It takes the next question once it is done.",
+                    "type": "boolean"
+                },
+                "reads": {
+                    "description": "The labels of the record's fields that it reads beside the messages, which every reader of the discussion sees.",
+                    "items": {
+                        "type": "string"
+                    },
+                    "type": "array"
+                }
+            },
+            "required": [
+                "reads"
+            ],
+            "type": "object"
+        },
         "DiscussionMessage": {
             "additionalProperties": false,
             "description": "A message of a discussion, as a reader sees it.",
             "properties": {
+                "answer": {
+                    "$ref": "#/$defs/DiscussionAnswer",
+                    "description": "On an answer of the assistant's alone."
+                },
                 "author": {
                     "$ref": "#/$defs/DiscussionUser",
-                    "description": "Who wrote it: none once their account is gone."
+                    "description": "Who wrote it, or who asked for an answer of the assistant's: none once their account is gone."
                 },
                 "body": {
-                    "description": "The Markdown as written, which only a reader who may edit the message receives, for its editor.",
+                    "description": "The Markdown as written, which only a reader who may edit the message receives, for its editor. Every reader receives that of an answer.",
                     "type": "string"
                 },
                 "bodyHtml": {
-                    "description": "The Markdown rendered on the server and sanitized with the rich editor's allow-list, without raw\nHTML: empty once the message is deleted.",
+                    "description": "The Markdown rendered on the server and sanitized with the rich editor's allow-list, without raw\nHTML: empty once the message is deleted, and for an answer.",
                     "type": "string"
                 },
                 "canDelete": {
-                    "description": "Whether the reader may delete it: its author, or a moderator.",
+                    "description": "Whether the reader may delete it: its author, or a moderator. For a running answer, that stops it.",
                     "type": "boolean"
                 },
                 "canEdit": {
-                    "description": "Whether the reader may edit it: its author.",
+                    "description": "Whether the reader may edit it: its author. Nobody edits an answer.",
                     "type": "boolean"
                 },
                 "createdAt": {
@@ -1103,7 +1334,7 @@
                     "type": "string"
                 },
                 "isOwn": {
-                    "description": "Whether the reader wrote it.",
+                    "description": "Whether the reader wrote it, or asked for the answer.",
                     "type": "boolean"
                 },
                 "parentId": {
@@ -1122,6 +1353,10 @@
             "additionalProperties": false,
             "description": "The JSON body of a message, `POST {record}/discussion`, or of its edit, `PATCH {record}/discussion/{message}`, which keeps the message's place in its thread and sends no `parentId`.",
             "properties": {
+                "asksAssistant": {
+                    "description": "Whether the message asks the assistant, which answers in its thread. A new message alone asks.",
+                    "type": "boolean"
+                },
                 "body": {
                     "description": "The message, as Markdown.",
                     "maxLength": 10000,
@@ -1153,6 +1388,10 @@
             "additionalProperties": false,
             "description": "A page of a discussion, which `GET {context}/discussion` answers: its messages, oldest first, up to\nthe newest, or up to the message before which the request asked.",
             "properties": {
+                "assistant": {
+                    "$ref": "#/$defs/DiscussionAssistant",
+                    "description": "What the assistant would read: none for a reader who may not ask it, and where the resource names no fields for it."
+                },
                 "before": {
                     "description": "The cursor of the page of older messages, the ID of the oldest of this one: none when there are\nno older messages.",
                     "type": "string"
@@ -1169,7 +1408,7 @@
                     "type": "array"
                 },
                 "unread": {
-                    "description": "How many messages of the others came after the one that the request said the reader saw last.",
+                    "description": "How many messages of the others, the assistant's answers among them, came after the one that the request said the reader saw last.",
                     "minimum": 0,
                     "type": "integer",
                     "maximum": 9007199254740991
@@ -1225,6 +1464,21 @@
             ],
             "type": "object"
         },
+        "ErrorDenial": {
+            "additionalProperties": false,
+            "description": "What a refused page of a resource asked of the policy.",
+            "properties": {
+                "label": {
+                    "description": "What the user may not open, such as `Products`. Absent unless the page is the resource's list, and so all of it.",
+                    "type": "string"
+                },
+                "policyMethod": {
+                    "description": "The policy's method to check, as the language writes it, such as `ProductPolicy::view_any`. A rule of the panel may\nhave refused before it. Absent when the policy has no such method, which lets nobody in.",
+                    "type": "string"
+                }
+            },
+            "type": "object"
+        },
         "ErrorProps": {
             "description": "The props of the page of a visit that failed, `Halogen/Error`.",
             "type": "object",
@@ -1235,9 +1489,21 @@
                 {
                     "type": "object",
                     "properties": {
+                        "denial": {
+                            "$ref": "#/$defs/ErrorDenial",
+                            "description": "What a refused page of a resource asked, for the developer: only on a `403`, and only while the application runs in\nits framework's debug mode. Absent everywhere else."
+                        },
+                        "description": {
+                            "description": "What the page says in place of its status's words, which the panel writes for the user. Absent where those say enough.",
+                            "type": "string"
+                        },
                         "error": {
                             "$ref": "#/$defs/PageError",
                             "description": "The failure."
+                        },
+                        "requestId": {
+                            "description": "The ID of the request, which each line that it wrote to the server's log has and its `X-Request-Id` header holds.\nOnly where the server failed, with a status from `500` on.",
+                            "type": "string"
                         }
                     },
                     "required": [
@@ -1330,6 +1596,10 @@
         "GlobalSearchResultGroup": {
             "description": "The results of one place that a global search looked in: the records of a resource, under its\nnavigation label, or the results of a global search provider, under its label. A group names the\none or the other.",
             "properties": {
+                "allResultsUrl": {
+                    "description": "The URL of the resource's list with the same search, on a tab and with filters that hide none of its records.\nAbsent when `results` has every match, and for a list that searches other columns or in another way.",
+                    "type": "string"
+                },
                 "label": {
                     "description": "The resource's navigation label, as its sidebar item names it, as \"Blog Posts\", or the\nprovider's label.",
                     "type": "string"
@@ -1356,6 +1626,58 @@
             ],
             "type": "object",
             "additionalProperties": false
+        },
+        "HiddenResource": {
+            "additionalProperties": false,
+            "description": "A resource whose records the user may not list.",
+            "properties": {
+                "label": {
+                    "description": "Its label in the menu, such as `Products`.",
+                    "type": "string"
+                },
+                "policyMethod": {
+                    "description": "The policy's method to check, as the language writes it, such as `ProductPolicy::view_any`. A rule of the panel may\nhave refused before it. Absent when the policy has no such method, which lets nobody in.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "label"
+            ],
+            "type": "object"
+        },
+        "HomeGuide": {
+            "additionalProperties": false,
+            "description": "The first steps in an empty panel, in the words of the backend's language.",
+            "properties": {
+                "accessFile": {
+                    "description": "The file that holds the rule of who may use the panel, from the application's root.",
+                    "type": "string"
+                },
+                "dashboardCommand": {
+                    "description": "The command that writes a home dashboard.",
+                    "type": "string"
+                },
+                "docsUrl": {
+                    "description": "The page of the docs that starts from an empty panel.",
+                    "format": "uri",
+                    "type": "string"
+                },
+                "isLocal": {
+                    "description": "Whether the application runs in its local environment. Absent anywhere else.",
+                    "type": "boolean"
+                },
+                "resourceCommand": {
+                    "description": "The command that writes a resource.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "accessFile",
+                "dashboardCommand",
+                "docsUrl",
+                "resourceCommand"
+            ],
+            "type": "object"
         },
         "HostPageProps": {
             "description": "The props of a host's custom page, which keeps the component name it registers: the shared props, its title, its content's width, the header actions that the user may see, the breadcrumbs and sub-navigation of the cluster that it joins, and its own `props`, which its `Props` serializes: an extension point.",
@@ -1391,7 +1713,7 @@
                             "items": {
                                 "$ref": "./schema.schema.json#/$defs/ActionItem"
                             },
-                            "description": "The actions in the page's header that the user may see."
+                            "description": "The actions in the page's header that the user sees."
                         },
                         "actionBadges": {
                             "additionalProperties": {
@@ -2106,7 +2428,7 @@
             "description": "Why a visit failed, as the error page tells it.",
             "properties": {
                 "message": {
-                    "description": "The error's message, which a `403` and a `410` show, since the policy or the panel writes it for\nthe user.",
+                    "description": "The error's message, which a `402`, a `403` and a `410` show, since the policy or the panel writes it for\nthe user.",
                     "type": "string"
                 },
                 "status": {
@@ -2132,6 +2454,17 @@
                 {
                     "type": "object",
                     "properties": {
+                        "accountDeletion": {
+                            "anyOf": [
+                                {
+                                    "$ref": "#/$defs/AccountDeletionState"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "The profile's section that deletes the user's account, when the panel has it."
+                        },
                         "actionBadges": {
                             "additionalProperties": {
                                 "$ref": "./schema.schema.json#/$defs/NavigationBadge"
@@ -2164,6 +2497,17 @@
                             },
                             "type": "array"
                         },
+                        "devices": {
+                            "anyOf": [
+                                {
+                                    "$ref": "#/$defs/DevicesState"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "The profile's section of the devices that the user is logged in on. Absent when it has neither a list\nnor a way to log the others out, on a panel without it, and while the user acts as another."
+                        },
                         "discussion": {
                             "anyOf": [
                                 {
@@ -2185,6 +2529,10 @@
                             },
                             "description": "The URLs that the entries link to, by name.",
                             "type": "object"
+                        },
+                        "fileDetails": {
+                            "$ref": "./records.schema.json#/$defs/FileDetailsByPath",
+                            "description": "The files of the mounted data's `openable` fields that the user may open, for the renderer to show over the page. Absent where no field is `openable`."
                         },
                         "fileUrls": {
                             "$ref": "./records.schema.json#/$defs/FileUrls",
@@ -2276,6 +2624,10 @@
                                 }
                             ],
                             "description": "The page's table, under its form, whose state lives under `table` in the query string: none\nwhen the page has no table."
+                        },
+                        "withoutPasswordLogin": {
+                            "description": "Leaves the form that changes the user's password out of the profile, on a panel without a password login.",
+                            "type": "boolean"
                         }
                     },
                     "patternProperties": {
@@ -2295,9 +2647,116 @@
             ],
             "unevaluatedProperties": false
         },
+        "PasswordConfirmation": {
+            "description": "How a user confirms it's them: with their password, or with their second factor when they turned one\non. The confirm page has it among its props, and answers it alone to a request that expects JSON and\nisn't an Inertia visit, which the dialog over an action that asks for a confirmation makes.",
+            "type": "object",
+            "properties": {
+                "cancelUrl": {
+                    "description": "The page that the user returns to without confirming: the one the action ran from.",
+                    "type": "string"
+                },
+                "hasPassword": {
+                    "description": "Whether the user has a password, which the page asks for without a second factor. False for every user\nof a panel without a password login. With neither, the page offers to log in again, since a recent login\nthen confirms it's them.",
+                    "type": "boolean"
+                },
+                "hasRecovery": {
+                    "description": "Whether the user may answer with one of their recovery codes instead.",
+                    "type": "boolean"
+                },
+                "passkeyOptions": {
+                    "description": "The options of the passkey ceremony, which the browser passes to `navigator.credentials.get`,\nwhen the provider is a passkey.",
+                    "tsType": "unknown"
+                },
+                "provider": {
+                    "description": "The second factor that the page asks for, by its ID, when the user has one.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "providers": {
+                    "description": "The second factors that the user turned on, in the panel's order, which the page asks for\ninstead of the password, and offers a choice between when there are several. None asks for the\npassword.",
+                    "items": {
+                        "$ref": "#/$defs/MultiFactorChallengeProvider"
+                    },
+                    "type": "array"
+                },
+                "resendUrl": {
+                    "description": "Where \"Send a new code\" posts, when the provider sends its codes, as email authentication does. It\nanswers as `url` does, with a `202`.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "url": {
+                    "description": "Where the answer posts, as `{ password }`, or `{ provider, code }` or `{ recovery_code }` for a\nsecond factor. A wrong one's error names the field that it sent. A right one gets a `201` without a\nbody when the request expects JSON and isn't an Inertia visit, and a redirect otherwise.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "url",
+                "providers",
+                "cancelUrl",
+                "hasPassword",
+                "hasRecovery"
+            ]
+        },
+        "IdleStatus": {
+            "description": "How long the user stays logged in without doing anything, from `GET {path}/idle` on a panel with an\n`idleTimeout`. Asking isn't an activity.",
+            "type": "object",
+            "properties": {
+                "secondsLeft": {
+                    "description": "The whole seconds until the limit.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                }
+            },
+            "required": [
+                "secondsLeft"
+            ],
+            "additionalProperties": false
+        },
+        "PasswordConfirmationStatus": {
+            "description": "Whether the user confirmed it's them within the panel's timeout, from\n`GET {passwordConfirmationUrl}/status`. The renderer asks before it runs an action that requires it.",
+            "type": "object",
+            "properties": {
+                "confirmed": {
+                    "description": "Whether an action that requires a confirmation runs without another.",
+                    "type": "boolean"
+                }
+            },
+            "required": [
+                "confirmed"
+            ],
+            "additionalProperties": false
+        },
+        "RecordPeek": {
+            "additionalProperties": false,
+            "description": "What a cell or an entry of a relationship shows of its related record in a card, `GET {resource}/{key}/peek`, under the policy's `view`: the infolist of the record's View page with the entries that `entries[]` names, in their order, or else with every entry outside a lazy section.",
+            "properties": {
+                "iconNodes": {
+                    "$ref": "./icons.schema.json#/$defs/IconNodes",
+                    "description": "The drawings of the icons that the infolist names. Absent without one."
+                },
+                "infolist": {
+                    "$ref": "./schema.schema.json#/$defs/Infolist",
+                    "description": "The entries, as the user may see them on the record, without an action."
+                },
+                "states": {
+                    "$ref": "./schema.schema.json#/$defs/EntryStates",
+                    "description": "What the entries show."
+                }
+            },
+            "required": [
+                "infolist",
+                "states"
+            ],
+            "type": "object"
+        },
         "RecordView": {
             "additionalProperties": false,
-            "description": "What a record's View page shows of it in a modal, `GET {resource}/{key}/record-view`, which a `ViewAction` that opens in one and a row that previews its record read, under the policy's `view`: the record's infolist with every lazy section's entries, or else its form read-only with the labels and URLs that the form shows.",
+            "description": "What a record's View page shows of it in a modal, `GET {resource}/{key}/record-view`, which a `ViewAction` that opens in one and a row that previews its record read, under the policy's `view`: the record's infolist with every lazy section's entries, or else its form read-only with the labels and URLs that the form shows. The View of a relation manager's row, `GET {owner}/{key}/relations/{relation}/{related}?operation=view`, reads it too where the related resource has an infolist or the manager has no form, and else the manager's form's `record` and `optionLabels`.",
             "properties": {
                 "downloadUrls": {
                     "$ref": "./records.schema.json#/$defs/FileUrls",
@@ -2309,6 +2768,10 @@
                     },
                     "description": "The URLs that the record's entries link to, by name.",
                     "type": "object"
+                },
+                "fileDetails": {
+                    "$ref": "./records.schema.json#/$defs/FileDetailsByPath",
+                    "description": "The files of the form's `openable` fields that the user may open, for the renderer to show over the page. Absent where no field is `openable`."
                 },
                 "fileUrls": {
                     "$ref": "./records.schema.json#/$defs/FileUrls",
@@ -2417,6 +2880,23 @@
                     "$ref": "./records.schema.json#/$defs/RecordAbilities",
                     "description": "What the user may do to each record of the page."
                 },
+                "filterForms": {
+                    "additionalProperties": {
+                        "$ref": "./schema.schema.json#/$defs/FilterForm"
+                    },
+                    "description": "The values of the filters with a form that the query sets, by filter name, with the labels of\nthe records that they choose. A value that the form's rules refuse has none.\nAbsent for a table without such a filter.",
+                    "type": "object"
+                },
+                "filterIndicators": {
+                    "additionalProperties": {
+                        "items": {
+                            "$ref": "./schema.schema.json#/$defs/FilterIndicator"
+                        },
+                        "type": "array"
+                    },
+                    "description": "What the custom filters that the query sets keep, by filter name, as their `indicators`\nsay: none for a filter without them, whose chip shows its label. Absent when no filter has any.",
+                    "type": "object"
+                },
                 "groups": {
                     "description": "The groups of the page's records, in order, when the query groups them.",
                     "items": {
@@ -2439,6 +2919,10 @@
                 "recordIconNodes": {
                     "$ref": "./icons.schema.json#/$defs/IconNodes",
                     "description": "The drawings of the icons that the records' cells and record actions name, from the closures of\nthe columns and the actions."
+                },
+                "recordUrls": {
+                    "$ref": "./records.schema.json#/$defs/RecordUrls",
+                    "description": "Where the table's `record_url` leads the rows. Absent for a table without one, whose rows open the\nEdit action that they allow, else their View action, over the page, and lead nowhere without either."
                 },
                 "recordVersions": {
                     "$ref": "./records.schema.json#/$defs/RecordVersions",
@@ -2510,7 +2994,7 @@
                             "type": "object"
                         },
                         "headerActions": {
-                            "description": "The header's actions, which run on no record.",
+                            "description": "The header's actions that the user sees, which run on no record.",
                             "items": {
                                 "$ref": "./schema.schema.json#/$defs/ActionItem"
                             },
@@ -2603,6 +3087,10 @@
                             "description": "The URLs that the record's entries link to, by name.",
                             "type": "object"
                         },
+                        "fileDetails": {
+                            "$ref": "./records.schema.json#/$defs/FileDetailsByPath",
+                            "description": "The files of the record's `openable` fields that the user may open, for the renderer to show over the page. Absent where no field is `openable`."
+                        },
                         "fileUrls": {
                             "$ref": "./records.schema.json#/$defs/FileUrls",
                             "description": "The URLs of the files that the record's file fields hold."
@@ -2622,7 +3110,7 @@
                             "type": "object"
                         },
                         "headerActions": {
-                            "description": "The header's actions, by default the built-in View and Delete.",
+                            "description": "The header's actions that the user sees on the record, by default the built-in View and Delete.",
                             "items": {
                                 "$ref": "./schema.schema.json#/$defs/ActionItem"
                             },
@@ -2653,6 +3141,17 @@
                         "record": {
                             "$ref": "./records.schema.json#/$defs/ResourceRecord",
                             "description": "The record, without the fields that the user may not see."
+                        },
+                        "recordNavigation": {
+                            "anyOf": [
+                                {
+                                    "$ref": "./records.schema.json#/$defs/RecordNavigation"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "The record's neighbours in the list that the page's `list` query holds, which the page asks for\nafter it shows. `null` for a list that the user can't open. A page without a `list` query has none, as\nhas a resource `withoutRecordNavigation`."
                         },
                         "relationManagerBadges": {
                             "additionalProperties": {
@@ -2751,7 +3250,17 @@
                                     "type": "null"
                                 }
                             ],
-                            "description": "The summaries of all the records that the list's search, filters and tab match, which load after\nthe page: none for a table without any."
+                            "description": "The summaries of all the records that the list's search, filters and tab match, which load after\nthe page: none for a table without any, for a client-side table, whose records the browser sums\nup, and for a table over a source whose page holds only some of them."
+                        },
+                        "boardColumns": {
+                            "description": "The columns of the table's board, in order, when the query lays the list out as one, whose `records` hold the first ones of each column.",
+                            "items": {
+                                "$ref": "./records.schema.json#/$defs/BoardColumnRecords"
+                            },
+                            "type": [
+                                "array",
+                                "null"
+                            ]
                         },
                         "bulkActions": {
                             "anyOf": [
@@ -2771,6 +3280,13 @@
                         "canCreate": {
                             "description": "Whether the user may create a record.",
                             "type": "boolean"
+                        },
+                        "filterForms": {
+                            "additionalProperties": {
+                                "$ref": "./schema.schema.json#/$defs/FilterForm"
+                            },
+                            "description": "The values of the filters with a form that the query sets, by filter name, with the labels of\nthe records that they choose. A value that the form's rules refuse has none.\nAbsent for a table without such a filter.",
+                            "type": "object"
                         },
                         "filterIndicators": {
                             "additionalProperties": {
@@ -2810,7 +3326,7 @@
                             ]
                         },
                         "headerActions": {
-                            "description": "The header's actions, such as the import, which run on no record.",
+                            "description": "The header's actions that the user sees, such as the import, which run on no record.",
                             "items": {
                                 "$ref": "./schema.schema.json#/$defs/ActionItem"
                             },
@@ -2846,7 +3362,7 @@
                                     "type": "null"
                                 }
                             ],
-                            "description": "The summaries of the page's records, for the columns that summarize their values: none for a table\nwithout any, and for a list with one page or one that scrolls on without pages."
+                            "description": "The summaries of the page's records, for the columns that summarize their values: none for a table\nwithout any, for a list with one page or one that scrolls on without pages, and for a client-side\ntable, whose records the browser sums up."
                         },
                         "query": {
                             "$ref": "./query.schema.json#/$defs/TableQuery",
@@ -2877,6 +3393,17 @@
                                 }
                             ],
                             "description": "What the modal that creates a record of a simple resource, or edits the record that the query\nstring's `edit` names, starts from, which the page asks for as the modal opens."
+                        },
+                        "recordParents": {
+                            "anyOf": [
+                                {
+                                    "$ref": "./records.schema.json#/$defs/RecordParents"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Which record each record of the page is under, when the table has a `tree` and the query shows it as\none. Null when the records stand in flat rows: a search, a filter, a tab, another sort or more\nrecords than the page holds."
                         },
                         "recordUrls": {
                             "anyOf": [
@@ -2947,7 +3474,7 @@
                                 "type": "integer",
                                 "maximum": 9007199254740991
                             },
-                            "description": "How many records each tab with a badge keeps, by name, which load after the page: none\nwhen no tab counts.",
+                            "description": "How many records each tab with a badge keeps, by name, which load after the page: none\nwhen no tab counts, or when the counting fails.",
                             "type": [
                                 "object",
                                 "null"
@@ -3118,6 +3645,10 @@
                             "description": "The URLs that the record's entries link to, by name.",
                             "type": "object"
                         },
+                        "fileDetails": {
+                            "$ref": "./records.schema.json#/$defs/FileDetailsByPath",
+                            "description": "The files of the form's `openable` fields that the user may open, for the renderer to show over the page. Absent where no field is `openable`."
+                        },
                         "fileUrls": {
                             "anyOf": [
                                 {
@@ -3141,7 +3672,7 @@
                             "type": "boolean"
                         },
                         "headerActions": {
-                            "description": "The header's actions, by default the built-in Edit.",
+                            "description": "The header's actions that the user sees on the record, by default the built-in Edit.",
                             "items": {
                                 "$ref": "./schema.schema.json#/$defs/ActionItem"
                             },
@@ -3182,6 +3713,17 @@
                         "record": {
                             "$ref": "./records.schema.json#/$defs/ResourceRecord",
                             "description": "The record, with the states of the entries that the page shows outside lazy sections."
+                        },
+                        "recordNavigation": {
+                            "anyOf": [
+                                {
+                                    "$ref": "./records.schema.json#/$defs/RecordNavigation"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "The record's neighbours in the list that the page's `list` query holds, which the page asks for\nafter it shows. `null` for a list that the user can't open. A page without a `list` query has none, as\nhas a resource `withoutRecordNavigation`."
                         },
                         "relationManagerBadges": {
                             "additionalProperties": {

@@ -5,9 +5,9 @@
 
 use halogen::action::{Actions, Attribute, ReplicateAction};
 use halogen::custom::CustomField;
-use halogen::form::{Change, Form, Read, RelatedValue, Save, TextInput};
+use halogen::form::{Change, Form, Read, RelatedOption, RelatedValue, Save, TagsInput, TextInput};
 use halogen::table::{Table, TextColumn};
-use halogen::testing::assert_panel_boots;
+use halogen::testing::{AssertsHalogenPages, assert_panel_boots};
 use halogen::{AssetModule, CustomElements, Panel, any_user};
 use laravel::model::model;
 use laravel::testing::prelude::*;
@@ -73,15 +73,20 @@ impl RelatedValue<Workshop> for Topics {
         Ok(vec![Vec::new(); records.len()])
     }
 
-    async fn search(&self, _search: &str, _read: &Read) -> laravel::Result<Vec<(String, String)>> {
-        Ok(vec![("1".to_owned(), "Rust".to_owned())])
+    async fn search(&self, _search: &str, read: &Read) -> laravel::Result<Vec<RelatedOption>> {
+        let user = read.user::<User>().expect("a request has its user");
+        Ok(vec![
+            RelatedOption::new("1", "Rust")
+                .description(format!("Of {}", user.name))
+                .image("/rust.svg"),
+        ])
     }
 
-    async fn labels(&self, keys: &[String], _read: &Read) -> laravel::Result<Vec<(String, String)>> {
+    async fn labels(&self, keys: &[String], _read: &Read) -> laravel::Result<Vec<RelatedOption>> {
         Ok(keys
             .iter()
             .filter(|key| *key == "2")
-            .map(|key| (key.clone(), "Go".to_owned()))
+            .map(|key| RelatedOption::new(key, "Go"))
             .collect())
     }
 
@@ -125,10 +130,28 @@ impl halogen::ResourceHooks for MisnamedWorkshopResource {
     }
 }
 
+/// The workshops again, whose topics are tags, which an editor alone adds.
+#[halogen::resource(model = Workshop, policy = WorkshopPolicy, user = User, slug = "tagged-workshops")]
+impl halogen::ResourceHooks for TaggedWorkshopResource {
+    fn form(form: Form<Workshop>) -> Form<Workshop> {
+        form.components((
+            TextInput::new(Workshop::title).required(),
+            TagsInput::related("topics", Topics)
+                .suggestions(["Rust"])
+                .new_tags_for(WorkshopPolicy::pick_topics),
+        ))
+    }
+
+    fn table(table: Table<Workshop>) -> Table<Workshop> {
+        table.columns((TextColumn::new(Workshop::title),))
+    }
+}
+
 fn panel() -> Panel<User> {
     Panel::new(any_user::<User>)
         .renderer::<Fixture>()
         .resource::<WorkshopResource>()
+        .resource::<TaggedWorkshopResource>()
         .asset_module(
             AssetModule::embedded(
                 CustomElements,
@@ -153,13 +176,46 @@ async fn a_related_fields_options_answer_whom_the_field_shows_to_alone(app: Appl
     options("search=Ru", &EDITOR)
         .await
         .assert_ok()
-        .assert_exact_json(json!([{ "value": "1", "label": "Rust" }]));
+        .assert_exact_json(json!([{
+            "value": "1",
+            "label": "Rust",
+            "description": format!("Of {}", EDITOR.name),
+            "image": "/rust.svg",
+        }]));
     options("values[]=2&values[]=9", &EDITOR)
         .await
         .assert_ok()
         .assert_exact_json(json!([{ "value": "2", "label": "Go" }]));
     options("search=Ru", &WRITER).await.assert_forbidden();
     options("values[]=2", &WRITER).await.assert_forbidden();
+}
+
+#[laravel::test(app = create)]
+async fn a_tags_input_takes_a_tag_that_it_doesnt_suggest_from_whom_its_ability_allows_alone(app: Application) {
+    let create = async |user: &User| {
+        app.get("/admin/tagged-workshops/create")
+            .acting_as(user)
+            .await
+            .assert_ok()
+            .assert_halogen()
+    };
+    create(&EDITOR)
+        .await
+        .equals("resource.form.components.1.searchResults", true)
+        .missing("resource.form.components.1.withoutNewTags");
+    create(&WRITER)
+        .await
+        .equals("resource.form.components.1.withoutNewTags", true);
+
+    let write = |topics: [&str; 2], user: &User| {
+        app.post("/admin/tagged-workshops")
+            .json(json!({ "title": "Systems", "topics": topics }))
+            .precognitive()
+            .acting_as(user)
+    };
+    write(["Rust", "2"], &WRITER).await.assert_successful_precognition();
+    write(["Rust", "Zig"], &WRITER).await.assert_invalid(&["topics.1"]);
+    write(["Rust", "Zig"], &EDITOR).await.assert_successful_precognition();
 }
 
 #[test]

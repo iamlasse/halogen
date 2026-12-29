@@ -10,15 +10,20 @@ import (
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 
+	"halogenhq.dev/halogen/entries"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest/conformance"
 	"halogenhq.dev/halogen/schema"
+	"halogenhq.dev/halogen/table"
 )
 
 func init() {
 	maps.Copy(declarations, conformance.Declarations{
 		"v1/select.json":                     selectField,
 		"v1/select-choices.json":             selectChoices,
+		"v1/choice-defaults.json":            choiceDefaults,
+		"v1/zero-limits.json":                zeroLimits,
+		"v1/repeated-setters.json":           repeatedSetters,
 		"v1/select-search-results.json":      selectSearchResults,
 		"v1/morph-to-select.json":            morphToSelect,
 		"v1/tree-select.json":                treeSelect,
@@ -28,6 +33,8 @@ func init() {
 		"v1/tags-input.json":                 tagsInput,
 		"v1/key-value.json":                  keyValue,
 		"v1/color-picker.json":               colorPicker,
+		"v1/icon-picker.json":                iconPicker,
+		"v1/phone-input.json":                phoneInput,
 		"v1/text-details.json":               textDetails,
 		"v1/money-input.json":                moneyInput,
 		"v1/choice-details.json":             choiceDetails,
@@ -57,9 +64,11 @@ type story struct {
 	Tags          db.JSON[[]string]          `json:"tags"`
 	Channels      db.JSON[[]string]          `json:"channels"`
 	Sources       db.JSON[map[string]string] `json:"sources"`
+	Links         db.JSON[[][2]string]       `json:"links"`
 	Keywords      *string                    `json:"keywords"`
 	Category      *string                    `json:"category"`
 	AccentColor   *string                    `json:"accent_color"`
+	Icon          *string                    `json:"icon"`
 	Content       *string                    `json:"content"`
 	NewsletterAt  *string                    `json:"newsletter_at"`
 	LaunchPartyAt *time.Time                 `json:"launch_party_at"`
@@ -99,19 +108,19 @@ func selectField(t testing.TB) []conformance.Parts {
 		{Form: new(formOf(t, func(p *story) *form.Form {
 			return form.New(form.NewSelect(&p.Sponsored).Boolean())
 		}))},
-		{Form: new(formOf(t, func(p *story) *form.Form {
+		{Form: new(shownFormOf(t, func(p *story) *form.Form {
 			return form.New(form.NewSelect(&p.Category).
 				OptionGroups(
 					form.NewOptionGroup("Engineering", form.Option("rust", "Rust"), form.Option("web", "Web")),
 					form.NewOptionGroup("Community", form.Option("events", "Events"), form.Option("jobs", "Jobs")),
 				).
-				DisabledOptionsFunc(func(category string) bool { return category == "jobs" }))
+				DisabledOptionsFunc(func(_ context.Context, category string) bool { return category == "jobs" }))
 		}))},
 		{Form: new(formOf(t, func(p *story) *form.Form {
-			return form.New(form.NewSelect(&p.AuthorID).Relationship(&p.Author, "name").Label("Author").Searchable().Preload())
+			return form.New(form.NewSelect(&p.AuthorID).Relationship(&p.Author, &p.Author.Name).Label("Author").Searchable().Preload())
 		}))},
 		{Form: new(formOf(t, func(p *coauthored) *form.Form {
-			return form.New(form.NewBelongsToManySelect(&p.Author, "name").Label("Authors").Searchable())
+			return form.New(form.NewBelongsToManySelect(&p.Author, func(s *staff) *string { return &s.Name }).Label("Authors").Searchable())
 		}))},
 		{Form: new(formOf(t, func(p *story) *form.Form {
 			return form.New(
@@ -149,12 +158,12 @@ func morphToSelect(t testing.TB) []conformance.Parts {
 	return []conformance.Parts{
 		{Form: new(formOf(t, func(n *newsletter) *form.Form {
 			return form.New(form.NewMorphToSelect(&n.Lead,
-				form.NewMorphToSelectType[article]("title"),
-				form.NewMorphToSelectType[meetup]("title").Label("Event"),
+				form.NewMorphToSelectType(func(a *article) *string { return &a.Title }),
+				form.NewMorphToSelectType(func(m *meetup) *string { return &m.Title }).Label("Event"),
 			))
 		}))},
 		{Form: new(formOf(t, func(b *banner) *form.Form {
-			return form.New(form.NewMorphToSelect(&b.Target, form.NewMorphToSelectType[article]("title")).
+			return form.New(form.NewMorphToSelect(&b.Target, form.NewMorphToSelectType(func(a *article) *string { return &a.Title })).
 				Label("Opens").
 				Placeholder("Search the archive"))
 		}))},
@@ -187,10 +196,8 @@ func selectChoices(t testing.TB) []conformance.Parts {
 				Descriptions(map[string]string{"draft": "Only the staff can read it."}).
 				Icons(map[string]schema.Icon{"published": "globe"}).
 				Searchable().
-				SearchPrompt("Type a status").
-				NoSearchResultsMessage("No such status.").
+				EmptyMessage("No such status.").
 				Position(schema.SelectPositionTop).
-				WithoutOptionLabelWrapping().
 				Prefix("Now").
 				SuffixIcon("info"))
 		}))},
@@ -202,7 +209,7 @@ func selectChoices(t testing.TB) []conformance.Parts {
 		}))},
 		{Form: new(formOf(t, func(p *story) *form.Form {
 			return form.New(form.NewSelect(&p.AuthorID).
-				Relationship(&p.Author, "name").
+				Relationship(&p.Author, &p.Author.Name).
 				Label("Author").
 				OptionImageFunc(func(*staff) string { return "/storage/avatars/ada.png" }).
 				SearchDebounce(500 * time.Millisecond))
@@ -210,10 +217,60 @@ func selectChoices(t testing.TB) []conformance.Parts {
 	}
 }
 
+func choiceDefaults(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(
+				form.NewSelect(&p.AuthorID).Label("Author").Options(form.Option("1", "Ada"), form.Option("2", "Grace")).Default(2),
+				form.NewRadio(&p.ReadingTime).Options(form.Option("5", "Five minutes"), form.Option("10", "Ten minutes")).Default(5))
+		}))},
+	}
+}
+
+type limited struct {
+	ID      int64             `json:"id"`
+	Tags    db.JSON[[]string] `json:"tags"`
+	Credits db.JSON[[]credit] `json:"credits"`
+}
+
+func zeroLimits(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Form: new(formOf(t, func(p *limited) *form.Form {
+			return form.New(
+				form.NewTagsInput(&p.Tags).MaxItems(0),
+				form.NewRepeater(&p.Credits).MaxItems(0).Schema(func(c *credit) []form.Component {
+					return []form.Component{form.NewTextInput(&c.Name).Required()}
+				}))
+		}))},
+	}
+}
+
+type repeated struct {
+	ID        int64             `json:"id"`
+	Category  *string           `json:"category"`
+	EmbargoOn *date.Date        `json:"embargo_on"`
+	Tags      db.JSON[[]string] `json:"tags"`
+}
+
+func repeatedSetters(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Form: new(formOf(t, func(p *repeated) *form.Form {
+			return form.New(
+				form.NewTextInput(&p.Category).MaxLength(40).MaxLength(20).Datalist("Rust").Datalist("Laravel"),
+				form.NewDatePicker(&p.EmbargoOn).
+					MinDate(date.Date{Year: 2026, Month: 1, Day: 1}).
+					MinDate(date.Date{Year: 2025, Month: 1, Day: 1}).
+					MaxDate(date.Date{Year: 2026, Month: 12, Day: 31}).
+					MaxDate(date.Date{Year: 2027, Month: 6, Day: 30}),
+				form.NewTagsInput(&p.Tags).Suggestions("rust").Suggestions("ops").Default("rust"))
+		}))},
+	}
+}
+
 func treeSelect(t testing.TB) []conformance.Parts {
 	return []conformance.Parts{
 		{Form: new(formOf(t, func(p *story) *form.Form {
-			return form.New(form.NewTreeSelect(&p.AuthorID, &p.Author, "name", "id").Label("Mentor").Expanded())
+			return form.New(form.NewTreeSelect(&p.AuthorID, &p.Author, &p.Author.Name, &p.Author.ID).Label("Mentor").Expanded())
 		}))},
 	}
 }
@@ -236,6 +293,13 @@ func checkboxList(t testing.TB) []conformance.Parts {
 				).
 				DisabledOptionsFunc(func(_ context.Context, channel string) bool { return channel == "print" }))
 		}))},
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(form.NewCheckboxList(&p.Channels).
+				Options(form.Option("web", "Website"), form.Option("newsletter", "Newsletter")).
+				Descriptions(map[string]string{"newsletter": "Every Friday."}).
+				Cards().
+				Icons(map[string]schema.Icon{"newsletter": schema.IconMail}))
+		}))},
 	}
 }
 
@@ -249,6 +313,15 @@ func radio(t testing.TB) []conformance.Parts {
 					Default("draft"),
 				form.NewRadio(&p.Sponsored).Boolean().Inline(),
 			)
+		}))},
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(form.NewRadio(&p.Status).
+				Options(form.Option("draft", "Draft"), form.Option("published", "Published")).
+				Descriptions(map[string]string{"draft": "Only staff see it.", "published": "Everyone sees it."}).
+				Cards().
+				Icons(map[string]schema.Icon{"draft": schema.IconPencil, "published": schema.IconGlobe}).
+				Columns(2).
+				Default("draft"))
 		}))},
 	}
 }
@@ -280,6 +353,9 @@ func tagsInput(t testing.TB) []conformance.Parts {
 				form.NewSeparatedTagsInput(&p.Keywords, ","),
 			)
 		}))},
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(form.NewTagsInput(&p.Tags).Suggestions("rust", "ops", "web").WithoutNewTags().EmptyMessage("No topic matches."))
+		}))},
 	}
 }
 
@@ -292,6 +368,9 @@ func keyValue(t testing.TB) []conformance.Parts {
 				KeyPlaceholder("The Forge").
 				ValuePlaceholder("https://"))
 		}))},
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(form.NewKeyValue(&p.Links).KeyLabel("Outlet").ValueLabel("Link"))
+		}))},
 	}
 }
 
@@ -299,6 +378,53 @@ func colorPicker(t testing.TB) []conformance.Parts {
 	return []conformance.Parts{
 		{Form: new(formOf(t, func(p *story) *form.Form {
 			return form.New(form.NewColorPicker(&p.AccentColor).Default("#f97316"))
+		}))},
+	}
+}
+
+func iconPicker(t testing.TB) []conformance.Parts {
+	picker := formOf(t, func(p *story) *form.Form { return form.New(form.NewIconPicker(&p.Icon)) })
+
+	return []conformance.Parts{
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(form.NewIconPicker(&p.Icon).Default(schema.IconNewspaper))
+		}))},
+		{Form: &picker},
+		{Form: &picker},
+	}
+}
+
+func phoneInput(t testing.TB) []conformance.Parts {
+	phone := func(p *story) *form.PhoneInput {
+		return form.NewPhoneInput(&p.Keywords).Label("Phone").DefaultCountry("VN")
+	}
+
+	return []conformance.Parts{
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(
+				phone(p).Only("VN", "SG", "TH").HelperText("The box office."),
+				form.NewPhoneInput(&p.Slug).
+					Label("Desk").
+					Required().
+					Format(schema.PhoneFormatNational).
+					Autocomplete(schema.AutocompleteOff).
+					Default("+842438260199"),
+			)
+		}))},
+		{Form: new(formOf(t, func(p *story) *form.Form { return form.New(phone(p).Format(schema.PhoneFormatNational)) }))},
+		{Form: new(formOf(t, func(p *story) *form.Form { return form.New(phone(p)) }))},
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(
+				table.NewTextColumn(&p.Title),
+				table.NewTextColumn(&p.Category).Label("Phone").Phone(schema.PhoneFormatInternational),
+				table.NewTextColumn(&p.Slug).Label("Desk").Phone(schema.PhoneFormatNational),
+			)
+		}))},
+		{Infolist: new(infolistOf(t, func(p *article) *entries.Infolist {
+			return entries.New(
+				entries.NewTextEntry(&p.Keywords).Label("Phone").Phone(schema.PhoneFormatInternational),
+				entries.NewTextEntry(&p.Slug).Label("Desk").Phone(schema.PhoneFormatNational),
+			)
 		}))},
 	}
 }
@@ -333,6 +459,9 @@ func moneyInput(t testing.TB) []conformance.Parts {
 		{Form: new(formOf(t, func(p *story) *form.Form {
 			return form.New(form.NewTextInput(&p.Fee).Money("USD"))
 		}))},
+		{Form: new(formOf(t, func(p *story) *form.Form {
+			return form.New(form.NewTextInput(&p.ReadingTime).Label("Deposit").Money("KWD").MinorUnits())
+		}))},
 	}
 }
 
@@ -348,11 +477,11 @@ func choiceDetails(t testing.TB) []conformance.Parts {
 				Columns(2).
 				GridDirection(schema.GridDirectionColumn))
 		}))},
-		{Form: new(formOf(t, func(p *story) *form.Form {
+		{Form: new(shownFormOf(t, func(p *story) *form.Form {
 			return form.New(
 				form.NewRadio(&p.Status).
 					Options(form.Option("draft", "Draft"), form.Option("published", "Published"), form.Option("sent", "Sent")).
-					DisabledOptionsFunc(func(status string) bool { return status == "sent" }).
+					DisabledOptionsFunc(func(_ context.Context, status string) bool { return status == "sent" }).
 					Columns(3),
 				form.NewToggleButtons(&p.Channels).
 					Options(form.Option("web", "Website"), form.Option("newsletter", "Newsletter")).
@@ -399,9 +528,7 @@ func dateTimePickerCalendar(t testing.TB) []conformance.Parts {
 				form.NewDateTimePicker(&p.PublishedAt).Timezone("Europe/Paris").MinutesStep(15).PrefixIcon("calendar"),
 				form.NewDatePicker(&p.EmbargoOn).
 					FirstDayOfWeek(time.Monday).
-					DisabledDates(date.Date{Year: 2026, Month: 12, Day: 25}).
-					DefaultFocusedDate(date.Date{Year: 2026, Month: 12, Day: 1}).
-					WithoutClosingOnDateSelection(),
+					DisabledDates(date.Date{Year: 2026, Month: 12, Day: 25}),
 				form.NewDateTimePicker(&p.CreatedAt).Native().Disabled(),
 			)
 		}))},
@@ -429,6 +556,13 @@ func dateRangePicker(t testing.TB) []conformance.Parts {
 			return form.New(form.NewDateRangePicker(&p.StartsAt, &p.EndsAt).
 				Label("When").
 				HelperText("Venues book their rooms by the quarter hour.").
+				Timezone("Asia/Ho_Chi_Minh").
+				MinutesStep(15))
+		}))},
+		{Form: new(formOf(t, func(p *meetup) *form.Form {
+			return form.New(form.NewDateRangePicker(&p.StartsAt, &p.EndsAt).
+				Label("When").
+				HiddenLabel().
 				Timezone("Asia/Ho_Chi_Minh").
 				MinutesStep(15))
 		}))},

@@ -1,19 +1,25 @@
+/** @module @internal */
+
 import { isBuiltinFilterName } from './components';
 import { isObject, sameJson } from './json';
-import { dateRange } from './date-filter';
+import { dateEnds, namedRange, RANGE_LABELS } from './date-filter';
 import type { Translator } from './i18n';
+import { resolveUrl } from './url';
+import { isBlankText } from './whitespace';
+import { requestJson } from './writes';
 import type {
     BuiltinFilter,
     CustomFilter,
     Filter,
+    FilterForm,
     FilterValue,
     FiltersFormComponent,
     FiltersLayout,
+    OptionLabels,
     SelectFilter,
     Table,
+    Width,
 } from './contract.gen';
-
-export { isBuiltinFilterName } from './components';
 
 export type FilterOf<C extends BuiltinFilter['component']> = Extract<BuiltinFilter, { component: C }>;
 
@@ -70,6 +76,23 @@ export function defersFilters(table: Pick<Table, 'deferFilters'>, layout: Filter
     return table.deferFilters ?? opensFilters(layout);
 }
 
+// The filters that the table shows as buttons of their own beside its search, which a layout that stands beside the
+// list shows already.
+export function promotedFilters(table: Pick<Table, 'filters' | 'filtersLayout'>): Filter[] {
+    return opensFilters(table.filtersLayout) ? table.filters.filter((filter) => filter.promoted === true) : [];
+}
+
+// More promoted filters than these squeeze the search, so they take a line of their own under it.
+export const PROMOTED_BESIDE_SEARCH = 3;
+
+// The list's region width from which every filter shows without the button that opens them all.
+export function filtersInlineFrom(
+    table: Pick<Table, 'filters' | 'filtersLayout'>,
+    beside: '3xl' | '4xl' | null,
+): '3xl' | '4xl' | null {
+    return beside ?? (promotedFilters(table).length === table.filters.length ? '3xl' : null);
+}
+
 function isAlwaysOn(filter: Filter): boolean {
     return filter.alwaysOn === true;
 }
@@ -89,7 +112,7 @@ export function changedFilters(applied: Record<string, FilterValue>, draft: Reco
 }
 
 // `part` is `null` for the filters that no part names.
-export type FiltersFormPart = { part: FiltersFormComponent | null; filters: Filter[] };
+type FiltersFormPart = { part: FiltersFormComponent | null; filters: Filter[] };
 
 // The filters that no part names come last, in the table's order. A part without a filter to show is left out.
 export function filtersFormParts(filters: Filter[], schema: FiltersFormComponent[] | undefined): FiltersFormPart[] {
@@ -109,6 +132,26 @@ export function filterParams(key: string, value: FilterValue): [string, string][
     if (typeof value === 'string') return [[key, value]];
     if (Array.isArray(value)) return value.map((item) => [`${key}[]`, item]);
     return Object.entries(value).flatMap(([field, item]) => filterParams(`${key}[${field}]`, item));
+}
+
+// Names the filters that the page's address gives a value and the server didn't keep, as it couldn't read it. A table
+// beside others on its page has its `namespace`.
+export function unreadFilters(
+    { filters, kept, namespace }: { filters: Filter[]; kept: Record<string, FilterValue>; namespace?: string },
+    address: string,
+    t: Translator,
+    locale?: string,
+): string | null {
+    const prefix = namespace === undefined ? 'filter' : `${namespace}[filter]`;
+    const given = [...resolveUrl(address).searchParams].filter(([, value]) => !isBlankText(value));
+    const labels = filters
+        .filter(
+            ({ name }) =>
+                kept[name] === undefined && given.some(([key]) => `${key}[`.startsWith(`${prefix}[${name}][`)),
+        )
+        .map(({ label }) => label);
+    if (!labels.length) return null;
+    return t('table.filters.unread', { count: labels.length, filters: new Intl.ListFormat(locale).format(labels) });
 }
 
 // The label of the choice that doesn't filter.
@@ -148,6 +191,27 @@ export function formFilterValue(values: Record<string, unknown>): FilterValue | 
 
 export function formFilterRecord(value: FilterValue | undefined): Record<string, FilterValue> {
     return isObject(value) ? value : {};
+}
+
+// What a filter's form starts with for `value`: each field as the server decoded it, in `form`, while its text is the one
+// that the list `applied`, and its text otherwise.
+export function formFilterState(
+    value: FilterValue | undefined,
+    applied: FilterValue | undefined,
+    form: FilterForm | undefined,
+): { record: Record<string, unknown>; optionLabels: OptionLabels } {
+    const texts = formFilterRecord(value);
+    const read = formFilterRecord(applied);
+    const isDecoded = (field: string) =>
+        form !== undefined && Object.hasOwn(form.values, field) && sameJson(texts[field], read[field]);
+    return {
+        record: Object.fromEntries(
+            Object.entries(texts).map(([field, text]) => [field, isDecoded(field) ? form?.values[field] : text]),
+        ),
+        optionLabels: Object.fromEntries(
+            Object.entries(form?.optionLabels ?? {}).filter(([path]) => isDecoded(path.split('.')[0])),
+        ),
+    };
 }
 
 // A form's fields aren't a list.
@@ -222,7 +286,9 @@ export function indicatorOf(filter: Filter, value: FilterValue, labels: Record<s
             case 'QueryBuilder':
                 return filter.label;
             case 'DateFilter': {
-                const [from, until] = dateRange(value).map((end) => end.replace('T', ' '));
+                const named = namedRange(value);
+                if (named) return t('table.filters.indicator', { label: filter.label, value: t(RANGE_LABELS[named]) });
+                const [from, until] = dateEnds(value).map((end) => end.replace('T', ' '));
                 if (from && until) return t('table.filters.date.range_indicator', { label: filter.label, from, until });
                 if (from) return t('table.filters.date.from_indicator', { label: filter.label, from });
                 return t('table.filters.date.until_indicator', { label: filter.label, until });
@@ -233,12 +299,10 @@ export function indicatorOf(filter: Filter, value: FilterValue, labels: Record<s
     return t('table.filters.indicator', { label: filter.label, value: shown.join(', ') || placeholder(filter, t) });
 }
 
-import { requestJson } from './writes';
-
 // By filter name, then by value.
 export type FilterLabels = Record<string, Record<string, string>>;
 
-export type FilterLabelsOptions = {
+type FilterLabelsOptions = {
     filters: Filter[];
     values: Record<string, FilterValue>;
     // The list's URL, under which `filters/{name}/options` answers the labels of a filter's chosen records.
@@ -365,3 +429,17 @@ function labelledOptions(filter: Filter, t: Translator): FilterOption[] {
 function toEntry(option: FilterOption): [string, string] {
     return [option.value, option.label];
 }
+
+export const DROPDOWN_WIDTHS: Record<Width, string> = {
+    sm: 'w-sm',
+    md: 'w-md',
+    lg: 'w-lg',
+    xl: 'w-xl',
+    '2xl': 'w-2xl',
+    '3xl': 'w-3xl',
+    '4xl': 'w-4xl',
+    '5xl': 'w-5xl',
+    '6xl': 'w-6xl',
+    '7xl': 'w-7xl',
+    full: 'w-(--available-width)',
+};

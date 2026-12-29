@@ -1,4 +1,4 @@
-use std::time::Duration;
+use laravel::time::ExactDuration;
 
 use crate::schema::LiveField;
 
@@ -12,7 +12,7 @@ pub(crate) const ON_BLUR: LiveField = LiveField {
     debounce: None,
 };
 
-pub(crate) fn debounced(delay: Duration) -> LiveField {
+pub(crate) fn debounced(delay: ExactDuration) -> LiveField {
     LiveField {
         on_blur: false,
         debounce: Some(u32::try_from(delay.as_millis()).unwrap_or(u32::MAX)),
@@ -41,8 +41,8 @@ macro_rules! modifiers {
             /// Sends the form's state for the field's
             /// [`after_state_updated`](Self::after_state_updated) once its value has stopped
             /// changing for `delay`, as in `live_debounced(500.milliseconds())`.
-            pub fn live_debounced(mut self, delay: impl Into<::laravel::time::ZonedDateTimeArithmetic>) -> Self {
-                self.spec.field.set_live($crate::form::live::debounced($crate::time::exact(delay)));
+            pub fn live_debounced(mut self, delay: impl Into<::laravel::time::ExactDuration>) -> Self {
+                self.spec.field.set_live($crate::form::live::debounced(delay.into()));
                 self
             }
 
@@ -70,12 +70,16 @@ macro_rules! modifiers {
             /// form, the policy's `create`, or its `update` of the record; on a schema page's, the
             /// page's `authorize_submit`; on a relation manager's, its create or edit action; and
             /// the fields' `visible_for` and `editable_for` on each. `hook` reads only the fields
-            /// that the user may see, and sets only those that they may change. A user of another
-            /// type than `hook` takes is a server error.
+            /// that the user may see, and sets only those that they may change and those that are
+            /// [`read_only`](Self::read_only), which a save leaves out all the same. A user of
+            /// another type than `hook` takes is a server error.
             ///
             /// In a repeater's or a builder's item, `hook` takes the item's own state, typed by
             /// the item's struct, and the page sends and merges it under the item's path, as
-            /// `sections.1.data.title`: the hook neither reads nor sets the rest of the form.
+            /// `sections.1.data.title`: the hook neither reads nor sets the rest of the form. A hook
+            /// of the repeater itself takes the form's state after each change of its items, and
+            /// after their own hooks: [`items`](crate::form::FormState::items) reads them, and
+            /// [`items_mut`](crate::form::FormState::items_mut) sets their fields.
             pub fn after_state_updated<U, F>(mut self, hook: F) -> Self
             where
                 M: 'static,

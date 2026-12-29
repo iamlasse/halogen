@@ -6,7 +6,7 @@
 // cells. It files pending comments from readers named for the run, and approves one.
 import type { Page } from '@playwright/test';
 
-import { expect, logInThroughForm, openDashboard, records, signIn, test, toast } from './support';
+import { expect, filePending, logInThroughForm, openDashboard, records, signIn, test, toast } from './support';
 
 /** The palette's name for the seeded moderator and editor, who read the panel in Vietnamese. */
 const VI = 'Bảng lệnh';
@@ -14,27 +14,14 @@ const VI = 'Bảng lệnh';
 const palette = (page: Page, name = 'Command palette') => page.getByRole('dialog', { name });
 const rows = (page: Page) => records(page.getByRole('table', { name: 'Comments' }));
 
-/** Files a pending comment from `name` on a seeded post, which leads to its edit page. */
-async function filePending(page: Page, name: string) {
-    await page.goto('/admin/forge/comments/create');
-    await page.getByRole('combobox', { name: 'Post', exact: true }).fill('React 19 in practice');
-    await page.getByRole('option', { name: 'React 19 in practice', exact: true }).click();
-    await page.getByLabel('Author name', { exact: true }).fill(name);
-    await page
-        .getByLabel('Author email', { exact: true })
-        .fill(`${name.toLowerCase().replaceAll(' ', '.')}@example.net`);
-    await page.getByLabel('Body', { exact: true }).fill('Thanks for the write-up.');
-    await page.getByRole('combobox', { name: 'Status', exact: true }).click();
-    await page.getByRole('option', { name: 'Pending', exact: true }).click();
-    await page.getByRole('button', { name: 'Create', exact: true }).click();
-    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
-}
-
 test('the palette offers the pages a moderator may list, and the records opened until a logout', async ({
     page,
     browser,
     run,
+    errors,
 }) => {
+    // What a page still loads as the user logs out, such as its channels, is refused.
+    errors.allow(/status of 401/);
     const moderator = await (await browser.newContext()).newPage();
     await signIn(moderator, 'moderator');
     await openDashboard(moderator);
@@ -57,9 +44,9 @@ test('the palette offers the pages a moderator may list, and the records opened 
 
     const reader = `Keyboard reader ${run}`;
     await logInThroughForm(page, 'admin');
-    await filePending(page, reader);
+    await filePending(page, reader, 'en');
     const title = `Comment by ${reader} on React 19 in practice`;
-    await expect(page.getByRole('heading', { level: 1 })).toHaveText(`Edit ${title}`);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(title);
     // From the dashboard, so that the wait below waits for the palette's visit, which starts once the palette has
     // closed: on the comment's own page it would still be on its way after the logout.
     await page.goto('/admin/forge');
@@ -68,7 +55,7 @@ test('the palette offers the pages a moderator may list, and the records opened 
     await palette(page)
         .getByRole('option', { name: new RegExp(`^${title}`) })
         .click();
-    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
+    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit(\?|$)/);
 
     await page.getByRole('button', { name: 'Linh Tran' }).click();
     await page.getByRole('menuitem', { name: 'Log out' }).click();
@@ -100,8 +87,8 @@ test('a moderator approves the focused comment with A, until they turn single-ke
     await signIn(page, 'admin');
     await openDashboard(page);
     const [first, second] = [`First reader ${run}`, `Second reader ${run}`];
-    await filePending(page, first);
-    await filePending(page, second);
+    await filePending(page, first, 'en');
+    await filePending(page, second, 'en');
 
     await page.goto(`/admin/forge/comments?search=${encodeURIComponent(run)}`);
     await expect(rows(page)).toHaveCount(2);
@@ -114,7 +101,7 @@ test('a moderator approves the focused comment with A, until they turn single-ke
         'the modal, which has nothing to fill, opens on its button',
     ).toBeFocused();
     await page.keyboard.press('Enter');
-    await toast(page, 'Comment approved.').waitFor();
+    await toast(page, 'Comment approved').waitFor();
     await expect(rows(page), 'the approved comment leaves the Pending tab').toHaveCount(1);
 
     await rows(page).first().focus();
@@ -138,8 +125,8 @@ test('a moderator moves along the queue by keyboard and selects rows with Space 
     await signIn(page, 'admin');
     await openDashboard(page);
     const [first, second] = [`Row reader ${run}`, `Next row reader ${run}`];
-    await filePending(page, first);
-    await filePending(page, second);
+    await filePending(page, first, 'en');
+    await filePending(page, second, 'en');
 
     await page.goto(`/admin/forge/comments?search=${encodeURIComponent(run)}`);
     await expect(rows(page)).toHaveCount(2);
@@ -158,6 +145,14 @@ test('a moderator moves along the queue by keyboard and selects rows with Space 
     const sheet = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
     await expect(sheet.getByText('Rows of the table'), 'the sheet lists the keys of the rows').toBeVisible();
     await expect(sheet.getByText('Select the row')).toBeVisible();
+
+    await page.goto('/admin/forge/posts');
+    await page.waitForLoadState('networkidle');
+    await records(page.getByRole('table', { name: 'Posts' }))
+        .first()
+        .focus();
+    await page.keyboard.press('Enter');
+    await expect(page, 'Enter opens the focused row').toHaveURL(/\/posts\/\d+\/edit/);
 });
 
 test("the focused row's ring shows on every side, above the pinned cells", async ({ page }) => {
@@ -165,7 +160,7 @@ test("the focused row's ring shows on every side, above the pinned cells", async
     await page.goto('/admin/forge/categories');
     // The list settles first, so that nothing redraws the row under the focus.
     await page.waitForLoadState('networkidle');
-    const first = records(page.getByRole('table', { name: 'Categories' })).first();
+    const first = records(page.getByRole('treegrid', { name: 'Categories' })).first();
     await first.getByRole('checkbox').focus();
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowUp');

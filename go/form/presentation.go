@@ -16,18 +16,14 @@ import (
 // for a field's hint, helper text or text slot.
 type MarkdownText struct {
 	html string
-	// The catalog's label of the source, which each request renders in its
-	// locale.
+	// The label of the source, which each request renders in its locale.
 	source *i18n.Label
 }
 
 // Markdown renders source, CommonMark with strikethrough, to HTML with no
 // raw HTML and nothing unsafe, each link with rel="noopener noreferrer
 // nofollow". A single paragraph reads as a line of text, without its <p>.
-// source is words, or a catalog's label, whose message each request renders
-// in its locale as safely:
-//
-//	form.Markdown(Text.Label(ShopTextImportedHint))
+// Each request renders the source in its language as safely.
 func Markdown[T i18n.Words](source T) MarkdownText {
 	words, label := messages.WordsOf(source)
 
@@ -41,34 +37,32 @@ type TextOrMarkdown interface {
 }
 
 // labelledTextOf returns text as it reads at boot, as words or as HTML, with
-// the catalog's label that a request reads its words from, or renders its
+// the label that a request reads its words from, or renders its
 // HTML from.
 func labelledTextOf[T interface{ TextOrMarkdown | i18n.Label }](text T) (words, html string, label, markdownLabel *i18n.Label) {
 	switch text := any(text).(type) {
 	case MarkdownText:
 		return "", text.html, nil, text.source
 	case i18n.Label:
-		return text.Message(context.Background()), "", &text, nil
+		words, label = messages.WordsOf(text)
 	case string:
-		return text, "", nil, nil
+		words, label = messages.WordsOf(text)
 	}
 
-	return "", "", nil, nil
+	return words, "", label, nil
 }
 
 // Slot is a short text or an icon beside a field's label or below its
 // input, or the count of the characters that the field holds.
 type Slot struct {
 	slot schema.FieldSlot
-	// The catalog's label of the text, which each request reads in its locale.
+	// The label of the text, which each request reads in its locale.
 	textKey *i18n.Label
-	// The catalog's label of the Markdown, which each request renders in its
-	// locale.
+	// The label of the Markdown, which each request renders in its locale.
 	htmlKey *i18n.Label
 }
 
-// NewTextSlot returns a slot that shows text: words, a catalog's label, read
-// in the request's locale, or form.Markdown.
+// NewTextSlot returns a slot that shows text, words or form.Markdown.
 func NewTextSlot[T interface{ TextOrMarkdown | i18n.Label }](text T) *Slot {
 	slot := schema.FieldSlot{Type: schema.FieldSlotTypeText}
 	words, html, label, markdownLabel := labelledTextOf(text)
@@ -119,7 +113,7 @@ type presentation struct {
 // AfterLabel adds a slot after the field's label, such as a short note of
 // who sees the value. A character count goes below the input, with
 // BelowContent.
-func (f *field[F]) AfterLabel(slot *Slot) F {
+func (f *field[Self]) AfterLabel(slot *Slot) Self {
 	if slot.slot.Type == schema.FieldSlotTypeCharacterCount {
 		f.problems = append(f.problems, errors.New("a character count goes below the input: add it with BelowContent"))
 		return f.self
@@ -131,7 +125,7 @@ func (f *field[F]) AfterLabel(slot *Slot) F {
 
 // BelowContent adds a slot below the field's input, such as the count of its
 // characters.
-func (f *field[F]) BelowContent(slot *Slot) F {
+func (f *field[Self]) BelowContent(slot *Slot) Self {
 	f.presentation.belowContent = append(f.presentation.belowContent, *slot)
 
 	return f.self
@@ -140,7 +134,7 @@ func (f *field[F]) BelowContent(slot *Slot) F {
 // LiveValidation checks the field's value with the panel as the user leaves
 // it, through a precognitive request, rather than when the form submits,
 // whatever the panel's FormDefaults say.
-func (f *field[F]) LiveValidation() F {
+func (f *field[Self]) LiveValidation() Self {
 	f.presentation.liveValidation = new(true)
 
 	return f.self
@@ -148,7 +142,7 @@ func (f *field[F]) LiveValidation() F {
 
 // WithoutLiveValidation checks the field's value when the form submits
 // alone, which a panel whose FormDefaults have LiveValidation changes.
-func (f *field[F]) WithoutLiveValidation() F {
+func (f *field[Self]) WithoutLiveValidation() Self {
 	f.presentation.liveValidation = new(false)
 
 	return f.self

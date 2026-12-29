@@ -5,6 +5,7 @@ use super::{EntryBase, is_false};
 /// An entry that shows the image at its value's URL, or the images of a list of URLs, as an
 /// [`ImageColumn`](super::ImageColumn) does. Each image has `alt` as its text alternative, or is
 /// `decorative` and has none.
+/// The value may be a list of [`NamedImage`](crate::props::NamedImage)s, whose own names describe them.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +30,11 @@ pub struct ImageEntry {
     pub stacked: bool,
     /// How many images of a list show, followed by how many more there are.
     pub limit: Option<u32>,
+    /// Whether an image opens over the page, where the user zooms it and goes on to the others. Each
+    /// image that the server checked is a [`FileDetails`](crate::props::FileDetails) in the value in
+    /// place of its URL.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub openable: bool,
     /// The width of each image, in CSS pixels. It follows the image's own proportions by default.
     pub image_width: Option<u16>,
     /// Whether the images are cropped to squares.

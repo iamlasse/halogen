@@ -22,6 +22,8 @@ type Radio struct {
 	choices
 
 	descriptions optionTexts
+	cards        bool
+	icons        map[string]schema.Icon
 	inline       bool
 }
 
@@ -48,7 +50,7 @@ func (r *Radio) Options(options ...SelectOption) *Radio {
 
 // EnumOptions adds an option for each of values, such as each constant of
 // an enum type, labelled by their Label method.
-func (r *Radio) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *Radio {
+func (r *Radio) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *Radio {
 	for _, value := range values {
 		r.options = append(r.options, enumOption(value, &r.optionKeys))
 	}
@@ -64,16 +66,38 @@ func (r *Radio) Boolean() *Radio {
 	return r
 }
 
-// Descriptions shows a line under the labels of the options of their
-// values: words, or a catalog's label, which reads in the request's locale.
+// Descriptions shows a line under the labels of the options of their values.
 func (r *Radio) Descriptions[T i18n.Words](given map[string]T) *Radio {
 	r.descriptions = optionTextsOf("descriptions", given)
 
 	return r
 }
 
+// Cards draws each option as a card, with its icon, its label and its
+// description. The whole card chooses it, and Columns sets cards beside each
+// other.
+func (r *Radio) Cards() *Radio {
+	r.cards = true
+
+	return r
+}
+
+// Icons shows an icon on the cards of the options of their values, which
+// needs Cards.
+func (r *Radio) Icons(icons map[string]schema.Icon) *Radio {
+	r.icons = icons
+
+	return r
+}
+
+// EnumIcons shows an icon on the card of each of values, such as each
+// constant of an enum type, from their Icon method.
+func (r *Radio) EnumIcons[E schema.Iconed](values ...E) *Radio {
+	return r.Icons(byOption(values, E.Icon))
+}
+
 func (r *Radio) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
-	return r.descriptions.requestOwnProps()
+	return disabling{r.values(), r.disabledFunc}.props(r.descriptions.requestOwnProps())
 }
 
 // Inline lays the options out in a row rather than stacked.
@@ -108,8 +132,10 @@ func (r *Radio) GridDirection(direction schema.GridDirection) *Radio {
 }
 
 // DisabledOptionsFunc shows the options whose values disabled reports
-// without letting the user choose them, which the panel refuses too.
-func (r *Radio) DisabledOptionsFunc(disabled func(value string) bool) *Radio {
+// without letting the user choose them, which the panel refuses too. The
+// panel asks it on each request, with the request's ctx, which carries its
+// user and locale.
+func (r *Radio) DisabledOptionsFunc(disabled func(ctx context.Context, value string) bool) *Radio {
 	r.disabledFunc = disabled
 
 	return r
@@ -138,30 +164,47 @@ func (r *Radio) bind(probe *bind.Probe) (schema.Component, []bind.Input, error) 
 	if !r.boolean && !r.fixed {
 		problems = append(problems, fmt.Errorf("the %s radio names no source of options: call Options, EnumOptions or Boolean", column.Column))
 	}
-	problems = append(problems, r.check(column.Column, column.Type, map[string]map[string]bool{"description": keysOf(r.descriptions.words)})...)
+	problems = append(problems, r.check(column.Column, column.Type, map[string]map[string]bool{"description": keysOf(r.descriptions.words), "icon": keysOf(r.icons)})...)
 	own := []validation.Rule{r.rule()}
 	if r.boolean {
-		own = []validation.Rule{sentBoolean}
+		own = r.booleanRules()
 	}
+	r.needsChoice = needsChoice(column.Type, r.values()...)
 	resolved, err := r.resolve(probe, own...)
 	if err != nil {
 		problems = append(problems, err)
 	}
+	if resolved.base.Default, err = bind.OptionValue(resolved.base.Default); err != nil {
+		problems = append(problems, err)
+	}
+	problems = append(problems, defaultProblem(column.Column, resolved.base.Default, r.values()))
 	if err := errors.Join(problems...); err != nil {
 		return schema.Component{}, nil, err
 	}
 	radio := &schema.Radio{
-		FieldBase:       resolved.base,
-		Columns:         r.columns,
-		Descriptions:    r.descriptions.words,
-		DisabledOptions: r.disabledValues(),
-		GridDirection:   r.gridDirection,
-		Options:         r.options,
+		FieldBase:     resolved.base,
+		Columns:       r.columns,
+		Descriptions:  r.descriptions.words,
+		GridDirection: r.gridDirection,
+		Icons:         iconsOfCards(r.cards, r.icons),
+		Options:       r.options,
 	}
-	setFlags(map[**bool]bool{&radio.Boolean: r.boolean, &radio.Inline: r.inline, &radio.Nullable: isNullable(column.Type)})
+	setFlags(map[**bool]bool{&radio.Boolean: r.boolean, &radio.Cards: r.cards, &radio.Inline: r.inline, &radio.Nullable: isNullable(column.Type)})
+	input := resolved.input
+	input.Choice = true
+	withoutEmptyChoice(&input, column.Type, r.values())
 	component, err := schema.ComponentOf(schema.BuiltinComponent{Radio: radio})
 
-	return component, []bind.Input{resolved.input}, err
+	return component, []bind.Input{input}, err
+}
+
+// A plain radio button or checkbox has no place for an icon.
+func iconsOfCards(cards bool, icons map[string]schema.Icon) map[string]schema.Icon {
+	if !cards {
+		return nil
+	}
+
+	return icons
 }
 
 func keysOf[V any](keyed map[string]V) map[string]bool {

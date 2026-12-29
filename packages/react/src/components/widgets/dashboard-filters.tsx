@@ -1,17 +1,21 @@
-import { colorClass, type Dashboard, type FormValues, type OptionLabels, type ResourceRecord } from '@halogenhq/core';
+import {
+    type Dashboard,
+    type FormValues,
+    type OptionLabels,
+    type ResourceRecord,
+    appliedFilters,
+} from '@halogenhq/core';
 import { router } from '@inertiajs/react';
 import { useState, type ReactNode } from 'react';
-import { controlSurface } from '@/components/fields/control-state';
 import { FormRenderer } from '@/components/form/form-renderer';
 import { FilterButton } from '@/components/patterns/filter-button';
+import { useIsPageHeader } from '@/components/patterns/page-header';
 import { SubmitButton } from '@/components/submit-button';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { FieldGroup } from '@/components/ui/field';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/components/ui/popover';
-import { applied, FILTERS_ROW } from '@/components/widgets/dashboard-filters-loading';
 import { useIsBelow } from '@/hooks/use-breakpoint';
 import { useFormStore } from '@/hooks/use-form-store';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
 type Props = {
@@ -22,6 +26,12 @@ type Props = {
     optionLabels?: OptionLabels;
 };
 
+// The line that the filters draw beside the page header's title, or under it. Each label stands in its control, or before
+// one that has no place for it, so that the line is as high as a button, and a message under a control takes a line of
+// its own.
+const FILTERS_ROW =
+    'flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 [&_[data-halogen-field]>[data-slot=field-label]]:shrink-0 [&_[data-slot=field-error]]:basis-full [&_[data-slot=field-set]>legend]:sr-only [&_[data-slot=field]]:w-auto [&_[data-slot=field]]:flex-row [&_[data-slot=field]]:flex-wrap [&_[data-slot=field]]:items-center [&_[data-slot=field]>*]:w-auto [&_[data-halogen-field=DateTimePicker]]:flex-row [&_[data-halogen-field=DateTimePicker]]:flex-wrap [&_[data-halogen-field=DateTimePicker]]:items-center [&_[data-slot=input-group]]:w-auto [&_[data-slot=input-group]]:max-w-none [&_[data-slot=input-group-control]]:w-27 [&_[data-slot=input-group-control]]:flex-none max-md:[&_[data-slot=input-group-control]]:w-32 [&_[data-slot=input-group-control][role=combobox]]:w-40 [&_[data-slot=select-trigger]]:w-auto! [&_[data-slot=select-trigger]]:max-w-full [&_[data-slot=select-trigger]]:min-w-40';
+
 // The row of filters under the page header's title, which the server validates from the query string before any widget
 // reads them. A phone shows the Filters button instead, so that the widgets start on the first screen.
 export function DashboardFilters(props: Props) {
@@ -31,15 +41,16 @@ export function DashboardFilters(props: Props) {
     if (phone) return <DashboardFilterTrigger {...props} />;
     return (
         <FiltersForm key={JSON.stringify([props.values, resetCount])} {...props} inline>
-            <SubmitButton>{t('widgets.filters.apply')}</SubmitButton>
-            <Button
-                type="button"
-                variant="outline"
-                className={cn('h-control', controlSurface)}
-                onClick={() => visit(props.dashboard, {}, () => setResetCount((count) => count + 1))}
-            >
-                {t('widgets.filters.reset')}
-            </Button>
+            <SubmitButton variant="outline">{t('widgets.filters.apply')}</SubmitButton>
+            {Object.keys(appliedFilters(props.values)).length > 0 && (
+                <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => visit(props.dashboard, {}, () => setResetCount((count) => count + 1))}
+                >
+                    {t('widgets.filters.reset')}
+                </Button>
+            )}
         </FiltersForm>
     );
 }
@@ -48,15 +59,17 @@ export function DashboardFilters(props: Props) {
 export function DashboardFilterTrigger(props: Props) {
     const t = useTranslator();
     const phone = useIsBelow('sm');
+    const size = useIsPageHeader() ? 'lg' : 'default';
     const [open, setOpen] = useState(false);
-    const active = Object.keys(applied(props.values)).length;
+    const active = Object.keys(appliedFilters(props.values)).length;
     return (
-        <div className="flex min-w-0 flex-col gap-2">
+        // The tools that arrange the dashboard take its place on a phone.
+        <div className="flex min-w-0 flex-col gap-2 max-sm:has-[~[data-customizing]]:hidden">
             <Popover presentation={phone ? 'sheet' : 'popover'} open={open} onOpenChange={setOpen}>
-                <PopoverTrigger render={<FilterButton count={active} className="self-start" />} />
+                <PopoverTrigger render={<FilterButton count={active} size={size} className="self-start" />} />
                 <PopoverContent align="start" className="responsive-dialog w-80 max-w-(--available-width) p-4">
                     <div className="flex items-center justify-between gap-2">
-                        <PopoverTitle className="text-section-title">{t('table.filters.label')}</PopoverTitle>
+                        <PopoverTitle>{t('table.filters.label')}</PopoverTitle>
                         {active > 0 && (
                             <Button
                                 variant="ghost"
@@ -68,7 +81,7 @@ export function DashboardFilterTrigger(props: Props) {
                         )}
                     </div>
                     <FiltersForm key={JSON.stringify(props.values)} {...props} onApplied={() => setOpen(false)}>
-                        <Button type="submit" className={cn('h-control self-end', colorClass('primary', 'solid'))}>
+                        <Button type="submit" className="self-end">
                             {t('widgets.filters.apply')}
                         </Button>
                     </FiltersForm>
@@ -115,7 +128,7 @@ function FiltersForm({ dashboard, values, errors, optionLabels, onApplied, inlin
             className={inline ? FILTERS_ROW : undefined}
             onSubmit={(event) => {
                 event.preventDefault();
-                visit(dashboard, applied(store.getSnapshot().submitted), onApplied);
+                visit(dashboard, appliedFilters(store.getSnapshot().submitted), onApplied);
             }}
         >
             {inline ? (

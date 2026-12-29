@@ -1,15 +1,22 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use laravel::validation::{InvalidInput, Rule, Rules};
 use schemars::Schema;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
+use crate::action::form_action::form_actions_problem;
 use crate::action::{Input, InputField};
 use crate::custom::HostProps;
-use crate::form::{FieldAccess, Form, FormSpec, Operation, SchemaError};
+use crate::form::options::unserved_choice;
+use crate::form::save_buttons_problem;
+use crate::form::state::{after_validation_problem, live_fields_problem};
+use crate::form::{FieldAccess, Form, FormSpec, Operation};
 use crate::i18n::Label;
 use crate::model_column::HasQuery;
 use crate::resource::BoxFuture;
+use crate::resource::engine::viewer::Viewer;
 use crate::schema::{self, Custom};
 use crate::table::callback::{Argument, QueryClosure};
 use crate::table::{Constraint, Filter, FilterSpec, FilterValue, TableFilter, filter_modifiers};
@@ -64,12 +71,14 @@ impl Indicator {
     }
 }
 
-type Indicators = Box<dyn Fn(&FilterValue) -> Vec<schema::FilterIndicator> + Send + Sync>;
+type Indicators = Arc<dyn Fn(&FilterValue) -> Vec<schema::FilterIndicator> + Send + Sync>;
 
 /// What reads a custom filter's value as its typed input, and the form of a
 /// [`QueryFilter`](crate::table::QueryFilter) that collects it.
+#[derive(Clone)]
 pub struct FilterInput {
-    form: Option<FormSpec>,
+    form: Option<Arc<FormSpec>>,
+    access: FieldAccess,
     values: fn(&FilterValue) -> Option<Map<String, Value>>,
     accepts: fn(Map<String, Value>) -> bool,
     input_schema: fn() -> Schema,
@@ -87,12 +96,44 @@ impl std::fmt::Debug for FilterInput {
 
 impl FilterInput {
     pub(crate) fn form(&self) -> Option<&FormSpec> {
-        self.form.as_ref()
+        self.form.as_deref()
+    }
+
+    /// The input of a user who may do `access` with the form's fields: the others' values count for nothing.
+    pub(super) fn with_access(&self, access: &FieldAccess) -> Self {
+        Self {
+            access: access.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// `value` without the fields that the user may not fill in, or `None` when it holds no other.
+    pub(super) fn read<'a>(&self, value: &'a FilterValue) -> Option<Cow<'a, FilterValue>> {
+        match value {
+            FilterValue::Fields(fields) if self.sets_locked(value) => {
+                let mut fields = fields.clone();
+                fields.retain(|field, _| !self.access.is_locked(field));
+                (!fields.is_empty()).then_some(Cow::Owned(FilterValue::Fields(fields)))
+            }
+            value => Some(Cow::Borrowed(value)),
+        }
+    }
+
+    /// Whether `value` sets a field that the user may not fill in.
+    pub(crate) fn sets_locked(&self, value: &FilterValue) -> bool {
+        value
+            .fields()
+            .is_some_and(|fields| fields.keys().any(|field| self.access.is_locked(field)))
+    }
+
+    fn values_of(&self, value: &FilterValue) -> Option<Map<String, Value>> {
+        (self.values)(&*self.read(value)?)
     }
 
     pub(super) fn of<I: Input>() -> Self {
         Self {
             form: None,
+            access: FieldAccess::default(),
             values: values::<I>,
             accepts: |values| I::decode(values).is_ok(),
             input_schema: I::json_schema,
@@ -102,7 +143,7 @@ impl FilterInput {
 
     pub(super) fn of_form<I: Input>(form: Form<I>) -> Self {
         Self {
-            form: Some(form.into()),
+            form: Some(Arc::new(form.into())),
             ..Self::of::<I>()
         }
     }
@@ -111,64 +152,107 @@ impl FilterInput {
         &mut self,
         indicators: impl Fn(&I) -> Vec<Indicator> + Send + Sync + 'static,
     ) {
-        self.indicators = Some(Box::new(move |value| match input::<I>(value) {
+        self.indicators = Some(Arc::new(move |value| match input::<I>(value) {
             Some(input) => indicators(&input).iter().map(Indicator::to_schema).collect(),
             None => Vec::new(),
         }));
     }
 
-    pub(crate) fn form_problem(&self) -> Option<SchemaError> {
-        self.form.as_ref()?.check(&[]).err()
+    /// What keeps the form from collecting the value of `owner`, the filter.
+    pub(crate) fn form_problems(&self, owner: &str) -> Vec<String> {
+        let Some(form) = &self.form else {
+            return Vec::new();
+        };
+        let mut problems: Vec<String> = form
+            .check(&[])
+            .err()
+            .into_iter()
+            .map(|error| format!("{owner}: {error}"))
+            .collect();
+        for field in form.fields() {
+            let need = if field.is_file_upload() {
+                "a filter stores no file"
+            } else if let Some(need) = unserved_choice(field) {
+                need
+            } else {
+                continue;
+            };
+            problems.push(format!("{owner} can't have `{}`: {need}", field.name()));
+        }
+        problems.extend(live_fields_problem(form, owner));
+        problems.extend(after_validation_problem(form, owner));
+        problems.extend(form_actions_problem(form, owner));
+        problems.extend(save_buttons_problem(form, owner));
+        problems
     }
 
     pub(super) fn form_schema(&self) -> Option<schema::Form> {
-        self.form.as_ref().map(FormSpec::to_schema)
+        self.form.as_ref().map(|form| form.to_schema_for(&self.access))
     }
 
-    /// Whether `value`, the filter's value in the query string, is valid for the filter's input.
-    pub(crate) fn is_valid<'a>(&'a self, value: &'a FilterValue) -> BoxFuture<'a, bool> {
+    /// Whether `value`, the filter's value in the query string, is valid for the filter's input, and holds only
+    /// related records that its form offers `viewer`.
+    pub(crate) fn is_valid<'a>(&'a self, value: &'a FilterValue, viewer: &'a dyn Viewer) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let Some(values) = (self.values)(value) else {
+            let Some(values) = self.values_of(value) else {
                 return Ok(false);
             };
             let Some(form) = &self.form else {
                 return Ok((self.accepts)(values));
             };
-            let access = FieldAccess::default();
+            let access = &self.access;
             let wording = crate::form::Wording::current().await;
-            let (states, mut values) = match form.resolve(Operation::Create, values, None, &access, &[], &wording) {
+            let (states, mut values) = match form.resolve(Operation::Create, values, None, access, &[], &wording) {
                 Ok(resolved) => resolved,
                 Err(_) => return Ok(false),
             };
             let unique = |_| -> Rule { unreachable!("a filter's form has no unique field") };
             match form
-                .validate_resolved(Operation::Create, &states, &mut values, &access, Rules::new(), unique)
+                .validate_resolved(Operation::Create, &states, &mut values, access, Rules::new(), unique)
                 .await
             {
-                Ok(()) => Ok((self.accepts)(values)),
+                Ok(()) => Ok(viewer.may_choose(form, &values).await? && (self.accepts)(values)),
                 Err(error) if error.downcast_ref::<InvalidInput>().is_some() => Ok(false),
                 Err(error) => Err(error),
             }
         })
     }
 
+    /// What the form's fields hold for `value`, a valid value, by the types of the filter's input.
+    pub(crate) fn form_values(&self, value: &FilterValue) -> Map<String, Value> {
+        let mut values = self.values_of(value).unwrap_or_default();
+        values.retain(|_, value| !value.is_null());
+        values
+    }
+
     /// Whether `value` decodes as the filter's input.
     pub(super) fn decodes(&self, value: &FilterValue) -> bool {
-        (self.values)(value).is_some_and(self.accepts)
+        self.values_of(value).is_some_and(self.accepts)
+    }
+
+    // Whether the input has every field that `value` sets.
+    pub(crate) fn names_all(&self, value: &FilterValue) -> bool {
+        let schema = self.json_schema().to_value();
+        let named = |name: &String| match &self.form {
+            Some(form) => form.fields().any(|field| field.name() == name),
+            None => schema["additionalProperties"] != json!(false) || !schema["properties"][name].is_null(),
+        };
+        value.fields().is_none_or(|fields| fields.keys().all(named))
     }
 
     /// The chips that say what `value`, a valid value, keeps.
     pub(crate) fn indicators(&self, value: &FilterValue) -> Vec<schema::FilterIndicator> {
-        self.indicators
-            .as_ref()
-            .map_or_else(Vec::new, |indicators| indicators(value))
+        match (&self.indicators, self.read(value)) {
+            (Some(indicators), Some(value)) => indicators(&value),
+            _ => Vec::new(),
+        }
     }
 
     /// The JSON Schema 2020-12 of the input: the form's fields, as its create form takes them, or else
     /// the input's own (see [`Input::json_schema`]).
     pub(super) fn json_schema(&self) -> Schema {
         match &self.form {
-            Some(form) => form.json_schema(Operation::Create, &FieldAccess::default()),
+            Some(form) => form.json_schema(Operation::Create, &self.access),
             None => (self.input_schema)(),
         }
     }
@@ -267,6 +351,7 @@ impl FilterSpec for HostFilterSpec {
             name: self.filter.name().into(),
             label: self.filter.label(),
             always_on: self.filter.is_always_visible(),
+            promoted: self.filter.is_promoted(),
             custom: Custom::Filter,
             props: self.props.value(),
         }
@@ -302,11 +387,9 @@ impl<M: 'static, I: Input + Sync> TableFilter<M> for HostFilter<M, I> {
 
 #[cfg(test)]
 mod tests {
-    use serde::{Deserialize, Serialize};
-    use serde_json::json;
-
     use super::*;
     use crate::model_column::fixtures::Post;
+    use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
     struct Near {

@@ -61,14 +61,15 @@ impl<M> std::fmt::Debug for UrlAction<M> {
 }
 
 impl<M: 'static> UrlAction<M> {
-    /// An action labelled `label` that opens the record's URL, which `url_with` sets.
-    pub fn new(label: impl Into<String>) -> Self {
-        let label = label.into();
+    /// An action labelled `label`, that
+    /// opens the record's URL, which `url_with` sets.
+    pub fn new(label: impl Into<Label>) -> Self {
+        let label: Label = label.into();
         Self {
             spec: UrlActionSpec {
-                name: names::kebab(&label),
+                name: names::kebab(&label.english()),
                 trigger: Trigger {
-                    label: Some(label.into()),
+                    label: Some(label),
                     ..Trigger::default()
                 },
                 url: None,
@@ -146,15 +147,15 @@ impl UrlActionSpec {
 
     pub(crate) fn on_record(&self, record: &ErasedRecord<'_>) -> Option<schema::EntryAction> {
         let url = self.url.as_ref()?;
-        let shown = self.visible.as_ref().is_none_or(|visible| visible.call(record));
-        Some(schema::EntryAction {
+        if self.visible.as_ref().is_some_and(|visible| !visible.call(record)) {
+            return None;
+        }
+        safe_url(url, record).map(|url| schema::EntryAction {
             action: self.to_schema(),
-            state: safe_url(url, record)
-                .filter(|_| shown)
-                .map(|url| schema::RecordActionState {
-                    url: Some(url),
-                    ..schema::RecordActionState::default()
-                }),
+            state: Some(schema::RecordActionState {
+                url: Some(url),
+                ..schema::RecordActionState::default()
+            }),
         })
     }
 
@@ -284,13 +285,14 @@ pub(super) struct ResourceUrlParts<U> {
 }
 
 impl<R: ModelResource> ResourceUrlAction<R> {
-    /// An action labelled `label` that opens the URL that `url_with` gives the user.
-    pub fn new(label: impl Into<String>) -> Self {
-        let label = label.into();
+    /// An action labelled `label`, that
+    /// opens the URL that `url_with` gives the user.
+    pub fn new(label: impl Into<Label>) -> Self {
+        let label: Label = label.into();
         Self {
-            name: names::kebab(&label),
+            name: names::kebab(&label.english()),
             trigger: Trigger {
-                label: Some(label.into()),
+                label: Some(label),
                 ..Trigger::default()
             },
             url: None,
@@ -383,7 +385,7 @@ mod tests {
 
     use super::*;
     use crate::Icon;
-    use crate::entries::tests::ready;
+    use crate::ready::ready;
 
     struct Post {
         slug: &'static str,
@@ -407,6 +409,7 @@ mod tests {
 
     #[test]
     fn the_name_is_the_label_in_kebab_case() {
+        assert_eq!(UrlAction::<Post>::new("Calendar").name(), "calendar");
         assert_eq!(UrlAction::<Post>::new("View on blog").name(), "view-on-blog");
         assert_eq!(UrlAction::<Post>::new("  Préview — draft ").name(), "préview-draft");
         assert_eq!(UrlAction::<Post>::new("Open on GitHub").name(), "open-on-git-hub");

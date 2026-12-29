@@ -2,21 +2,30 @@ use std::any::TypeId;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use laravel::db::Builder;
 use laravel::http::Request;
+use laravel::model::Model;
 use serde_json::Value;
 
 use super::mounted::current_name;
-use super::{AnyPanel, HomeUrl};
+use super::{AnyPanel, HomeUrl, RowsPlace};
+use crate::accounts::LOGIN_PATH;
 use crate::action::PageActions;
+use crate::boot::short_name;
 use crate::console::PanelSsr;
 use crate::form::{Field, item_form_fields};
+use crate::global_search::SearchText;
 use crate::hash::content_hash;
 use crate::http::middleware::request_user;
+use crate::model_type::ModelType;
 use crate::page::{AnyPage, Page, PanelPage, Registered};
 use crate::plugin::{AssetModule, Stylesheet};
 use crate::records::{ResourceError, UserRecords};
-use crate::resource::{Resource, ResourceIdentity};
+use crate::resource::engine::managers::RelatedResource;
+use crate::resource::engine::writes::EditForm;
+use crate::resource::{ModelQuery, Resource, ResourceIdentity};
 use crate::theme::Preset;
+use crate::workplace::Workplace;
 use crate::{PanelUser, i18n, schema, tenancy};
 
 impl<U> AnyPanel<U> {
@@ -30,6 +39,26 @@ impl<U> AnyPanel<U> {
         match &self.domain {
             Some(domain) => format!("{}{}", domain.to_ascii_lowercase(), self.path),
             None => self.path.to_string(),
+        }
+    }
+
+    pub(crate) fn rows_place(&self) -> RowsPlace {
+        RowsPlace {
+            path: self.path.to_string(),
+            shared_key: match &self.domain {
+                Some(_) => self.channel_path(),
+                None => format!("*{}", self.path),
+            },
+            shares_path: Arc::clone(&self.shares_path),
+        }
+    }
+
+    // Where the rows of one user's saved views and dashboard layouts are, which each tenant keeps apart.
+    pub(crate) fn user_rows_scope(&self) -> String {
+        let place = self.rows_place();
+        match tenancy::current_key().filter(|_| self.tenancy.is_enabled()) {
+            Some(key) => format!("{}/{key}", place.key()),
+            None => place.key().to_owned(),
         }
     }
 
@@ -49,7 +78,10 @@ impl<U> AnyPanel<U> {
     }
 
     pub(crate) fn trans(&self, key: &str, replacements: &[(&str, &dyn Display)]) -> String {
-        i18n::replace(self.localization.translator.message(&i18n::locale(), key), replacements)
+        i18n::replace(
+            &self.localization.translator.message(&i18n::locale(), key),
+            replacements,
+        )
     }
 
     pub(crate) fn trans_choice(&self, key: &str, count: usize) -> String {
@@ -58,7 +90,7 @@ impl<U> AnyPanel<U> {
             .localization
             .translator
             .plural_message(&i18n::locale(), key, counted);
-        i18n::replace(message, &[("count", &count)])
+        i18n::replace(&message, &[("count", &count)])
     }
 
     // Where the browser loads the messages of the request's locale, at their hash. The panel's path holds no tenant, so
@@ -70,11 +102,17 @@ impl<U> AnyPanel<U> {
     fn catalog_url_of(&self, locale: &str) -> String {
         let module = self.localization.translator.module(locale);
         let hash = module.map_or("", |module| &module.hash);
-        format!("{}/lang/{locale}.js?id={hash}", self.path)
+        format!("{}/lang/{locale}.js?id={hash}", self.url_prefix())
+    }
+
+    // What a page's path follows. A panel at a host's root has nothing there, since a browser reads `//posts` as the
+    // host `posts`.
+    pub(crate) fn url_prefix(&self) -> &str {
+        self.path.trim_end_matches('/')
     }
 
     pub(crate) fn base_path(&self) -> String {
-        format!("{}{}", self.path, self.tenant_path().unwrap_or_default())
+        format!("{}{}", self.url_prefix(), self.tenant_path().unwrap_or_default())
     }
 
     /// The path of one of the panel's pages under the request's tenant, which the sidebar, the breadcrumbs and a
@@ -129,7 +167,7 @@ impl<U> AnyPanel<U> {
         &self.localization.locale
     }
 
-    /// The tags of the locales that the panel has messages for, `en` among them.
+    /// The tags of the locales that the panel has messages for, including `en` and `vi`.
     pub fn locales(&self) -> Vec<&str> {
         self.localization.translator.locales()
     }
@@ -143,6 +181,62 @@ impl<U> AnyPanel<U> {
     /// `TypeId::of::<Team>()`.
     pub fn tenant_model(&self) -> Option<TypeId> {
         self.tenancy.model().map(|(model, _)| model)
+    }
+
+    /// Runs `work` in the panel under `tenant`, for code that no request of the panel runs, such as a
+    /// command or a scheduled task: a resource's `scoped_query` and [`tenancy::key`] reach the tenant as a
+    /// request's do, and the jobs that `work` dispatches carry it. Nobody's access is checked.
+    ///
+    /// ```ignore
+    /// let panel = halogen::panel::<User>().await?;
+    /// for store in Store::query().get().await? {
+    ///     panel.in_tenant(&store, async || remind(&store).await).await?;
+    /// }
+    /// ```
+    ///
+    /// [`panel`](crate::panel) gives the first panel of the users `U` outside a request. For another,
+    /// resolve it by its ID, as `laravel::resolve::<Panel<User, Write>>().await?`.
+    ///
+    /// # Errors
+    ///
+    /// Fails in a panel without tenants or with those of another model, as `work` fails, and before it runs
+    /// `work` where the context is under a tenant already: in a request or a job of one, inside another
+    /// `in_tenant`, or beside one that runs at the same time. Everything that shares the context shares the
+    /// tenant, so run one after the other, and wait for each task that `work` spawns.
+    pub async fn in_tenant<T: tenancy::Tenant, R>(
+        &self,
+        tenant: &T,
+        work: impl AsyncFnOnce() -> laravel::Result<R>,
+    ) -> laravel::Result<R>
+    where
+        U: PanelUser,
+    {
+        let Some((model, name)) = self.tenancy.model() else {
+            return Err(laravel::Error::msg(format!(
+                "the panel `{}` has no tenants: name them with `.tenant::<{}>()`",
+                self.id(),
+                short_name::<T>()
+            )));
+        };
+        if model != TypeId::of::<T>() {
+            return Err(laravel::Error::msg(format!(
+                "the panel `{}` has `{name}` tenants, not `{}`",
+                self.id(),
+                short_name::<T>()
+            )));
+        }
+        let tenant = tenancy::Identified::of(tenant, self.tenancy.attribute())?;
+        Workplace::of(self, Some(tenant.clone()))
+            .scope_alone(work())
+            .await
+            .unwrap_or_else(|current| {
+                Err(laravel::Error::msg(format!(
+                    "the context is under the tenant `{}` already, so `in_tenant` can't enter `{}`: run one tenant \
+                     after the other",
+                    current.id(),
+                    tenant.id()
+                )))
+            })
     }
 
     /// Who each of the panel's resources is, its plugins' among them, in the order they registered.
@@ -162,14 +256,20 @@ impl<U> AnyPanel<U> {
     where
         U: PanelUser,
     {
-        let resource = match self.find_at(path) {
-            Ok(resource) => Arc::clone(resource),
-            Err(_) => {
-                let (parent, key, slug) = crate::page::parse_record_page_path(path).ok_or(ResourceError::NotFound)?;
-                self.nested_at(user, self.find_at(parent)?, &key, slug).await?
-            }
-        };
-        Ok(UserRecords::open(self, user, resource))
+        Ok(UserRecords::open(self, user, self.reached(user, path).await?))
+    }
+
+    // The resource at `path`, as a program reaches it: a resource without pages too, and a nested one under its parent
+    // record alone.
+    pub(crate) async fn reached(&self, user: &U, path: &str) -> Result<Arc<dyn Resource<U>>, ResourceError>
+    where
+        U: PanelUser,
+    {
+        if let Ok(resource) = self.find_at(path) {
+            return Ok(Arc::clone(resource));
+        }
+        let (parent, key, slug) = crate::page::parse_record_page_path(path).ok_or(ResourceError::NotFound)?;
+        Ok(self.nested_at(user, self.find_at(parent)?, &key, slug).await?)
     }
 
     /// Whether the panel registered the resource `R`.
@@ -189,7 +289,15 @@ impl<U> AnyPanel<U> {
             .any(|plugin| plugin.type_id == TypeId::of::<P>())
     }
 
-    pub(crate) fn resource_of(&self, model: TypeId) -> Option<&Arc<dyn Resource<U>>> {
+    // The forms that the resources save their records with.
+    pub(crate) fn edit_forms(&self) -> impl Iterator<Item = EditForm<'_>> {
+        self.resources
+            .iter()
+            .filter_map(|resource| resource.writes()?.edit_form())
+    }
+
+    pub(crate) fn resource_of(&self, model: impl Into<TypeId>) -> Option<&Arc<dyn Resource<U>>> {
+        let model = model.into();
         self.resources
             .iter()
             .find(|resource| resource.identity().model() == model)
@@ -197,6 +305,26 @@ impl<U> AnyPanel<U> {
 }
 
 impl<U: PanelUser> AnyPanel<U> {
+    /// A query of the records that `user` reaches through the resource of the model `M`, for code that knows the model
+    /// alone, as a resource's own `scoped_query` is: those that its `query` hook keeps, in the request's tenant. The
+    /// policy's `view` still says which of them the user may see, as [`record_links`](crate::record_links) answers.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the panel has no resource of `M`, or only one nested under a parent record.
+    pub fn scoped_query<M: Model>(&self, user: &U) -> laravel::Result<Builder<M>> {
+        self.unnested_resource_of(TypeId::of::<M>())
+            .and_then(|resource| resource.authorization().scoped_query(user))
+            .map(ModelQuery::downcast)
+            .ok_or_else(|| {
+                laravel::Error::msg(format!(
+                    "the panel `{}` has no resource of `{}`",
+                    self.id(),
+                    short_name::<M>()
+                ))
+            })
+    }
+
     pub(crate) async fn resolve_locale(&self, request: &Request) -> laravel::Result<&str> {
         let user = match self.localization.locale_resolver {
             Some(_) => request_user::<U>(request).await?,
@@ -320,6 +448,15 @@ impl<U: PanelUser> AnyPanel<U> {
         )
     }
 
+    pub(crate) fn search_text<'a>(&self, text: &'a str) -> SearchText<'a> {
+        let is_phrase = self
+            .features
+            .global_search
+            .as_ref()
+            .is_some_and(|search| search.is_phrase);
+        SearchText { text, is_phrase }
+    }
+
     pub(crate) fn brand(&self) -> &str {
         self.branding.name.as_deref().unwrap_or_default()
     }
@@ -348,11 +485,23 @@ impl<U: PanelUser> AnyPanel<U> {
         match (&self.domain, &self.tenancy.domain) {
             (Some(_), _) => match (self.root)() {
                 Ok(root) => format!("{}{path}", root.trim_end_matches('/')),
-                Err(_) => laravel::url::to(&format!("{}{path}", self.path)),
+                Err(_) => laravel::url::to(&format!("{}{path}", self.url_prefix())),
             },
-            (None, Some(_)) => format!("{}{}{path}", laravel::config().app.url.trim_end_matches('/'), self.path),
-            (None, None) => laravel::url::to(&format!("{}{path}", self.path)),
+            (None, Some(_)) => self.canonical_url(path),
+            (None, None) => laravel::url::to(&format!("{}{path}", self.url_prefix())),
         }
+    }
+
+    // At `APP_URL`'s origin whatever the request names, on the panel's domain if it has one. What an identity provider
+    // signs for the panel names it, and the application may answer on the host of another of the provider's servers.
+    pub(crate) fn canonical_url(&self, path: &str) -> String {
+        let origin = crate::url::app_origin(self.domain.as_deref());
+        format!("{origin}{}{path}", self.url_prefix())
+    }
+
+    // Where a person opens the panel, which a command prints.
+    pub(crate) fn address(&self) -> String {
+        crate::url::app_address(self.domain.as_deref(), self.url_prefix())
     }
 
     pub(crate) fn is_outside_tenant(&self) -> bool {
@@ -370,7 +519,7 @@ impl<U: PanelUser> AnyPanel<U> {
 
     pub(crate) fn login_url(&self) -> String {
         match self.auth.login {
-            Some(_) => self.root_url(&format!("/{}", self.auth.slugs.login)),
+            Some(_) => self.root_url(LOGIN_PATH),
             None => self.root_url(""),
         }
     }
@@ -410,13 +559,18 @@ impl<U: PanelUser> AnyPanel<U> {
             .ok_or_else(|| laravel::abort(404))
     }
 
-    // A cluster's resource is found under the cluster's prefix alone, and a nested one under its parent record alone.
+    // The resource whose pages are at `slug`. A cluster's resource is found under the cluster's prefix alone, a nested
+    // one under its parent record alone, and one without pages not at all.
     pub(crate) fn find(&self, slug: &str) -> laravel::Result<&Arc<dyn Resource<U>>> {
         let path = match crate::cluster::current() {
             Some(cluster) => format!("{cluster}/{slug}"),
             None => slug.to_owned(),
         };
-        self.find_at(&path)
+        let resource = self.find_at(&path)?;
+        if !resource.identity().has_pages() {
+            return Err(laravel::abort(404));
+        }
+        Ok(resource)
     }
 
     fn find_at(&self, path: &str) -> laravel::Result<&Arc<dyn Resource<U>>> {
@@ -494,6 +648,7 @@ impl<U: PanelUser> AnyPanel<U> {
         nested: &Arc<dyn Resource<U>>,
         owner: crate::ErasedRecord<'static>,
     ) -> laravel::Result<Arc<dyn Resource<U>>> {
+        let owner = crate::resource::outside_trash(parent, owner)?;
         let path = format!("{}/{}", parent.identity().slug(), crate::resource::key_segment(key));
         crate::resource::bind_parent(
             nested.identity().slug(),
@@ -511,10 +666,11 @@ impl<U: PanelUser> AnyPanel<U> {
                 url: Some(self.link(&format!("/{path}"))),
             },
         ]);
-        Arc::clone(nested).nest(crate::resource::ParentRecord {
+        nested.nest(crate::resource::ParentRecord {
             record: owner,
             path,
             breadcrumbs: breadcrumbs.collect(),
+            is_managed: false,
         })
     }
 
@@ -522,11 +678,27 @@ impl<U: PanelUser> AnyPanel<U> {
         self.unnested_resource_of(nested.identity().parent_model()?)
     }
 
+    pub(crate) fn managed_resource_of(&self, model: impl Into<TypeId>) -> Option<RelatedResource<'_, U>> {
+        let resource = &**self.resource_of(model)?;
+        Some(RelatedResource {
+            resource,
+            parent: self.parent_of(resource).map(|parent| &**parent),
+        })
+    }
+
     // Its URLs name no parent record.
-    pub(crate) fn unnested_resource_of(&self, model: TypeId) -> Option<&Arc<dyn Resource<U>>> {
+    pub(crate) fn unnested_resource_of(&self, model: impl Into<TypeId>) -> Option<&Arc<dyn Resource<U>>> {
+        let model = model.into();
         self.resources
             .iter()
             .find(|r| r.identity().model() == model && r.identity().parent_model().is_none())
+    }
+
+    // As `unnested_resource_of`, of the model whose morph name is `morph`.
+    pub(crate) fn unnested_resource_named(&self, morph: &str) -> Option<&Arc<dyn Resource<U>>> {
+        self.resources
+            .iter()
+            .find(|r| r.identity().morph_name() == Some(morph) && r.identity().parent_model().is_none())
     }
 
     pub(crate) fn nested_resource_of(&self, parent: &dyn Resource<U>, model: TypeId) -> Option<&Arc<dyn Resource<U>>> {
@@ -537,7 +709,7 @@ impl<U: PanelUser> AnyPanel<U> {
 
     // Whatever the user may see of them: their query scopes bound the records that a write may choose.
     pub(crate) fn related_resources(&self, resource: &dyn Resource<U>) -> Vec<(&'static str, &dyn Resource<U>)> {
-        let items: Vec<(&'static str, TypeId)> = item_form_fields(resource.schema().form_fields())
+        let items: Vec<(&'static str, ModelType)> = item_form_fields(resource.schema().form_fields())
             .into_iter()
             .flat_map(|(_, field)| field.related_models())
             .collect();
@@ -547,10 +719,7 @@ impl<U: PanelUser> AnyPanel<U> {
             .into_iter()
             .chain(morph_models(resource))
             .chain(items)
-            .filter_map(|(field, model)| {
-                let related = self.resources.iter().find(|r| r.identity().model() == model)?;
-                Some((field, &**related))
-            })
+            .filter_map(|(field, model)| Some((field, &**self.resource_of(model)?)))
             .collect()
     }
 
@@ -560,7 +729,7 @@ impl<U: PanelUser> AnyPanel<U> {
             .entry_relations()
             .into_iter()
             .filter_map(|(relation, model)| {
-                let related = self.resources.iter().find(|r| r.identity().model() == model)?;
+                let related = self.resources.iter().find(|r| model == r.identity().model())?;
                 Some((relation, &**related))
             })
             .collect()
@@ -568,7 +737,7 @@ impl<U: PanelUser> AnyPanel<U> {
 
     pub(crate) async fn related(
         &self,
-        user: &U,
+        user: Option<&U>,
         resource: &dyn Resource<U>,
         field: &str,
     ) -> laravel::Result<Option<&dyn Resource<U>>> {
@@ -577,7 +746,7 @@ impl<U: PanelUser> AnyPanel<U> {
             .into_iter()
             .find(|(name, _)| *name == field);
         match related {
-            Some((_, related)) if related.authorization().can_view_any(Some(user)).await? => Ok(Some(related)),
+            Some((_, related)) if related.authorization().can_view_any(user).await? => Ok(Some(related)),
             _ => Ok(None),
         }
     }
@@ -600,6 +769,7 @@ impl<U> AnyPanel<U> {
             bound: self.bound.clone(),
             domain: self.domain.clone(),
             path: self.path.clone(),
+            shares_path: Arc::default(),
             renderer: self.renderer,
             has_ui: self.has_ui,
             resources: self.resources.clone(),
@@ -616,7 +786,7 @@ impl<U> AnyPanel<U> {
             access: self.access.clone(),
             auth: self.auth.clone(),
             branding: self.branding.clone(),
-            layout: self.layout,
+            layout: self.layout.clone(),
             navigation: self.navigation.clone(),
             localization: self.localization.clone(),
             notifications: self.notifications.clone(),
@@ -632,7 +802,7 @@ impl<U> AnyPanel<U> {
 }
 
 /// The models that the polymorphic relations of `resource`'s form may hold, by key field.
-pub(crate) fn morph_models<U>(resource: &dyn Resource<U>) -> Vec<(&'static str, TypeId)> {
+pub(crate) fn morph_models<U>(resource: &dyn Resource<U>) -> Vec<(&'static str, ModelType)> {
     let fields = resource.schema().form_fields();
     fields
         .into_iter()

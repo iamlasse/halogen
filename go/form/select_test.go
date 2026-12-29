@@ -3,9 +3,11 @@ package form_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
+	"go.laravel.com/db"
 	"go.laravel.com/validation"
 
 	"halogenhq.dev/halogen/form"
@@ -39,7 +41,11 @@ func TestAMultipleSelectRefusesMoreItemsThanItProcesses(t *testing.T) {
 		"500 by default": {channels, 500, false},
 		"over 500":       {channels, 501, true},
 		"a cap of two":   {func(i *issue) *form.Select { return channels(i).MaxItemsForProcessing(2) }, 3, true},
-		"no cap":         {func(i *issue) *form.Select { return channels(i).WithoutMaxItemsForProcessing() }, 501, false},
+		"a cap of zero":  {func(i *issue) *form.Select { return channels(i).MaxItemsForProcessing(0) }, 1, true},
+		"a list column without Multiple": {func(i *issue) *form.Select {
+			return form.NewSelect(&i.Channels).MaxItems(2).MaxItemsForProcessing(2).Options(form.Option("email", "Email"))
+		}, 3, true},
+		"a raised cap": {func(i *issue) *form.Select { return channels(i).MaxItemsForProcessing(600) }, 501, false},
 		"a single choice": {func(i *issue) *form.Select {
 			return form.NewSelect(&i.Status).MaxItemsForProcessing(2).Options(form.Option("sent", "Sent"))
 		}, 3, false},
@@ -54,8 +60,8 @@ func TestAMultipleSelectRefusesMoreItemsThanItProcesses(t *testing.T) {
 func TestARelationshipSelectOffersItsOptionFormsAndItsTable(t *testing.T) {
 	bound, err := bindForm(t, func(s *story) *form.Form {
 		return form.New(
-			form.NewSelect(&s.AuthorID).Relationship(&s.Author, "name").CreateOptionForm().EditOptionForm(),
-			form.NewBelongsToManySelect(&s.Editors, "name").CreateOptionForm().TableSelect(),
+			form.NewSelect(&s.AuthorID).Relationship(&s.Author, &s.Author.Name).CreateOptionForm().EditOptionForm(),
+			form.NewBelongsToManySelect(&s.Editors, func(a *author) *string { return &a.Name }).CreateOptionForm().TableSelect(),
 		)
 	})
 	if err != nil {
@@ -83,7 +89,46 @@ func TestARelationshipSelectOffersItsOptionFormsAndItsTable(t *testing.T) {
 			return form.New(form.NewSelect(&s.Status).Options(form.Option("draft", "Draft")).TableSelect())
 		},
 		"whose EditOptionForm can't tell which to edit": func(s *story) *form.Form {
-			return form.New(form.NewBelongsToManySelect(&s.Editors, "name").EditOptionForm())
+			return form.New(form.NewBelongsToManySelect(&s.Editors, func(a *author) *string { return &a.Name }).EditOptionForm())
+		},
+	} {
+		if _, err := bindForm(t, build); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("the error doesn't say %q: %v", want, err)
+		}
+	}
+}
+
+// The join row of a story's editor: whether the editor leads the story.
+type storyEditor struct {
+	Lead bool `json:"lead"`
+}
+
+func TestABelongsToManySelectWritesItsJoinRowsColumns(t *testing.T) {
+	bound, err := bindForm(t, func(s *story) *form.Form {
+		return form.New(form.NewBelongsToManySelect(&s.Editors, func(a *author) *string { return &a.Name }).PivotData(storyEditor{Lead: true}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bound.Inputs[0].Link.Pivot; !reflect.DeepEqual(got, db.Values{"lead": true}) {
+		t.Errorf("the editors' select writes %v in each join row", got)
+	}
+	bound, err = bindForm(t, func(s *story) *form.Form {
+		return form.New(form.NewBelongsToManySelect(&s.Editors, func(a *author) *string { return &a.Name }))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bound.Inputs[0].Link.Pivot; got != nil {
+		t.Errorf("a select without PivotData writes %v in each join row", got)
+	}
+
+	for want, build := range map[string]func(s *story) *form.Form{
+		"the status select writes join-row columns with PivotData, which only a NewBelongsToManySelect links: remove PivotData": func(s *story) *form.Form {
+			return form.New(form.NewSelect(&s.Status).Options(form.Option("draft", "Draft")).PivotData(storyEditor{}))
+		},
+		"the editors select: its PivotData takes a bool: take a struct with a field for each column of the join table that it writes": func(s *story) *form.Form {
+			return form.New(form.NewBelongsToManySelect(&s.Editors, func(a *author) *string { return &a.Name }).PivotData(true))
 		},
 	} {
 		if _, err := bindForm(t, build); err == nil || !strings.Contains(err.Error(), want) {
@@ -94,7 +139,7 @@ func TestARelationshipSelectOffersItsOptionFormsAndItsTable(t *testing.T) {
 
 func TestACreateOptionFormWithBindsItsOwnFormOverTheRelatedModel(t *testing.T) {
 	bound, err := bindForm(t, func(s *story) *form.Form {
-		return form.New(form.NewSelect(&s.AuthorID).Relationship(&s.Author, "name").
+		return form.New(form.NewSelect(&s.AuthorID).Relationship(&s.Author, &s.Author.Name).
 			CreateOptionFormWith(func(a *author) *form.Form { return form.New(form.NewTextInput(&a.Name).Required()) }))
 	})
 	if err != nil {
@@ -110,7 +155,7 @@ func TestACreateOptionFormWithBindsItsOwnFormOverTheRelatedModel(t *testing.T) {
 
 	for want, build := range map[string]func(s *story) *form.Form{
 		"the author_id select's CreateOptionFormWith builds a form of form_test.story, but the select chooses records of form_test.author: take a *author": func(s *story) *form.Form {
-			return form.New(form.NewSelect(&s.AuthorID).Relationship(&s.Author, "name").
+			return form.New(form.NewSelect(&s.AuthorID).Relationship(&s.Author, &s.Author.Name).
 				CreateOptionFormWith(func(other *story) *form.Form { return form.New(form.NewTextInput(&other.Title)) }))
 		},
 		"the status select has an option form, which creates or edits a related record: call Relationship": func(s *story) *form.Form {

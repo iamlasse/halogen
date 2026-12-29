@@ -1,6 +1,6 @@
 # A resource under tenants and in several panels
 
-What a resource declares about its tenant, what a feature must keep to it, and how one definition serves more than one panel. The panel's own side, the tenant's routes, its identification, its domains and its billing, is in the packages skill's [tenants.md](../../writing-laravel-rust-packages/references/tenants.md).
+What a resource declares about its tenant, what a feature must keep to it, and how one definition serves more than one panel. The panel's own side, the tenant's routes, its identification, its domains and its billing, is in the packages skill's [tenants.md](../../writing-halogen-rust-packages/references/tenants.md).
 
 ## Ownership
 
@@ -53,6 +53,5 @@ Never compare a panel's ID or its path as a string.
 - A link inside a panel uses `url`, and a link into another panel `url_in::<Write>(..)`.
 - A handler is generic over the panel, so both panels route it under their own paths.
 - `resources_with(|resource, additions| ..)` adds actions and columns to every resource of one panel, as a plugin does. The resource's policy still decides.
-- The labels that a panel names differently come from a catalog that it adds with `.catalog::<C>()`.
 
 The Forge has both panels: the staff's `/admin` (`rust/examples/demo/src/admin/`) and the contributors' `/write` (`rust/examples/demo/src/write/`).

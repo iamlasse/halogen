@@ -1,78 +1,102 @@
 <script setup lang="ts">
-import { colorClass, type ActionItem, type RecordActionState, type Resource } from '@halogenhq/core';
+import type { ActionItem, RecordActionState, Resource } from '@halogenhq/core';
 import { actionsOf } from '@halogenhq/core/action-run';
+import { blankListDescription, blankListIcon } from '@halogenhq/core/table';
+import { usePage } from '@inertiajs/vue3';
 import { InboxIcon, SearchXIcon } from '@lucide/vue';
 import { computed } from 'vue';
-import ResourceHeaderActions from '@/components/actions/resource-header-actions.vue';
-import CreateLink from '@/components/create-link.vue';
-import { controlSurface } from '@/components/fields/control-state';
+import { ResourceHeaderActions } from '@/components/actions/header-actions';
+import CreateButton from '@/components/create-button.vue';
 import HostComponent from '@/components/host-component.vue';
 import Icon from '@/components/icon.vue';
-import Button from '@/components/ui/button.vue';
-import RenderHook from '@/components/render-hook.vue';
-import { cn } from '@/lib/cn';
+import { Button } from '@/components/patterns/button';
+import EmptyState from '@/components/patterns/empty-state.vue';
+import { RenderHook } from '@/components/render-hook';
 import { useTranslator } from '@/lib/i18n';
+import { usePanel } from '@/lib/panel-context';
 
-// What a list shows when it holds no records: the resource's own component, or its icon, a heading, what it says of
-// the records, and what the table offers from there — its New button, or the actions it names.
-const { resource, narrowed, createUrl, headerActions, states, onReset } = defineProps<{
+const { resource, tab, isBlank, canCreate, headerActions } = defineProps<{
     resource: Resource;
     // A search or a filter narrows the list, so records may exist but not match: it offers Reset instead.
     narrowed: boolean;
-    createUrl: string | null;
+    // The label of the tab that holds none, unless it is the one that the list opens on.
+    tab: string | undefined;
+    // The resource has no record yet, so its New button stands here rather than in the page's header.
+    isBlank: boolean;
+    canCreate: boolean;
+    isSimple: boolean;
     // The empty state offers those that the table names.
     headerActions: ActionItem[];
     states: Record<string, RecordActionState>;
-    onReset: () => void;
 }>();
-
+defineEmits<{ reset: [] }>();
 const t = useTranslator();
+const panel = usePanel();
+const page = usePage();
 const table = computed(() => resource.table);
 const label = computed(() => resource.pluralModelLabel);
-const component = computed(() => table.value.emptyStateComponent);
-// The page's header holds the actions' shortcuts.
-const actions = computed<ActionItem[]>(() =>
+const actions = computed(() =>
     actionsOf(headerActions)
         .filter((action) => table.value.emptyStateActions?.includes(action.name))
+        // The page's header holds the actions' shortcuts.
         .map((action) => ({ ...action, keyBindings: undefined })),
 );
-const own = computed(() => !narrowed && component.value);
 const heading = computed(() =>
-    narrowed
-        ? t('table.no_results.heading', { label: label.value })
-        : (table.value.emptyStateHeading ?? t('table.empty_state.heading', { label: label.value })),
+    tab
+        ? t('table.empty_state.heading_in_tab', { label: label.value, tab })
+        : t(isBlank ? 'table.empty_state.heading_blank' : 'table.empty_state.heading', { label: label.value }),
 );
-const description = computed(() => (narrowed ? t('table.no_results.description') : table.value.emptyStateDescription));
+const creates = computed(() => isBlank && canCreate);
+const icon = computed(() =>
+    isBlank ? blankListIcon(resource, panel.value.navigation, page.url) : table.value.emptyStateIcon,
+);
+const description = computed(
+    () =>
+        table.value.emptyStateDescription ??
+        (creates.value && !table.value.emptyStateHeading
+            ? blankListDescription(t, resource, panel.value.locale)
+            : undefined),
+);
 </script>
 
 <template>
-    <template v-if="own">
-        <HostComponent :name="component!.component" :props="{ props: component!.props }" />
+    <EmptyState
+        v-if="narrowed"
+        :title="t('table.no_results.heading', { label })"
+        title-as="p"
+        :description="t('table.no_results.description')"
+    >
+        <template #icon><SearchXIcon /></template>
+        <template #actions>
+            <Button variant="outline" @click="$emit('reset')">{{ t('table.no_results.clear') }}</Button>
+        </template>
+    </EmptyState>
+    <template v-else-if="table.emptyStateComponent">
+        <HostComponent
+            :name="table.emptyStateComponent.component"
+            :props="{ props: table.emptyStateComponent.props }"
+        />
         <RenderHook hook="tableEmptyStateEnd" />
     </template>
-    <div v-else data-halogen-empty-state="" class="flex flex-col items-center gap-2 px-4 py-10 text-center">
-        <div class="mb-2 flex size-12 items-center justify-center rounded-full bg-muted text-muted-foreground">
-            <SearchXIcon v-if="narrowed" aria-hidden="true" class="size-6" />
-            <Icon v-else-if="table.emptyStateIcon" :name="table.emptyStateIcon" aria-hidden="true" class="size-6" />
-            <InboxIcon v-else aria-hidden="true" class="size-6" />
-        </div>
-        <p class="font-medium">{{ heading }}</p>
-        <p v-if="narrowed || table.emptyStateDescription" class="max-w-sm text-sm text-muted-foreground">
-            {{ description }}
-        </p>
-        <Button v-if="narrowed" variant="outline" :class="cn('mt-2 h-control', controlSurface)" @click="onReset">
-            {{ t('table.no_results.clear') }}
-        </Button>
-        <div v-else-if="createUrl || actions.length > 0" class="mt-2 flex flex-wrap items-center justify-center gap-3">
-            <ResourceHeaderActions v-if="actions.length > 0" :resource="resource" :actions="actions" :states="states" />
-            <Button v-if="createUrl" :class="cn('h-control', colorClass('primary', 'solid'))">
-                <template #render="{ props }">
-                    <CreateLink v-bind="props" :href="createUrl">{{
-                        t('resources.actions.new', { label: resource.modelLabel })
-                    }}</CreateLink>
+    <EmptyState v-else :title="table.emptyStateHeading ?? heading" title-as="p" :description="description">
+        <template #icon>
+            <Icon v-if="icon" :name="icon" />
+            <InboxIcon v-else />
+        </template>
+        <template v-if="actions.length > 0 || creates" #actions>
+            <ResourceHeaderActions
+                v-if="actions.length > 0"
+                :resource="resource"
+                :actions="actions"
+                :states="states"
+                class="w-full justify-center"
+            >
+                <template v-if="creates" #primary>
+                    <CreateButton :resource="resource" :is-simple="isSimple" />
                 </template>
-            </Button>
-        </div>
-        <RenderHook v-if="!narrowed" hook="tableEmptyStateEnd" />
-    </div>
+            </ResourceHeaderActions>
+            <CreateButton v-else-if="creates" :resource="resource" :is-simple="isSimple" />
+        </template>
+        <template #end><RenderHook hook="tableEmptyStateEnd" /></template>
+    </EmptyState>
 </template>

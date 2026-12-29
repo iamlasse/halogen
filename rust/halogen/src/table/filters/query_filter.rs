@@ -1,10 +1,12 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use schemars::Schema;
 
 use super::custom::{FilterInput, Indicator, input};
 use crate::action::Input;
-use crate::form::{Form, json_schema};
+use crate::form::{FieldAccess, Form, json_schema};
 use crate::model_column::HasQuery;
 use crate::schema;
 use crate::table::callback::{Argument, QueryClosure};
@@ -45,6 +47,7 @@ pub struct QueryFilter<M, I = bool> {
     model: PhantomData<fn() -> (M, I)>,
 }
 
+#[derive(Clone)]
 struct QueryFilterSpec {
     filter: Filter,
     toggle: bool,
@@ -63,7 +66,7 @@ impl<M, I> std::fmt::Debug for QueryFilter<M, I> {
 
 impl<M> QueryFilter<M> {
     /// The checkbox that reads `filter[name]`, which keeps the records that its
-    /// [`query_with`](Self::query_with) keeps while it is on.
+    /// [`scope`](Self::scope) or [`query_with`](Self::query_with) keeps while it is on.
     pub fn new(name: &'static str) -> Self {
         Self {
             spec: QueryFilterSpec {
@@ -107,8 +110,21 @@ impl<M> QueryFilter<M> {
 }
 
 impl<M: HasQuery> QueryFilter<M> {
+    /// Keeps the records that `scope` keeps of the model's query while the filter is on, as in
+    /// `scope(|query| query.filter(Product::stock.lt(10)))`, or `scope(Post::trending)` for a scope of
+    /// the model.
+    /// Beside [`query_with`](Self::query_with), both apply, in the order of the calls.
+    pub fn scope<F>(mut self, scope: F) -> Self
+    where
+        F: Fn(M::Query) -> M::Query + Send + Sync + 'static,
+    {
+        self.spec.filter.set_closure(QueryClosure::scope(scope));
+        self
+    }
+
     /// Keeps the records that `query` keeps of the model's query for the panel's user while the
     /// filter is on, as in `query_with(|query, user: &User| query.filter(Post::user_id.eq(user.id)))`.
+    /// Beside [`scope`](Self::scope), both apply, in the order of the calls.
     pub fn query_with<U, F>(mut self, query: F) -> Self
     where
         U: Send + Sync + 'static,
@@ -185,19 +201,22 @@ impl FilterSpec for QueryFilterSpec {
     }
 
     fn constraint(&self, value: &FilterValue) -> Option<Constraint> {
-        let applies = match &self.input {
-            Some(input) => value.fields().is_some() && input.decodes(value),
-            None => value.is_on(),
+        let value = match &self.input {
+            Some(input) => input
+                .read(value)
+                .filter(|_| value.fields().is_some() && input.decodes(value))?,
+            None => value.is_on().then_some(Cow::Borrowed(value))?,
         };
-        if applies {
-            self.filter.queried(Argument::Value(value.clone()))
-        } else {
-            None
-        }
+        self.filter.queried(Argument::Value(value.into_owned()))
     }
 
     fn input(&self) -> Option<&FilterInput> {
         self.input.as_ref()
+    }
+
+    fn for_fields(&self, access: &FieldAccess) -> Option<Arc<dyn FilterSpec>> {
+        let input = Some(self.input.as_ref()?.with_access(access));
+        Some(Arc::new(Self { input, ..self.clone() }))
     }
 
     fn json_schema(&self) -> Schema {

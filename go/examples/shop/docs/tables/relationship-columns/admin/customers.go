@@ -2,11 +2,27 @@ package admin
 
 import (
 	"context"
+	"time"
+
+	"go.laravel.com/numeric"
 
 	"halogenhq.dev/halogen/table"
 
 	"shop/models"
 )
+
+//#region tables/relationship-columns/list
+
+// OrderNumbersTable lists the customers with the numbers of their orders,
+// the first two of them and a count of the rest.
+func OrderNumbersTable(c *models.Customer) *table.Table {
+	return table.New(
+		table.NewTextColumn(&c.Name),
+		table.NewRelationshipTextColumn(&c.Orders, func(o *models.Order) *string { return &o.Number }).Label("Orders").LimitList(2),
+	)
+}
+
+//#endregion tables/relationship-columns/list
 
 //#region tables/relationship-columns/3
 
@@ -24,11 +40,23 @@ func OrdersTable(c *models.Customer) *table.Table {
 // SpentTable lists the customers with what their orders came to.
 func SpentTable(c *models.Customer) *table.Table {
 	return table.New(
-		table.NewSumTextColumn(&c.Orders, "total").Label("Spent").Money("USD"),
+		table.NewSumTextColumn(&c.Orders, func(o *models.Order) *numeric.Decimal { return &o.Total }).Label("Spent").Money("USD"),
 	)
 }
 
 //#endregion tables/relationship-columns/5
+
+//#region tables/relationship-columns/sort-total
+
+// BestCustomersTable lets the team sort the customers by what their orders
+// came to.
+func BestCustomersTable(c *models.Customer) *table.Table {
+	return table.New(
+		table.NewSumTextColumn(&c.Orders, func(o *models.Order) *numeric.Decimal { return &o.Total }).Label("Spent").Money("USD").Sortable(),
+	)
+}
+
+//#endregion tables/relationship-columns/sort-total
 
 //#region tables/relationship-columns/6
 
@@ -36,11 +64,26 @@ func SpentTable(c *models.Customer) *table.Table {
 // to.
 func AverageOrderTable(c *models.Customer) *table.Table {
 	return table.New(
-		table.NewAvgTextColumn(&c.Orders, "total").Label("Average order").Money("USD"),
+		table.NewAvgTextColumn(&c.Orders, func(o *models.Order) *numeric.Decimal { return &o.Total }).Label("Average order").Money("USD"),
 	)
 }
 
 //#endregion tables/relationship-columns/6
+
+//#region tables/relationship-columns/max
+
+// OrderDatesTable lists the customers with the dates of their first and
+// their last order.
+func OrderDatesTable(c *models.Customer) *table.Table {
+	placedAt := func(o *models.Order) *time.Time { return &o.PlacedAt }
+
+	return table.New(
+		table.NewMinTextColumn(&c.Orders, placedAt).Label("First order").Date(),
+		table.NewMaxTextColumn(&c.Orders, placedAt).Label("Last order").Date(),
+	)
+}
+
+//#endregion tables/relationship-columns/max
 
 //#region tables/relationship-columns/7
 

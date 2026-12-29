@@ -9,6 +9,8 @@
 //! Every corpus file is built here or listed for Rust in `conformance/parity/known-missing.json`, with the phase that
 //! will build it.
 
+#![cfg(feature = "phone")]
+
 #[path = "../ui/support/mod.rs"]
 mod support;
 
@@ -327,7 +329,7 @@ fn the_builders_build_every_case_of_the_corpus() {
     }
     assert!(
         failures.is_empty(),
-        "the builders no longer build the frozen corpus, whose files never change (see docs/rust/getting-started/compatibility.md): \
+        "the builders differ from the frozen corpus (see docs/prologue/contributing.md#develop): \
          {failures:#?}"
     );
 }

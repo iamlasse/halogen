@@ -1,37 +1,18 @@
-import { modalWidth, type FilterValue, type Width } from '@halogenhq/core';
-import { defersFilters } from '@halogenhq/core/filters';
+import { modalWidth, type FilterValue } from '@halogenhq/core';
+import { defersFilters, DROPDOWN_WIDTHS } from '@halogenhq/core/filters';
+import { XIcon } from 'lucide-react';
 import { useId, useState, type ReactNode } from 'react';
 import { FiltersForm, type FiltersProps } from '@/components/filters/table-filters';
-import { Button } from '@/components/ui/button';
-import { DialogTitle } from '@/components/ui/dialog';
+import { Button } from '@/components/patterns/button';
+import { DialogClose, DialogTitle } from '@/components/ui/dialog';
 import { FilterButton } from '@/components/patterns/filter-button';
-import { ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
+import { DIALOG_BODY, ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { SheetContent } from '@/components/patterns/sheet';
-import { Sheet, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
-const DROPDOWN_WIDTHS: Record<Width, string> = {
-    sm: 'w-sm',
-    md: 'w-md',
-    lg: 'w-lg',
-    xl: 'w-xl',
-    '2xl': 'w-2xl',
-    '3xl': 'w-3xl',
-    '4xl': 'w-4xl',
-    '5xl': 'w-5xl',
-    '6xl': 'w-6xl',
-    '7xl': 'w-7xl',
-    full: 'w-(--available-width)',
-};
-
 export function FiltersPopup({ sheet, ...props }: FiltersProps & { sheet: boolean }) {
-    return sheet || props.layout === 'modal' ? (
-        <FiltersDialog {...props} sheet={sheet} />
-    ) : (
-        <FiltersDropdown {...props} />
-    );
+    return sheet || props.layout === 'modal' ? <FiltersDialog {...props} /> : <FiltersDropdown {...props} />;
 }
 
 function FiltersDropdown(props: FiltersProps) {
@@ -52,7 +33,7 @@ function FiltersDropdown(props: FiltersProps) {
             >
                 <FiltersHeading
                     title={
-                        <h2 id={heading} className="font-medium">
+                        <h2 id={heading} className="text-base font-medium">
                             {t('table.filters.label')}
                         </h2>
                     }
@@ -70,39 +51,36 @@ function FiltersDropdown(props: FiltersProps) {
 }
 
 // On a phone the filters open in a bottom sheet whatever the layout.
-function FiltersDialog({ sheet, ...props }: FiltersProps & { sheet: boolean }) {
+function FiltersDialog(props: FiltersProps) {
     const t = useTranslator();
     const [open, setOpen] = useState(false);
-    const Title = sheet ? SheetTitle : DialogTitle;
-    const form = (
-        <>
-            <FiltersHeading
-                title={<Title className="font-medium">{t('table.filters.label')}</Title>}
-                values={props.values}
-                onReset={props.onReset}
-                className="pe-8"
-            />
-            <FiltersForm {...props} deferred={defersFilters(props.table, 'modal')} onApplied={() => setOpen(false)} />
-        </>
-    );
-    const trigger = (
-        <FilterButton count={Object.keys(props.values).length} aria-haspopup="dialog" onClick={() => setOpen(true)} />
-    );
-
-    if (sheet)
-        return (
-            <Sheet open={open} onOpenChange={setOpen}>
-                {trigger}
-                <SheetContent side="bottom" className="gap-3 overflow-y-auto p-4">
-                    {form}
-                </SheetContent>
-            </Sheet>
-        );
     return (
         <ResponsiveDialog open={open} onOpenChange={setOpen}>
-            {trigger}
-            <ResponsiveDialogContent className={modalWidth(props.table.filtersFormWidth, 'lg')}>
-                {form}
+            <FilterButton
+                count={Object.keys(props.values).length}
+                aria-haspopup="dialog"
+                onClick={() => setOpen(true)}
+            />
+            <ResponsiveDialogContent showCloseButton={false} className={modalWidth(props.table.filtersFormWidth, 'lg')}>
+                <FiltersHeading
+                    title={<DialogTitle>{t('table.filters.label')}</DialogTitle>}
+                    values={props.values}
+                    onReset={props.onReset}
+                    close={
+                        <DialogClose
+                            render={<Button variant="ghost" size="icon-sm" className="-me-1" />}
+                            aria-label={t('layout.close')}
+                        >
+                            <XIcon aria-hidden="true" />
+                        </DialogClose>
+                    }
+                />
+                <FiltersForm
+                    {...props}
+                    deferred={defersFilters(props.table, 'modal')}
+                    onApplied={() => setOpen(false)}
+                    body={DIALOG_BODY}
+                />
             </ResponsiveDialogContent>
         </ResponsiveDialog>
     );
@@ -112,22 +90,24 @@ function FiltersHeading({
     title,
     values,
     onReset,
-    className,
+    close,
 }: {
     title: ReactNode;
     values: Record<string, FilterValue>;
     onReset: () => void;
-    className?: string;
+    // On the heading's row, at its end.
+    close?: ReactNode;
 }) {
     const t = useTranslator();
     return (
-        <div className={cn('flex min-h-8 items-center justify-between gap-2', className)}>
-            {title}
+        <div className="flex min-h-8 items-center gap-2">
+            <div className="me-auto">{title}</div>
             {Object.keys(values).length > 0 && (
-                <Button variant="link" size="sm" className="px-0 text-danger-text" onClick={onReset}>
+                <Button variant="link" size="sm" className="text-destructive last:-me-2.75" onClick={onReset}>
                     {t('table.filters.reset')}
                 </Button>
             )}
+            {close}
         </div>
     );
 }

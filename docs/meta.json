@@ -1,0 +1,22 @@
+{
+  "title": "Docs",
+  "pages": [
+    "prologue",
+    "getting-started",
+    "tutorial",
+    "panels",
+    "resources",
+    "forms",
+    "tables",
+    "infolists",
+    "actions",
+    "widgets",
+    "users",
+    "ai-and-api",
+    "customization",
+    "plugins",
+    "testing",
+    "production",
+    "reference"
+  ]
+}

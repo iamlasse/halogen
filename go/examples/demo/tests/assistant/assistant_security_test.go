@@ -217,7 +217,7 @@ func TestAnActionThatAsksNothingOnThePanelStillWaitsForTheUser(t *testing.T) {
 		t.Fatal("the seed has no pending comment")
 	}
 	halogentest.FakeAssistant(t, client).Script(
-		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "read": "pending"}}),
+		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "tab": "pending"}}),
 	)
 
 	halogentest.NewAssistant(t, client, forgeAssistant, moderator).Send("Approve the pending comments").AssertStatus(schema.MessageStatusAwaitingApproval)
@@ -236,7 +236,7 @@ func TestAnApprovalRunsOnTheRecordsThatItsSelectionMatchedWhenProposed(t *testin
 		t.Fatalf("The Forge has no posts: %v", err)
 	}
 	halogentest.FakeAssistant(t, client).Script(
-		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "read": "pending"}}),
+		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "tab": "pending"}}),
 		halogentest.TextReply("Approved."),
 	)
 	waiting, err := db.Table("comments").WhereIn("post_id", posts).WhereNull("deleted_at").WhereEq("status", "pending").Count(ctx)
@@ -354,18 +354,58 @@ func TestAPolicysRefusalOfTheAssistantsCallIsASecurityEvent(t *testing.T) {
 	events := eventtest.New(client)
 	viewer := tests.Staff(t, client.Context(), models.RoleViewer)
 	halogentest.FakeAssistant(t, client).Script(
-		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "read": "pending"}}),
+		halogentest.CallReply("run-action", map[string]any{"resource": "comments", "action": "approve-selected", "selection": map[string]any{"all": true, "tab": "pending"}}),
 		halogentest.TextReply("I may not."),
 	)
 
 	answer := halogentest.NewAssistant(t, client, forgeAssistant, viewer).Send("Approve the pending comments").
-		AssertToolError("run-action", "Only moderators and editors moderate comments.")
+		AssertToolError("run-action", "Only moderators and editors moderate comments")
 
 	conversation := answer.Message.Metadata.ConversationID
 	halogentest.AssertSecurityEvent(t, events, func(e halogen.AuthorizationDenied) bool {
 		return e.Panel == "/admin" && e.Actor == fmt.Sprint(viewer.ID) && e.Method == http.MethodPost &&
 			e.Path == "/admin/assistant/conversations/"+conversation &&
 			e.Origin.Kind == schema.ActivityOriginKindAssistant && e.Origin.Conversation == conversation
+	})
+}
+
+// A link to the list may carry what isn't the table's, such as an invitation's token.
+func TestASharedListReachesTheProviderAsItsTableAlone(t *testing.T) {
+	client := tests.New(t)
+	moderator := tests.Staff(t, client.Context(), models.RoleModerator)
+	provider := halogentest.FakeAssistant(t, client).Script(
+		halogentest.CallReply("get-shared-context", map[string]any{}),
+		halogentest.TextReply("They wait."),
+	)
+
+	halogentest.NewAssistant(t, client, forgeAssistant, moderator).ShareList("comments", "?tab=pending&invite=7f3a91c2").
+		Send("What waits here?").AssertStatus(schema.MessageStatusCompleted)
+
+	provider.AssertNotPrompted("7f3a91c2")
+}
+
+// The shared context's read succeeds whole, with the issue's refusal inside it, which the log still hears of.
+func TestASharedSelectionsRecordThatThePolicyRefusesIsASecurityEvent(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	events := eventtest.New(client)
+	author := tests.Staff(t, ctx, models.RoleAuthor)
+	issue := models.Issue{PublicationID: tests.Forge(t, ctx).ID, Number: 901, Subject: "Boards of the month"}
+	if err := model.Create(ctx, &issue); err != nil {
+		t.Fatal(err)
+	}
+	provider := halogentest.FakeAssistant(t, client).Script(
+		halogentest.CallReply("get-shared-context", map[string]any{}),
+		halogentest.TextReply("I may not read it."),
+	)
+
+	answer := halogentest.NewAssistant(t, client, forgeAssistant, author).ShareSelection("issues", fmt.Sprint(issue.ID)).
+		Send("What do these issues say?").AssertStatus(schema.MessageStatusCompleted)
+
+	provider.AssertNotPrompted("Boards of the month")
+	conversation := answer.Message.Metadata.ConversationID
+	halogentest.AssertSecurityEvent(t, events, func(e halogen.AuthorizationDenied) bool {
+		return e.Origin.Kind == schema.ActivityOriginKindAssistant && e.Origin.Conversation == conversation
 	})
 }
 
@@ -440,6 +480,27 @@ func TestAnApprovedDeleteOfARecordChangedSinceDeletesNothing(t *testing.T) {
 	staff := halogentest.NewAssistant(t, client, forgeAssistant, editor)
 	asked := staff.Send("Delete that comment").AssertStatus(schema.MessageStatusAwaitingApproval)
 	// A colleague's save while the proposal waits counts in the comment's version, as the edit page's does.
+	if _, err := db.Table("comments").WhereEq("id", comment).Update(ctx, db.Values{"author_name": "Changed since", "lock_version": db.Raw("lock_version + 1")}); err != nil {
+		t.Fatal(err)
+	}
+
+	staff.Approve(asked).AssertToolError("delete-record", "Someone saved the record")
+
+	if !commentExists(t, ctx, comment) {
+		t.Error("the approved delete deleted a comment that changed since its card")
+	}
+}
+
+func TestAnApprovedDeleteWhoseCallSentANullVersionRunsAtTheCards(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	editor, comment := tests.Staff(t, ctx, models.RoleEditor), aForgeComment(t, ctx)
+	halogentest.FakeAssistant(t, client).Script(
+		halogentest.CallReply("delete-record", map[string]any{"resource": "comments", "key": comment, "version": nil}),
+		halogentest.TextReply("It changed."),
+	)
+	staff := halogentest.NewAssistant(t, client, forgeAssistant, editor)
+	asked := staff.Send("Delete that comment").AssertStatus(schema.MessageStatusAwaitingApproval)
 	if _, err := db.Table("comments").WhereEq("id", comment).Update(ctx, db.Values{"author_name": "Changed since", "lock_version": db.Raw("lock_version + 1")}); err != nil {
 		t.Fatal(err)
 	}

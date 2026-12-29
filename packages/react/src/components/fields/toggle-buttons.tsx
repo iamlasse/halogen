@@ -1,10 +1,8 @@
-import { colorClass, errorId, type ActionSize, type FieldProps, type ToggleButtons } from '@halogenhq/core';
+import { colorClass, type ActionSize, type FieldProps, type ToggleButtons } from '@halogenhq/core';
+import { toKey } from '@halogenhq/core/choices';
 import { balancedColumns, choiceLayout, gridColumns } from '@halogenhq/core/grid';
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
-import { toKey } from '@/components/fields/select';
 import { Icon } from '@/components/icon';
-import { FieldError, FieldSet } from '@/components/ui/field';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { body } from '@/lib/body';
@@ -12,14 +10,6 @@ import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
 const sizes: Record<ActionSize, 'sm' | 'default' | 'lg'> = { xs: 'sm', sm: 'sm', md: 'default', lg: 'lg' };
-
-// The density's heights, which win over the registry's beside them in the stylesheet.
-const heights: Record<ActionSize, string> = {
-    xs: 'h-control-sm min-w-control-sm',
-    sm: 'h-control-sm min-w-control-sm',
-    md: 'h-control min-w-control',
-    lg: 'h-control-lg min-w-control-lg',
-};
 
 export function ToggleButtonsField(props: FieldProps<ToggleButtons>) {
     const { component, value, onChange, onBlur, id, ariaDescribedBy, error, disabled } = props;
@@ -54,10 +44,7 @@ export function ToggleButtonsField(props: FieldProps<ToggleButtons>) {
     };
 
     return (
-        // A fieldset is at least as wide as its content, so without `min-w-0` the joined row would widen the field
-        // past its column rather than part.
-        <FieldSet data-invalid={!!error} className="min-w-0">
-            <FieldHeading component={component} id={id} legendId={`${id}-legend`} />
+        <>
             <ToggleGroup
                 ref={group}
                 id={id}
@@ -75,7 +62,10 @@ export function ToggleButtonsField(props: FieldProps<ToggleButtons>) {
                     !joined && 'flex-wrap',
                     balanced && 'grid',
                     (fullWidth || layout) && 'w-full',
+                    // A phone's row fills its field, for the thumb.
+                    joined && 'max-sm:w-full',
                     layout?.className,
+                    layout && 'gap-2',
                 )}
                 // The registry's group sets its gap through a style that one of its own replaces whole.
                 {...(layout && { style: { ...layout.style, '--gap': spacing } as CSSProperties })}
@@ -96,13 +86,13 @@ export function ToggleButtonsField(props: FieldProps<ToggleButtons>) {
                             disabled={disabledOptions.includes(option.value) || undefined}
                             aria-invalid={!!error}
                             className={cn(
-                                heights[component.size ?? 'md'],
                                 colorClass(colors[option.value] ?? 'primary', 'pressed'),
                                 // The item stays focusable when disabled, so it carries data-disabled rather than :disabled.
-                                'data-disabled:opacity-50 data-pressed:selected-segment',
+                                'data-disabled:opacity-50',
                                 // Animating padding and shared borders would measure a partially joined row.
                                 grouped && 'transition-colors',
                                 (fullWidth || layout) && 'flex-1',
+                                joined && 'max-sm:flex-1',
                                 // Columns filled top to bottom flow blocks, which an inline button isn't.
                                 layout && gridDirection === 'column' && 'flex w-full',
                             )}
@@ -127,9 +117,7 @@ export function ToggleButtonsField(props: FieldProps<ToggleButtons>) {
                     );
                 })}
             </ToggleGroup>
-            <FieldHelperText component={component} id={id} value={value} />
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </FieldSet>
+        </>
     );
 }
 

@@ -1,13 +1,17 @@
+use std::borrow::Cow;
+use std::slice;
 use std::sync::Arc;
 
+use laravel::numeric::Decimal;
 use laravel::validation::{self, InputValue, Message, Rule, RuleError, ValidationRule};
 use schemars::Schema;
 use serde_json::{Map, Value};
 
 use super::messages::{Wording, key_of, word};
 use super::{RuleKind, attribute};
+use crate::codes::{self, CodeOptions};
 use crate::form::Operation;
-use crate::form::json_schema::{ULID, anchored, array_of, one_of, type_of, typed};
+use crate::form::json_schema::{ULID, anchored, array_of, one_of, schema, type_of, typed};
 use crate::i18n::Label;
 use crate::schema::InputMode;
 
@@ -26,20 +30,29 @@ pub(crate) struct FieldRules {
     min_length: Option<usize>,
     patterns: Vec<String>,
     input_mode: Option<InputMode>,
+    number: bool,
+    currency: Option<String>,
+    minor_units: bool,
     options: Option<usize>,
-    choices: Option<(Vec<(String, Label)>, bool)>,
+    choices: Option<(Choices, bool)>,
     keywords: Map<String, Value>,
     json_patterns: Vec<String>,
     pub(super) each: Vec<(Option<&'static str>, Rule)>,
     invalid_patterns: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone)]
+enum Choices {
+    Options(Vec<(String, Label)>),
+    Codes(CodeOptions),
+}
+
 // Each matches the whole value, as the `regex` rule's check does.
-const ALPHA: &str = r"[\p{L}\p{M}]+";
-const ALPHA_NUM: &str = r"[\p{L}\p{M}\p{N}]+";
-const ALPHA_DASH: &str = r"[\p{L}\p{M}\p{N}_\-]+";
-pub(super) const UUID: &str = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-const HEX_COLOR: &str = r"#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})";
+const ALPHA: &str = r"^[\p{L}\p{M}]+$";
+const ALPHA_NUM: &str = r"^[\p{L}\p{M}\p{N}]+$";
+const ALPHA_DASH: &str = r"^[\p{L}\p{M}\p{N}_\-]+$";
+pub(super) const UUID: &str = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+const HEX_COLOR: &str = r"^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
 
 impl FieldRules {
     pub(crate) fn require_on(&mut self, operation: Operation) {
@@ -78,6 +91,31 @@ impl FieldRules {
         self.input_mode
     }
 
+    /// Whether the field holds a number, which may travel as text.
+    pub(crate) fn is_number(&self) -> bool {
+        self.number
+    }
+
+    pub(crate) fn set_number(&mut self) {
+        self.number = true;
+    }
+
+    pub(crate) fn currency_hint(&self) -> Option<&str> {
+        self.currency.as_deref()
+    }
+
+    pub(crate) fn set_currency(&mut self, currency: String) {
+        self.currency = Some(currency);
+    }
+
+    pub(crate) fn is_in_minor_units(&self) -> bool {
+        self.minor_units
+    }
+
+    pub(crate) fn set_minor_units(&mut self) {
+        self.minor_units = true;
+    }
+
     pub(crate) fn is_unique(&self) -> bool {
         self.unique
     }
@@ -112,6 +150,12 @@ impl FieldRules {
         self.rules.push((Some(kind), key_of(kind), StoredRule::Built(rule)));
     }
 
+    /// Adds a rule that compares the field's value with that of `other`.
+    pub(crate) fn add_compared(&mut self, kind: RuleKind, other: &'static str, rule: impl Fn(&'static str) -> Rule) {
+        self.rules
+            .push((Some(kind), key_of(kind), StoredRule::Compared(other, rule(other))));
+    }
+
     /// Adds a rule of Halogen's own, which words its failure itself.
     pub(crate) fn add_own(&mut self, kind: RuleKind, rule: Rule) {
         self.rules.push((Some(kind), None, StoredRule::Built(rule)));
@@ -136,7 +180,7 @@ impl FieldRules {
 
     pub(crate) fn add_with_keyword(&mut self, kind: RuleKind, rule: Rule, keyword: &str, value: Value) {
         self.json_keyword(keyword, value);
-        self.add(kind, rule);
+        self.replace(kind, rule);
     }
 
     pub(crate) fn json_keyword(&mut self, keyword: &str, value: Value) {
@@ -213,12 +257,12 @@ impl FieldRules {
 
     pub(crate) fn max_length(&mut self, max: usize) {
         self.max_length = Some(max);
-        self.add(RuleKind::MaxLength, Rule::max_length(max));
+        self.replace(RuleKind::MaxLength, Rule::max_length(max));
     }
 
     pub(crate) fn min_length(&mut self, min: usize) {
         self.min_length = Some(min);
-        self.add(RuleKind::MinLength, Rule::min_length(min));
+        self.replace(RuleKind::MinLength, Rule::min_length(min));
     }
 
     pub(crate) fn regex(&mut self, pattern: &str) {
@@ -270,8 +314,12 @@ impl FieldRules {
     }
 
     pub(crate) fn replace(&mut self, kind: RuleKind, rule: Rule) {
-        self.rules.retain(|(known, _, _)| *known != Some(kind));
+        self.remove(kind);
         self.add(kind, rule);
+    }
+
+    pub(crate) fn remove(&mut self, kind: RuleKind) {
+        self.rules.retain(|(known, _, _)| *known != Some(kind));
     }
 
     pub(crate) fn input_mode(&mut self, mode: InputMode) {
@@ -279,22 +327,108 @@ impl FieldRules {
     }
 
     pub(crate) fn numeric(&mut self) {
+        self.set_number();
         self.input_mode(InputMode::Decimal);
         self.add(RuleKind::Numeric, Rule::custom(Numeric::Decimal));
     }
 
     pub(crate) fn integer(&mut self) {
+        self.set_number();
         self.input_mode(InputMode::Numeric);
         self.add(RuleKind::Integer, Rule::custom(Numeric::Integer));
     }
 
     pub(crate) fn one_of_options(&mut self, options: Vec<(String, Label)>, list: bool) {
         let values = options.iter().map(|(value, _)| value.clone()).collect();
-        self.choices = Some((options, list));
+        self.one_of(Choices::Options(options), Allowed::Values(values), list);
+    }
+
+    pub(crate) fn one_of_codes(&mut self, codes: CodeOptions, list: bool) {
+        self.one_of(Choices::Codes(codes.clone()), Allowed::Codes(codes), list);
+    }
+
+    /// Whether the field chooses one of fixed options or codes, none of which is an empty text.
+    pub(crate) fn offers_no_empty_text(&self) -> bool {
+        match &self.choices {
+            Some((Choices::Options(options), false)) => options.iter().all(|(value, _)| !value.is_empty()),
+            Some((Choices::Codes(_), false)) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn offers_empty_text(&self) -> bool {
+        matches!(&self.choices, Some((Choices::Options(options), _)) if options.iter().any(|(value, _)| value.is_empty()))
+    }
+
+    /// The first choice of `value`, a default, that isn't among the field's fixed options or codes.
+    pub(crate) fn unoffered(&self, value: &Value) -> Option<String> {
+        let (choices, _) = self.choices.as_ref()?;
+        let chosen = match value {
+            Value::Null => &[],
+            Value::Array(items) => &items[..],
+            value => slice::from_ref(value),
+        };
+        let mut texts = chosen.iter().map(|value| match value {
+            Value::String(text) => text.clone(),
+            value => value.to_string(),
+        });
+        texts.find(|text| match choices {
+            Choices::Options(options) => options.iter().all(|(value, _)| value != text),
+            Choices::Codes(codes) => !codes.accepts(text),
+        })
+    }
+
+    /// What the value is, where it is a code or an amount in minor units, for a program that fills it in.
+    pub(crate) fn value_description(&self) -> Option<Cow<'static, str>> {
+        match (&self.choices, self.minor_currency()) {
+            (Some((Choices::Codes(codes), _)), _) => Some(codes.description().into()),
+            (_, Some(currency)) => {
+                let amount = codes::amount("1999", currency)?;
+                Some(format!("An amount in the smallest unit of {currency}: 1999 is {amount}.").into())
+            }
+            _ => None,
+        }
+    }
+
+    fn minor_currency(&self) -> Option<&str> {
+        self.currency.as_deref().filter(|_| self.minor_units)
+    }
+
+    // The message of a bound of an amount in minor units, which says the bound as the amount that the input shows.
+    fn amount_message(
+        &self,
+        kind: RuleKind,
+        key: Option<&str>,
+        rule: &StoredRule,
+        wording: Option<&Wording>,
+        others: Option<&Others<'_>>,
+    ) -> Option<String> {
+        let currency = self.minor_currency()?;
+        let (placeholder, limit) = match (kind, rule) {
+            (RuleKind::MinValue, _) => (":min", self.keywords.get("minimum")?),
+            (RuleKind::MaxValue, _) => (":max", self.keywords.get("maximum")?),
+            (RuleKind::MultipleOf, _) => (":value", self.keywords.get("multipleOf")?),
+            (_, StoredRule::Compared(other, _)) => (":value", others?.input.get(*other)?),
+            _ => return None,
+        };
+        let amount = match limit {
+            Value::String(text) => codes::amount(text.trim(), currency),
+            limit => codes::amount(&limit.to_string(), currency),
+        }?;
+        let own = self.messages.iter().find(|(known, _)| *known == kind);
+        let message = match own {
+            Some((_, message)) => message.text(),
+            None => wording?.message(key?),
+        };
+        Some(message.replace(placeholder, &amount))
+    }
+
+    fn one_of(&mut self, choices: Choices, allowed: Allowed, list: bool) {
+        self.choices = Some((choices, list));
         let rule = (
             Some(RuleKind::OneOf),
             key_of(RuleKind::OneOf),
-            StoredRule::Built(Rule::custom(OneOfOptions { values, list })),
+            StoredRule::Built(Rule::custom(OneOf { allowed, list })),
         );
         match self.options {
             Some(index) => self.rules[index] = rule,
@@ -307,7 +441,14 @@ impl FieldRules {
 
     pub(crate) fn json_schema(&self, base: Schema) -> Schema {
         let mut schema = match &self.choices {
-            Some((choices, list)) => {
+            Some((Choices::Codes(codes), list)) => match codes.only() {
+                Some(only) => {
+                    let codes = schema(serde_json::json!({ "type": "string", "enum": only }));
+                    if *list { array_of(codes) } else { codes }
+                }
+                None => base,
+            },
+            Some((Choices::Options(choices), list)) => {
                 let kind = if *list {
                     base.get("items").and_then(|items| Schema::try_from(items.clone()).ok())
                 } else {
@@ -357,12 +498,23 @@ impl FieldRules {
     }
 
     // `unique` isn't one of them: only the resource can build it, because it queries the model's table.
-    pub(crate) fn rules(&self, required: bool, wording: Option<&Wording>) -> Vec<Rule> {
+    pub(crate) fn rules(&self, required: bool, wording: Option<&Wording>, others: Option<&Others<'_>>) -> Vec<Rule> {
         required
             .then(|| self.required(wording))
             .into_iter()
             .chain(self.rules.iter().map(|(kind, key, rule)| match (kind, rule) {
-                (Some(kind), StoredRule::Built(rule)) => self.with_message(*kind, *key, rule.clone(), wording),
+                (Some(kind @ (RuleKind::Same | RuleKind::Different)), StoredRule::Compared(other, _))
+                    if self.is_number() && others.is_some_and(|others| others.numbers.contains(other)) =>
+                {
+                    let is_same = *kind == RuleKind::Same;
+                    self.with_message(*kind, *key, Rule::custom(SameNumber { other, is_same }), wording)
+                }
+                (Some(kind), stored @ (StoredRule::Built(rule) | StoredRule::Compared(_, rule))) => {
+                    match self.amount_message(*kind, *key, stored, wording, others) {
+                        Some(message) => rule.clone().message(message),
+                        None => self.with_message(*kind, *key, rule.clone(), wording),
+                    }
+                }
                 // The catalog's message comes before the scope, so that the scope's own wins.
                 (Some(kind), StoredRule::Scoped(build)) => {
                     let rule = build(key.zip(wording).map(|(key, wording)| wording.message(key)));
@@ -374,17 +526,26 @@ impl FieldRules {
     }
 }
 
+/// What a rule reads of the form's other fields.
+pub(crate) struct Others<'a> {
+    pub(crate) input: &'a Map<String, Value>,
+    /// The names of those that hold a number.
+    pub(crate) numbers: Vec<&'static str>,
+}
+
 // A rule as the field built it, or one that a scope builds for each request, after the message in its locale.
 #[derive(Clone)]
 pub(crate) enum StoredRule {
     Built(Rule),
+    // With the name of the field that it compares with.
+    Compared(&'static str, Rule),
     Scoped(Arc<dyn Fn(Option<String>) -> Rule + Send + Sync>),
 }
 
 impl StoredRule {
     fn build(&self, message: Option<String>) -> Rule {
         match self {
-            Self::Built(rule) => rule.clone(),
+            Self::Built(rule) | Self::Compared(_, rule) => rule.clone(),
             Self::Scoped(build) => build(message),
         }
     }
@@ -393,7 +554,7 @@ impl StoredRule {
 impl std::fmt::Debug for StoredRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Built(rule) => rule.fmt(f),
+            Self::Built(rule) | Self::Compared(_, rule) => rule.fmt(f),
             Self::Scoped(_) => f.write_str("Scoped"),
         }
     }
@@ -424,37 +585,56 @@ impl ValidationRule for Numeric {
     }
 }
 
-// laravel-rust's `ip` takes either version.
+// laravel-rust's `same` and `different` compare untyped input as it was sent, and a decimal travels as a number or as
+// text.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum IpVersion {
-    V4,
-    V6,
+struct SameNumber {
+    other: &'static str,
+    is_same: bool,
 }
 
-impl ValidationRule for IpVersion {
+impl ValidationRule for SameNumber {
     async fn validate(&self, field: &validation::Field<'_>) -> Result<(), RuleError> {
-        let text = field.value.filter(|value| !value.is_null()).map(InputValue::as_str);
-        let valid = match (self, text) {
-            (_, None) => true,
-            (Self::V4, Some(Some(text))) => text.parse::<std::net::Ipv4Addr>().is_ok(),
-            (Self::V6, Some(Some(text))) => text.parse::<std::net::Ipv6Addr>().is_ok(),
-            _ => false,
-        };
-        match (valid, self) {
-            (true, _) => Ok(()),
-            (false, Self::V4) => Err(field.reject(Message::new(word("validation.ipv4").await))),
-            (false, Self::V6) => Err(field.reject(Message::new(word("validation.ipv6").await))),
+        let other = field.get(self.other);
+        if other.is_none() && !self.is_same {
+            return Ok(());
         }
+        let is_same = match (field.value.and_then(decimal), other.and_then(decimal)) {
+            (Some(own), Some(other)) => own == other,
+            _ => field.value.filter(|value| !value.is_null()) == other.filter(|value| !value.is_null()),
+        };
+        if is_same == self.is_same {
+            return Ok(());
+        }
+        let key = if self.is_same {
+            "validation.same"
+        } else {
+            "validation.different"
+        };
+        Err(field.reject(Message::new(word(key).await).with("other", field.other_label(self.other))))
+    }
+}
+
+fn decimal(value: &InputValue) -> Option<Decimal> {
+    match value.as_number() {
+        Some(number) => number.as_str().parse().ok(),
+        None => value.as_str()?.trim().parse().ok(),
     }
 }
 
 #[derive(Debug, Clone)]
-struct OneOfOptions {
-    values: Vec<String>,
+struct OneOf {
+    allowed: Allowed,
     list: bool,
 }
 
-impl OneOfOptions {
+#[derive(Debug, Clone)]
+enum Allowed {
+    Values(Vec<String>),
+    Codes(CodeOptions),
+}
+
+impl OneOf {
     fn is_option(&self, value: &InputValue) -> bool {
         let text = match (value.as_str(), value.as_number(), value.as_bool()) {
             (Some(text), _, _) => text.to_owned(),
@@ -462,11 +642,14 @@ impl OneOfOptions {
             (_, _, Some(boolean)) => boolean.to_string(),
             _ => return false,
         };
-        self.values.contains(&text)
+        match &self.allowed {
+            Allowed::Values(values) => values.contains(&text),
+            Allowed::Codes(codes) => codes.accepts(&text),
+        }
     }
 }
 
-impl ValidationRule for OneOfOptions {
+impl ValidationRule for OneOf {
     async fn validate(&self, field: &validation::Field<'_>) -> Result<(), RuleError> {
         let valid = match field.value.filter(|value| !value.is_null()) {
             None => true,
@@ -480,5 +663,10 @@ impl ValidationRule for OneOfOptions {
         } else {
             Err(field.reject(Message::new(word("validation.in").await)))
         }
+    }
+
+    // The framework skips any other rule on a text of spaces.
+    fn implicit(&self) -> bool {
+        true
     }
 }

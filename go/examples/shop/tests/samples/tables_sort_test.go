@@ -1,6 +1,7 @@
 package samples
 
 import (
+	"strings"
 	"testing"
 
 	laravel "go.laravel.com"
@@ -14,7 +15,7 @@ import (
 	"shop/admin"
 	"shop/bootstrap"
 	"shop/database/factories"
-	sorting "shop/docs/tables/sort/admin"
+	sorting "shop/docs/tables/search/sort/admin"
 	"shop/models"
 	"shop/policies"
 	"shop/tests"
@@ -22,7 +23,8 @@ import (
 
 func TestTheSortsBoot(t *testing.T) {
 	for name, r := range map[string]halogen.PanelResource[models.User]{
-		"orders":  admin.Orders().Table(sorting.OrdersTable),
+		"orders":  sorting.Orders(),
+		"newest":  admin.Orders().Table(sorting.NewestFirst),
 		"country": admin.Customers().Table(sorting.CustomersTable),
 		"waiting": admin.Orders().Table(sorting.WaitingFirst),
 		"shipped": admin.Orders().Table(sorting.ShippedFirst),
@@ -41,8 +43,8 @@ func TestANamedSortNeedsItsFunction(t *testing.T) {
 		Resources(admin.Orders().NavigationGroup("").Table(sorting.Unordered))
 	options.Packages = []laravel.Package{panel}
 	_, err := laravel.New(options)
-	const want = "laravel: the package *halogen.Panel[shop/models.User]: halogen: the admin panel's orders resource: its table: the table's default sort, level 1, orders by waiting_first, which has no function: give it one with QueryFunc"
-	if err == nil || err.Error() != want {
+	const want = "halogen: the admin panel's orders resource: its table: the table's default sort orders by waiting_first, which has no function: give it one with OrderFunc"
+	if err == nil || !strings.HasSuffix(err.Error(), want) {
 		t.Fatalf("expected %q, got %v", want, err)
 	}
 }

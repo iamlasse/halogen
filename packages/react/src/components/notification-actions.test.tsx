@@ -21,7 +21,7 @@ const action = (name: string, label: string, url?: string): Action => ({
 });
 
 describe('NotificationActions', () => {
-    it('draws a link as a link, with a target as tall as a small button, in its colour or the primary text', () => {
+    it('draws a link in its colour', () => {
         render(
             <NotificationActions
                 actions={[
@@ -30,13 +30,43 @@ describe('NotificationActions', () => {
                 ]}
             />,
         );
-        const view = screen.getByRole('link', { name: 'View' });
-        expect(view.classList).toContain('hit-area');
-        expect(view.classList).not.toContain('h-auto');
-        expect(view.classList).toContain('text-primary-text');
         const spam = screen.getByRole('link', { name: 'Spam' });
         expect(spam.classList).toContain('color-danger');
-        expect(spam.classList).not.toContain('text-primary-text');
+    });
+
+    it('fills a button in its colour, or outlines it', () => {
+        const track = { ...action('track', 'Track', '/admin/orders/1'), view: 'button' as const };
+        render(
+            <NotificationActions
+                actions={[
+                    { ...track, color: 'danger' },
+                    { ...track, name: 'later', label: 'Later', color: 'danger', outlined: true },
+                    { ...track, name: 'plain', label: 'Plain' },
+                ]}
+            />,
+        );
+        const classes = (name: string) => screen.getByRole('link', { name }).classList;
+        expect(classes('Track')).toContain('bg-(--tone)');
+        expect(classes('Later')).not.toContain('bg-(--tone)');
+        expect(classes('Later')).toContain('color-danger');
+        expect(classes('Plain')).not.toContain('color-danger');
+    });
+
+    it("visits the panel's own pages, those of a panel at the root too, and follows any other link", () => {
+        const visit = vi.spyOn(router, 'visit').mockImplementation(() => {});
+        try {
+            const { rerender } = render(
+                <NotificationActions actions={[action('view', 'View', '/posts/1')]} panelPath="" />,
+            );
+            expect(fireEvent.click(screen.getByRole('link', { name: 'View' }))).toBe(false);
+            expect(visit).toHaveBeenCalledOnce();
+
+            rerender(<NotificationActions actions={[action('view', 'View', '/posts/1')]} panelPath="/admin" />);
+            fireEvent.click(screen.getByRole('link', { name: 'View' }));
+            expect(visit).toHaveBeenCalledOnce();
+        } finally {
+            visit.mockRestore();
+        }
     });
 
     it('leaves out an action whose URL could run script', () => {

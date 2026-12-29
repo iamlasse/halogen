@@ -9,8 +9,7 @@ use halogen::{RecordAbility, Status};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 
-use crate::edit_of;
-use crate::support::{Masthead, draft, forge, new_post, staff};
+use crate::support::{Masthead, draft, edit_of, forge, new_post, staff};
 
 #[laravel::test]
 async fn writers_reach_only_their_own_posts(app: Application) -> laravel::Result<()> {
@@ -56,7 +55,7 @@ async fn writers_reach_only_their_own_posts(app: Application) -> laravel::Result
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "The record no longer exists, so nothing was saved.");
+        .assert_notified(Status::Danger, "The record no longer exists, so nothing was saved");
 
     app.halogen()
         .tenant(&forge)
@@ -66,7 +65,7 @@ async fn writers_reach_only_their_own_posts(app: Application) -> laravel::Result
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Warning, "Deleted 1, skipped 1.");
+        .assert_notified(Status::Warning, "Deleted 1, skipped 1");
     app.assert_database_has("posts", json!({ "id": bobs.id })).await;
     app.assert_database_missing("posts", json!({ "id": anns.id })).await;
 
@@ -79,7 +78,7 @@ async fn writers_reach_only_their_own_posts(app: Application) -> laravel::Result
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Deleted 1.");
+        .assert_notified(Status::Success, "Deleted 1");
     app.assert_database_missing("posts", json!({ "id": ann_draft.id }))
         .await;
     app.assert_database_has("posts", json!({ "id": bobs.id })).await;
@@ -155,7 +154,6 @@ async fn the_view_page_shows_a_post_to_all_but_contributors(app: Application) ->
         .resource::<PostResource>()
         .equals("record.id", published.id)
         .equals("record.title", "The news")
-        .assert_header_action_hidden::<EditAction>()
         .assert_record_action_hidden::<EditAction>(published.id);
     app.halogen()
         .tenant(&forge)
@@ -163,10 +161,9 @@ async fn the_view_page_shows_a_post_to_all_but_contributors(app: Application) ->
         .acting_as_past_challenge(&editor)
         .await
         .assert_halogen()
-        .assert_header_action_visible::<EditAction>()
         .equals(
-            "actionStates.edit",
-            json!({ "url": format!("http://localhost/admin/forge/posts/{}/edit", published.id) }),
+            "subNavigation.1.url",
+            format!("/admin/forge/posts/{}/edit", published.id),
         );
 
     // A contributor's own post opens on its edit page, never on the View page, which would show its
@@ -322,7 +319,7 @@ async fn before_hooks_halt_the_write(app: Application) -> laravel::Result<()> {
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "An editor changes a post once it's published.");
+        .assert_notified(Status::Danger, "An editor changes a post once it's published");
     assert_eq!(Post::find_or_fail(published.id).await?.title, "Out");
     app.halogen()
         .tenant(&forge)

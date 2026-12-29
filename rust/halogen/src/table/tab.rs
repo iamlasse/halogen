@@ -48,6 +48,7 @@ impl<M> std::fmt::Debug for Tab<M> {
 
 /// What [`Tab::constraint`] keeps of a column's values `V`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Is<V> {
     /// No value.
     Null,
@@ -82,7 +83,7 @@ impl<M> Tab<M> {
         }
     }
 
-    /// The tab's text, as words or a key of the application's [`Catalog`](crate::i18n::Catalog).
+    /// The tab's text.
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.spec.label = Some(label.into());
         self
@@ -160,23 +161,40 @@ impl<M> Tab<M> {
 }
 
 impl<M: HasQuery> Tab<M> {
-    /// Keeps the records that `query` keeps of the model's query for the panel's user, beside the
-    /// tab's columns' constraints, for a condition that no column holds, such as one on the time of
-    /// the request, as Filament's `modifyQueryUsing` does.
+    /// Keeps the records that `scope` keeps of the model's query, beside the tab's columns'
+    /// constraints, for a condition that no column holds, such as one on the time of the request, as
+    /// Filament's `modifyQueryUsing` does. A scope of the model fits as it is, as in
+    /// `scope(Post::trending)`.
     ///
     /// ```ignore
-    /// Tab::new("scheduled").query_with(|query, _user: &User| query.filter(Post::published_at.gt(Timestamp::now())))
+    /// Tab::new("scheduled").scope(|query| query.filter(Post::published_at.gt(Timestamp::now())))
+    /// ```
+    ///
+    /// Beside [`query_with`](Self::query_with), both apply, in the order of the calls.
+    pub fn scope<F>(mut self, scope: F) -> Self
+    where
+        F: Fn(M::Query) -> M::Query + Send + Sync + 'static,
+    {
+        self.spec.closure = Some(QueryClosure::scope(scope).after(self.spec.closure.take()));
+        self
+    }
+
+    /// Keeps the records that `query` keeps for the panel's user, as [`scope`](Self::scope) does for
+    /// everyone.
+    ///
+    /// ```ignore
+    /// Tab::new("mine").query_with(|query, user: &User| query.filter(Post::user_id.eq(user.id)))
     /// ```
     ///
     /// A guest's list runs none: the tab keeps no record for a guest.
+    /// Beside [`scope`](Self::scope), both apply, in the order of the calls.
     pub fn query_with<U, F>(mut self, query: F) -> Self
     where
         U: Send + Sync + 'static,
         F: Fn(M::Query, &U) -> M::Query + Send + Sync + 'static,
     {
-        self.spec.closure = Some(QueryClosure::new(move |builder: M::Query, user: &U, _: &Argument| {
-            query(builder, user)
-        }));
+        let closure = QueryClosure::new(move |builder: M::Query, user: &U, _: &Argument| query(builder, user));
+        self.spec.closure = Some(closure.after(self.spec.closure.take()));
         self
     }
 }
@@ -193,6 +211,10 @@ impl TabSpec {
             constraints.push(Constraint::Query(closure.bind(self.name, Argument::None)));
         }
         constraints
+    }
+
+    pub(super) fn keeps_all(&self) -> bool {
+        self.constraints.is_empty() && self.closure.is_none()
     }
 
     pub(super) fn closure(&self) -> Option<&QueryClosure> {
@@ -283,5 +305,23 @@ mod tests {
         assert_eq!(callback.owner(), "scheduled");
         assert_eq!(callback.queried(&"ann".to_owned()), ["scheduled for ann"]);
         assert!(tab.spec.closure().is_some() && Tab::<Post>::new("all").spec.closure().is_none());
+    }
+
+    #[test]
+    fn a_tab_applies_its_scope_and_its_closure_of_the_user() {
+        let tab = Tab::<Post>::new("mine")
+            .query_with(|mut query, user: &String| {
+                query.push(format!("posts of {user}"));
+                query
+            })
+            .scope(|mut query| {
+                query.push("late".to_owned());
+                query
+            });
+        let constraints = tab.spec.constraints();
+        let [Constraint::Query(callback)] = &constraints[..] else {
+            panic!("the tab has one constraint");
+        };
+        assert_eq!(callback.queried(&"ann".to_owned()), ["posts of ann", "late"]);
     }
 }

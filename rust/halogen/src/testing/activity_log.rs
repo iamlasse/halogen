@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use super::{IntoFieldPath, TestPanel};
 use crate::action::ActionName;
-use crate::activity_log::{ActivityQuery, StoredActivity, key_text};
+use crate::activity_log::{ActivityQuery, StoredActivity, key_text, names, restore};
 use crate::events::{FieldChange, Origin};
 use crate::panel::Panels;
 use crate::{PanelUser, Resource};
@@ -63,7 +63,10 @@ impl<U: PanelUser, T> TestPanel<'_, U, T> {
 /// An entry of the activity log, as the predicate of
 /// [`assert_activity_logged`](TestPanel::assert_activity_logged) reads it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct LoggedActivity<U> {
+    /// The entry's ID, which a restore from it names.
+    pub id: String,
     /// What happened to the record.
     pub event: ActivityEvent,
     /// The user who did it, while their account exists.
@@ -74,8 +77,12 @@ pub struct LoggedActivity<U> {
     pub batch: Option<String>,
     /// The key of the tenant that the write ran under, as text, in a panel with tenancy.
     pub tenant: Option<String>,
+    /// The record's title when the entry was written.
+    pub record_title: Option<String>,
     /// The fields that the write changed, as its event carried them.
     pub changes: Vec<FieldChange>,
+    /// The ID of the entry whose old values a restore put back.
+    pub restored_from: Option<String>,
     /// When it happened, in RFC 3339.
     pub created_at: String,
 }
@@ -104,13 +111,18 @@ impl<U> LoggedActivity<U> {
 
 /// What an entry of the activity log records.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActivityEvent {
     /// The record was created.
     Created,
     /// The record was updated.
     Updated,
+    /// Old values that another entry kept were restored, which `restored_from` names.
+    ValuesRestored,
     /// The record was deleted.
     Deleted,
+    /// Files of the deleted record stay on their disk, which its changes name.
+    FilesNotDeleted,
     /// An action ran on the record, by its name, or the application's own code wrote the entry
     /// under its own name.
     Action(String),
@@ -133,7 +145,9 @@ impl ActivityEvent {
         match (stored.event.as_str(), &stored.batch) {
             ("created", _) => Self::Created,
             ("updated", _) => Self::Updated,
+            (restore::EVENT, _) => Self::ValuesRestored,
             ("deleted", _) => Self::Deleted,
+            ("files_not_deleted", _) => Self::FilesNotDeleted,
             (name, Some(_)) => Self::BulkAction(name.to_owned()),
             (name, None) => Self::Action(name.to_owned()),
         }
@@ -154,12 +168,12 @@ async fn logged<U: PanelUser, R: Resource<U> + Default>(
         .activity_log
         .as_ref()
         .unwrap_or_else(|| panic!("the panel keeps no activity log: call `Panel::activity_log::<S>()`"));
-    let slug = R::default().identity().slug().to_owned();
+    let name = names::name_of(&panel, &R::default());
     let key = serde_json::to_value(key).unwrap_or_else(|error| panic!("the record's key doesn't serialize: {error}"));
-    let record = format!("the record `{}` of `{slug}`", key_text(&key));
+    let record = format!("the record `{}` of `{name}`", key_text(&key));
     let mut query = ActivityQuery {
-        panel: panel.path.to_string(),
-        resources: vec![slug],
+        panel: panel.rows_place().key().to_owned(),
+        resources: vec![name],
         record_key: Some(key_text(&key)),
         limit: CHUNK,
         ..ActivityQuery::default()
@@ -175,11 +189,14 @@ async fn logged<U: PanelUser, R: Resource<U> + Default>(
         query.before = chunk.last().map(|entry| entry.id.clone());
         entries.extend(chunk.into_iter().map(|stored| LoggedActivity {
             event: ActivityEvent::of(&stored),
+            id: stored.id,
             actor: stored.actor,
             origin: stored.origin,
             batch: stored.batch,
             tenant: stored.tenant,
+            record_title: stored.record_title,
             changes: stored.changes,
+            restored_from: stored.restored_from,
             created_at: stored.created_at,
         }));
         if is_last {

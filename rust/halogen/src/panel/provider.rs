@@ -9,11 +9,11 @@ use laravel::foundation::{Providers, ServiceProvider};
 use super::Panel;
 use super::mounted::Panels;
 use crate::PanelUser;
+use crate::accounts::current_password::CurrentPasswordCheck;
 use crate::api::problem::{self, ApiPaths};
-use crate::auth::current_password::CurrentPasswordCheck;
 use crate::boot::BootError;
-use crate::console::Prune;
 use crate::csp::{ContentSecurityPolicy, Directive};
+use crate::http::routes::{VerifyPages, verify_page_route};
 use crate::panel_id::PanelId;
 use crate::plugin::{PluginProviders, Source};
 use crate::renderer::{PanelRenderer, Renderer};
@@ -50,7 +50,7 @@ impl<U: PanelUser, I: PanelId> ServiceProvider for Panel<U, I> {
                 .resources
                 .iter()
                 .filter(|resource| resource.activity_log().is_none())
-                .map(|resource| resource.identity().slug().to_owned())
+                .map(|resource| crate::activity_log::names::name_of(&panel, &**resource))
                 .chain(
                     panel
                         .pages
@@ -109,6 +109,20 @@ impl<U: PanelUser, I: PanelId> ServiceProvider for Panel<U, I> {
                 ContentSecurityPolicy::clone(&panel.http.content_security_policy).add(Directive::ConnectSrc, [origin]),
             );
         }
+        // A host has one, which the first of its panels with a passkey login answers.
+        #[cfg(feature = "passkeys")]
+        if panel.auth.passkey_login.is_some() {
+            let host = panel.domain.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let path = crate::http::routes::PASSKEY_ENDPOINTS_PATH;
+            if app.builder::<RoutedFiles>().0.insert(format!("{host}{path}")) {
+                let endpoints = routed.clone();
+                app.routing()
+                    .routes(move |route| crate::http::routes::passkey_endpoints::<U, I>(route, &endpoints));
+            }
+        }
+        if let Some(verify_page) = panel.auth.verify_page {
+            app.builder::<VerifyPages>().0.get_or_insert(verify_page);
+        }
         app.routing()
             .routes(move |route| crate::http::routes::routes::<U, I>(route, &routed));
     }
@@ -163,14 +177,19 @@ impl ServiceProvider for SharedServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.discover(env!("CARGO_CRATE_NAME"));
-        app.commands().add::<Prune>();
         app.views().namespace("halogen", laravel::embed!("resources/views"));
         app.instance(Panels::default());
         app.instance(crate::assistant::Answering::default());
+        // Without a panel that verifies addresses too, since Laravel refuses a marked page that no route uses.
+        app.builder::<VerifyPages>();
+        app.routing().routes(verify_page_route);
+        app.errors()
+            .respond(|response, _, _| crate::http::request_id::share_on_failure(response));
     }
 }
 
-// The application refuses a route registered twice, and its panels may share a bundle, a theme and a module.
+// The application refuses a route registered twice, and its panels may share a bundle, a theme, a module and a host's
+// passkey endpoints.
 #[derive(Default)]
 struct RoutedFiles(HashSet<String>);
 

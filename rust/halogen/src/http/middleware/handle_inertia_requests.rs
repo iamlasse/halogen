@@ -4,8 +4,10 @@ use ::inertia::ssr::HttpGateway;
 use laravel::http::Request;
 use laravel::inertia::{self, Config, IntoProp, LiveListener, Props, RootPage, props};
 use laravel::view::Html;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::accounts::impersonation::Impersonation;
+use crate::accounts::{confirmation, idle};
 use crate::database_notifications::store::UserNotifications;
 use crate::http::middleware::share_navigation::Viewer;
 use crate::http::middleware::{appearance, is_dark, is_held, request_user};
@@ -30,10 +32,11 @@ const SHELL_MESSAGES: [(&str, &str); 7] = [
 pub(crate) struct HandleInertiaRequests<U, P: PanelId = Admin>(Panel<U, P>, Vec<(String, Arc<Value>)>);
 
 // What `share` gives every page.
-pub(crate) const SHARED_PROPS: [&str; 8] = [
+pub(crate) const SHARED_PROPS: [&str; 9] = [
     "auth",
     "databaseNotifications",
     "navigationBadges",
+    "pageHookProps",
     "panel",
     "queuedRuns",
     "renderHookProps",
@@ -48,7 +51,7 @@ impl<U: PanelUser, P: PanelId> inertia::Middleware for HandleInertiaRequests<U, 
             .0
             .renderer
             .ok_or_else(|| laravel::Error::msg("the panel has no renderer"))?;
-        // The theme's class, which `HandleAppearance` picks, so that a dark page paints dark.
+        // The theme's class, which `RequestContext` picks, so that a dark page paints dark.
         let class = if is_dark() { "h-full dark" } else { "h-full" };
         let url = |file| Html::raw(attribute(&renderer.url(file)));
         let chunks = renderer.chunks(&page.page().component);
@@ -60,10 +63,15 @@ impl<U: PanelUser, P: PanelId> inertia::Middleware for HandleInertiaRequests<U, 
             .fold(page.view("halogen::app"), |view, (name, key)| {
                 view.with_html(name, Html::raw(attribute(&self.0.trans(key, &[]))))
             })
+            .with_html("login_idle", Html::raw(attribute(&self.idle_reason(page))))
+            .with_html(
+                "page_title",
+                Html::raw(attribute(title(&page.page().component, &page.page().props))),
+            )
             .with_html("class", Html::raw(class))
             .with_html("fonts", url("fonts.css"))
             .with_html("stylesheet", self.stylesheets(&renderer, &shown))
-            .with_html("branding", self.0.branding.head(&self.0.path, is_dark()))
+            .with_html("branding", self.0.branding.head(self.0.url_prefix(), is_dark()))
             .with_html("appearance", Html::raw(appearance()))
             .with_html(
                 "asset_modules",
@@ -81,6 +89,14 @@ impl<U: PanelUser, P: PanelId> inertia::Middleware for HandleInertiaRequests<U, 
                 links(r#"rel="prefetch" as="script" crossorigin"#, &chunks.prefetches),
             )
             .with_html("script", url("app.js"))
+            // Laravel's script that reloads the page once the application restarts.
+            .with_html(
+                "reload",
+                match crate::csp::dev_server() {
+                    Some(_) => laravel::view::vite(std::iter::empty::<&str>()),
+                    None => Html::raw(""),
+                },
+            )
             .render()
     }
 
@@ -111,6 +127,15 @@ impl<U: PanelUser, P: PanelId> inertia::Middleware for HandleInertiaRequests<U, 
 }
 
 impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
+    // Why the login page shows, where the panel logged the user out for doing nothing.
+    fn idle_reason(&self, page: &RootPage<'_>) -> String {
+        let limit = page.page().props.get("idleTimeout").and_then(Value::as_u64);
+        limit.map_or_else(String::new, |seconds| {
+            let minutes = usize::try_from(seconds / 60).unwrap_or(usize::MAX);
+            self.0.trans_choice("auth.login.idle", minutes)
+        })
+    }
+
     async fn shared_props(&self, request: &Request) -> laravel::Result<Props> {
         // A request that maintenance holds gets its page without the user, the guests' sidebar or a home
         // that the host works out, none of which a migration may fail.
@@ -130,7 +155,7 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
         let channels_path = match (tenant_segment, &self.0.tenancy.domain) {
             (Some(segment), None) => format!(
                 "{}{}",
-                self.0.path,
+                self.0.url_prefix(),
                 crate::tenancy::tenant_path(self.0.tenancy.route_prefix.as_deref(), segment)
             ),
             _ => self.0.path.to_string(),
@@ -156,7 +181,7 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
         // admin acts as them, so that nobody reads a colleague's conversations.
         let is_impersonating = request
             .session()
-            .is_ok_and(crate::auth::impersonation::is_impersonating);
+            .is_ok_and(crate::accounts::impersonation::is_impersonating);
         let assistant = match (member.as_ref(), &self.0.ai.assistant) {
             (Some(user), Some(assistant)) if !outside_tenant && !is_impersonating => {
                 assistant
@@ -174,6 +199,10 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
             .with("timezone", i18n::timezone_name())
             .with("formattingLocale", i18n::formatting_locale())
             .with("sidebar", self.0.navigation.shell.sidebar.to_schema(is_collapsed));
+        let environment_indicator = self.0.layout.environment_indicator.as_ref();
+        if let Some(indicator) = environment_indicator.and_then(|of| of(&laravel::config().app.env)) {
+            panel = panel.with("environment", indicator.to_schema());
+        }
         if has_badges {
             panel = panel.with("hasNavigationBadges", true);
         }
@@ -183,13 +212,35 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
             panel = panel.with("assetModules", inertia::lazy(modules));
         }
         if !render_hooks.is_empty() {
-            panel = panel.with("renderHooks", render_hooks);
+            panel = panel.with(
+                "renderHooks",
+                inertia::lazy(async move || render_hook::on_page(render_hooks)),
+            );
         }
         if let Some(broadcasting) = broadcasting {
             panel = panel.with("broadcasting", broadcasting);
         }
+        // A session on a tenant's domain doesn't reach the confirm page's, so a run there leads to it.
+        if member.is_some() && self.0.tenancy.domain.is_none() {
+            panel = panel.with("passwordConfirmationUrl", self.0.root_url(confirmation::PATH));
+        }
+        if member.is_some() {
+            if let Some(limit) = self.0.auth.idle_timeout {
+                panel = panel.with("idleTimeout", limit);
+            }
+            if idle::is_counted(&self.0).await? {
+                panel = panel.with("reportsActivity", true);
+            }
+        }
+        if member.is_some() && !outside_tenant && self.0.features.saved_views.is_some() {
+            panel = panel.with("hasSavedViews", true);
+        }
         if let Some(global_search) = global_search {
             panel = panel.with("globalSearch", global_search);
+        }
+        let home_label = member.as_ref().and(self.0.dashboard.as_ref());
+        if let Some(label) = home_label.and_then(|dashboard| dashboard.home_label()) {
+            panel = panel.with("homeLabel", label);
         }
         if let Some(assistant) = assistant {
             panel = panel.with("assistant", assistant);
@@ -206,7 +257,7 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
             Some(user) => Some(navigation::badges_prop(self.0.erased(), user, tenant_segment).await?),
             None => None,
         };
-        // A full visit gets these from `ShareNavigation`, once the request's tenant is known.
+        // A full visit gets these from `PageResponse`, once the request's tenant is known.
         if let Some(viewer) = &viewer {
             panel.extend(navigation::props(&self.0.erased(), viewer.member(), is_impersonating));
         }
@@ -244,42 +295,47 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
             .zip(attributes.as_ref())
             .map(|(user, attributes)| panel_user(&self.0, user, attributes))
             .transpose()?;
-        // A hook's props for the user on the page, which a page that shows one of those hooks asks for,
-        // once the page's handler has named its resource and record.
-        let hook_props = member
-            .clone()
-            .filter(|_| render_hook::has_lazy_props(&self.0.assets.render_hooks))
-            .map(|user| {
-                let (hooks, slugs) = (self.0.assets.render_hooks.clone(), self.0.resource_slugs.clone());
-                inertia::optional(async move || render_hook::props(&hooks, &slugs, &user).await)
-            });
+        // The hooks' props for the user on the page, computed once its handler has named its component, resource and
+        // record.
+        let hook_props = |above_content: bool| {
+            let user = member
+                .clone()
+                .filter(|_| render_hook::computes_props(&self.0.assets.render_hooks, above_content))?;
+            let (hooks, slugs) = (self.0.assets.render_hooks.clone(), self.0.resource_slugs.clone());
+            Some(async move || render_hook::props(&hooks, &slugs, &user, above_content).await)
+        };
+        let page_hook_props = hook_props(true).map(inertia::lazy);
+        let render_hook_props = hook_props(false).map(inertia::optional);
         // A notification broadcast to the user reloads their unread count, and shows as a toast.
-        let live_count = match (&member, &panel_user) {
+        let notifications_listener = match (&member, &panel_user) {
             (Some(_), Some(user)) if crate::broadcast::is_connected(&self.0) => {
-                Some(crate::broadcast::notifications_listener(&user.id))
+                Some(crate::broadcast::notifications_listener::<U>(&user.id).await)
             }
             _ => None,
         };
         // The user's queued runs, which each of their jobs reloads in a panel that broadcasts.
+        let runs_listener = match (&member, &panel_user) {
+            (Some(_), Some(user)) if crate::broadcast::is_connected(&self.0) => {
+                Some(crate::action::followed::runs_listener::<U>(&user.id).await)
+            }
+            _ => None,
+        };
         let queued_runs = member.clone().map(|user| {
             let panel = self.0.clone();
-            let listener = panel_user
-                .as_ref()
-                .filter(|_| crate::broadcast::is_connected(&self.0))
-                .map(|user| crate::action::queued::runs_listener(&user.id));
-            let prop = inertia::lazy(async move || crate::action::queued::runs(&panel, &user).await);
-            match listener {
+            let prop = inertia::lazy(async move || crate::action::followed::runs(&panel, &user).await);
+            match runs_listener.clone() {
                 Some(listener) => crate::broadcast::live(prop, &[listener]),
                 None => prop,
             }
         });
         // The banner that stops another user's acting as this one.
-        let impersonation = (self.0.auth.impersonation.is_some()
-            && member.is_some()
-            && crate::auth::impersonation::is_impersonating(request.session()?))
-        .then(|| schema::props::Impersonation {
-            stop_url: self.0.root_url("/impersonation"),
-        });
+        let stop_url = match (member.as_ref(), Impersonation::of(request.session()?)) {
+            (Some(user), Some(impersonation)) if self.0.auth.impersonation.is_some() => {
+                impersonation.stop_url(&self.0, user).await?
+            }
+            _ => None,
+        };
+        let impersonation = stop_url.map(|stop_url| schema::props::Impersonation { stop_url });
         let notifications = self.0.notifications.database.clone().zip(member);
         let mut props = props! {
             panel => panel,
@@ -288,8 +344,11 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
         if let Some(badges) = badges {
             props = props.with("navigationBadges", badges);
         }
-        if let Some(hook_props) = hook_props {
-            props = props.with("renderHookProps", hook_props);
+        if let Some(page_hook_props) = page_hook_props {
+            props = props.with("pageHookProps", page_hook_props);
+        }
+        if let Some(render_hook_props) = render_hook_props {
+            props = props.with("renderHookProps", render_hook_props);
         }
         if let Some(queued_runs) = queued_runs {
             props = props.with("queuedRuns", queued_runs);
@@ -298,7 +357,9 @@ impl<U: PanelUser, P: PanelId> HandleInertiaRequests<U, P> {
             props = props.with("tenants", tenants);
         }
         if let Some((store, user)) = notifications {
-            props = database_notifications(props, store, user, live_count);
+            // The end of a queued run stores a notification.
+            let listeners = notifications_listener.into_iter().chain(runs_listener).collect();
+            props = database_notifications(props, store, user, listeners);
         }
         Ok(props)
     }
@@ -376,7 +437,7 @@ fn fixed_members<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<(String, Arc<Value>)>
     let icons = branding.icons();
     let locales = panel.localization.translator.offered();
     let fixed = schema::Panel {
-        path: panel.path.to_string(),
+        path: panel.url_prefix().to_owned(),
         brand_name: panel.brand().into(),
         brand_logo: branding.logo.as_deref().map(Into::into),
         dark_mode_brand_logo: branding.dark_mode_logo.as_deref().map(Into::into),
@@ -388,10 +449,9 @@ fn fixed_members<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<(String, Arc<Value>)>
         without_navigation: shell.without_navigation,
         without_topbar: shell.without_topbar,
         sub_navigation_position: shell.sub_navigation_position,
-        default_theme_mode: branding.theme.default_mode,
         density: panel.applied_density(),
         without_theme_switcher: !branding.theme.has_switcher,
-        unsaved_changes_alerts: panel.layout.unsaved_changes_alerts,
+        without_unsaved_changes_alerts: panel.layout.without_unsaved_changes_alerts,
         icon_nodes: icon_nodes::of_icons(icons.values().copied()),
         icons,
         database_notifications: notifications.database.as_ref().map(|_| schema::DatabaseNotifications {
@@ -451,6 +511,28 @@ fn shell(component: &str) -> &'static str {
     }
 }
 
+// The page's title, from the first of its props that holds it. Empty where the renderer words it, and on a page that
+// the renderer narrows to its form, where the title would move.
+fn title<'a>(component: &str, props: &'a Map<String, Value>) -> &'a str {
+    let places: &[(&str, &str)] = match component {
+        "Halogen/Dashboard" => &[("dashboard", "/title")],
+        "Halogen/Screens/Show" => &[("view", "/title")],
+        "Halogen/Activity/Index" => &[("resource", "/navigationLabel")],
+        "Halogen/Resources/Related" => &[("title", "")],
+        "Halogen/Resources/Index" => &[
+            ("heading", "/heading"),
+            ("heading", "/title"),
+            ("resource", "/navigationLabel"),
+        ],
+        _ => &[],
+    };
+    places
+        .iter()
+        .filter_map(|(prop, path)| props.get(*prop)?.pointer(path)?.as_str())
+        .find(|title| !title.is_empty())
+        .unwrap_or_default()
+}
+
 fn links(kind: &str, urls: &[String]) -> Html {
     let nonce = laravel::view::csp_nonce()
         .map(|nonce| format!(r#" nonce="{}""#, attribute(&nonce)))
@@ -471,7 +553,7 @@ fn database_notifications<U: PanelUser>(
     props: Props,
     store: Arc<dyn UserNotifications<U>>,
     user: U,
-    live: Option<LiveListener>,
+    listeners: Vec<LiveListener>,
 ) -> Props {
     let (count_store, count_user) = (Arc::clone(&store), user.clone());
     let count = inertia::lazy(async move || {
@@ -484,9 +566,10 @@ fn database_notifications<U: PanelUser>(
     props
         .with(
             "unreadDatabaseNotificationsCount",
-            match live {
-                Some(listener) => count.live([listener]),
-                None => count,
+            if listeners.is_empty() {
+                count
+            } else {
+                crate::broadcast::live(count, &listeners)
             },
         )
         .with(
@@ -498,6 +581,8 @@ fn database_notifications<U: PanelUser>(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -511,5 +596,30 @@ mod tests {
         assert_eq!(shell("Halogen/Auth/Login"), "auth");
         assert_eq!(shell("Halogen/OAuth/Authorize"), "auth");
         assert_eq!(shell("Halogen/Error"), "");
+    }
+
+    #[test]
+    fn a_page_is_titled_by_the_prop_that_holds_its_title() {
+        let titled = |component: &str, props: Value| title(component, props.as_object().unwrap()).to_owned();
+        let resource = json!({ "navigationLabel": "Posts", "modelLabel": "post" });
+
+        assert_eq!(
+            titled("Halogen/Dashboard", json!({ "dashboard": { "title": "Newsroom" } })),
+            "Newsroom"
+        );
+        assert_eq!(
+            titled("Halogen/Resources/Index", json!({ "resource": resource })),
+            "Posts"
+        );
+        let heading = json!({ "title": "Posts of the week", "heading": "This week" });
+        assert_eq!(
+            titled(
+                "Halogen/Resources/Index",
+                json!({ "resource": resource, "heading": heading })
+            ),
+            "This week"
+        );
+        assert_eq!(titled("Halogen/Resources/Create", json!({ "resource": resource })), "");
+        assert_eq!(titled("Reports/Show", json!({ "title": "Reports" })), "");
     }
 }

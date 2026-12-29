@@ -1,5 +1,6 @@
 import {
     layoutSlot,
+    type Component,
     type CustomColumn,
     type HalogenFieldElement,
     type RenderHook,
@@ -11,7 +12,7 @@ import { http, router, type HttpRequestConfig } from '@inertiajs/core';
 import { fireEvent, screen, waitFor } from '@testing-library/dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tags } from '../elements';
-import { find, stage } from './harness';
+import { find, get, said, stage } from './harness';
 import type {
     ActionScene,
     CustomPageScene,
@@ -64,6 +65,47 @@ const field: FormScene = {
         ],
     },
     props: { live: { url: '/admin/posts/form-state', action: 'update', key: '1' } },
+};
+
+const custom = (name: string, label: string): Component => ({
+    component: names.field,
+    custom: 'field',
+    props: null,
+    name,
+    label,
+    required: false,
+});
+
+// The byline is locked, and each stop of the tour has a city of its own.
+const aroundField: FormScene = {
+    operation: 'edit',
+    record: {
+        id: 1,
+        headline: 'Rust in production',
+        slug: 'rust-in-production',
+        byline: 'Ada Lovelace',
+        city: 'Berlin',
+        stops: [
+            { venue: 'Station', city: 'Leipzig' },
+            { venue: 'Depot', city: 'Hamburg' },
+        ],
+    },
+    form: {
+        columns: { default: 1 },
+        components: [
+            custom('headline', 'Headline'),
+            { component: 'TextInput', name: 'slug', label: 'Slug' },
+            { component: 'TextInput', name: 'byline', label: 'Byline', disabled: true },
+            { component: 'TextInput', name: 'city', label: 'City' },
+            {
+                component: 'Repeater',
+                name: 'stops',
+                label: 'Stops',
+                columns: { default: 1 },
+                children: [custom('venue', 'Venue'), { component: 'TextInput', name: 'city', label: 'Stop city' }],
+            },
+        ],
+    },
 };
 
 const readingTime: CustomColumn = {
@@ -398,6 +440,52 @@ export function runElements({ mount }: ElementsOptions): void {
             expect(upload, 'the upload arrives as a property').toBeTypeOf('function');
         });
 
+        it("as a field's control: given its form, which reads and writes the other fields", async () => {
+            await scene.show(aroundField);
+            const [control] = await find({ role: 'textbox', name: 'Headline' });
+            const { form } = control.closest<HalogenFieldElement>(tags.field)!;
+            expect(form, 'the form arrives as a property').toBeDefined();
+            expect(form!.operation).toBe('edit');
+            expect(form!.get('slug')).toBe('rust-in-production');
+
+            const seen: unknown[] = [];
+            const stop = form!.subscribe(() => seen.push(form!.get('slug')));
+            form!.set('slug', 'rust-in-practice');
+            const [slug] = await find({ role: 'textbox', name: 'Slug' });
+            await waitFor(() => expect((slug as HTMLInputElement).value).toBe('rust-in-practice'));
+            expect(seen.at(-1), 'and tells of a change').toBe('rust-in-practice');
+            stop();
+            seen.length = 0;
+            fireEvent.input(slug, { target: { value: 'rust' } });
+            await waitFor(() => expect(form!.get('slug'), "the user's own").toBe('rust'));
+            expect(seen, 'until it is stopped').toEqual([]);
+        });
+
+        it("as a field's control: given a form that keeps the value of a locked field", async () => {
+            await scene.show(aroundField);
+            const [control] = await find({ role: 'textbox', name: 'Headline' });
+            const { form } = control.closest<HalogenFieldElement>(tags.field)!;
+            form!.set('byline', 'Grace Hopper');
+            form!.set('unlisted', 'value');
+            expect(form!.get('byline')).toBe('Ada Lovelace');
+            expect(form!.get('unlisted'), 'nor does it add one that the form lacks').toBeUndefined();
+        });
+
+        it("as a control in a list's item: given the item's form", async () => {
+            await scene.show(aroundField);
+            const venues = await find({ role: 'textbox', name: 'Venue' });
+            const forms = venues.map((venue) => venue.closest<HalogenFieldElement>(tags.field)!.form!);
+            expect(forms.map((form) => form.get('city'))).toEqual(['Leipzig', 'Hamburg']);
+            forms[1].set('city', 'Bremen');
+            expect(forms.map((form) => form.get('city'))).toEqual(['Leipzig', 'Bremen']);
+            const cities = await find({ role: 'textbox', name: 'Stop city' });
+            await waitFor(() =>
+                expect(cities.map((city) => (city as HTMLInputElement).value)).toEqual(['Leipzig', 'Bremen']),
+            );
+            const [around] = await find({ role: 'textbox', name: 'City' });
+            expect((around as HTMLInputElement).value, "the form's own field keeps its value").toBe('Berlin');
+        });
+
         it("as a table's cell: given the record's value", async () => {
             await scene.show(column);
             await find({ role: 'columnheader', name: 'Reading time' });
@@ -461,6 +549,41 @@ export function runElements({ mount }: ElementsOptions): void {
             const [text] = await find({ text: 'Renamed posts keep their links.' });
             expect(text.tagName.toLowerCase()).toBe(tags.hook);
             await scene.audit();
+        });
+
+        it('in a render hook: on the pages of its resources and of its kinds of page alone', async () => {
+            const placed = (text: string, scope: Partial<RenderHookComponent>) => ({
+                ...hooked('pageHeaderHeadingAfter', text),
+                ...scope,
+            });
+            await scene.show({
+                ...formHooks,
+                resourcePage: 'edit',
+                record,
+                props: {
+                    renderHooks: [
+                        placed('On its Edit page', { resources: ['posts'], pages: ['Halogen/Resources/Edit'] }),
+                        placed('On its list', { resources: ['posts'], pages: ['Halogen/Resources/Index'] }),
+                        placed('On tags', { resources: ['tags'] }),
+                        placed('On every page', {}),
+                    ],
+                },
+            });
+            const [first] = await find({ text: 'On its Edit page' });
+            const [last] = await find({ text: 'On every page' });
+            expect(precedes(first, last), 'in the order of the panel').toBe(true);
+            expect(screen.queryByText('On its list')).toBeNull();
+            expect(screen.queryByText('On tags')).toBeNull();
+        });
+
+        it("in a render hook: named in an alert when the page doesn't have it", async () => {
+            const reported = vi.spyOn(window, 'reportError').mockImplementation(() => {});
+            await scene.show({
+                ...hook,
+                renderHooks: [{ hook: 'contentBefore', component: 'NeverRegistered', props: {} }],
+            });
+            expect(said(await get('alert'))).toContain('NeverRegistered');
+            reported.mockRestore();
         });
 
         it("in a table's render hooks: its toolbar's ends, and beside each row's actions with its key", async () => {

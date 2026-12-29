@@ -1,21 +1,29 @@
 import type { FormDataConvertible } from '@inertiajs/core';
 import { isBuiltin, isRelatedRecord, shownFields, type FormField } from './components';
 import type { FieldState } from './expr';
+import { hasError } from './field-text';
+import { outerNames, valueAround } from './form-around';
 import { itemPatches, resolveForm } from './form-patches';
-import { changeField, fieldReader, type FieldSuggestion, type FormSnapshot, type FormStore } from './form-store';
+import {
+    changeField,
+    fieldReader,
+    isFieldLocked,
+    type FieldSuggestion,
+    type FormSnapshot,
+    type FormStore,
+} from './form-store';
 import {
     copyNotification,
     derivedValues,
     followers,
-    isLocked,
     runTransform,
     transformState,
     type FormValues,
 } from './form-values';
 import type { Translator } from './i18n';
-import { isObject } from './json';
+import { isObject, sameJson } from './json';
 import { keepLast } from './keep-last';
-import type { Component, Notification } from './contract.gen';
+import type { Component, Notification, SaveButton } from './contract.gen';
 
 type Tools = { t: Translator; notify: (notification: Notification) => void };
 
@@ -53,6 +61,10 @@ function createNested(form: FormStore, place: Place, tools: () => Tools): FormSt
     const errorsOf = keepLast(errorsUnder);
     const suggestionsOf = keepLast(suggestionsUnder);
     const resolve = keepLast(resolveForm);
+    const outerOf = keepLast(outerNames);
+    const aroundOf = keepLast((names: string[], ...values: FormValues[string][]): FormValues =>
+        Object.fromEntries(names.map((name, index) => [name, values[index]])),
+    );
     const disable = keepLast(
         (states: ReadonlyMap<string, FieldState>) =>
             new Map([...states].map(([name, state]): [string, FieldState] => [name, { ...state, disabled: true }])),
@@ -62,18 +74,22 @@ function createNested(form: FormStore, place: Place, tools: () => Tools): FormSt
         const { path, children, values, siblings } = place.at(whole);
         const fields = fieldsOf(children, whole.operation);
         const patches = patchesOf(whole.patches, path);
-        const { states, unsettled, values: submitted } = resolve(fields, values, whole.operation, patches);
+        const outer = outerOf(children);
+        const around = aroundOf(outer, ...outer.map((name) => valueAround(whole, name)));
+        const resolved = resolve(fields, values, whole.operation, patches, undefined, around);
+        const { states, unsettled } = resolved;
         const errors = errorsOf(whole.errors, path);
         return {
             ...whole,
             components: children,
             record: values,
             siblings,
+            around: whole,
             fields,
             values,
             states: isFieldDisabled(whole, place.name) ? disable(states) : states,
             patches,
-            submitted,
+            submitted: { ...resolved.values, ...around },
             suggestions: suggestionsOf(whole.suggestions, path),
             errors:
                 unsettled.length === 0
@@ -83,6 +99,7 @@ function createNested(form: FormStore, place: Place, tools: () => Tools): FormSt
                           ...errors,
                       },
             isEditing: false,
+            saveButtons: NO_BUTTONS,
             runningAction: null,
         };
     });
@@ -91,16 +108,17 @@ function createNested(form: FormStore, place: Place, tools: () => Tools): FormSt
 
     const setValue = (name: string, value: FormDataConvertible) => {
         const whole = form.getSnapshot();
-        const { fields, values } = getSnapshot();
+        const { fields, values, errors } = getSnapshot();
         const field = whole.fields.find((candidate) => candidate.name === place.name);
-        const written =
-            field &&
-            place.put(field, whole.values, {
-                ...values,
-                ...derivedValues(fields, followers(fields, values), name, { ...values, [name]: value }),
-                [name]: value,
-            });
-        if (written !== undefined) changeField(form, field as FormField, written);
+        const derived = derivedValues(fields, followers(fields, values), name, { ...values, [name]: value });
+        const next: FormValues = { ...values, ...derived, [name]: value };
+        const written = field && place.put(field, whole.values, next);
+        if (written === undefined) return;
+        for (const other of fields) {
+            const isCorrected = hasError(errors, other.name) && !sameJson(values[other.name], next[other.name]);
+            if (isCorrected) nested.clearErrors(other.name, other);
+        }
+        changeField(form, field as FormField, written);
     };
 
     const isFieldLocked = (name: string) => {
@@ -114,6 +132,7 @@ function createNested(form: FormStore, place: Place, tools: () => Tools): FormSt
         getField: fieldReader(getSnapshot),
         ...nestedForms(() => nested, tools),
         setValue,
+        clearErrors: (path, field) => form.clearErrors(pathOf(path), field),
         updateState: (name, wait) => form.updateState(pathOf(name), wait),
         flushState: (name) => form.flushState(pathOf(name)),
         moveItems: (name, from) => form.moveItems(pathOf(name), from),
@@ -143,6 +162,7 @@ function createNested(form: FormStore, place: Place, tools: () => Tools): FormSt
 
 const NONE: Component[] = [];
 const EMPTY: FormValues = {};
+const NO_BUTTONS: SaveButton[] = [];
 
 function itemPlace(list: string, index: number): Place {
     return {
@@ -216,10 +236,8 @@ function itemAt({ fields, values }: FormSnapshot, list: string, index: number): 
     };
 }
 
-function isFieldDisabled({ operation, fields, states }: FormSnapshot, name: string): boolean {
-    const field = fields.find((candidate) => candidate.name === name);
-    const state = states.get(name);
-    return !field || operation === 'view' || isLocked(field, operation) || !!state?.hidden || !!state?.disabled;
+function isFieldDisabled(form: FormSnapshot, name: string): boolean {
+    return form.operation === 'view' || isFieldLocked(form, name);
 }
 
 function errorsUnder(errors: Record<string, string>, path: string): Record<string, string> {

@@ -10,23 +10,25 @@
 //! their events.
 
 use std::sync::Mutex;
+use std::time::Duration;
 
+use halogen::accounts::HasImpersonation;
 use halogen::action::{
     Actions, BulkActions, DeleteAction, DeleteBulkAction, EditAction, ImpersonateAction, ViewAction,
 };
 use halogen::ai::Scope;
 use halogen::api::{Api, ApiAccess};
-use halogen::auth::HasImpersonation;
 use halogen::entries::{Infolist, TextEntry};
 use halogen::events::RecordUpdated;
-use halogen::form::{FileUpload, Form, Select, TextInput};
+use halogen::form::{FileUpload, Form, Section, Select, TextInput};
+use halogen::records::{ListQuery, RecordList, ResourceError};
 use halogen::store::{Capability, RecordStore, Stored};
 use halogen::table::{SourcePage, SourceQuery, Table, TableSource, TextColumn};
 use halogen::testing::prelude::*;
 use halogen::testing::{FixtureUser, assert_panel_boots};
 use halogen::{
-    Action, ActionDefinition, ActionResult, BulkCollectionAction, Input, Panel, PanelId, PanelUser, Plugin, Row,
-    Status, any_user, schema,
+    Action, ActionDefinition, ActionResult, BulkAction, BulkCollectionAction, Input, Notification, Panel, PanelId,
+    PanelUser, Plugin, Row, Status, any_user, schema,
 };
 use laravel::auth::Access;
 use laravel::event::Event;
@@ -91,14 +93,14 @@ impl TableSource<User> for Library {
         let mut images = self.images.lock().unwrap().clone();
         images.sort_by(|a, b| a.name.cmp(&b.name));
         let total = images.len() as u64;
-        Ok(SourcePage {
-            rows: images
+        Ok(SourcePage::new(
+            images
                 .into_iter()
                 .skip(usize::try_from(query.offset()).unwrap())
                 .take(usize::try_from(query.per_page).unwrap())
                 .collect(),
-            total: Some(total),
-        })
+        )
+        .total(total))
     }
 }
 
@@ -195,7 +197,66 @@ impl halogen::StoreHooks for ImageResource {
     }
 
     fn toolbar_actions(actions: BulkActions<Self>) -> BulkActions<Self> {
-        actions.add_collection::<Shortlist>()
+        actions.add_collection::<Shortlist>().add::<Archive>()
+    }
+}
+
+#[derive(Action)]
+struct Archive;
+
+impl BulkAction for Archive {
+    type Model = Image;
+    type User = User;
+    type Input = ();
+
+    fn definition(definition: ActionDefinition<Image, ()>) -> ActionDefinition<Image, ()> {
+        definition.label("Archive")
+    }
+
+    async fn authorize(_user: &User, _image: &Image) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    async fn handle(image: &mut Image, user: &User, _input: &()) -> laravel::Result<()> {
+        tokio::time::advance(Duration::from_millis(10_001)).await;
+        laravel::resolve::<Library>().await?.delete(&image.name, user).await
+    }
+}
+
+/// Everyone renames the images here, and the editors alone see how large each one is.
+pub struct DarkroomPolicy;
+
+impl DarkroomPolicy {
+    pub fn view_any(_user: &User) -> bool {
+        true
+    }
+
+    pub fn create(_user: &User) -> bool {
+        false
+    }
+
+    pub fn update(_user: &User, _image: &Image) -> bool {
+        true
+    }
+
+    pub fn delete(_user: &User, _image: &Image) -> bool {
+        false
+    }
+}
+
+#[halogen::resource(store = Library, policy = DarkroomPolicy, user = User, slug = "darkroom", without_create_page)]
+impl halogen::StoreHooks for DarkroomResource {
+    fn form(form: Form<Image>) -> Form<Image> {
+        form.components((
+            TextInput::new(Image::name).required(),
+            Section::new("Print")
+                .visible_for(ImagePolicy::view_size)
+                .schema((TextEntry::new(Image::size).url_with(|image: &Image| format!("/prints/{}", image.size)),)),
+        ))
+    }
+
+    fn table(table: Table<Image>) -> Table<Image> {
+        table.columns((TextColumn::new(Image::name).sortable(),)).paginated([2])
     }
 }
 
@@ -206,11 +267,16 @@ static SHORTLISTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 #[derive(Action)]
 pub struct Shortlist;
 
-impl BulkCollectionAction<ImageResource> for Shortlist {
+impl BulkCollectionAction for Shortlist {
+    type Model = Image;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Image, ()>) -> ActionDefinition<Image, ()> {
-        definition.label("Shortlist").requires_version()
+        definition
+            .label("Shortlist")
+            .visible_with(|image| image.size < 300)
+            .requires_version()
     }
 
     async fn authorize(_user: &User, _image: &Image) -> laravel::Result<Access> {
@@ -255,10 +321,7 @@ impl TableSource<User> for Releases {
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Release>> {
         let rows = self.releases.lock().unwrap().clone();
         let total = rows.len() as u64;
-        Ok(SourcePage {
-            rows,
-            total: Some(total),
-        })
+        Ok(SourcePage::new(rows).total(total))
     }
 }
 
@@ -349,7 +412,9 @@ pub struct SignatureInput {
 #[derive(Action)]
 pub struct SignRelease;
 
-impl Action<ReleaseResource> for SignRelease {
+impl Action for SignRelease {
+    type Model = Release;
+    type User = User;
     type Input = SignatureInput;
 
     fn definition(definition: ActionDefinition<Release, SignatureInput>) -> ActionDefinition<Release, SignatureInput> {
@@ -393,10 +458,7 @@ impl TableSource<User> for ReadOnlyLibrary {
     const SORTABLE: &'static [&'static str] = &["name"];
 
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Image>> {
-        Ok(SourcePage {
-            rows: Vec::new(),
-            total: Some(0),
-        })
+        Ok(SourcePage::new(Vec::new()).total(0))
     }
 }
 
@@ -432,6 +494,118 @@ impl halogen::StoreHooks for ReadOnlyImageResource {
 
     fn api() -> ApiAccess<Self> {
         ApiAccess::read().bulk_action::<DeleteBulkAction>()
+    }
+}
+
+/// The images that a delete put on the shelf.
+static SHELVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Shelves an image, whose record stays.
+async fn shelve(image: Image, _user: &User) -> laravel::Result<()> {
+    SHELVED.lock().unwrap().push(image.name);
+    Ok(())
+}
+
+/// The images whose Edit page shelves one, where its row deletes it.
+#[halogen::resource(store = Library, policy = ImagePolicy, user = User, slug = "shelf", without_create_page)]
+impl halogen::StoreHooks for ShelfResource {
+    fn form(form: Form<Image>) -> Form<Image> {
+        form.components((TextInput::new(Image::name),))
+    }
+
+    fn table(table: Table<Image>) -> Table<Image> {
+        table.columns((TextColumn::new(Image::name),))
+    }
+
+    fn edit_header_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelve))
+    }
+}
+
+/// The images whose row shelves one, beside the default Delete of the Edit page.
+#[halogen::resource(store = Library, policy = ImagePolicy, user = User, slug = "half-shelf", without_create_page)]
+impl halogen::StoreHooks for HalfShelfResource {
+    fn form(form: Form<Image>) -> Form<Image> {
+        form.components((TextInput::new(Image::name),))
+    }
+
+    fn table(table: Table<Image>) -> Table<Image> {
+        table.columns((TextColumn::new(Image::name),))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelve))
+    }
+}
+
+/// The images that the row and the Edit page shelve alike.
+#[halogen::resource(store = Library, policy = ImagePolicy, user = User, slug = "whole-shelf", without_create_page)]
+impl halogen::StoreHooks for WholeShelfResource {
+    fn form(form: Form<Image>) -> Form<Image> {
+        form.components((TextInput::new(Image::name),))
+    }
+
+    fn table(table: Table<Image>) -> Table<Image> {
+        table.columns((TextColumn::new(Image::name),))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelve))
+    }
+
+    fn edit_header_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelve))
+    }
+}
+
+/// Counts what its closures shelve, each in a list of its own.
+fn shelving(on: &'static str) -> impl for<'a> halogen::DeleteWrite<'a, Image, User> + Send + Sync + 'static {
+    move |image: Image, _user: &User| async move {
+        SHELVED.lock().unwrap().push(format!("{on}: {}", image.name));
+        Ok(())
+    }
+}
+
+/// The images whose two Deletes are one closure over two shelves.
+#[halogen::resource(store = Library, policy = ImagePolicy, user = User, slug = "two-shelves", without_create_page)]
+impl halogen::StoreHooks for TwoShelvesResource {
+    fn form(form: Form<Image>) -> Form<Image> {
+        form.components((TextInput::new(Image::name),))
+    }
+
+    fn table(table: Table<Image>) -> Table<Image> {
+        table.columns((TextColumn::new(Image::name),))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelving("left")))
+    }
+
+    fn edit_header_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelving("right")))
+    }
+}
+
+/// The images that the row shelves, with no Edit page for another Delete.
+#[halogen::resource(
+    store = Library,
+    policy = ImagePolicy,
+    user = User,
+    slug = "rows-alone",
+    without_create_page,
+    without_edit_page
+)]
+impl halogen::StoreHooks for RowsAloneResource {
+    fn form(form: Form<Image>) -> Form<Image> {
+        form.components((TextInput::new(Image::name),))
+    }
+
+    fn table(table: Table<Image>) -> Table<Image> {
+        table.columns((TextColumn::new(Image::name),))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<DeleteAction>(DeleteAction::delete_with(shelve))
     }
 }
 
@@ -511,10 +685,7 @@ impl TableSource<User> for Directory {
     const SORTABLE: &'static [&'static str] = &["id"];
 
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<User>> {
-        Ok(SourcePage {
-            rows: vec![EDITOR, WRITER],
-            total: Some(2),
-        })
+        Ok(SourcePage::new(vec![EDITOR, WRITER]).total(2))
     }
 }
 
@@ -571,7 +742,9 @@ impl halogen::StoreHooks for StaffResource {
 #[derive(Action)]
 pub struct Impersonate;
 
-impl Action<TeamResource> for Impersonate {
+impl Action for Impersonate {
+    type Model = User;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<User, ()>) -> ActionDefinition<User, ()> {
@@ -641,10 +814,8 @@ impl<U: PressUser> TableSource<U> for Handouts {
 
     async fn records(&self, _query: &SourceQuery, _user: &U) -> laravel::Result<SourcePage<Handout>> {
         let rows = self.handouts.lock().unwrap().clone();
-        Ok(SourcePage {
-            total: Some(rows.len() as u64),
-            rows,
-        })
+        let total = rows.len() as u64;
+        Ok(SourcePage::new(rows).total(total))
     }
 }
 
@@ -728,6 +899,7 @@ fn panel() -> Panel<User> {
     Panel::new(any_user::<User>)
         .renderer::<Fixture>()
         .resource::<ImageResource>()
+        .resource::<DarkroomResource>()
         .resource::<ReleaseResource>()
 }
 
@@ -778,6 +950,25 @@ fn a_resource_without_a_form_boots_without_the_pages_that_fill_one() {
         "{report}"
     );
     assert!(!report.contains("a Create page, whose form"), "{report}");
+}
+
+#[test]
+fn deletes_that_share_a_url_write_alike() {
+    let shelf = || Panel::new(any_user::<User>).renderer::<Fixture>();
+    for (slug, panel) in [
+        ("shelf", shelf().resource::<ShelfResource>()),
+        ("half-shelf", shelf().resource::<HalfShelfResource>()),
+        ("two-shelves", shelf().resource::<TwoShelvesResource>()),
+    ] {
+        let report = boot_report(&panel);
+        assert!(
+            report.contains(&format!(
+                "the resource `{slug}`'s `DeleteAction`s share one URL, and their `delete_with` differs"
+            )),
+            "{report}"
+        );
+    }
+    assert_panel_boots(&shelf().resource::<WholeShelfResource>().resource::<RowsAloneResource>());
 }
 
 #[test]
@@ -908,7 +1099,9 @@ async fn the_list_pages_the_stores_records_with_what_each_user_may_do(app: Appli
         .equals("records.data.0.name", "cover")
         .equals("records.data.1.name", "hanoi")
         .equals("records.data.1.size", 300)
-        .equals("can.cover", json!(["view", "update", "delete"]));
+        .equals("can.cover", json!(["view", "update", "delete"]))
+        .equals("bulkActions.hanoi", json!(["archive"]))
+        .missing("recordVersions.hanoi");
     app.get("/admin/media?page=2")
         .acting_as(&WRITER)
         .await
@@ -917,7 +1110,38 @@ async fn the_list_pages_the_stores_records_with_what_each_user_may_do(app: Appli
         .component("Halogen/Resources/Index")
         .equals("records.data.0.name", "saigon")
         .missing("records.data.0.size")
-        .equals("can.saigon", json!([]));
+        .equals("can.saigon", json!([]))
+        .equals("bulkActions.saigon", json!(["shortlist", "archive"]))
+        .equals("recordVersions", json!({ "saigon": "1" }));
+}
+
+// One context checks, saves and reads through the door as often as it likes, each call with its own values.
+#[laravel::test(app = create)]
+async fn a_contexts_checks_saves_and_reads_keep_to_their_own_values(app: Application) -> laravel::Result<()> {
+    hold(&app, &["saigon", "cover", "hanoi"]).await;
+    let names = |list: &RecordList| -> Vec<String> { list.records.iter().map(|record| record.key.clone()).collect() };
+    app.halogen::<User>()
+        .scope(async || {
+            let panel = halogen::panel::<User>().await?;
+            let editor = EDITOR;
+            let media = panel.records(&editor, "media").await?;
+            let named = |name: &str| json!({ "name": name }).as_object().cloned().unwrap();
+
+            let blank = media.check_update("cover", None, named("")).await;
+            assert!(matches!(blank, Err(ResourceError::Invalid(_))), "{blank:?}");
+            media.check_update("cover", None, named("cover.jpg")).await?;
+            assert_eq!(media.read("cover").await?.key, "cover", "a check renames nothing");
+            media.update("cover", None, named("cover.jpg")).await?;
+            assert!(matches!(media.read("cover").await, Err(ResourceError::NotFound)));
+
+            let first = media.list(ListQuery::default()).await?;
+            let next = ListQuery::new().cursor(first.next.clone());
+            let second = media.list(next).await?;
+            assert_eq!(names(&first), ["cover.jpg", "hanoi"]);
+            assert_eq!(names(&second), ["saigon"]);
+            Ok(())
+        })
+        .await
 }
 
 #[laravel::test(app = create)]
@@ -931,6 +1155,31 @@ async fn a_page_that_the_store_cant_serve_isnt_there(app: Application) {
 }
 
 #[laravel::test(app = create)]
+async fn a_layouts_ability_hides_its_entries_on_the_pages_of_a_stores_record(app: Application) {
+    hold(&app, &["hanoi.png"]).await;
+    for (user, size, url) in [
+        (EDITOR, Some(json!(100)), Some(json!("/prints/100"))),
+        (WRITER, None, None),
+    ] {
+        let edit = app
+            .halogen()
+            .edit::<DarkroomResource>("hanoi.png")
+            .acting_as(&user)
+            .await;
+        let view = app
+            .halogen()
+            .show::<DarkroomResource>("hanoi.png")
+            .acting_as(&user)
+            .await;
+        for page in [edit.assert_halogen(), view.assert_halogen()] {
+            assert_eq!(page.prop("record.name"), Some(&json!("hanoi.png")));
+            assert_eq!(page.prop("record.size"), size.as_ref(), "{}", user.name);
+            assert_eq!(page.prop("entryUrls.size"), url.as_ref(), "{}", user.name);
+        }
+    }
+}
+
+#[laravel::test(app = create)]
 async fn a_key_that_the_store_doesnt_find_is_not_found(app: Application) {
     hold(&app, &["cover.jpg"]).await;
     app.halogen()
@@ -938,6 +1187,33 @@ async fn a_key_that_the_store_doesnt_find_is_not_found(app: Application) {
         .acting_as(&EDITOR)
         .await
         .assert_not_found();
+}
+
+#[laravel::test(app = create)]
+async fn an_in_request_bulk_run_finishes_the_current_image_and_leaves_the_rest_not_attempted(app: Application) {
+    let images = ["cover.jpg", "hanoi.png", "loft.jpg", "stage.jpg"];
+    hold(&app, &images).await;
+    tokio::time::pause();
+    let response = app
+        .halogen()
+        .call_bulk_action::<ImageResource, Archive>(images, ())
+        .acting_as(&EDITOR)
+        .from("/admin/media")
+        .follow_redirects()
+        .await;
+    tokio::time::resume();
+
+    response.assert_halogen().assert_notification(
+        Notification::new("Archive: done for 2, skipped 2")
+            .status(Status::Warning)
+            .body("2 not attempted: out of time."),
+    );
+    let library = app.resolve::<Library>().await;
+    let left = library.images.lock().unwrap();
+    assert_eq!(
+        left.iter().map(|image| image.name.as_str()).collect::<Vec<_>>(),
+        images[2..]
+    );
 }
 
 #[laravel::test(app = create)]
@@ -1079,7 +1355,9 @@ pub struct PrintInput {
 #[derive(Action)]
 pub struct PrintImage;
 
-impl Action<PrintResource> for PrintImage {
+impl Action for PrintImage {
+    type Model = Image;
+    type User = User;
     type Input = PrintInput;
 
     fn definition(definition: ActionDefinition<Image, PrintInput>) -> ActionDefinition<Image, PrintInput> {

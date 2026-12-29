@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::entries::PeekSpec;
 use crate::form::FileStorage;
 use crate::i18n::Label;
 use crate::model_column::{RelationKey, RelationSource, RelationValue};
@@ -39,11 +40,13 @@ pub struct Column {
     sort_columns: Vec<&'static str>,
     description: Option<&'static str>,
     storage: Option<FileStorage>,
+    opens_images: bool,
     nulls: Nulls,
     collation: Collation,
     search_folded: bool,
     editable: bool,
     links_related: bool,
+    peek: Option<PeekSpec>,
     translatable: bool,
     searches_locale_map: bool,
 }
@@ -60,6 +63,7 @@ pub enum Nulls {
 
 /// How a sort orders a text column's values (D41).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Collation {
     /// Alphabetically, upper and lower case together: the database's own collation on Postgres,
     /// MySQL and MariaDB, which a UTF-8 database orders by language, and `NOCASE` on SQLite, which
@@ -91,7 +95,12 @@ impl Column {
 
     pub(crate) fn relation(source: RelationSource) -> Self {
         let name = match source.value() {
-            RelationValue::Column(name) | RelationValue::Sum(name) | RelationValue::Avg(name) => name,
+            RelationValue::Column(name)
+            | RelationValue::Sum(name)
+            | RelationValue::Avg(name)
+            | RelationValue::Max(name)
+            | RelationValue::Min(name)
+            | RelationValue::Trend(name) => name,
             RelationValue::Count => "count",
             RelationValue::Exists => "exists",
         };
@@ -127,11 +136,13 @@ impl Column {
             sort_columns: Vec::new(),
             description: None,
             storage: None,
+            opens_images: false,
             nulls: Nulls::Last,
             collation: Collation::CaseInsensitive,
             search_folded: true,
             editable: false,
             links_related: false,
+            peek: None,
             translatable: false,
             searches_locale_map: false,
         }
@@ -151,17 +162,17 @@ impl Column {
     }
 
     /// Whether the header sorts the table by the column.
-    pub fn is_sortable(&self) -> bool {
+    pub(crate) fn is_sortable(&self) -> bool {
         self.sortable
     }
 
     /// Whether the table's search looks in the column.
-    pub fn is_searchable(&self) -> bool {
+    pub(crate) fn is_searchable(&self) -> bool {
         self.searchable && self.globally_searched
     }
 
     /// Whether the column has a search of its own under its header, `search_columns[name]=..`.
-    pub fn is_searchable_individually(&self) -> bool {
+    pub(crate) fn is_searchable_individually(&self) -> bool {
         self.searchable && self.searchable_individually
     }
 
@@ -177,7 +188,7 @@ impl Column {
 
     /// Whether the table's search ignores case and accents in the column, as it does unless
     /// `without_search_folding` asks for the exact text.
-    pub fn is_search_folded(&self) -> bool {
+    pub(crate) fn is_search_folded(&self) -> bool {
         self.search_folded
     }
 
@@ -193,14 +204,20 @@ impl Column {
 
     /// Whether the cell writes the record's column, as a `ToggleColumn` or a `SelectColumn` does,
     /// through the column-update endpoint.
-    pub fn is_editable(&self) -> bool {
+    pub(crate) fn is_editable(&self) -> bool {
         self.editable
     }
 
     /// Whether the cell links to the page of the record that the column's relation relates, as
     /// [`url_to_related`](crate::table::TextColumn::url_to_related) makes it.
-    pub fn links_related(&self) -> bool {
+    pub(crate) fn links_related(&self) -> bool {
         self.links_related
+    }
+
+    /// What the cell shows of its related record in a card, as
+    /// [`peek`](crate::table::TextColumn::peek) makes it.
+    pub(crate) fn peek(&self) -> Option<&PeekSpec> {
+        self.peek.as_ref()
     }
 
     /// Whether the column shows a translatable column's value in the list's content locale, as
@@ -215,8 +232,22 @@ impl Column {
     }
 
     /// Whether the column shows what it computes from the record, rather than one of its attributes.
-    pub fn is_computed(&self) -> bool {
+    pub(crate) fn is_computed(&self) -> bool {
         matches!(self.source, Source::Computed)
+    }
+
+    /// Whether the column shows a trend of related records, which the list reads apart from the rows.
+    pub(crate) fn is_trend(&self) -> bool {
+        matches!(self.source, Source::Relation(source) if matches!(source.value(), RelationValue::Trend(_)))
+    }
+
+    /// Whether the column shows how many records a relation relates, or their sum or average.
+    pub(crate) fn is_number_of_relation(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Relation(source)
+                if matches!(source.value(), RelationValue::Count | RelationValue::Sum(_) | RelationValue::Avg(_))
+        )
     }
 
     /// The `TypeId` of the join row whose column the column shows, for a column of a relation
@@ -234,7 +265,7 @@ impl Column {
     }
 
     /// Whether the column shows only to the users whom its `visible_for` allows.
-    pub fn has_visibility_check(&self) -> bool {
+    pub(crate) fn has_visibility_check(&self) -> bool {
         self.visible_for.is_some()
     }
 
@@ -410,6 +441,15 @@ impl Column {
         self.storage.as_ref()
     }
 
+    /// Whether the column's images open over the page.
+    pub(crate) fn opens_images(&self) -> bool {
+        self.opens_images
+    }
+
+    pub(crate) fn set_opens_images(&mut self) {
+        self.opens_images = true;
+    }
+
     pub(crate) fn storage_mut(&mut self) -> &mut FileStorage {
         self.storage.get_or_insert_default()
     }
@@ -424,6 +464,10 @@ impl Column {
 
     pub(crate) fn set_links_related(&mut self, links: bool) {
         self.links_related = links;
+    }
+
+    pub(crate) fn set_peek(&mut self, peek: PeekSpec) {
+        self.peek = Some(peek);
     }
 
     pub(crate) fn set_translatable(&mut self) {
@@ -444,8 +488,7 @@ impl Column {
 macro_rules! column {
     ($ty:ident<$($param:ident),*>) => {
         impl<M, $($param),*> $ty<M, $($param),*> {
-            /// Sets the header, as words or a key of the application's
-            /// [`Catalog`]($crate::i18n::Catalog). It defaults to the column's name, as in "Created at".
+            /// Sets the header. It defaults to the column's name, as in "Created at".
             pub fn label(mut self, label: impl Into<$crate::i18n::Label>) -> Self {
                 self.spec.column.set_label(label.into());
                 self
@@ -517,7 +560,8 @@ macro_rules! column {
                 self
             }
 
-            /// Shows the column as the badge beside the title of the record's card.
+            /// Shows the column as the badge beside the title of the record's card. Of several, the first with
+            /// a value takes that place, and the others join the short facts.
             pub fn card_badge(mut self) -> Self {
                 self.spec.column.set_card($crate::schema::CardRole::Badge);
                 self

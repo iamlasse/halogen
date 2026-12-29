@@ -1,9 +1,17 @@
 // @vitest-environment jsdom
-import type { SavedScreen, ScreenPartData, ScreenView as View, TableWidgetData } from '@halogenhq/core';
+import type {
+    McpScreen,
+    SavedScreen,
+    ScreenPartData,
+    ScreenView as View,
+    SelectOption,
+    TableWidgetData,
+} from '@halogenhq/core';
 import { http, router, usePage } from '@inertiajs/react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import axe from 'axe-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { McpScreenCard } from '@/components/screens/mcp-screen';
 import { ScreenActions } from '@/components/screens/screen-actions';
 import { ScreenOutput } from '@/components/screens/screen-output';
 import { ScreenView } from '@/components/screens/screen-view';
@@ -67,13 +75,28 @@ function featured(params: Record<string, unknown>): TableWidgetData {
     return data;
 }
 
-const answers: Record<string, (params: Record<string, unknown>) => ScreenPartData> = {
+// The same posts under a lens, whose filter the resource's own list may lack.
+function lens(params: Record<string, unknown>): TableWidgetData {
+    const data = table(params);
+    data.resource.lens = 'stale';
+    const relationship = { titleAttribute: 'name' };
+    data.resource.table.filters = [
+        { component: 'SelectFilter', name: 'author', label: 'Author', options: {}, relationship, searchable: true },
+    ];
+    data.resource.table.filtersLayout = 'dropdown';
+    data.query.filters = { author: '8' };
+    return data;
+}
+
+const answers: Record<string, (params: Record<string, unknown>) => ScreenPartData | SelectOption[]> = {
     '/admin/screens/s1/0': () => ({
         type: 'stats',
         stats: { stats: [{ label: 'Waiting for a reviewer', value: 4 }] },
     }),
     '/admin/screens/s1/2': (params) => ({ type: 'table', table: table(params) }),
     '/admin/screens/s1/4': (params) => ({ type: 'table', table: featured(params) }),
+    '/admin/screens/s1/5': (params) => ({ type: 'table', table: lens(params) }),
+    '/admin/posts/lenses/stale/filters/author/options': () => [{ value: '8', label: 'Lan' }],
 };
 
 const request = vi.fn(async ({ url, params }: { url: string; method: string; params: Record<string, unknown> }) => {
@@ -98,7 +121,7 @@ const view: View = {
             dataUrl: '/admin/screens/s1/2',
             listUrl: '/admin/posts?tab=needs_review',
         },
-        { type: 'notice', text: "This part isn't available to you." },
+        { type: 'notice', text: "You don't have access to this part" },
     ],
 };
 
@@ -152,33 +175,62 @@ describe('a screen', () => {
         const desk = await screen.findByRole('region', { name: 'Desk' });
         expect(await within(desk).findByText('Waiting for a reviewer')).toBeTruthy();
         expect(within(desk).getByRole('heading', { level: 2, name: 'Desk' })).toBeTruthy();
-        expect(desk.parentElement!.className).toContain('@2xl:col-span-3');
         expect(screen.getByText('wait').tagName).toBe('STRONG');
         expect(document.querySelector('img')).toBeNull();
         expect(screen.queryByRole('link', { name: 'elsewhere' })).toBeNull();
         expect(screen.getByRole('link', { name: 'here' }).getAttribute('href')).toBe('/admin/posts');
-        expect(screen.getByText("This part isn't available to you.")).toBeTruthy();
+        expect(screen.getByText("You don't have access to this part")).toBeTruthy();
         expect(request.mock.calls.map(([call]) => call.url).sort()).toEqual([
             '/admin/screens/s1/0',
             '/admin/screens/s1/2',
         ]);
     });
 
+    it('names the record of a part under its heading, or in place of one', async () => {
+        const { resource } = table({});
+        const record = { id: 58, $title: 'Rust in production', title: 'Rust' };
+        const infolist = { columns: {}, components: [] };
+        answers['/admin/screens/s1/6'] = () =>
+            ({
+                type: 'record',
+                record: { resource: { ...resource, infolist }, record, entryUrls: {} },
+            }) as unknown as ScreenPartData;
+        const shown = { type: 'record' as const, dataUrl: '/admin/screens/s1/6' };
+        const parts = [shown, { ...shown, heading: 'In review' }];
+        render(<ScreenView view={{ ...view, parts }} place="page" />);
+        const [named, headed] = [
+            await screen.findByRole('region', { name: 'Rust in production' }),
+            screen.getByRole('region', { name: 'In review' }),
+        ];
+        expect(within(named).getByRole('heading', { level: 2, name: 'Rust in production' })).toBeTruthy();
+        expect(within(headed).getByRole('heading', { level: 2, name: 'In review' })).toBeTruthy();
+        expect(await within(headed).findByText('Rust in production')).toBeTruthy();
+    });
+
     it('pages a table in place, by its own URL, and opens the list with its query', async () => {
         const visit = vi.spyOn(router, 'get').mockImplementation(() => {});
         render(<ScreenView view={{ ...view, parts: [view.parts[2]] }} place="page" />);
-        expect(await screen.findByRole('cell', { name: 'Rust in production' })).toBeTruthy();
-        // The toolbar draws its actions in a row of their own on a narrow list, and beside the search on a wide one.
-        for (const link of screen.getAllByRole('link', { name: 'Open the list' })) {
-            expect(link.getAttribute('href')).toBe('/admin/posts?tab=needs_review');
-        }
+        expect(await screen.findByRole('rowheader', { name: 'Rust in production' })).toBeTruthy();
+        // On the line of its heading, in the table's card.
+        const link = screen.getByRole('link', { name: 'Open the list' });
+        expect(link.getAttribute('href')).toBe('/admin/posts?tab=needs_review');
+        const card = link.closest('[data-halogen-card]')!;
+        expect(card.contains(screen.getByRole('heading', { name: 'To review' }))).toBe(true);
+        expect(card.contains(screen.getByRole('table'))).toBe(true);
         fireEvent.click(screen.getByRole('button', { name: /Next/ }));
-        expect(await screen.findByRole('cell', { name: 'Async traits' })).toBeTruthy();
+        expect(await screen.findByRole('rowheader', { name: 'Async traits' })).toBeTruthy();
         expect(request.mock.lastCall?.[0].url).toBe('/admin/screens/s1/2');
         expect(Number(request.mock.lastCall?.[0].params.page)).toBe(2);
         expect(visit).not.toHaveBeenCalled();
         // The part's query names its tab, so the list's tabs stay on the list.
         expect(screen.queryByRole('tablist')).toBeNull();
+    });
+
+    it("names the choice of a lens's filter at the lens's address", async () => {
+        const part = { type: 'table' as const, heading: 'Stale', dataUrl: '/admin/screens/s1/5' };
+        render(<ScreenView view={{ ...view, parts: [part] }} place="page" />);
+        expect((await screen.findAllByText(/Lan/)).length).toBeGreaterThan(0);
+        expect(request.mock.lastCall?.[0].url).toBe('/admin/posts/lenses/stale/filters/author/options');
     });
 
     it('names the pager of each table after its table, beside a page that has its own', async () => {
@@ -201,8 +253,8 @@ describe('a screen', () => {
         });
         render(<ScreenView view={{ ...view, parts: [view.parts[0], view.parts[3]] }} place="page" />);
         const failed = await screen.findByRole('alert');
-        expect(failed.textContent).toContain('This widget could not be loaded.');
-        expect(screen.getByText("This part isn't available to you.")).toBeTruthy();
+        expect(failed.textContent).toContain("Couldn't load this");
+        expect(screen.getByText("You don't have access to this part")).toBeTruthy();
         fireEvent.click(within(failed).getByRole('button', { name: 'Try again' }));
         expect(await screen.findByText('Waiting for a reviewer')).toBeTruthy();
     });
@@ -213,7 +265,7 @@ describe('a screen', () => {
                 <ScreenView view={view} place="page" />
             </main>,
         );
-        await screen.findByRole('cell', { name: 'Rust in production' });
+        await screen.findByRole('rowheader', { name: 'Rust in production' });
         const { violations } = await axe.run(document.body, {
             runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'] },
             rules: { 'color-contrast': { enabled: false } },
@@ -234,6 +286,22 @@ describe("a screen's page", () => {
         );
     });
 
+    it('lets a user who may no longer share a screen stop sharing it, and share none', async () => {
+        const patch = vi.spyOn(router, 'patch').mockImplementation(() => {});
+        const { panel } = usePage().props;
+        onPage(undefined, { panel: { ...panel, assistant: { ...panel.assistant, canShareScreens: false } } });
+        const { unmount } = render(<ScreenActions saved={{ ...saved, shared: true }} />);
+        fireEvent.click(screen.getByRole('button', { name: 'More' }));
+        fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: 'Share with the team' }));
+        expect(patch).toHaveBeenCalledWith('/admin/screens/s1', { shared: false }, expect.anything());
+        unmount();
+
+        render(<ScreenActions saved={saved} />);
+        fireEvent.click(screen.getByRole('button', { name: 'More' }));
+        await screen.findByRole('menuitemcheckbox', { name: 'Pin to the sidebar' });
+        expect(screen.queryByRole('menuitemcheckbox', { name: 'Share with the team' })).toBeNull();
+    });
+
     it("gives its owner the share, the pin, the title and the delete, and another user's a copy of it", async () => {
         const patch = vi.spyOn(router, 'patch').mockImplementation(() => {});
         const { unmount } = render(<ScreenActions saved={saved} />);
@@ -244,11 +312,11 @@ describe("a screen's page", () => {
 
         const post = vi.spyOn(router, 'post').mockImplementation(() => {});
         render(<ScreenActions saved={{ ...saved, isOwn: false, shared: true, owner: { id: 2, name: 'Grace' } }} />);
-        expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy();
-        expect(screen.queryByRole('button', { name: 'More' })).toBeNull();
         expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
         fireEvent.click(screen.getByRole('button', { name: 'Save a copy' }));
         expect(post).toHaveBeenCalledWith('/admin/screens', { copy: 's1' }, expect.anything());
+        expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy();
+        expect(screen.queryByRole('button', { name: 'More' })).toBeNull();
     });
 });
 
@@ -261,10 +329,10 @@ describe("another user's screen", () => {
         };
         const shared = { ...saved, isOwn: false, shared: true };
         expect(header({ ...shared, owner: { id: 2, name: 'Grace' } })).toBe(
-            'What waitsWritten by Grace, saved Dec 17, 2026. The figures show what you may see.',
+            'What waitsBy Grace, saved Dec 17, 2026. You see only the data you have access to.',
         );
         cleanup();
-        expect(header(shared)).toContain('Written by a former user, saved Dec 17, 2026.');
+        expect(header(shared)).toContain('By a former user, saved Dec 17, 2026.');
         cleanup();
         expect(header(saved)).toBe('What waits');
     });
@@ -287,17 +355,28 @@ describe('a screen in a conversation', () => {
         );
     });
 
-    it("keeps an answer's table to its rows, sort and pages, and its page to the list's controls", async () => {
+    it("draws an answer's records as lines while its panel is narrow", async () => {
         const part = { ...view.parts[2], dataUrl: '/admin/screens/s1/4' };
         render(<ScreenOutput view={{ ...view, parts: [part] }} conversation="c1" toolCall="t1" />);
-        expect(await screen.findByRole('cell', { name: 'Rust in production' })).toBeTruthy();
+        const title = await screen.findByText('Rust in production');
+        expect(title.closest('li')).toBeTruthy();
+        await act(() => vi.dynamicImportSettled());
+        expect(screen.queryByRole('table')).toBeNull();
+        expect(screen.getByRole('button', { name: /Next/ })).toBeTruthy();
+    });
+
+    it("keeps a wide answer's table to its rows, sort and pages, and its page to the list's controls", async () => {
+        vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
+        const part = { ...view.parts[2], dataUrl: '/admin/screens/s1/4' };
+        render(<ScreenOutput view={{ ...view, parts: [part] }} conversation="c1" toolCall="t1" />);
+        expect(await screen.findByRole('rowheader', { name: 'Rust in production' })).toBeTruthy();
         await act(() => vi.dynamicImportSettled());
         expect(screen.getByRole('columnheader', { name: 'Title' }).getAttribute('aria-sort')).toBe('none');
         expect(within(screen.getByRole('columnheader', { name: 'Title' })).getByRole('button')).toBeTruthy();
         expect(screen.getByRole('button', { name: /Next/ })).toBeTruthy();
         expect(screen.getByRole('link', { name: 'Open as a page' })).toBeTruthy();
         expect(screen.queryByRole('textbox', { name: 'Search' })).toBeNull();
-        expect(screen.queryByRole('button', { name: 'View' })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Display' })).toBeNull();
         expect(screen.queryByRole('button', { name: /^Filters/ })).toBeNull();
         expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull();
         expect(screen.queryByRole('link', { name: 'Open the list' })).toBeNull();
@@ -306,13 +385,13 @@ describe('a screen in a conversation', () => {
         cleanup();
 
         render(<ScreenView view={{ ...view, parts: [part] }} place="page" />);
-        expect(await screen.findByRole('cell', { name: 'Rust in production' })).toBeTruthy();
+        expect(await screen.findByRole('rowheader', { name: 'Rust in production' })).toBeTruthy();
         await act(() => vi.dynamicImportSettled());
         expect(screen.getByRole('heading', { name: 'To review' }).tagName).toBe('H2');
         expect(screen.getByRole('textbox', { name: 'Search' })).toBeTruthy();
-        expect(screen.getAllByRole('button', { name: 'View' }).length).toBeGreaterThan(0);
+        expect(screen.getAllByRole('button', { name: 'Display' }).length).toBeGreaterThan(0);
         expect(screen.getByRole('button', { name: 'Reset' })).toBeTruthy();
-        expect(screen.getAllByRole('link', { name: 'Open the list' }).length).toBeGreaterThan(0);
+        expect(screen.getByRole('link', { name: 'Open the list' })).toBeTruthy();
     });
 
     it('keeps its title alone while the page shows its screen, opened or saved', () => {
@@ -340,6 +419,14 @@ describe('a screen in a conversation', () => {
         expect(screen.getByRole('heading', { name: 'Review desk' })).toBeTruthy();
     });
 
+    it('stays whole while the page that shows its screen lies under the panel', () => {
+        const width = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(390);
+        onPage('Halogen/Screens/Show', { source: { conversationId: 'c1', toolCallId: 't1' }, view });
+        render(<ScreenOutput view={view} conversation="c1" toolCall="t1" />);
+        expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy();
+        width.mockRestore();
+    });
+
     it("replaces the parts of the user's screen whose page shows", () => {
         const patch = vi.spyOn(router, 'patch').mockImplementation(() => {});
         onPage('Halogen/Screens/Show', { saved, view });
@@ -350,5 +437,69 @@ describe('a screen in a conversation', () => {
             { source: { conversationId: 'c1', toolCallId: 't2' } },
             expect.objectContaining({ preserveScroll: true }),
         );
+    });
+});
+
+describe('a card in an AI client', () => {
+    const still = table({});
+    still.resource.table.columns = [
+        {
+            component: 'TextColumn',
+            name: 'title',
+            label: 'Title',
+            sortable: false,
+            searchable: false,
+            toggleable: false,
+        },
+    ];
+    still.paginated = false;
+    const answer: McpScreen = {
+        v: 'a1',
+        readAt: '2026-12-17T08:00:00Z',
+        panel: { brandName: 'Forge', url: '/admin', locale: 'en', formattingLocale: 'en', timezone: 'UTC' },
+        screen: {
+            title: 'To review',
+            url: 'https://forge.test/admin/posts?tab=needs_review',
+            parts: [{ type: 'table', dataUrl: '0' }],
+        },
+        data: { '0': { type: 'table', table: still } },
+    };
+
+    it('shows the records, how many there are, when they were read and one way to the panel', async () => {
+        answers['0'] = () => ({ type: 'table', table: still });
+        const { container } = render(<McpScreenCard answer={answer} isStale={false} />);
+        expect(await screen.findByText('Rust in production')).toBeTruthy();
+        expect(
+            screen.getByRole('heading', { name: 'To review' }).closest('[data-slot="card-header"]')!.textContent,
+        ).toBe('To review1 to 2 of 3');
+        expect(screen.getByText(/^As of Dec 17, 2026/)).toBeTruthy();
+        expect(screen.queryAllByRole('button')).toEqual([]);
+        expect(screen.getByRole('link', { name: 'Open in the panel' }).getAttribute('href')).toBe(answer.screen.url);
+        expect((await axe.run(container, { rules: { region: { enabled: false } } })).violations).toEqual([]);
+    });
+
+    it("says a table's range beside its heading, once", async () => {
+        answers['0'] = () => ({ type: 'table', table: still });
+        answers['1'] = () => ({ type: 'stats', stats: { stats: [{ label: 'Waiting', value: 3 }] } });
+        const parts = [{ type: 'table' as const, heading: 'No reviewer', dataUrl: '0' }];
+        const stats = { type: 'stats' as const, dataUrl: '1' };
+        const several: McpScreen = {
+            ...answer,
+            screen: { ...answer.screen, parts: [...parts, stats] },
+            data: { ...answer.data, '1': { type: 'stats', stats: { stats: [] } } },
+        };
+        for (const shown of [several, { ...answer, screen: { ...answer.screen, parts } }]) {
+            const { unmount } = render(<McpScreenCard answer={shown} isStale={false} />);
+            const heading = await screen.findByRole('heading', { name: 'No reviewer' });
+            expect(heading.parentElement!.parentElement!.textContent).toBe('No reviewer1 to 2 of 3');
+            expect(screen.getAllByText('1 to 2 of 3')).toHaveLength(1);
+            unmount();
+        }
+    });
+
+    it('of another build shows the way to the panel alone', () => {
+        render(<McpScreenCard answer={answer} isStale />);
+        expect(screen.queryByText('Rust in production')).toBeNull();
+        expect(screen.getByText('Open in the panel')).toBeTruthy();
     });
 });

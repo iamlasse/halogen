@@ -1,118 +1,49 @@
-import type { Component, InertiaPage, Operation, PageComponent, Widget } from '@halogenhq/core';
-import { chunks as controls, preload } from '@/components/form/form-chunks';
-import { isHalogenPage } from '@/lib/pages';
+import { BAND_FOLDS_BELOW, pageStarter } from '@halogenhq/core';
+import { chunks as controls } from '@/components/form/form-chunks';
+import { isBelow } from '@/hooks/use-breakpoint';
 
 // What only some of the panel's pages draw, each part from a chunk of its own.
 export const chunks = {
+    // The list of shortcuts, which the layout starts once a page has drawn.
+    shortcutSheet: () => import('@/components/shell/shortcut-sheet'),
     // A stat writes its moments, sizes and lengths of time with code that no other part of a page needs.
     statsOverview: () => import('@/components/widgets/stats-overview'),
-    // Recharts brings its weight to it.
+    // A stat's range picker, on UI SDK's list box, which an overview without ranges never loads.
+    widgetSelect: () => import('@/components/widgets/widget-select'),
     chart: () => import('@/components/widgets/chart'),
+    // Recharts, which draws in the browser alone, after the chart's canvas and table.
+    chartDrawing: () => import('@/components/widgets/chart-drawing'),
     tableWidget: () => import('@/components/widgets/table'),
+    tableCalendar: () => import('@/components/table/data-table-calendar'),
     screenTable: () => import('@/components/screens/screen-table'),
-    dashboardFilters: () => import('@/components/widgets/dashboard-filters'),
+    // A phone number, which brings every country's numbering plan.
+    phoneNumber: () => import('@/components/phone-number'),
+    // A dashboard's widgets as the user arranges them, with the menus and the drag.
+    dashboardLayout: () => import('@/components/widgets/dashboard-layout'),
     headerActions: () => import('@/components/actions/page-header-actions'),
     // The profile's second factors, with their code inputs.
     multiFactorAuthentication: () => import('@/components/multi-factor-authentication'),
+    // The profile's section of the devices that the user is logged in on.
+    devices: () => import('@/components/devices'),
+    // The profile's section that deletes the account, with its confirmation.
+    accountDeletion: () => import('@/components/account-deletion'),
     // A record page's managers, whose tabs import the form's group, which an Edit or View page without one leaves out.
     relationManagers: () => import('@/components/relation-managers/relation-managers'),
     relationManager: () => import('@/components/relation-managers/relation-manager-table'),
     recordModal: () => import('@/components/relation-managers/relation-manager-form'),
     // A record's discussion, which only a page that has one starts as it loads.
     discussionButton: () => import('@/components/discussions/discussion-button'),
+    // The links to a record's neighbours, on a page that a list led to.
+    recordNeighbours: () => import('@/components/record-neighbours'),
     // The content locales' switcher, of a form, a list or an infolist that names them.
     localeSwitcher: () => import('@/components/form/locale-switcher'),
 };
 
-type Props<Name extends PageComponent> = Extract<InertiaPage, { component: Name }>['props'];
-type Drawn = { components: Component[] };
-
-const starts: { [Name in PageComponent]?: (props: Props<Name>) => void } = {
-    'Halogen/Auth/Login': ({ form }) => startForm(form),
-    'Halogen/Auth/Register': ({ form }) => startForm(form),
-    'Halogen/Auth/RequestPasswordReset': ({ form }) => startForm(form),
-    'Halogen/Auth/ResetPassword': ({ form }) => startForm(form),
-    'Halogen/Dashboard': ({ dashboard }) => {
-        if (!dashboard) return;
-        startWidgets(dashboard.widgets);
-        if (dashboard.headerActions?.length) void chunks.headerActions();
-        if (!dashboard.filters) return;
-        void chunks.dashboardFilters();
-        startForm(dashboard.filters);
-    },
-    'Halogen/Pages/Show': ({
-        page,
-        record,
-        table,
-        headerWidgets,
-        footerWidgets,
-        discussion,
-        multiFactorAuthentication,
-    }) => {
-        startWidgets([...headerWidgets, ...footerWidgets]);
-        if (page.headerActions?.length || discussion) void chunks.headerActions();
-        if (discussion) void chunks.discussionButton();
-        if (multiFactorAuthentication) void chunks.multiFactorAuthentication();
-        startForm(page.form, !page.submit ? 'view' : record ? 'edit' : 'create');
-        if (table) void chunks.tableWidget();
-    },
-    'Halogen/Resources/Index': ({ resource, recordModal, headerWidgets, footerWidgets }) => {
-        startWidgets([...headerWidgets, ...footerWidgets]);
-        startLocales(resource?.table);
-        if (recordModal) startRecordModal(resource?.form, recordModal.record ? 'edit' : 'create');
-    },
-    'Halogen/Screens/Show': ({ view }) => {
-        const types = new Set(view.parts.map((part) => part.type));
-        if (types.has('chart')) void chunks.chart();
-        if (types.has('table')) void chunks.screenTable();
-    },
-    'Halogen/Resources/Create': ({ resource }) => startForm(resource?.form),
-    'Halogen/Resources/Edit': ({ resource, relationManagers, headerWidgets, footerWidgets, discussion }) => {
-        startWidgets([...headerWidgets, ...footerWidgets]);
-        if (discussion) void chunks.discussionButton();
-        startForm(resource?.form, 'edit');
-        if (relationManagers.length > 0) startRelationManagers();
-    },
-    'Halogen/Resources/View': ({ resource, relationManagers, headerWidgets, footerWidgets, aiAccess, discussion }) => {
-        startWidgets([...headerWidgets, ...footerWidgets]);
-        if (discussion) void chunks.discussionButton();
-        startForm(resource?.infolist ?? resource?.form, 'view');
-        if (relationManagers.length > 0) startRelationManagers();
-        if (aiAccess) void controls.AiAccess();
-    },
-};
-
 // Starts the code of the controls, the charts and the tables that the page's props name, as the page's own code starts
-// rather than once React draws each of them. Nothing waits for it: each part shows its placeholder until it has loaded.
-export function startChunks({ component, props }: { component: string; props: object }) {
-    if (isHalogenPage(component)) (starts[component] as ((props: object) => void) | undefined)?.(props);
-}
-
-// A simple resource's form over its list.
-export function startRecordModal(form: Drawn | undefined, operation: Operation) {
-    void chunks.recordModal();
-    startForm(form, operation);
-}
-
-function startRelationManagers() {
-    void chunks.relationManagers();
-    void chunks.relationManager();
-}
-
-function startForm(form: (Drawn & Localized) | undefined, operation: Operation = 'create') {
-    startLocales(form);
-    if (form) preload(form.components, operation);
-}
-
-type Localized = { locales?: unknown };
-
-// A form, a list or an infolist that names the content locales draws their switcher above it.
-function startLocales(part: Localized | undefined) {
-    if (part?.locales) void chunks.localeSwitcher();
-}
-
-function startWidgets(widgets: Widget[]) {
-    if (widgets.some((widget) => widget.component === 'StatsOverviewWidget')) void chunks.statsOverview();
-    if (widgets.some((widget) => widget.component === 'ChartWidget')) void chunks.chart();
-    if (widgets.some((widget) => widget.component === 'TableWidget')) void chunks.tableWidget();
-}
+// rather than once each of them is drawn. Nothing waits for it: each part shows its placeholder until it has loaded.
+export const { startChunks, startRecordModal } = pageStarter(
+    chunks,
+    controls,
+    // While the window's class isn't known, a chart that may fold waits for its band to draw it.
+    () => isBelow(BAND_FOLDS_BELOW) ?? true,
+);

@@ -1,6 +1,9 @@
-import { followPage, trackVisits } from '@halogenhq/core';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { followPage, keepIconNodes, trackVisits } from '@halogenhq/core';
 import { configure } from '@testing-library/react';
-import { afterEach, inject, vi } from 'vitest';
+import { overlays } from '@ui-sdk/core/overlays';
+import { afterAll, afterEach, inject, vi } from 'vitest';
 
 declare global {
     var __UI_SDK_STRICT__: boolean | undefined;
@@ -10,11 +13,21 @@ declare global {
 trackVisits();
 followPage();
 
+// The server sends the drawing of each icon that it names, which the components' tests render without a page.
+const drawings = fileURLToPath(import.meta.resolve('lucide-static/icon-nodes.json'));
+keepIconNodes({ iconNodes: JSON.parse(readFileSync(drawings, 'utf8')) });
+
 // A component's first lazy chunk can take past Testing Library's one second to load on a busy CI runner.
-configure({ asyncUtilTimeout: 5000 });
+configure({ asyncUtilTimeout: 10_000 });
+
+// A chunk that the last test asked for may still load, which fails the run once the file's environment is gone.
+afterAll(() => vi.dynamicImportSettled());
 
 // UI SDK's development warnings fail the test that causes them.
 globalThis.__UI_SDK_STRICT__ = true;
+
+// The panel's app draws the toasts, which a component that is rendered alone doesn't have around it.
+overlays.attachHost();
 
 // Components look their messages up in the catalog that the page names, which the tests render without a page. A test
 // may give the page other props with `vi.mocked(usePage).mockReturnValue(..)`.
@@ -53,6 +66,10 @@ vi.mock(import('@/lib/panel-context'), async (original) => {
             const place = placeOf(usePage());
             return use(context.PlaceContext) ?? place;
         },
+        usePageUrl: () => {
+            const { url } = usePage();
+            return use(context.PageUrlContext) ?? url;
+        },
     };
 });
 
@@ -66,6 +83,7 @@ if (typeof window !== 'undefined') {
     HTMLElement.prototype.hidePopover = function () {};
     Element.prototype.getAnimations = () => [];
     Element.prototype.scrollIntoView = function () {};
+    Element.prototype.scrollTo = function () {};
     Element.prototype.checkVisibility = () => true;
     Element.prototype.getClientRects = () => [] as unknown as DOMRectList;
     document.elementFromPoint = () => null;
@@ -103,6 +121,18 @@ if (typeof window !== 'undefined') {
     // jsdom's ranges have no geometry either, which ProseMirror measures to scroll the rich editor's selection into view.
     Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
     Range.prototype.getBoundingClientRect = () => new DOMRect();
+    // Nor a layout: a chart draws nothing until its container has a size.
+    for (const [side, size] of [
+        ['clientWidth', 640],
+        ['clientHeight', 256],
+    ] as const) {
+        Object.defineProperty(HTMLElement.prototype, side, {
+            configurable: true,
+            get(this: HTMLElement) {
+                return this.classList.contains('recharts-responsive-container') ? size : 0;
+            },
+        });
+    }
 
     // UI SDK's live regions sit on the body, outside what Testing Library's `cleanup` unmounts, and write each message
     // 100 ms after it came, so a test would find the last test's message in them. Taken away after each test, they

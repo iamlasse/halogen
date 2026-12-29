@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/langtest"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -50,13 +51,11 @@ func TestAQueuedExportKeepsTheColumnsThatItsRequestChose(t *testing.T) {
 }
 
 func TestAnExportsAndAnImportsLabelsReadInTheLocaleOfTheirRequest(t *testing.T) {
-	catalog := i18n.NewCatalog("newsroom", "fee").
-		Messages("en", []byte(`{"fee": "Fee"}`)).
-		Messages("vi", []byte(`{"fee": "Nhuận bút"}`))
-	exporter := Exporter{Columns: []ExportColumn{{Name: "fee", Label: catalog.Label("fee")}, {Name: "reading_time"}}}
-	importer := Importer{Columns: []ImportColumn{{Name: "amount", Label: catalog.Label("fee"), Required: true}}}
+	catalog := langtest.Words{"Fee": "Nhuận bút"}
+	exporter := Exporter{Columns: []ExportColumn{{Name: "fee", Label: i18n.LabelOf("Fee")}, {Name: "reading_time"}}}
+	importer := Importer{Columns: []ImportColumn{{Name: "amount", Label: i18n.LabelOf("Fee"), Required: true}}}
 	for locale, want := range map[string]string{"en": "Fee", "vi": "Nhuận bút"} {
-		ctx := i18n.WithLocale(context.Background(), locale)
+		ctx := catalog.In(t, locale)
 		sheet := exporter.Sheet(nil, exporter.Labels(ctx), nil)
 		if sheet[0].Label != want || sheet[1].Label != "Reading time" {
 			t.Errorf("the headers in %s are %q and %q", locale, sheet[0].Label, sheet[1].Label)
@@ -142,7 +141,10 @@ func TestAnExportsCellsHoldTheValuesOfTheirColumnsAsTheFileShowsThem(t *testing.
 		Related:  map[string]RelatedColumn{"editor__name": {Relation: "editor", Column: "name"}},
 		Computed: []Computed{{Name: "shout", State: func(_ context.Context, record any) any { return strings.ToUpper(record.(*newsletter).Notes) }}},
 		Render:   map[string]func(string) string{"notes": func(text string) string { return "<p>" + text + "</p>" }},
-		Cells:    []Cell{{Name: "stage", State: func(context.Context, any) *schema.CellState { t.Error("a file shows no icon"); return nil }}},
+		Cells: []Cell{{Name: "stage", State: func(context.Context, any) (*schema.CellState, error) {
+			t.Error("a file shows no icon")
+			return nil, nil
+		}}},
 	}
 	aggregates := []Aggregate{{Fn: "count", Field: Field{Column: "opens"}}, {Fn: "avg", Field: Field{Column: "clicks"}}}
 	sheet := Sheet{
@@ -223,5 +225,47 @@ func TestAPartGivesBackTheCellsThatItWasWrittenFrom(t *testing.T) {
 	}
 	if rows, err := read(part.Bytes()[:part.Len()-4]); err == nil || errors.Is(err, io.EOF) || len(rows) != 1 {
 		t.Errorf("a part cut short reads as %+v, %v", rows, err)
+	}
+}
+
+func TestAnAmountInItsRecordsCurrencyIsFollowedByItsCode(t *testing.T) {
+	table := &Table{Currencies: map[string]func(any) string{"fee": func(record any) string { return record.(*newsletter).Notes }}}
+	sheet := Sheet{textOf("fee", schema.TextColumn{TextFormat: schema.TextFormat{Numeric: &schema.NumberFormat{}}})}
+	reader := sheet.Reader(t.Context(), table, nil, time.UTC)
+	for _, c := range []struct {
+		record *newsletter
+		want   ExportCell
+	}{
+		{&newsletter{Fee: new(int64(500)), Notes: "JPY"}, ExportCell{"500 JPY", false}},
+		{&newsletter{Fee: new(int64(500))}, ExportCell{"500", true}},
+		{&newsletter{Notes: "JPY"}, ExportCell{"", false}},
+	} {
+		if got, err := reader.Cells(t.Context(), c.record); err != nil || got[0] != c.want {
+			t.Errorf("the cell is %+v, %v, not %+v", got, err, c.want)
+		}
+	}
+}
+
+func TestAnAmountInMinorUnitsIsDividedByItsOwnCurrencys(t *testing.T) {
+	minor := func(currency *string, places *int) *schema.NumberFormat {
+		return &schema.NumberFormat{MinorUnits: new(true), Currency: currency, DecimalPlaces: places}
+	}
+	for _, c := range []struct {
+		numeric *schema.NumberFormat
+		own     string
+		want    string
+	}{
+		{minor(nil, nil), "USD", "5.00 USD"},
+		{minor(nil, nil), "JPY", "500 JPY"},
+		{minor(nil, nil), "KWD", "0.500 KWD"},
+		{minor(nil, nil), "", "500"},
+		{minor(new("EUR"), nil), "", "5.00"},
+		{minor(new("EUR"), new(0)), "", "5"},
+		{minor(new("EUR"), nil), "VND", "500 VND"},
+	} {
+		cells := cellReader{text: &schema.TextColumn{TextFormat: schema.TextFormat{Numeric: c.numeric}}}
+		if got := cells.item(jsontext.Value("500"), time.UTC, ", ", c.own); got != c.want {
+			t.Errorf("500 in %q shows as %q, not %q", c.own, got, c.want)
+		}
 	}
 }

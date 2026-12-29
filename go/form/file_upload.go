@@ -46,24 +46,23 @@ type ImageDimensions struct {
 type FileUpload struct {
 	field[*FileUpload]
 
-	upload                  files.Upload
-	namesPtr                any
-	avatar                  bool
-	imageEditor             bool
-	imageEditorAspectRatios []AspectRatio
-	circleCropper           bool
-	automaticallyCropTo     *AspectRatio
-	automaticallyResizeTo   int64
-	minFiles, maxFiles      int64
-	reorderable             bool
-	reorderableWithButtons  bool
-	appendFiles             bool
-	maxParallelUploads      int64
-	openable                bool
-	withoutPreviews         bool
-	withoutDeleting         bool
-	withoutPasting          bool
-	panelLayout             schema.PanelLayout
+	upload                   files.Upload
+	namesPtr                 any
+	avatar                   bool
+	imageEditor              bool
+	imageEditorAspectRatios  []AspectRatio
+	circleCropper            bool
+	automaticallyCropTo      *AspectRatio
+	automaticallyResizeTo    int64
+	minFiles, maxFiles       *int64
+	reorderable              bool
+	withoutReorderingButtons bool
+	appendFiles              bool
+	maxParallelUploads       int64
+	withoutPreviews          bool
+	withoutDeleting          bool
+	withoutPasting           bool
+	panelLayout              schema.PanelLayout
 }
 
 // NewFileUpload returns a field for one file, or over a list column, as many
@@ -208,7 +207,7 @@ func (f *FileUpload) ImageAspectRatio(ratio AspectRatio) *FileUpload {
 
 // MinFiles requires at least count files in a list.
 func (f *FileUpload) MinFiles(count int64) *FileUpload {
-	f.minFiles = count
+	f.minFiles = new(count)
 
 	return f
 }
@@ -216,7 +215,7 @@ func (f *FileUpload) MinFiles(count int64) *FileUpload {
 // MaxFiles takes at most count files in a list: the drop zone takes no more
 // once it holds them.
 func (f *FileUpload) MaxFiles(count int64) *FileUpload {
-	f.maxFiles = count
+	f.maxFiles = new(count)
 
 	return f
 }
@@ -229,12 +228,13 @@ func (f *FileUpload) Reorderable() *FileUpload {
 	return f
 }
 
-// ReorderableWithButtons adds buttons that move each file of a reorderable
-// list up and down, beside its handle.
-func (f *FileUpload) ReorderableWithButtons() *FileUpload {
-	f.reorderableWithButtons = true
+// WithoutReorderingButtons leaves out the buttons that move each file of a
+// Reorderable list up and down, so that its handle
+// alone moves it.
+func (f *FileUpload) WithoutReorderingButtons() *FileUpload {
+	f.withoutReorderingButtons = true
 
-	return f.Reorderable()
+	return f
 }
 
 // AppendFiles adds new files to the end of a list rather than its start.
@@ -262,10 +262,12 @@ func (f *FileUpload) Downloadable() *FileUpload {
 	return f
 }
 
-// Openable offers a link that opens each stored file in a new tab, signed as
-// a download's is.
+// Openable offers a button that opens each stored file over the page: an
+// image, a PDF, audio or video, which the server tells by the file's first
+// bytes. Any other file downloads. A private file's shows as a Downloadable
+// field's link does, and each shown file costs a read of its disk.
 func (f *FileUpload) Openable() *FileUpload {
-	f.openable = true
+	f.upload.Openable = true
 
 	return f
 }
@@ -281,6 +283,17 @@ func (f *FileUpload) WithoutPreviews() *FileUpload {
 // WithoutDeleting keeps the user from removing a file once it is chosen.
 func (f *FileUpload) WithoutDeleting() *FileUpload {
 	f.withoutDeleting = true
+
+	return f
+}
+
+// WithoutDeletingFilesWithRecord keeps the files on their disk when their
+// record is deleted for good, such as files that another panel, a custom page
+// or a table of the application's own names. Without it they go with the
+// record, once its delete commits, unless a file field of the panel's
+// resources still holds them.
+func (f *FileUpload) WithoutDeletingFilesWithRecord() *FileUpload {
+	f.upload.KeptWithoutRecord = true
 
 	return f
 }
@@ -332,15 +345,15 @@ func (f *FileUpload) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 	if !multiple && valueType(column.Type).Kind() != reflect.String {
 		problems = append(problems, fmt.Errorf("the %s file upload writes a file's path, which its column, whose type is %s, can't hold: use a string column, or a list column for several files", column.Column, column.Type))
 	}
-	if !multiple && (f.minFiles > 0 || f.maxFiles > 0 || f.reorderable || f.appendFiles) {
+	if !multiple && (f.minFiles != nil || f.maxFiles != nil || f.reorderable || f.appendFiles) {
 		problems = append(problems, fmt.Errorf("the %s file upload holds one file, which takes no MinFiles, MaxFiles, Reorderable or AppendFiles", column.Column))
 	}
 	var own []validation.Rule
-	if f.minFiles > 0 {
-		own = append(own, rule.Min(f.minFiles))
+	if f.minFiles != nil {
+		own = append(own, rule.Min(*f.minFiles))
 	}
-	if f.maxFiles > 0 {
-		own = append(own, rule.Max(f.maxFiles))
+	if f.maxFiles != nil {
+		own = append(own, rule.Max(*f.maxFiles))
 	}
 	upload := f.upload
 	upload.Multiple = multiple
@@ -351,7 +364,7 @@ func (f *FileUpload) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 			problems = append(problems, fmt.Errorf("the %s file upload's names: %w", column.Column, err))
 		case !multiple && valueType(names.Type).Kind() != reflect.String:
 			problems = append(problems, fmt.Errorf("the %s file upload keeps its file's name in %s, whose type %s isn't a string: use a string or *string column", column.Column, names.Column, names.Type))
-		case multiple && !isNameMap(names.Type):
+		case multiple && !bind.IsNames(names.Type):
 			problems = append(problems, fmt.Errorf("the %s file upload keeps its files' names by path in %s, whose type %s isn't a map of strings: use a map[string]string column, or a db.JSON of one", column.Column, names.Column, names.Type))
 		default:
 			upload.Names = names.Column
@@ -376,8 +389,8 @@ func (f *FileUpload) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 		ImageEditorAspectRatios:    f.imageEditorAspectRatios,
 		PanelLayout:                f.panelLayout,
 		AutomaticallyResizeToWidth: positive(f.automaticallyResizeTo),
-		MaxFiles:                   positive(f.maxFiles),
-		MinFiles:                   positive(f.minFiles),
+		MaxFiles:                   f.maxFiles,
+		MinFiles:                   f.minFiles,
 		MaxParallelUploads:         positive(f.maxParallelUploads),
 		MaxSize:                    positive(rules.MaxSize),
 		MinSize:                    positive(rules.MinSize),
@@ -389,19 +402,19 @@ func (f *FileUpload) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 		field.FileNamesField = &upload.Names
 	}
 	setFlags(map[**bool]bool{
-		&field.AppendFiles:            f.appendFiles,
-		&field.Avatar:                 f.avatar,
-		&field.CircleCropper:          f.circleCropper,
-		&field.Downloadable:           upload.Downloadable,
-		&field.Image:                  rules.Image,
-		&field.ImageEditor:            f.imageEditor,
-		&field.Multiple:               multiple,
-		&field.Openable:               f.openable,
-		&field.Reorderable:            f.reorderable,
-		&field.ReorderableWithButtons: f.reorderableWithButtons,
-		&field.WithoutDeleting:        f.withoutDeleting,
-		&field.WithoutPasting:         f.withoutPasting,
-		&field.WithoutPreviews:        f.withoutPreviews,
+		&field.AppendFiles:              f.appendFiles,
+		&field.Avatar:                   f.avatar,
+		&field.CircleCropper:            f.circleCropper,
+		&field.Downloadable:             upload.Downloadable,
+		&field.Image:                    rules.Image,
+		&field.ImageEditor:              f.imageEditor,
+		&field.Multiple:                 multiple,
+		&field.Openable:                 upload.Openable,
+		&field.Reorderable:              f.reorderable,
+		&field.WithoutReorderingButtons: f.withoutReorderingButtons,
+		&field.WithoutDeleting:          f.withoutDeleting,
+		&field.WithoutPasting:           f.withoutPasting,
+		&field.WithoutPreviews:          f.withoutPreviews,
 	})
 	input := resolved.input
 	input.Upload = &upload
@@ -419,15 +432,6 @@ func positive(n int64) *int64 {
 	}
 
 	return &n
-}
-
-func isNameMap(t reflect.Type) bool {
-	t = valueType(t)
-	if inner, ok := bind.JSONValue(t); ok {
-		t = inner
-	}
-
-	return t.Kind() == reflect.Map && t.Key().Kind() == reflect.String && t.Elem().Kind() == reflect.String
 }
 
 // A column that no field of the form writes would lose the names.

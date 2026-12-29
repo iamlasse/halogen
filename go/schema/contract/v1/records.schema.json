@@ -3,6 +3,34 @@
     "title": "Halogen contract v1, records",
     "description": "A record's values as the pages carry them, the keys and versions of records, what each record of a page allows, and what a bulk action's run did with a record.",
     "$defs": {
+        "BoardColumnRecords": {
+            "additionalProperties": false,
+            "description": "A column of a board as the list's query fills it.",
+            "properties": {
+                "label": {
+                    "description": "The title of the related record that a board by a relation has as the column.",
+                    "type": "string"
+                },
+                "total": {
+                    "description": "How many of the matching records the column holds, of which the page has the first ones.",
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                },
+                "value": {
+                    "description": "The column's value as text, or none for the records without a value.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                }
+            },
+            "required": [
+                "value",
+                "total"
+            ],
+            "type": "object"
+        },
         "BulkActionNames": {
             "additionalProperties": {
                 "items": {
@@ -66,7 +94,7 @@
                             "const": true
                         },
                         "except": {
-                            "description": "The route keys of the records deselected since.",
+                            "description": "The route keys of the records deselected since. Without it, none was.",
                             "type": "array",
                             "items": {
                                 "type": "string"
@@ -74,14 +102,13 @@
                         }
                     },
                     "required": [
-                        "all",
-                        "except"
+                        "all"
                     ]
                 }
             ]
         },
         "ColumnSummaries": {
-            "description": "The values of a table's summaries, by column name and then by the summarizer's kind: a sum, an\naverage or a count as a number, or as text for a `Decimal` or a whole number past what a\nJavaScript number holds, and a range as its `min` and `max`. A summary of no values is `null`.",
+            "description": "The values of a table's summaries, by column name and then by the summarizer's kind: a sum, an\naverage or a count as a number, or as text for a `Decimal`, whose average has the sum's scale with a tie\nrounded away from zero, or a whole number past what a JavaScript number holds, and a range as its `min` and `max`. A summary of no values is `null`. A\ncount of an `IconColumn`'s icons carries each value's count under `icons` beside its own.",
             "type": "object",
             "additionalProperties": {
                 "type": "object",
@@ -94,11 +121,45 @@
                             "null"
                         ]
                     },
+                    "custom": {
+                        "description": "The values of the column's `custom` summaries, by their names: a number, as text for a\n`Decimal` or a whole number past what a JavaScript number holds, a moment or text, and `null`\nfor an aggregate of no values.",
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": [
+                                "number",
+                                "string",
+                                "null"
+                            ]
+                        }
+                    },
                     "count": {
                         "description": "How many records have a value.",
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 9007199254740991
+                    },
+                    "icons": {
+                        "description": "For a count of its icons, how many records have each value that the column draws an icon for,\nin the column's order: `true` then `false` for a `boolean` column, else its `icons`' values.",
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "count": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                },
+                                "value": {
+                                    "description": "The value, as the records carry it.",
+                                    "tsType": "unknown"
+                                }
+                            },
+                            "required": [
+                                "value",
+                                "count"
+                            ],
+                            "additionalProperties": false
+                        }
                     },
                     "range": {
                         "description": "The smallest and the largest value, as the records carry them.",
@@ -137,6 +198,74 @@
                 "additionalProperties": false
             }
         },
+        "FileDetails": {
+            "additionalProperties": false,
+            "description": "A stored file as an entry, a column or a file field shows it. The server tells an image, a PDF, audio and video by the file's first bytes, never by its name or the type that its disk reports, and only such a file has a `viewer`. HTML, SVG and XML are none of them, so a renderer offers every other file as a download. A file that its disk no longer has carries its `name` alone.",
+            "properties": {
+                "downloadUrl": {
+                    "description": "The signed URL that downloads the file under its name.",
+                    "type": "string"
+                },
+                "expiresAt": {
+                    "description": "When `url` and `downloadUrl` expire, in seconds since the Unix epoch. A renderer asks for the prop that holds the file again rather than use them past it.",
+                    "type": "integer",
+                    "maximum": 9007199254740991,
+                    "minimum": 0
+                },
+                "name": {
+                    "description": "The name that the file had on the computer it came from, where the record keeps it, or the last segment of its path.",
+                    "type": "string"
+                },
+                "size": {
+                    "description": "The file's size, in bytes.",
+                    "type": "integer",
+                    "maximum": 9007199254740991,
+                    "minimum": 0
+                },
+                "type": {
+                    "description": "The MIME type that the file's first bytes show, such as `application/pdf`, which `url` serves it as.",
+                    "type": "string"
+                },
+                "url": {
+                    "description": "The URL that shows the file in the page: signed, for an image, audio and video, or the panel's own for a PDF, which it serves without the sandbox that keeps some browsers from drawing one.",
+                    "type": "string"
+                },
+                "viewer": {
+                    "$ref": "#/$defs/FileViewer",
+                    "description": "How a renderer shows the file over the page. Absent for one that it only downloads."
+                }
+            },
+            "required": [
+                "name"
+            ],
+            "dependentRequired": {
+                "viewer": [
+                    "type",
+                    "url"
+                ],
+                "type": [
+                    "viewer"
+                ],
+                "url": [
+                    "viewer",
+                    "expiresAt"
+                ],
+                "downloadUrl": [
+                    "expiresAt"
+                ]
+            },
+            "type": "object"
+        },
+        "FileDetailsByPath": {
+            "additionalProperties": {
+                "additionalProperties": {
+                    "$ref": "#/$defs/FileDetails"
+                },
+                "type": "object"
+            },
+            "description": "The files that a record's `openable` file fields hold, by field and then by path, as `FileUrls` keys its URLs.",
+            "type": "object"
+        },
         "FileUrls": {
             "additionalProperties": {
                 "additionalProperties": {
@@ -145,6 +274,34 @@
                 "type": "object"
             },
             "description": "URLs of the files that a record's file fields hold, by field and then by path, which preview or\ndownload them. A signed URL expires.",
+            "type": "object"
+        },
+        "FileViewer": {
+            "description": "How a renderer shows a file over the page.",
+            "enum": [
+                "image",
+                "pdf",
+                "audio",
+                "video"
+            ],
+            "type": "string"
+        },
+        "NamedImage": {
+            "additionalProperties": false,
+            "description": "An image that an `ImageColumn` or an `ImageEntry` shows by its own name, such as one of a record's media.",
+            "properties": {
+                "name": {
+                    "description": "The image's text alternative.",
+                    "type": "string"
+                },
+                "url": {
+                    "description": "The URL that shows the image. Absent for a file that has no picture, which shows as an icon.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "name"
+            ],
             "type": "object"
         },
         "Outcome": {
@@ -252,6 +409,51 @@
                 }
             ]
         },
+        "RecordNavigation": {
+            "additionalProperties": false,
+            "description": "The neighbours of a record page's record in the list that the page's `list` query holds: the nearest\nbefore and after it in the list's order whose same page the user may open, and its place among the\nrecords that the list matches.",
+            "properties": {
+                "next": {
+                    "description": "The route key of the record after it, or none for the last.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "position": {
+                    "description": "The record's place in the list, from 1, or none for a record that the list doesn't match and one past\nthe records that the backend counts.",
+                    "minimum": 1,
+                    "type": [
+                        "integer",
+                        "null"
+                    ],
+                    "maximum": 9007199254740991
+                },
+                "previous": {
+                    "description": "The route key of the record before it, or none for the first.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "total": {
+                    "description": "How many records the list matches, or none for more than the backend counts: the table's count\nlimit, and 10,000 at most.",
+                    "minimum": 0,
+                    "type": [
+                        "integer",
+                        "null"
+                    ],
+                    "maximum": 9007199254740991
+                }
+            },
+            "required": [
+                "previous",
+                "next",
+                "position",
+                "total"
+            ],
+            "type": "object"
+        },
         "RecordOutcome": {
             "description": "How a bulk action's run went on one selected record.",
             "properties": {
@@ -279,6 +481,16 @@
             "type": "object",
             "additionalProperties": false
         },
+        "RecordParents": {
+            "additionalProperties": {
+                "type": [
+                    "string",
+                    "null"
+                ]
+            },
+            "description": "The route key of each record's parent in a list that shows as a tree, by the record's own route key. A\nrecord without a parent isn't here. One whose parent the list doesn't hold, such as one in the\ntrash, is null.",
+            "type": "object"
+        },
         "RecordUrls": {
             "additionalProperties": {
                 "type": [
@@ -286,7 +498,7 @@
                     "null"
                 ]
             },
-            "description": "The URLs that a table's `record_url` gives its rows, by route key: none for a row that isn't a\nlink. A row the table gives no URL links to its record's page.",
+            "description": "The URLs that a table's `record_url` gives its rows, by route key: none for a row that isn't a\nlink. A row the table gives no URL links to its record's page. A resource without\nan edit page gives a row that the user may update the View page's URL, or none without that page either.",
             "type": "object"
         },
         "RecordVersion": {
@@ -320,11 +532,35 @@
                     "description": "What the columns' closures, such as `TextColumn::tooltip_with`, give the record's cells, by column name, on a list's row.",
                     "type": "object"
                 },
+                "$currencies": {
+                    "additionalProperties": {
+                        "type": "string"
+                    },
+                    "description": "The ISO 4217 code of the currency of each entry whose amount is in the record's own, by name. An amount that the record gives no currency isn't among them.",
+                    "type": "object"
+                },
                 "$locales": {
                     "additionalProperties": {
                         "type": "string"
                     },
                     "description": "The content locale that gave each translatable column's or entry's value, by name, where the shown locale had none and the translation driver fell back to another.",
+                    "type": "object"
+                },
+                "$maxValues": {
+                    "additionalProperties": {
+                        "type": [
+                            "number",
+                            "string"
+                        ]
+                    },
+                    "description": "The value that fills the bar of each progress column or entry whose maximum is the record's own, by name: a number, or the text of an exact one. A maximum that the record lacks, or that its column withholds from the user, isn't among them.",
+                    "type": "object"
+                },
+                "$peeks": {
+                    "additionalProperties": {
+                        "type": "string"
+                    },
+                    "description": "The URL that answers the `RecordPeek` of the related record of each entry that peeks at it, by name. A record that the user may not view isn't among them.",
                     "type": "object"
                 },
                 "$title": {
@@ -339,8 +575,15 @@
             "type": "object",
             "properties": {
                 "all": {
-                    "$ref": "#/$defs/ColumnSummaries",
-                    "description": "The summaries of all the records that the list's search, filters and tab match."
+                    "anyOf": [
+                        {
+                            "$ref": "#/$defs/ColumnSummaries"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "description": "The summaries of all the records that the list's search, filters and tab match: none for a\ntable over a source whose page holds only some of them."
                 },
                 "page": {
                     "$ref": "#/$defs/ColumnSummaries",

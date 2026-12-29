@@ -1,12 +1,11 @@
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use laravel::time::civil;
 use laravel::validation::{self, InputValue, Message, Rule, RuleError, ValidationRule};
 
-use super::date_time_picker::{OnSteps, Steps, Unit};
+use super::date_time_picker::MinutesStep;
 use crate::form::word;
-use crate::form::{Field, FormDefaults, FormValue, RuleKind, field};
+use crate::form::{DefaultWith, Field, FormDefaults, FormValue, RuleKind, field};
 use crate::model_column::{ModelColumn, Time};
 use crate::schema;
 
@@ -30,7 +29,7 @@ struct TimePickerSpec {
     native: bool,
     min_time: Option<civil::Time>,
     max_time: Option<civil::Time>,
-    steps: Arc<Steps>,
+    minutes_step: MinutesStep,
 }
 
 impl<M> std::fmt::Debug for TimePicker<M> {
@@ -52,6 +51,9 @@ impl<M> TimePicker<M> {
     {
         let mut field = Field::of(&column, <C::Value as Time>::NULLABLE);
         field.set_json_schema(<civil::Time as FormValue>::json_schema);
+        if !<C::Value as Time>::NULLABLE {
+            field.set_needs_choice();
+        }
         Self {
             spec: TimePickerSpec {
                 field,
@@ -59,7 +61,7 @@ impl<M> TimePicker<M> {
                 native: false,
                 min_time: None,
                 max_time: None,
-                steps: Arc::default(),
+                minutes_step: MinutesStep::default(),
             },
             model: PhantomData,
         }
@@ -73,13 +75,14 @@ impl<M> TimePicker<M> {
     }
 
     /// Sets the value the create page starts with for the user who opens it, which `default` gives,
-    /// as in `default_with(|user: &User| user.opens_at)`. A create also writes it when the input leaves
-    /// the field out, as with [`default`](Self::default).
+    /// as in `default_with(async |user: &User| Ok(user.opens_at))`. A create also writes it when
+    /// the input leaves the field out, as with [`default`](Self::default).
     ///
-    /// A value that isn't one the column takes is a server error when the page opens.
+    /// A value that isn't one the column takes is a server error when the page opens. An error of
+    /// `default` answers the page.
     pub fn default_with<U: Send + Sync + 'static>(
         mut self,
-        default: impl Fn(&U) -> civil::Time + Send + Sync + 'static,
+        default: impl for<'a> DefaultWith<'a, U, Value = civil::Time> + Send + Sync + 'static,
     ) -> Self {
         self.spec
             .field
@@ -101,27 +104,31 @@ impl<M> TimePicker<M> {
     }
 
     /// Shows the browser's own time input, which the browser draws and words in its own way. It
-    /// takes the bounds, but not the steps' list, which the server still checks.
+    /// takes the bounds, but not the step's list, which the server still checks.
     pub fn native(mut self) -> Self {
         self.spec.native = true;
         self
     }
 
-    /// Rejects times before `time`. The input offers none of them either. Each call adds a bound,
-    /// so the latest of them holds.
+    /// Rejects times before `time`. The input offers none of them either.
     pub fn min_time(mut self, time: civil::Time) -> Self {
-        self.spec.min_time = self.spec.min_time.max(Some(time));
+        self.spec.min_time = Some(time);
         let rule = TimeBound(Limit::Min(time));
-        self.spec.field.rules_mut().add(RuleKind::MinTime, Rule::custom(rule));
+        self.spec
+            .field
+            .rules_mut()
+            .replace(RuleKind::MinTime, Rule::custom(rule));
         self
     }
 
-    /// Rejects times after `time`, as [`min_time`](Self::min_time) rejects times before it. Each
-    /// call adds a bound, so the earliest of them holds.
+    /// Rejects times after `time`, as [`min_time`](Self::min_time) rejects times before it.
     pub fn max_time(mut self, time: civil::Time) -> Self {
-        self.spec.max_time = Some(self.spec.max_time.map_or(time, |max| max.min(time)));
+        self.spec.max_time = Some(time);
         let rule = TimeBound(Limit::Max(time));
-        self.spec.field.rules_mut().add(RuleKind::MaxTime, Rule::custom(rule));
+        self.spec
+            .field
+            .rules_mut()
+            .replace(RuleKind::MaxTime, Rule::custom(rule));
         self
     }
 
@@ -134,17 +141,7 @@ impl<M> TimePicker<M> {
     /// When `step` isn't from 1 to 59, so that the panel fails to boot.
     #[track_caller]
     pub fn minutes_step(mut self, step: u8) -> Self {
-        self.spec.steps.set(Unit::Minutes, &self.spec.field, step);
-        if Arc::strong_count(&self.spec.steps) == 1 {
-            let rule = OnSteps {
-                steps: Arc::clone(&self.spec.steps),
-                zone: None,
-            };
-            self.spec
-                .field
-                .rules_mut()
-                .add_own(RuleKind::MultipleOf, Rule::custom(rule));
-        }
+        self.spec.minutes_step.set(&mut self.spec.field, step, None);
         self
     }
 }
@@ -154,11 +151,11 @@ impl TimePickerSpec {
         let seconds = self.seconds.unwrap_or_else(|| FormDefaults::current().has_seconds());
         schema::TimePicker {
             field: self.field.base(),
-            without_seconds: !self.steps.shows_seconds(seconds),
+            without_seconds: self.minutes_step.get().is_some() || !seconds,
             native: self.native,
             min_time: self.min_time.map(|time| time.to_string()),
             max_time: self.max_time.map(|time| time.to_string()),
-            minutes_step: self.steps.get(Unit::Minutes),
+            minutes_step: self.minutes_step.get(),
         }
     }
 }
@@ -271,10 +268,11 @@ mod tests {
     }
 
     #[test]
-    fn the_bounds_hint_the_strictest_times_and_reject_the_others() {
+    fn the_last_bounds_hint_the_times_and_reject_the_others() {
         let picker = TimePicker::new(Post::STARTS_AT)
+            .min_time(civil::time(9, 0, 0, 0))
             .min_time(civil::time(8, 0, 0, 0))
-            .min_time(civil::time(7, 0, 0, 0))
+            .max_time(civil::time(17, 0, 0, 0))
             .max_time(civil::time(18, 0, 0, 0));
         let bounded = schema(&picker);
         assert_eq!(

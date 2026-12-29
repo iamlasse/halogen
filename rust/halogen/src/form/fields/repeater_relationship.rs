@@ -3,16 +3,109 @@ use std::fmt;
 use std::sync::Arc;
 
 use laravel::auth::Access;
+use laravel::model::{ManyToMany, Model};
 use laravel::validation::InvalidInput;
 use serde_json::{Map, Value};
 
-use super::repeater::Repeater;
+use super::relation::OPTIONS_LIMIT;
+use super::repeater::{LinkedKey, Repeater};
+use super::select::Select;
 use crate::form::with_attribute;
-use crate::form::{FormInput, FormSpec, FormValue, relation_name};
-use crate::model_column::{HasKey, HasQuery, HasRelation, ModelColumn, Position};
-use crate::resource::{BoxFuture, ErasedRecord};
+use crate::form::{FormComponent, FormComponentSpec, FormInput, FormSpec, FormValue, relation_name};
+use crate::i18n::Label;
+use crate::model_column::{HasKey, HasQuery, HasRelation, ModelColumn, Position, Searchable};
+use crate::resource::{BoxFuture, ErasedRecord, RecordOptions, ResourceWrites};
+use crate::schema::names;
 use crate::table::option_text;
 use crate::{RecordAbility, Resource};
+
+impl<M: Model, J: 'static> Repeater<M, J> {
+    /// Repeats the links of `relation`, a `#[belongs_to_many]` relation whose join row has columns of its own, as
+    /// `User::categories` over the join row `Beat`: each item chooses a related record in a select that heads it,
+    /// labelled and searched by `title` as [`Select::relationship`](crate::form::Select::relationship) is, beside the
+    /// join row's fields that [`schema`](Self::schema) lays out over a form of the join row. The field is named
+    /// after the relation, and each item holds its record's key under the related model's key column.
+    ///
+    /// ```ignore
+    /// Repeater::belongs_to_many(User::categories, Category::name)
+    ///     .schema(|beat: Form<Beat>| beat.components((Toggle::new(Beat::lead_editor), DatePicker::new(Beat::since))))
+    /// ```
+    ///
+    /// The edit page starts with the records that the record links, in the order of their keys, each with its join
+    /// row. `#[halogen::resource]` links the record to exactly the chosen records with the relation's `sync`, after it
+    /// writes the record and inside the save's transaction, writing each item's fields into its join row. A record
+    /// appears once among the items, and each must exist and be one that the select offers, from the related
+    /// model's resource in the panel, which the panel fails to boot without.
+    pub fn belongs_to_many<R, N, T>(_relation: R, title: T) -> Self
+    where
+        R: Fn(&M) -> ManyToMany<M, N, J> + 'static,
+        N: Model,
+        N::Key: FormValue,
+        T: ModelColumn<N>,
+        T::Value: Searchable,
+    {
+        let mut repeater = Self::list(relation_name::<R>(), false);
+        repeater.spec.links = Some(LinkedKey {
+            select: key_select::<J, N>,
+            key: N::KEY_COLUMN,
+            title: title.name(),
+            label: None,
+            laid_out: false,
+        });
+        // The links keep no order of their own.
+        repeater.spec.without_reordering = true;
+        repeater.headed()
+    }
+
+    // The items headed by their select alone, until the host's `schema` lays them out.
+    fn headed(self) -> Self {
+        let mut repeater = self.schema(|form| form);
+        if let Some(links) = &mut repeater.spec.links {
+            links.laid_out = false;
+        }
+        repeater
+    }
+
+    /// Labels the select that chooses each item's related record, which the related model's name labels unless
+    /// set.
+    ///
+    /// # Panics
+    ///
+    /// After [`schema`](Self::schema), whose items the select heads: call it before. On a repeater that
+    /// [`belongs_to_many`](Self::belongs_to_many) doesn't make, which has no such select.
+    #[track_caller]
+    pub fn related_label(mut self, label: impl Into<Label>) -> Self {
+        let Some(links) = &mut self.spec.links else {
+            panic!(
+                "the `{}` repeater's `related_label` labels the select of a repeater over join rows: drop it, or make \
+                 the repeater with `Repeater::belongs_to_many`",
+                self.spec.field.name(),
+            );
+        };
+        assert!(
+            !links.laid_out,
+            "the `{}` repeater's `related_label` comes after its `schema`, whose items the select heads: call it before",
+            self.spec.field.name(),
+        );
+        links.label = Some(label.into());
+        self.headed()
+    }
+}
+
+// Required, since a join row links one record, and distinct, since the join table links a record once.
+fn key_select<J: 'static, N: Model>(title: &'static str, label: Option<Label>) -> Box<dyn FormComponentSpec>
+where
+    N::Key: FormValue,
+{
+    let mut select = Select::<J, N::Key, N>::for_column(N::KEY_COLUMN);
+    select
+        .spec
+        .field
+        .set_relationship(RecordOptions::new(title, OPTIONS_LIMIT).of_model::<N>());
+    select.spec.settle_details();
+    let label = label.unwrap_or_else(|| Label::from(names::headline(crate::boot::short_name::<N>())));
+    Box::new(select.label(label).required().distinct()).into_spec()
+}
 
 impl<M, N: HasQuery> Repeater<M, N> {
     /// Repeats the records that `relation`, a `#[has_many]` relation such as `Post::comments`,
@@ -21,7 +114,7 @@ impl<M, N: HasQuery> Repeater<M, N> {
     ///
     /// ```ignore
     /// Repeater::has_many(Post::comments)
-    ///     .schema(|item: Form<Comment>| item.components((Textarea::new(Comment::body).required(),)))
+    ///     .schema(|item: Form<Comment>| item.components([Textarea::new(Comment::body).required()]))
     ///     .item_label(Comment::body)
     ///     .order_column(Comment::position)
     /// ```
@@ -166,6 +259,7 @@ where
 
 /// The moment at which a has-many repeater's hook runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChildMoment {
     /// After an item creates its related record.
     AfterCreate,
@@ -316,7 +410,7 @@ impl HasMany {
 
     /// Whether the field edits the one record of its relation, whose values are an object rather than a
     /// list of items.
-    pub fn is_one(&self) -> bool {
+    pub(crate) fn is_one(&self) -> bool {
         self.is_one
     }
 
@@ -336,7 +430,7 @@ impl HasMany {
     }
 
     /// Whether a save deletes the related records that it leaves out.
-    pub fn is_deletable(&self) -> bool {
+    pub(crate) fn is_deletable(&self) -> bool {
         self.is_deletable
     }
 
@@ -369,7 +463,7 @@ impl HasMany {
 
     /// Runs the repeater's hook of `moment`, if it has one, on `record`, one of its related records,
     /// for `user`.
-    pub async fn run_hook(
+    pub(crate) async fn run_hook(
         &self,
         moment: ChildMoment,
         record: &(dyn Any + Send + Sync),
@@ -773,6 +867,17 @@ impl<'a, U: Sync> ChildPolicy<'a, U> {
         let record = record.of_resource(self.resource.identity().slug());
         self.resource.authorization().access(self.user, &record, ability).await
     }
+
+    /// Puts `record`, a related record, in the trash of its resource, whose hooks don't run, or gives
+    /// it back when the resource keeps none.
+    pub(crate) async fn trash(&self, record: ErasedRecord<'static>) -> laravel::Result<Option<ErasedRecord<'static>>> {
+        let writes = self.resource.writes().and_then(ResourceWrites::edit_form);
+        let Some(trash) = writes.and_then(|form| form.writes.trash.as_ref()) else {
+            return Ok(Some(record));
+        };
+        trash.put(record).await?;
+        Ok(None)
+    }
 }
 
 /// The `403` of a save that would delete the related records of the repeater at `path`, which is
@@ -825,6 +930,12 @@ impl FormValue for RecordValues {
     }
 }
 
+/// The items of the list `field` that `form` validated, each as its fields' values. None when the input doesn't
+/// write the field.
+pub(crate) fn item_values(form: &mut FormInput, field: &str) -> Option<Vec<Map<String, Value>>> {
+    form.take::<ItemValues>(field)
+}
+
 struct ItemValues;
 
 impl FormValue for ItemValues {
@@ -846,9 +957,6 @@ impl FormValue for ItemValues {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use laravel::validation::Rule;
     use serde_json::json;
 
@@ -856,6 +964,7 @@ mod tests {
     use crate::entries::TextEntry;
     use crate::form::{FileUpload, Form, FormComponentSpec, Operation, TextInput};
     use crate::model_column::fixtures::{Comment, Post, User};
+    use crate::ready::ready;
 
     impl HasQuery for Comment {
         type Query = Vec<String>;
@@ -875,14 +984,6 @@ mod tests {
 
     impl<R: Fn(&Comment) -> Vec<N>, N: 'static> HasRelation<R> for Comment {
         type Related = N;
-    }
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
     }
 
     fn comments() -> Repeater<Post, Comment> {
@@ -975,11 +1076,11 @@ mod tests {
     fn an_order_column_lets_the_user_reorder_the_items() {
         let repeater = comments().order_column(Comment::VOTES).without_deleting();
         assert!(schema(&repeater).get("withoutReordering").is_none());
-        let form = Form::<Post>::new().components((repeater.without_max_items_for_processing(),));
+        let form = Form::<Post>::new().components((repeater.max_items_for_processing(1000),));
         let has_many = form.spec.has_many("comments").unwrap();
         assert_eq!(has_many.order_column(), Some("votes"));
         assert!(!has_many.is_deletable());
-        assert_eq!(has_many.limit(), None);
+        assert_eq!(has_many.limit(), Some(1001));
     }
 
     #[test]

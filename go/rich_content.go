@@ -15,14 +15,11 @@ import (
 	"halogenhq.dev/halogen/schema"
 )
 
-func (r *resource) editorContent(field string) (*bind.Content, bool) {
-	for _, input := range r.inputs {
-		if input.Field.Column == field && input.Content != nil {
-			return input.Content, true
-		}
-	}
+func (r *resource) editorContent(field string, operation schema.Operation) (*bind.Content, bool) {
+	edits := func(input bind.Input) bool { return input.Content != nil }
+	input, ok := bind.InputAt(r.resolved.inputs, field, edits, bind.ShownOn(operation))
 
-	return nil, false
+	return input.Content, ok && edits(input)
 }
 
 func (pg *resourcePages) editor(r *web.Request) (*bind.Content, error) {
@@ -45,7 +42,7 @@ func (pg *resourcePages) editor(r *web.Request) (*bind.Content, error) {
 	if !canList && !canCreate {
 		return nil, web.Errorf(http.StatusForbidden, "Forbidden")
 	}
-	content, ok := pg.resource.editorContent(field)
+	content, ok := pg.resource.editorContent(field, operationOf(r))
 	if !ok {
 		return nil, web.Errorf(http.StatusNotFound, "Not Found")
 	}
@@ -92,7 +89,7 @@ func (pg *resourcePages) editorBlock(r *web.Request, id string) (bind.EditorBloc
 // An option form's edit shares the route's shape.
 func (pg *resourcePages) fieldForm(r *web.Request) *web.Response {
 	if r.PathValue("form") != "blocks" {
-		return pg.optionFormEdit(r)
+		return pg.formOptionForm(r)
 	}
 	block, err := pg.editorBlock(r, r.PathValue("key"))
 	if err != nil {
@@ -103,7 +100,7 @@ func (pg *resourcePages) fieldForm(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	return web.JSON(schema.RichEditorBlockForm{Heading: block.BlockLabel(), Form: form, IconNodes: icons.Of(form)})
+	return web.JSON(schema.RichEditorBlockForm{Heading: block.BlockLabel().Message(r), Form: form, IconNodes: icons.Of(form)})
 }
 
 func (pg *resourcePages) blockPreview(r *web.Request) *web.Response {

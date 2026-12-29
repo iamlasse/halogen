@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/broadcast"
@@ -88,6 +90,8 @@ type Users interface {
 	With(ctx context.Context, user auth.Authenticatable) context.Context
 	// Find returns the user with the key id, or nil.
 	Find(ctx context.Context, id string) (auth.Authenticatable, error)
+	// MarkEmailAsVerified saves that the user verified their email address.
+	MarkEmailAsVerified(ctx context.Context, user auth.Authenticatable) error
 	// FindByEmail returns the user whose email address is email, or nil.
 	FindByEmail(ctx context.Context, email string) (auth.Authenticatable, error)
 	// Rows returns a query over the users.
@@ -96,12 +100,19 @@ type Users interface {
 	// Session returns the guard of the panel's routes, whose remember cookie
 	// lasts as long as that of the application's own guard in stack.
 	Session(username string, stack web.Stack) web.Middleware
+	// IsOnlyTypeOf reports whether no guard in stack logs in users of another
+	// type.
+	IsOnlyTypeOf(stack web.Stack) bool
 	Validate(r *web.Request, login, password string) (auth.Authenticatable, error)
+	// Login asks for nothing more. LoginWithTwoFactor returns
+	// auth.ErrTwoFactorRequired for a user with Laravel's own second factor.
 	Login(r *web.Request, user auth.Authenticatable, remember bool) error
-	// LoginFailed and Registered return Laravel's events, which hold a *U
-	// and a U.
+	LoginWithTwoFactor(r *web.Request, user auth.Authenticatable, remember bool) error
+	// LoginFailed, Registered and EmailVerified return Laravel's events,
+	// which hold a *U, a U and a U.
 	LoginFailed(user auth.Authenticatable, login string) any
 	Registered(user auth.Authenticatable) any
+	EmailVerified(user auth.Authenticatable) any
 
 	SendResetLink(r *web.Request, email string, send func(ctx context.Context, user auth.Authenticatable, link string) error) error
 	ValidateResetToken(r *web.Request, email, token string) (auth.Authenticatable, error)
@@ -145,6 +156,10 @@ func (of[U]) Find(ctx context.Context, id string) (auth.Authenticatable, error) 
 	return Held(user), err
 }
 
+func (of[U]) MarkEmailAsVerified(ctx context.Context, user auth.Authenticatable) error {
+	return (auth.ModelUsers[U]{}).MarkEmailAsVerified(ctx, As[U](user))
+}
+
 func (of[U]) FindByEmail(ctx context.Context, email string) (auth.Authenticatable, error) {
 	user, err := (auth.ModelUsers[U]{}).FindByEmail(ctx, email)
 
@@ -173,6 +188,18 @@ func (of[U]) Session(username string, stack web.Stack) web.Middleware {
 	return session
 }
 
+func (of[U]) IsOnlyTypeOf(stack web.Stack) bool {
+	return !slices.ContainsFunc(stack, func(part web.Middleware) bool {
+		kind := reflect.TypeOf(part)
+		if kind.Kind() == reflect.Pointer {
+			kind = kind.Elem()
+		}
+		own := reflect.TypeFor[auth.Session[U]]()
+
+		return kind.PkgPath() == own.PkgPath() && strings.HasPrefix(kind.Name(), "Session[") && kind != own
+	})
+}
+
 func (of[U]) Validate(r *web.Request, login, password string) (auth.Authenticatable, error) {
 	user, err := auth.Validate[U](r, login, password)
 
@@ -183,12 +210,20 @@ func (of[U]) Login(r *web.Request, user auth.Authenticatable, remember bool) err
 	return auth.Login(r, As[U](user), remember)
 }
 
+func (of[U]) LoginWithTwoFactor(r *web.Request, user auth.Authenticatable, remember bool) error {
+	return auth.LoginWithTwoFactor(r, As[U](user), remember)
+}
+
 func (of[U]) LoginFailed(user auth.Authenticatable, login string) any {
 	return auth.LoginFailed[U]{User: As[U](user), Login: login}
 }
 
 func (of[U]) Registered(user auth.Authenticatable) any {
 	return auth.Registered[U]{User: *As[U](user)}
+}
+
+func (of[U]) EmailVerified(user auth.Authenticatable) any {
+	return auth.EmailVerified[U]{User: *As[U](user)}
 }
 
 func (of[U]) SendResetLink(r *web.Request, email string, send func(ctx context.Context, user auth.Authenticatable, link string) error) error {

@@ -48,9 +48,9 @@ func TestTestStreamSaysWhetherAnOnlineMeetupsStreamAnswers(t *testing.T) {
 	online := map[string]any{"online": true, "stream_url": "https://live.theforge.example/rust"}
 
 	meetups.FormAction("test-stream", online).Send(t, moderator).
-		AssertNotification(schema.StatusSuccess, "The stream answers.")
+		AssertNotification(schema.StatusSuccess, "Đã kết nối được buổi phát")
 	meetups.FormAction("test-stream", online).Send(t, moderator).
-		AssertNotification(schema.StatusWarning, "The stream doesn't answer. Check its address, or start the broadcast.")
+		AssertNotification(schema.StatusWarning, "Buổi phát không phản hồi. Kiểm tra địa chỉ, hoặc bắt đầu phát.")
 	stream.AssertSent(func(req *httpclienttest.Request) bool {
 		return req.Method == http.MethodHead && req.URL == "https://live.theforge.example/rust"
 	})
@@ -66,7 +66,7 @@ func TestTheFormGroupsTheLevelsAndOrdersTheLanguages(t *testing.T) {
 	for _, group := range level["optionGroups"].([]any) {
 		groups = append(groups, group.(map[string]any)["label"].(string))
 	}
-	// The seeded moderator reads the magazine's catalog in Vietnamese.
+	// The seeded moderator reads Vietnamese.
 	if !slices.Equal(groups, []string{"Thực hành", "Chuyên sâu"}) {
 		t.Errorf("the levels are grouped under %v", groups)
 	}

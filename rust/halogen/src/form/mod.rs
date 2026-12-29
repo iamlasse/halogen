@@ -7,12 +7,15 @@ pub(crate) mod field;
 pub(crate) mod fields;
 mod form_data;
 pub(crate) mod input;
+pub(crate) mod item_passwords;
 pub(crate) mod json_schema;
 mod layouts;
 pub(crate) mod live;
 pub(crate) mod options;
+pub(crate) mod passwords;
 pub(crate) mod related;
 mod rules;
+mod save_button;
 mod secret;
 pub(crate) mod spec;
 pub(crate) mod state;
@@ -21,9 +24,9 @@ pub(crate) mod translatable;
 
 pub use actions::FormActions;
 pub use defaults::FormDefaults;
-pub(crate) use expr::FieldStates;
-pub use expr::{Expression, FieldRef, IntoOperand, Ordered, TextOperand, field};
-pub use field::Field;
+pub use expr::{Expression, FieldRef, IntoOperand, Ordered, TextOperand, field, outer_field};
+pub(crate) use expr::{FieldStates, OUTER};
+pub use field::{DefaultWith, Field};
 pub(crate) use field::{OPERATIONS, derived, field, trimmed};
 pub use fields::builder::{Block, BlockList, Blocks, Builder};
 pub use fields::checkbox::Checkbox;
@@ -34,32 +37,40 @@ pub use fields::date_range_picker::DateRangePicker;
 pub use fields::date_time_picker::{Date, DatePicker, DateTimePicker};
 pub use fields::file_upload::{FileRules, FileUpload, FileVisibility, StoredFiles};
 pub(crate) use fields::file_upload::{
-    FileStorage, KeptUpload, Rollback, TEMPORARY_DIRECTORY, UPLOAD_LIFETIME_HOURS, UploadTarget, disk, download_urls,
-    file_urls, has_uploads, is_older_than, keep_upload, kept_upload, pending_upload_bytes, store_files, upload_rules,
+    FileStorage, KeptUpload, RecordFile, Rollback, TEMPORARY_DIRECTORY, UPLOAD_LIFETIME_HOURS, UploadTarget,
+    WaitingUpload, delete_paths, delete_record_files, delete_uploads, detach_files, disk, download_urls, file_details,
+    file_urls, has_uploads, is_older_than, keep_upload, kept_upload, opens_files, pending_upload_bytes, record_files,
+    store_files, upload_rules, uploads,
 };
 pub use fields::hidden::Hidden;
+pub use fields::icon_picker::IconPicker;
 pub use fields::key_value::KeyValue;
 pub use fields::markdown_editor::MarkdownEditor;
 pub use fields::morph_to_select::{IntoMorphToSelectTypes, MorphToSelect, MorphToSelectType};
 pub(crate) use fields::morph_to_select::{MorphOptions, Written};
 pub use fields::one_time_code_input::OneTimeCodeInput;
+#[cfg(feature = "phone")]
+pub use fields::phone_input::PhoneInput;
 pub use fields::radio::Radio;
 pub use fields::relation::OPTIONS_LIMIT;
 pub(crate) use fields::relation::option_of;
 pub(crate) use fields::relation::relation_name;
 pub use fields::repeater::{ItemList, MAX_ITEMS_FOR_PROCESSING, Repeater, TableColumn};
-pub(crate) use fields::repeater::{format_items, item_fields, item_form_fields, located};
+pub(crate) use fields::repeater::{
+    Items, format_items, item_fields, item_fields_of_page, item_form_fields, located, shown_item_fields,
+};
 pub use fields::repeater_relationship::{Child, ChildHook, ChildMoment, HasMany, ItemKeys};
 pub(crate) use fields::repeater_relationship::{
-    ChildPolicy, ChildWrite, ChildWrites, Children, RecordValues, kept_children_error,
+    ChildPolicy, ChildWrite, ChildWrites, Children, RecordValues, item_values, kept_children_error,
 };
 pub(crate) use fields::rich_editor::sanitize_html;
 pub use fields::rich_editor::{
     RichEditor, RichEditorExtension, RichEditorNode, TextColor, ToolbarButtonGroup, ToolbarItem,
 };
-pub use fields::select::{ParentValue, Parents, SearchResults, Select};
+pub use fields::select::{Codes, Parent, ParentValue, Parents, SearchResults, Select};
 pub(crate) use fields::select::{item_search_result_labels, search_result_labels, search_results, value_labels};
 pub use fields::slider::Slider;
+pub(crate) use fields::slider::json_bound;
 pub use fields::tags_input::TagsInput;
 pub use fields::text_input::{InputMask, Masked, Money, Pattern, TextInput, TextInputDefault, Unmasked};
 pub use fields::textarea::Textarea;
@@ -91,9 +102,13 @@ pub use related::{Change, Check, Offer, Read, RelatedOption, RelatedOptions, Rel
 pub use rules::resource::{Rule, Rules};
 pub use rules::{RuleKind, SchemaError};
 pub(crate) use rules::{Wording, key_of, with_attribute, word};
+pub use save_button::SaveButton;
+pub(crate) use save_button::save_buttons_problem;
 pub use secret::Secret;
-pub(crate) use spec::{FormComponentSpec, FormSpec, Restriction, fields_json_schema, format_states};
-pub use state::{FormState, StateUpdated};
+pub(crate) use spec::{
+    FormComponentSpec, FormSpec, Restriction, field_of_page, fields_json_schema, fields_of_page, format_states,
+};
+pub use state::{ByColumn, ByRelation, FormState, ItemsIn, ItemsMut, StateUpdated};
 pub(crate) use state::{hydrate_extra_inputs, update_state};
 pub use text::{Slot, Text};
 pub use translatable::{Translation, TranslationDriver};
@@ -106,12 +121,13 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::form::field::FieldAbility;
-use crate::resource::DeclarationId;
+use crate::resource::unseen::Unseen;
+use crate::resource::{DeclarationId, RecordOptions};
 use crate::schema;
 pub use crate::schema::{
     ActionSize, AspectRatio, Autocapitalize, Autocomplete, ColorFormat, ColumnSpan, Columns, ContainerSize, Derive,
-    GridDirection, ImageDimensions, Language, MarkdownEditorTool, Operation, PanelLayout, Responsive, RichEditorTool,
-    SplitKey, Width,
+    GridDirection, ImageDimensions, Language, MarkdownEditorTool, Operation, PanelLayout, PhoneFormat, Responsive,
+    RichEditorTool, SplitKey, Width,
 };
 
 /// A component of a `Form<M>`: a field, an entry, or a layout that holds them.
@@ -170,6 +186,7 @@ impl<M: 'static> Form<M> {
                 table_of_contents: false,
                 components: Vec::new(),
                 disabled_when: None,
+                save_buttons: Vec::new(),
             },
             model: PhantomData,
         }
@@ -196,6 +213,16 @@ impl<M: 'static> Form<M> {
     /// disables it. A resource's `form_locked` does the same with a reason that the page shows.
     pub fn disabled_when(mut self, expression: Expression<M>) -> Self {
         self.spec.disabled_when = Some(expression.into());
+        self
+    }
+
+    /// Adds buttons after the form's own save, each of which saves the form with some of its fields
+    /// set (see [`SaveButton`]). The Enter key and the save shortcut stay with the form's own. The
+    /// form of a resource or of a relation manager takes them.
+    pub fn save_buttons(mut self, buttons: impl IntoIterator<Item = SaveButton<M>>) -> Self {
+        self.spec
+            .save_buttons
+            .extend(buttons.into_iter().map(SaveButton::into_spec));
         self
     }
 
@@ -244,24 +271,41 @@ impl<M: 'static> Form<M> {
 /// What one user may do with a form's fields: the fields that
 /// `visible_for` hides from them, their own or a layout's, and those that `editable_for` keeps them
 /// from changing. The pages leave the hidden ones out, with the layouts whose `visible_for` denies
-/// the user, and show the others read-only. The server neither validates nor writes either. It also
-/// holds the values that `default_with` starts their create page with, and the options that
-/// `disabled_options_with` keeps them from choosing.
+/// the user and their entries, and show the others read-only. The server neither validates nor writes either. It also
+/// holds the values that `default_with` starts their create page with, the options that
+/// `disabled_options_with` keeps them from choosing, the tags inputs that take only the tags that they suggest and the
+/// props that `props_with` gives a custom component.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FieldAccess {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    hidden: Vec<&'static str>,
+    // The fields hidden whole. Those of the items are their own access's.
+    #[serde(skip_serializing_if = "Unseen::is_empty")]
+    hidden: Unseen,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     read_only: Vec<&'static str>,
+    // Those hidden because they ask for a password that the panel doesn't take of the user.
+    #[serde(skip)]
+    confirmed: Vec<&'static str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     defaults: BTreeMap<&'static str, Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     disabled_options: BTreeMap<&'static str, Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    without_new_tags: Vec<&'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    props: BTreeMap<&'static str, Value>,
+    // The entries of the layouts that deny the user, which the layouts' positions name in a key.
+    #[serde(skip)]
+    entries: Unseen,
+    // Those of them whose values leave a record, since no field shows one under the same name.
+    #[serde(skip)]
+    entry_values: Vec<&'static str>,
     // Each with its layout's position in the form, by which a resource's `SchemaAnswer` names it.
     #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "positions")]
     denied: Vec<(usize, FieldAbility)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     select_modals: BTreeMap<&'static str, SelectModals>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    type_modals: BTreeMap<&'static str, BTreeMap<&'static str, SelectModals>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     items: BTreeMap<String, FieldAccess>,
 }
@@ -278,6 +322,25 @@ pub struct SelectModals {
     pub table_select: bool,
 }
 
+impl SelectModals {
+    fn or(self, other: Self) -> Self {
+        Self {
+            create_option_form: self.create_option_form || other.create_option_form,
+            edit_option_form: self.edit_option_form || other.edit_option_form,
+            table_select: self.table_select || other.table_select,
+        }
+    }
+
+    /// Those of them that a select of `options` declares: another one on its column may declare others.
+    pub(crate) fn declared_by(self, options: &RecordOptions) -> Self {
+        Self {
+            create_option_form: self.create_option_form && options.has_create_option_form(),
+            edit_option_form: self.edit_option_form && options.has_edit_option_form(),
+            table_select: self.table_select && options.has_table_select(),
+        }
+    }
+}
+
 pub(crate) fn positions<C, S: Serializer>(checks: &[(usize, C)], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(checks.iter().map(|(position, _)| position))
 }
@@ -289,7 +352,7 @@ impl FieldAccess {
 
     /// Whether the page leaves out the field `field`.
     pub fn is_hidden(&self, field: &str) -> bool {
-        self.hidden.contains(&field)
+        self.hidden.hides(field)
     }
 
     /// Whether the page shows the field `field` and writes none of it.
@@ -302,6 +365,11 @@ impl FieldAccess {
         self.is_hidden(field) || self.is_read_only(field)
     }
 
+    /// Whether a policy keeps the user from a part of the form.
+    pub(crate) fn is_restricted(&self) -> bool {
+        !(self.hidden.is_empty() && self.read_only.is_empty() && self.denied.is_empty() && self.items.is_empty())
+    }
+
     /// What the user may do with the fields of the items of the list `items`, such as `speakers`, or
     /// of a builder's blocks of one type, as `sections.sponsor`: anything, when no policy of theirs
     /// denies the user.
@@ -312,13 +380,13 @@ impl FieldAccess {
 
     /// The value that the field's `default_with`, or the create page's URL, starts the user's create
     /// page with.
-    pub fn default_of(&self, field: &str) -> Option<&Value> {
+    pub(crate) fn default_of(&self, field: &str) -> Option<&Value> {
         self.defaults.get(field)
     }
 
     /// The values of the options of `field` that the user may see but not choose, as its
     /// `disabled_options_with` decides for them: none for a field that doesn't decide them for a request.
-    pub fn disabled_options_of(&self, field: &str) -> Option<&[String]> {
+    pub(crate) fn disabled_options_of(&self, field: &str) -> Option<&[String]> {
         self.disabled_options.get(field).map(Vec::as_slice)
     }
 
@@ -338,17 +406,105 @@ impl FieldAccess {
         }
     }
 
-    /// The modals that the relationship select `field` opens for the user.
-    pub fn select_modals(&self, field: &str) -> SelectModals {
+    pub(crate) fn refuse_new_tags(&mut self, field: &'static str) {
+        self.without_new_tags.push(field);
+    }
+
+    /// Whether the tags input at `path`, such as `topics` or an item's `sections.sponsor.topics`, takes only the tags
+    /// that it suggests.
+    pub(crate) fn refuses_new_tags(&self, path: &str) -> bool {
+        let Some((list, rest)) = path.split_once('.') else {
+            return self.without_new_tags.contains(&path);
+        };
+        if let Some(items) = self.items.get(list) {
+            return items.refuses_new_tags(rest);
+        }
+        let Some((block, rest)) = rest.split_once('.') else {
+            return false;
+        };
+        self.items
+            .get(&format!("{list}.{block}"))
+            .is_some_and(|items| items.refuses_new_tags(rest))
+    }
+
+    pub(crate) fn show_new_tags(&self, field: &str, props: &mut Map<String, Value>) {
+        if self.refuses_new_tags(field) {
+            props.insert("withoutNewTags".into(), true.into());
+        }
+    }
+
+    pub(crate) fn give_props(&mut self, field: &'static str, props: Value) {
+        self.props.insert(field, props);
+    }
+
+    pub(crate) fn show_props(&self, field: &str, props: &mut Map<String, Value>) {
+        if let Some(own) = self.props.get(field) {
+            props.insert("props".into(), own.clone());
+        }
+    }
+
+    /// The modals that the relationship selects on `field` open for the user.
+    pub(crate) fn select_modals(&self, field: &str) -> SelectModals {
         self.select_modals.get(field).copied().unwrap_or_default()
     }
 
     pub(crate) fn grant_select_modals(&mut self, field: &'static str, modals: SelectModals) {
-        self.select_modals.insert(field, modals);
+        if modals == SelectModals::default() {
+            return;
+        }
+        let granted = self.select_modals.entry(field).or_default();
+        *granted = granted.or(modals);
     }
 
-    pub(crate) fn show_select_modals(&self, field: &str, props: &mut Map<String, Value>) {
-        let modals = self.select_modals(field);
+    /// The modals that the record selects `field` of a polymorphic relation open for the user while the type is
+    /// `kind`, the type's morph name.
+    pub fn type_modals(&self, field: &str, kind: &str) -> SelectModals {
+        self.type_modals
+            .get(field)
+            .and_then(|types| types.get(kind))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn grant_type_modals(&mut self, field: &'static str, kind: &'static str, modals: SelectModals) {
+        if modals == SelectModals::default() {
+            return;
+        }
+        let granted = self.type_modals.entry(field).or_default().entry(kind).or_default();
+        *granted = granted.or(modals);
+    }
+
+    pub(crate) fn show_type_modals(&self, field: &Field, props: &mut Map<String, Value>) {
+        let Some(morph) = field.morph() else {
+            return;
+        };
+        let mut shown = Map::new();
+        for (kind, options) in &morph.types {
+            let modals = self.type_modals(field.name(), kind).declared_by(options);
+            let mut granted = Map::new();
+            for (key, open) in [
+                ("createOptionForm", modals.create_option_form),
+                ("editOptionForm", modals.edit_option_form),
+                ("tableSelect", modals.table_select),
+            ] {
+                if open {
+                    granted.insert(key.into(), Value::Bool(true));
+                }
+            }
+            if !granted.is_empty() {
+                shown.insert((*kind).to_owned(), Value::Object(granted));
+            }
+        }
+        if !shown.is_empty() {
+            props.insert("typeModals".into(), Value::Object(shown));
+        }
+    }
+
+    pub(crate) fn show_select_modals(&self, field: &Field, props: &mut Map<String, Value>) {
+        let Some(options) = field.relationship() else {
+            return;
+        };
+        let modals = self.select_modals(field.name()).declared_by(options);
         for (key, granted) in [
             ("createOptionForm", modals.create_option_form),
             ("editOptionForm", modals.edit_option_form),
@@ -374,14 +530,41 @@ impl FieldAccess {
     }
 
     pub(crate) fn hide(&mut self, field: &'static str) {
-        if !self.hidden.contains(&field) {
-            self.hidden.push(field);
-        }
+        self.hidden.hide(field);
+    }
+
+    pub(crate) fn confirm(&mut self, field: &'static str) {
+        self.hide(field);
+        self.confirmed.push(field);
+    }
+
+    /// The fields that a confirmation stands for, without those that the user may not write.
+    pub(crate) fn confirmed(&self) -> Vec<&'static str> {
+        let fields = self.confirmed.iter().copied();
+        fields.filter(|field| !self.is_read_only(field)).collect()
+    }
+
+    /// Keeps from the user the maximum of the progress entry `entry`, which a hidden field holds.
+    pub(crate) fn hide_max_value(&mut self, entry: &str) {
+        self.hidden.hide_max_value(entry);
     }
 
     pub(crate) fn lock(&mut self, field: &'static str) {
         if !self.read_only.contains(&field) {
             self.read_only.push(field);
+        }
+    }
+
+    /// Keeps the value under `name` in the records, whatever entry shows it.
+    pub(crate) fn keep_value(&mut self, name: &str) {
+        self.entry_values.retain(|entry| *entry != name);
+    }
+
+    /// Hides and locks the fields that `other` does.
+    pub(crate) fn narrow(&mut self, other: &FieldAccess) {
+        self.hidden.add(other.hidden.clone());
+        for field in &other.read_only {
+            self.lock(field);
         }
     }
 
@@ -393,40 +576,15 @@ impl FieldAccess {
         }
     }
 
-    pub(crate) fn shown_value(&self, field: &str, value: Value) -> Value {
-        let mut record = Map::from_iter([(field.to_owned(), value)]);
-        self.hide_in(&mut record);
-        record.remove(field).unwrap_or_default()
-    }
-
-    /// Removes the hidden fields' values from `record`, such as the record of an edit page.
-    pub fn hide_in(&self, record: &mut Map<String, Value>) {
-        for field in &self.hidden {
-            record.remove(*field);
-        }
+    /// What the page leaves out of a record: the hidden fields, the values that only hidden entries show, and those of
+    /// the items of each list.
+    pub(crate) fn unseen(&self) -> Unseen {
+        let mut unseen = self.hidden.clone();
+        self.entry_values.iter().for_each(|entry| unseen.hide(entry));
         for (items, access) in &self.items {
-            let (list, block) = match items.split_once('.') {
-                Some((list, block)) => (list, Some(block)),
-                None => (items.as_str(), None),
-            };
-            let items = match record.get_mut(list) {
-                Some(Value::Array(items)) => items.as_mut_slice(),
-                Some(related) => std::slice::from_mut(related),
-                None => continue,
-            };
-            for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                let values = match block {
-                    None => Some(item),
-                    Some(block) if item.get("type").and_then(Value::as_str) == Some(block) => {
-                        item.get_mut("data").and_then(Value::as_object_mut)
-                    }
-                    Some(_) => None,
-                };
-                if let Some(values) = values {
-                    access.hide_in(values);
-                }
-            }
+            unseen.hide_items(items, access.unseen());
         }
+        unseen
     }
 }
 
@@ -434,7 +592,7 @@ impl FieldAccess {
 impl FieldAccess {
     pub(crate) fn hiding_item_fields(items: &[&str], fields: &[&'static str]) -> Self {
         let hidden = || Self {
-            hidden: fields.to_vec(),
+            hidden: Unseen::hiding(fields),
             ..Self::default()
         };
         Self {
@@ -460,7 +618,9 @@ impl<M: 'static> Default for Form<M> {
     message = "`{Self}` isn't a list of components for this form or infolist",
     label = "expected a tuple, array or `Vec` of components bound to its model: fields, entries and layouts in a form, \
              entries and layouts in an infolist",
-    note = "write the components as a tuple to mix types: `(TextInput::new(Post::title), Toggle::new(Post::published))`",
+    note = "write the components as a tuple to mix types: `(TextInput::new(Post::title), \
+            Toggle::new(Post::published))`",
+    note = "for one component, write `[component]`",
     note = "a tuple holds up to 32 components: call `.components(..)` or `.schema(..)` again with the rest"
 )]
 pub trait IntoComponents<C: LayoutChild + ?Sized> {
@@ -516,24 +676,16 @@ tuples!(tuple_components);
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use laravel::time::civil;
     use laravel::validation::Rule;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::Icon;
+    use crate::entries::TextEntry;
     use crate::model_column::fixtures::Post;
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
-    }
+    use crate::ready::ready;
+    use crate::resource::ErasedRecord;
 
     fn object(value: Value) -> Map<String, Value> {
         let Value::Object(map) = value else { unreachable!() };
@@ -690,6 +842,21 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_create_form_keeps_the_columns_that_the_model_requires() {
+        let own = Form::<Post>::new().components((
+            TextInput::new(Post::TITLE).required(),
+            TextInput::new(Post::VIEWS).required().hidden_on(Operation::Create),
+            TextInput::new(Post::BODY).required(),
+        ));
+        let shorter = Form::<Post>::new().components((TextInput::new(Post::TITLE).required(),));
+        assert_eq!(
+            own.spec.left_out_of(&shorter.spec, &["title", "views", "body"]),
+            ["body"]
+        );
+        assert!(own.spec.left_out_of(&shorter.spec, &["title"]).is_empty());
+    }
+
+    #[test]
     fn presentation_reaches_the_schema() {
         let input = TextInput::new(Post::TITLE)
             .hint("Shown in lists")
@@ -772,7 +939,7 @@ mod tests {
         assert_eq!(components[1]["children"][0]["readOnly"], json!(true));
 
         let mut record = object(json!({ "title": "A", "published": true, "body": "B" }));
-        access.hide_in(&mut record);
+        access.unseen().leave_out_of(&mut record);
         assert_eq!(Value::Object(record), json!({ "title": "A", "body": "B" }));
 
         let input = object(json!({ "title": "A", "published": true, "body": "B" }));
@@ -792,8 +959,53 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_denies_the_user_takes_its_entries_along_and_leaves_a_fields_own_value() {
+        let shows = |name, value: &'static str| TextEntry::computed(name, move |_: &Post| value);
+        let form = Form::<Post>::new().components((
+            TextInput::new(Post::TITLE),
+            Section::new("Costs").visible_for(is_admin).schema((
+                shows("fee", "300").url_with(|_: &Post| "/fee".to_owned()),
+                Group::new().schema((shows("title", "Masked"),)),
+            )),
+            Tabs::new().tab(
+                Tab::new("Notes")
+                    .visible_for(is_admin)
+                    .schema((shows("notes", "Too long"),)),
+            ),
+            Wizard::new().step(
+                Step::new("Board")
+                    .visible_for(is_admin)
+                    .schema((shows("board", "Closed"),)),
+            ),
+        ));
+        let sees = |user: Option<Editor>| {
+            let access = match &user {
+                Some(user) => ready(form.spec.access(user)).unwrap(),
+                None => ready(form.spec.guest_access()).unwrap(),
+            };
+            let record = ErasedRecord::new("posts", &Post);
+            let shown = form.spec.entry_states(Operation::Edit, &record, &Map::new(), &access);
+            let mut values = object(json!({ "title": "Own", "fee": 300 }));
+            access.unseen().leave_out_of(&mut values);
+            (serde_json::to_value(shown.unwrap()).unwrap(), Value::Object(values))
+        };
+        let (shown, values) = sees(Some(Editor { admin: true }));
+        assert_eq!(
+            shown["values"],
+            json!({ "fee": "300", "title": "Masked", "notes": "Too long", "board": "Closed" })
+        );
+        assert_eq!(shown["urls"], json!({ "fee": "/fee" }));
+        assert_eq!(values, json!({ "title": "Own", "fee": 300 }));
+        for user in [Some(Editor { admin: false }), None] {
+            let (shown, values) = sees(user);
+            assert_eq!(shown, serde_json::to_value(schema::EntryStates::default()).unwrap());
+            assert_eq!(values, json!({ "title": "Own" }));
+        }
+    }
+
+    #[test]
     fn a_default_with_the_user_starts_their_create_page_and_fills_a_create() {
-        let views = |editor: &Editor| if editor.admin { 100 } else { 1 };
+        let views = async |editor: &Editor| Ok(if editor.admin { 100 } else { 1 });
         let form = Form::<Post>::new().components((
             TextInput::new(Post::TITLE).required(),
             Select::new(Post::VIEWS)
@@ -844,7 +1056,8 @@ mod tests {
 
     #[test]
     fn a_default_with_another_user_type_or_column_is_a_server_error() {
-        let form = Form::<Post>::new().components((Select::new(Post::VIEWS).default_with(|_: &Editor| "many"),));
+        let form =
+            Form::<Post>::new().components((Select::new(Post::VIEWS).default_with(async |_: &Editor| Ok("many")),));
         assert_eq!(
             ready(form.spec.access(&Editor { admin: true })).unwrap_err().status(),
             500
@@ -853,11 +1066,25 @@ mod tests {
     }
 
     #[test]
+    fn a_default_that_fails_answers_the_page_alone() {
+        let form = Form::<Post>::new().components((TextInput::new(Post::TITLE)
+            .default_with(async |_: &Editor| Err::<String, _>(laravel::abort_with(503, "The desk is closed."))),));
+        let editor = Editor { admin: true };
+        assert_eq!(ready(form.spec.access(&editor)).unwrap_err().status(), 503);
+        assert_eq!(
+            ready(form.spec.field_access(&editor)).unwrap().default_of("title"),
+            None,
+            "a request that shows no form asks for no default"
+        );
+    }
+
+    #[test]
     fn every_field_takes_a_default_per_user() {
         let form = Form::<Post>::new().components((
-            TextInput::new(Post::TITLE).default_with(|editor: &Editor| if editor.admin { "Notes" } else { "Draft" }),
-            Toggle::new(Post::PUBLISHED).default_with(|editor: &Editor| editor.admin),
-            DateTimePicker::new(Post::EXPIRES_ON).default_with(|_: &Editor| civil::date(2026, 12, 7)),
+            TextInput::new(Post::TITLE)
+                .default_with(async |editor: &Editor| Ok(if editor.admin { "Notes" } else { "Draft" })),
+            Toggle::new(Post::PUBLISHED).default_with(async |editor: &Editor| Ok(editor.admin)),
+            DateTimePicker::new(Post::EXPIRES_ON).default_with(async |_: &Editor| Ok(civil::date(2026, 12, 7))),
         ));
         let access = ready(form.spec.access(&Editor { admin: true })).unwrap();
         assert_eq!(access.default_of("title"), Some(&json!("Notes")));

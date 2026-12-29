@@ -1,11 +1,15 @@
 ## Changes
 
-- Describe what changed and why.
+- What changed, and why.
 
 ## Related issue
 
-Link the issue this addresses.
+Link the issue.
+
+## Changelog
+
+The file from `npx changie new`, or "None" if no user would notice.
 
 ## Checks
 
-- List the checks run and their results.
+- The checks you ran, and their results.

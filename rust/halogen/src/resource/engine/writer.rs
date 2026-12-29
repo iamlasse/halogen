@@ -3,10 +3,15 @@ use std::fmt;
 use laravel::validation::{Rule, Rules};
 use serde_json::{Map, Value};
 
+use super::children::Untrashed;
+use super::model::ModelFacts;
+use super::record_files::{FileHolders, RecordFiles};
 use super::viewer::ErasedUser;
+use super::writes::EditForm;
+use crate::activity_log::runs::Written;
 use crate::events::Origin;
 use crate::form::{ChildPolicy, FormSpec, Operation};
-use crate::macro_support::{FormInput, written_by};
+use crate::macro_support::{FormInput, untrashed_condition, written_by};
 use crate::resource::writes::database_transactions;
 use crate::resource::{BoxFuture, ErasedRecord, Resource, Write};
 use crate::{PanelUser, RecordAbility};
@@ -39,6 +44,7 @@ pub trait Writer: Send + Sync {
         form: &'a FormSpec,
         record: Option<&'a Map<String, Value>>,
         except: Option<&'a str>,
+        operation: Operation,
     ) -> BoxFuture<'a, ()>;
 
     /// Stops a Precognition request once `input` is valid, as [`FormInput::stop_precognition`] does.
@@ -56,12 +62,30 @@ pub trait Writer: Send + Sync {
     /// The panel, the actor and the origin of the write, which its events carry.
     fn written_by(&self) -> laravel::Result<(String, Value, Origin)>;
 
+    /// What the activity log reads of the write beside its events.
+    fn written(&self) -> Written;
+
     /// Whether the panel wraps the write in a database transaction, unless `declared`, the resource's
     /// own setting, decides.
     fn database_transactions(&self, declared: Option<bool>) -> BoxFuture<'_, bool>;
 
     /// The policy of the related records of the has-many repeater, or the layout, at `path`.
     fn child_policy(&self, path: &str) -> laravel::Result<Box<dyn ChildAccess + '_>>;
+
+    /// What keeps the records of a model out of the trash of its resource in the panel.
+    fn untrashed(&self) -> Untrashed;
+
+    /// The files that go with `record`, a record of `model`'s, as the panel's forms hold them, and as `form` does, the
+    /// form of a relation manager.
+    fn record_files<'a>(
+        &'a self,
+        form: Option<EditForm<'a>>,
+        model: &'a ModelFacts,
+        record: &'a ErasedRecord<'a>,
+    ) -> BoxFuture<'a, RecordFiles>;
+
+    /// Where the panel's records, and those of `form`, hold their files, or `None` without a panel of the user's.
+    fn file_holders<'a>(&'a self, form: EditForm<'a>) -> BoxFuture<'a, Option<FileHolders>>;
 }
 
 /// What the user may do to the related records of a has-many repeater, or of a layout.
@@ -77,6 +101,9 @@ pub trait ChildAccess: Send + Sync {
 
     /// Fails with the policy's denial unless it lets the user `ability` `record`.
     fn authorize<'a>(&'a self, record: &'a ErasedRecord<'a>, ability: RecordAbility) -> BoxFuture<'a, ()>;
+
+    /// Puts `record` in the trash of its model's resource, or gives it back when that keeps none.
+    fn trash(&self, record: ErasedRecord<'static>) -> BoxFuture<'_, Option<ErasedRecord<'static>>>;
 }
 
 /// The writer of `user`, with `related`, the resources of the relationships' related models by field.
@@ -124,8 +151,9 @@ impl<U: PanelUser> Writer for Writing<'_, U> {
         form: &'a FormSpec,
         record: Option<&'a Map<String, Value>>,
         except: Option<&'a str>,
+        operation: Operation,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(input.check_relationships(form, self.user, self.related, record, except))
+        Box::pin(input.check_relationships(form, self.user, self.related, record, except, operation))
     }
 
     fn stop_precognition<'a>(
@@ -146,12 +174,42 @@ impl<U: PanelUser> Writer for Writing<'_, U> {
         written_by(self.user)
     }
 
+    fn written(&self) -> Written {
+        Written::by(self.user)
+    }
+
     fn database_transactions(&self, declared: Option<bool>) -> BoxFuture<'_, bool> {
         Box::pin(async move { Ok(database_transactions::<U>(declared).await) })
     }
 
     fn child_policy(&self, path: &str) -> laravel::Result<Box<dyn ChildAccess + '_>> {
         Ok(Box::new(ChildPolicy::new(self.related, path, self.user)?))
+    }
+
+    fn untrashed(&self) -> Untrashed {
+        untrashed_condition::<U>
+    }
+
+    fn record_files<'a>(
+        &'a self,
+        form: Option<EditForm<'a>>,
+        model: &'a ModelFacts,
+        record: &'a ErasedRecord<'a>,
+    ) -> BoxFuture<'a, RecordFiles> {
+        Box::pin(async move {
+            // Without a panel of the user's, no form stored a file.
+            let Ok(panel) = crate::panel::current::<U>().await else {
+                return Ok(RecordFiles::default());
+            };
+            RecordFiles::of(panel.edit_forms().chain(form), model, record).await
+        })
+    }
+
+    fn file_holders<'a>(&'a self, form: EditForm<'a>) -> BoxFuture<'a, Option<FileHolders>> {
+        Box::pin(async move {
+            let panel = crate::panel::current::<U>().await.ok();
+            Ok(panel.map(|panel| FileHolders::of(panel.edit_forms().chain([form]))))
+        })
     }
 }
 
@@ -170,5 +228,9 @@ impl<U: PanelUser> ChildAccess for ChildPolicy<'_, U> {
 
     fn authorize<'a>(&'a self, record: &'a ErasedRecord<'a>, ability: RecordAbility) -> BoxFuture<'a, ()> {
         Box::pin(ChildPolicy::authorize(self, record, ability))
+    }
+
+    fn trash(&self, record: ErasedRecord<'static>) -> BoxFuture<'_, Option<ErasedRecord<'static>>> {
+        Box::pin(ChildPolicy::trash(self, record))
     }
 }

@@ -304,34 +304,37 @@ func (m *makePluginCommand) makeModule(ctx context.Context, c *console.Console, 
 		"env":             strings.ToUpper(p.snake),
 		"renderer_id":     renderer.Bundle().ID,
 		"bundle":          "src",
-		"readme_installs": "",
 		"readme_database": "",
-		"readme_engines":  "",
+		"engines":         "",
+		"repository_url":  "https://" + repositoryPath,
+		"advisory_check":  " `halogen:doctor --advisories` then warns applications on an affected version.",
 		"renderers":       "",
 		"mode":            "",
 	}
 	addRequirement(values)
-	testJob, frontend := "plugin.module.ci.test.yml.stub", "plugin/readme.element.md.stub"
+	testJob, frontend := "plugin.module.ci.test.yml.stub", "plugin/contributing.element.md.stub"
 	if m.migration {
 		testJob = "plugin.module.ci.test.engines.yml.stub"
-		values["readme_installs"] = " and its migrations"
-		values["readme_database"] = "\n## Migrations\n\nThe plugin's tables come from its migrations in `go/migrations`, which `Install` adds to the application's, so the application's `migrate` creates them with its own, in the order of their names. They run on the application's engine, whichever it is, and CI runs the tests on SQLite, PostgreSQL, MySQL and MariaDB.\n"
-		values["readme_engines"] = fmt.Sprintf("\nDATABASE_URL=mysql://root@127.0.0.1/%s go test ./...\nDATABASE_URL=mariadb://root@127.0.0.1/%s go test ./...", p.snake, p.snake)
+		values["readme_database"] = "\nThen run `laravel migrate`, which creates the plugin's table.\n"
+		values["engines"] = fmt.Sprintf("\nDATABASE_URL=mysql://root@127.0.0.1/%s go test ./...\nDATABASE_URL=mariadb://root@127.0.0.1/%s go test ./...", p.snake, p.snake)
 	}
 	if !m.element {
-		frontend = "plugin/readme.renderer.md.stub"
+		frontend = "plugin/contributing.renderer.md.stub"
 		values["bundle"] = "dist"
 		// The check runs on every renderer by default, which custom elements take.
 		values["renderers"] = "\n      renderers: " + renderer.Bundle().ID
 	}
 	if err := addParts(base, values, map[string][]string{
-		"test_job":               {testJob},
-		"frontend":               {frontend},
-		"copies":                 {"plugin/package.copy.json.stub"},
-		"compatibility_editions": {"plugin.module.compatibility.yml.stub"},
-		"dependabot_editions":    uiDependabot,
-		"release_checks":         {"plugin.module.release.check.yml.stub"},
-		"release_jobs":           {"plugin.module.release.yml.stub"},
+		"test_job":                   {testJob},
+		"contributing_tests":         {"plugin.module.contributing.md.stub", "plugin.module.contributing.databases.md.stub"},
+		"frontend":                   {frontend},
+		"copies":                     {"plugin/package.copy.json.stub"},
+		"compatibility_languages":    {"plugin.module.compatibility.yml.stub"},
+		"dependabot_languages":       uiDependabot,
+		"contributing_release":       {"plugin.module.contributing.release.md.stub"},
+		"contributing_first_release": {"plugin.module.contributing.first-release.md.stub"},
+		"release_checks":             {"plugin.module.release.check.yml.stub"},
+		"release_jobs":               {"plugin.module.release.yml.stub"},
 	}); err != nil {
 		return err
 	}
@@ -377,7 +380,7 @@ func (m *makePluginCommand) makeModule(ctx context.Context, c *console.Console, 
 	c.Infof("Resolve the module's dependencies: `cd %s/go && go mod tidy`.", root)
 	c.Infof("Use it in the application with `go get %s`, or while you develop it, `go mod edit -replace %s=./%s/go` and `go mod tidy`.", modulePath, modulePath, root)
 	c.Infof("List it with `.Plugins(%s.New[models.User]())` on the panel.", pkg)
-	c.Warnf("Publish %s from %s, where its workflows run. A tag vX.Y.Z there releases every edition, the Go module by a tag go/vX.Y.Z of its own.", root, m.repository)
+	c.Warnf("Publish %s from %s, where its workflows run. A tag vX.Y.Z there releases every language's package, the Go module by a tag go/vX.Y.Z of its own.", root, m.repository)
 
 	return nil
 }
@@ -396,12 +399,14 @@ func repositoryPath(link string) (string, error) {
 }
 
 // repositoryFiles are the files of a repository that a plugin, a theme and
-// an icon set have the same, whichever editions it holds, but for the parts
-// that each edition adds to them.
+// an icon set have the same, whichever languages it holds, but for the parts
+// that each language adds to them.
 func repositoryFiles(root string) [][2]string {
 	return [][2]string{
 		{root + "/README.md", "plugin/readme.md.stub"},
 		{root + "/CHANGELOG.md", "plugin/changelog.md.stub"},
+		{root + "/CONTRIBUTING.md", "plugin/contributing.md.stub"},
+		{root + "/SECURITY.md", "plugin/security.md.stub"},
 		{root + "/LICENSE", "plugin/license.stub"},
 		{root + "/.github/dependabot.yml", "plugin/dependabot.yml.stub"},
 		{root + "/.github/workflows/release.yml", "plugin/release.yml.stub"},
@@ -410,7 +415,7 @@ func repositoryFiles(root string) [][2]string {
 }
 
 // uiFiles are the files of a repository whose frontend is in ui/, a
-// plugin's or a theme's, that its editions have the same.
+// plugin's or a theme's, that its languages have the same.
 func uiFiles(root string) [][2]string {
 	return [][2]string{
 		{root + "/stylelint.config.mjs", "plugin/stylelint.config.mjs.stub"},
@@ -422,11 +427,12 @@ func uiFiles(root string) [][2]string {
 // in ui/: the Go module's dependencies and the npm package's.
 var uiDependabot = []string{"plugin.module.dependabot.yml.stub", "plugin/dependabot.ui.yml.stub"}
 
-// addParts fills each key of parts with its stubs, and the README's table
-// of editions with the Go edition's row.
+// addParts fills each key of parts with its stubs, and the README's table of
+// languages and SECURITY.md's list of advisory databases with Go's.
 func addParts(base string, values map[string]string, parts map[string][]string) error {
-	values["edition"] = "go"
-	parts["readme_editions"] = []string{"plugin.module.readme.edition.md.stub"}
+	values["language"] = "go"
+	parts["readme_languages"] = []string{"plugin.module.readme.language.md.stub"}
+	parts["advisory_languages"] = []string{"plugin.module.security.md.stub"}
 	filled := map[string]string{}
 	for key, names := range parts {
 		var texts []string

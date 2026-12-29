@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
     defineHalogenElement,
+    hasFailedModule,
     loadAssetModules,
     moduleLoading,
     modulesOf,
@@ -15,6 +16,7 @@ import {
     registeredElement,
     registeredIcon,
     registeredPage,
+    retryHostPart,
     type IconNode,
 } from './registry';
 
@@ -28,7 +30,7 @@ describe('the registry', () => {
         registerHalogenIcon('forge-anvil', anvil);
 
         expect(await registeredComponent('MapPicker')?.()).toEqual({ default: 'component' });
-        expect(registeredPage('Calendar')).toBe(load);
+        expect(await registeredPage('Calendar')?.()).toEqual({ default: 'component' });
         expect(registeredIcon('forge-anvil')).toBe(anvil);
         expect(registeredComponent('Calendar')).toBeUndefined();
         expect(registeredPage('MapPicker')).toBeUndefined();
@@ -104,7 +106,7 @@ describe('the custom elements', () => {
     });
 
     it('resolve to their tag once the module defines it, or to nothing when it fails or defines none', async () => {
-        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const error = vi.spyOn(window, 'reportError').mockImplementation(() => {});
         const define = vi.fn(async () => customElements.define('forge-pull-quote', class extends HTMLElement {}));
         registerHalogenElement('PullQuote', 'forge-pull-quote', define);
         registerHalogenElement('Sidebar', 'forge-sidebar', () => Promise.resolve());
@@ -123,14 +125,14 @@ describe('the custom elements', () => {
 
 describe("a page's asset modules", () => {
     const host = { url: '/build/extensions.js' };
-    const tags = {
-        url: '/vendor/tags/tags.js?id=1',
-        components: ['SpatieTagsInput'],
-        stylesheets: ['/vendor/tags/tags.css?id=2'],
+    const media = {
+        url: '/vendor/media/media.js?id=1',
+        components: ['MediaUpload'],
+        stylesheets: ['/vendor/media/media.css?id=2'],
     };
     const redirects = { url: '/vendor/redirects/redirects.js?id=3', components: ['RedirectsNotice'] };
     const reports = { url: '/vendor/reports/reports.js?id=4', pages: ['ReportsPage'] };
-    const assetModules = [host, tags, redirects, reports];
+    const assetModules = [host, media, redirects, reports];
     const notice = { component: 'RedirectsNotice', hook: 'pageEnd', props: null, resources: ['posts'] };
     const page = (component: string, props: object) => ({
         component,
@@ -142,8 +144,8 @@ describe("a page's asset modules", () => {
     });
 
     it("hold a plugin's on a page that shows its component, its render hook or its page", () => {
-        const field = { type: 'custom', custom: 'field', component: 'SpatieTagsInput', props: {} };
-        expect(modulesOf(page('Halogen/Resources/Edit', { schema: { components: [field] } }))).toEqual([host, tags]);
+        const field = { type: 'custom', custom: 'field', component: 'MediaUpload', props: {} };
+        expect(modulesOf(page('Halogen/Resources/Edit', { schema: { components: [field] } }))).toEqual([host, media]);
         expect(modulesOf(page('Halogen/Resources/Index', { resource: { slug: 'posts' } }))).toEqual([host, redirects]);
         expect(modulesOf(page('ReportsPage', {}))).toEqual([host, reports]);
     });
@@ -157,15 +159,75 @@ describe("a page's asset modules", () => {
     it("link a module's stylesheets before the panel's own, and load each module once", async () => {
         document.head.innerHTML =
             '<meta name="halogen-module-stylesheets" content=""><link rel="stylesheet" href="/panel.css">';
-        vi.spyOn(console, 'error').mockImplementation(() => {});
-        const loading = loadAssetModules([tags]);
-        const link = document.head.querySelector<HTMLLinkElement>('link[href="/vendor/tags/tags.css?id=2"]');
+        vi.spyOn(window, 'reportError').mockImplementation(() => {});
+        const loading = loadAssetModules([media]);
+        const link = document.head.querySelector<HTMLLinkElement>('link[href="/vendor/media/media.css?id=2"]');
         expect(link?.nextElementSibling?.getAttribute('name')).toBe('halogen-module-stylesheets');
         link?.dispatchEvent(new Event('load'));
         await loading;
 
-        expect(moduleLoading('SpatieTagsInput', assetModules)).toBeUndefined();
+        expect(moduleLoading('MediaUpload', assetModules)).toBeUndefined();
         expect(moduleLoading('RedirectsNotice', assetModules)).toBe(moduleLoading('RedirectsNotice', assetModules));
-        expect(document.head.querySelectorAll('link[href="/vendor/tags/tags.css?id=2"]')).toHaveLength(1);
+        expect(document.head.querySelectorAll('link[href="/vendor/media/media.css?id=2"]')).toHaveLength(1);
+        await moduleLoading('RedirectsNotice', assetModules);
+    });
+});
+
+describe('a part that failed to load', () => {
+    it("asks for a custom element's code again", async () => {
+        const error = vi.spyOn(window, 'reportError').mockImplementation(() => {});
+        const load = vi
+            .fn()
+            .mockRejectedValueOnce(new Error('offline'))
+            .mockImplementation(async () => customElements.define('forge-late', class extends HTMLElement {}));
+        registerHalogenElement('Late', 'forge-late', load);
+        expect(await defineHalogenElement('Late')).toBeUndefined();
+        expect(hasFailedModule('Late', [])).toBe(true);
+
+        await retryHostPart('Late', []);
+        expect(await defineHalogenElement('Late')).toBe('forge-late');
+        error.mockRestore();
+    });
+
+    it('imports an asset module again', async () => {
+        const error = vi.spyOn(window, 'reportError').mockImplementation(() => {});
+        const modules = [{ url: 'data:text/javascript,throw new Error("offline")', components: ['Chart'] }];
+        await loadAssetModules(modules);
+        expect(hasFailedModule('Chart', modules)).toBe(true);
+        expect(moduleLoading('Chart', modules)).toBeUndefined();
+
+        error.mockClear();
+        await retryHostPart('Chart', modules);
+        expect(error).toHaveBeenCalledOnce();
+        error.mockRestore();
+    });
+
+    it('says nothing on a page that the user leaves, whose imports the browser cancels', async () => {
+        vi.useFakeTimers();
+        const error = vi.spyOn(window, 'reportError').mockImplementation(() => {});
+        const cancelled = () => Promise.reject(new TypeError('Importing a module script failed.'));
+        registerHalogenComponent('NextMeetup', cancelled);
+        registerHalogenPage('Timetable', cancelled);
+        registerHalogenEditorExtensions('footnotes', cancelled);
+        registerHalogenElement('Seats', 'forge-seats', cancelled);
+        window.dispatchEvent(new Event('beforeunload'));
+        const failed = vi.fn();
+        const loads = [registeredComponent('NextMeetup'), registeredPage('Timetable')];
+        for (const load of [...loads, registeredEditorExtensions('footnotes')]) void load?.().catch(failed);
+        void defineHalogenElement('Seats');
+        const modules = [{ url: 'data:text/javascript,throw new Error("cancelled")', components: ['Venue'] }];
+        void loadAssetModules(modules);
+        await vi.advanceTimersByTimeAsync(9_000);
+        expect(failed).not.toHaveBeenCalled();
+        expect(error).not.toHaveBeenCalled();
+        expect(hasFailedModule('Venue', modules)).toBe(false);
+
+        // A download leaves the page where it is.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(failed).toHaveBeenCalledTimes(3);
+        expect(error).toHaveBeenCalledTimes(2);
+        window.dispatchEvent(new Event('pageshow'));
+        vi.useRealTimers();
+        error.mockRestore();
     });
 });

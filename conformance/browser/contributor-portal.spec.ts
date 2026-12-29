@@ -1,24 +1,15 @@
 // The contributors' portal at `/write`, in Vietnamese: a writer asks for the portal, logs in on the magazine's login
 // page, `/login`, and lands on their drafts under The Forge, the title they write for, where their posts list their
-// own pitches and drafts alone, and the staff's Calendar shows the month's meetups in the portal's top bar; a new
+// own pitches and drafts alone, and the meetups that they pitch around show on their calendar; a new
 // freelance writer signs up from the login page, verifies their address with the link that the portal mails, and
 // reads that they wait for an editor until one adds them to a title; and a returning writer follows the sign-up's
 // link back to the magazine's login. The verification link comes from the emails that the `log` mailer writes to
 // the server's stderr, in SERVER_LOG; the server runs with `QUEUE_CONNECTION=sync` and `APP_URL` set to its own URL,
 // for which the link is signed. The pitches and the new writer are unique to the run.
-import { readFileSync } from 'node:fs';
-
 import type { Page } from '@playwright/test';
 
-import { expect, records, test } from './support';
-
-const serverLog = process.env.SERVER_LOG!;
-
-/** The links in the server's log that match `pattern`, oldest first. */
-function links(pattern: RegExp) {
-    const log = readFileSync(serverLog, 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
-    return [...log.matchAll(pattern)].map((match) => match[0].replaceAll('&amp;', '&'));
-}
+import { words } from './forge';
+import { emailedLinks, expect, nextLink, records, test } from './support';
 
 /**
  * Asks for the portal as a guest and logs in as `email` on the magazine's login page, which leads back to it, where
@@ -29,7 +20,7 @@ async function logInToThePortal(page: Page, email: string) {
     await page.waitForURL('/login');
     await page.getByLabel('Email address').fill(email);
     await page.getByLabel('Password').fill('password');
-    await page.getByRole('button', { name: 'Log in' }).click();
+    await page.getByRole('button', { name: 'Log in', exact: true }).click();
     await page.waitForURL('/write/forge/drafts');
 }
 
@@ -58,12 +49,14 @@ test('a writer logs in at /login and finds their own pitches and drafts alone', 
     await expect(records(table).filter({ hasText: `The colleague's pitch ${run}` })).toHaveCount(0);
 });
 
-test("a writer finds the month's meetups on the portal's Calendar", async ({ page }) => {
+test("a writer finds the month's meetups on the portal's calendar", async ({ page }) => {
     await logInToThePortal(page, 'contributor@example.com');
 
-    await page.getByRole('link', { name: 'Gặp mặt' }).first().click();
-    await page.waitForURL('/write/forge/calendar');
-    await expect(page.getByRole('navigation', { name: 'Months' })).toBeVisible();
+    await page.getByRole('link', { name: 'Buổi gặp mặt' }).first().click();
+    await page.waitForURL('/write/forge/meetups');
+    await page.getByRole('button', { name: words('vi')['table.display'], exact: true }).click();
+    await page.getByRole('button', { name: words('vi')['table.list_layout.calendar'], exact: true }).click();
+    await expect(page.getByRole('main').locator('[data-event]').first()).toBeVisible();
 });
 
 test('a new freelance writer signs up, verifies their address and waits for an editor', async ({
@@ -74,8 +67,7 @@ test('a new freelance writer signs up, verifies their address and waits for an e
     // The portal answers a writer of no title with a 403, whose page says that they wait for an editor.
     errors.allow(/status of 403/);
     const email = `freelance-${run}@example.com`;
-    // The application's route, at the path that each edition's guide gives it.
-    const verifyLinks = /https?:\/\/[^\s"'\\]+\/(?:verify-email|email\/verify)\/\d+\/[^\s"'\\]+/g;
+    const verifyLinks = /https?:\/\/[^\s"'\\]+\/verify-email\/verify\?[^\s"'<\\]+/g;
 
     await page.goto('/login');
     await page.getByRole('link', { name: 'Sign up to write for us' }).click();
@@ -85,14 +77,13 @@ test('a new freelance writer signs up, verifies their address and waits for an e
     await page.getByLabel('Địa chỉ email').fill(email);
     await page.getByLabel('Mật khẩu', { exact: true }).fill('a long passphrase');
     await page.getByLabel('Xác nhận mật khẩu').fill('a long passphrase');
-    const sent = links(verifyLinks).length;
+    const sent = emailedLinks(verifyLinks).length;
     await page.getByRole('button', { name: 'Tạo tài khoản' }).click();
 
     // The portal holds them on its prompt until they open the link that it mails.
     await page.waitForURL('/write/verify-email');
     await expect(page.getByRole('heading', { name: 'Xác minh địa chỉ email' })).toBeVisible();
-    await expect.poll(() => links(verifyLinks).length, { message: `a new link in ${serverLog}` }).toBeGreaterThan(sent);
-    await page.goto(links(verifyLinks).at(-1)!);
+    await page.goto(await nextLink(verifyLinks, sent));
 
     // No title has them yet: the portal says that they wait for an editor to add them to the ones they write for.
     await page.waitForURL('/write');

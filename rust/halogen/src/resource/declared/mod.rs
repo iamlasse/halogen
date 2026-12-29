@@ -4,11 +4,15 @@
 mod access;
 mod actions;
 mod activity;
+mod added;
+mod discussed;
 mod identity;
 mod parts;
 mod policy;
 mod reads;
+mod reorder;
 mod schema;
+mod scopes;
 mod typed;
 mod writes;
 
@@ -18,10 +22,11 @@ use std::iter;
 use std::ops::Deref;
 use std::sync::Arc;
 
-pub use parts::{NavigationFacts, ResourceFacts, ResourceParts};
+pub use parts::{NavigationFacts, RecordPages, ResourceFacts, ResourceParts};
 pub use policy::{Missing, OptionalMethod, OptionalMethods, Policy, RecordMethod, UserMethod};
 pub use typed::{Declared, Related, TypedResource};
 
+use self::added::Additions;
 #[cfg(feature = "dev-mcp")]
 use super::capabilities::ResourceDevelopment;
 use super::capabilities::Sealed;
@@ -32,9 +37,12 @@ use super::capabilities::{
 };
 use super::engine::ResourceEngine;
 use super::engine::writes::EditForm;
-use super::{LensSpec, PanelFilters, ParentRecord, Resource, Revisions};
+use super::{AiOpening, ErasedRecord, Exposure, LensSpec, ParentRecord, Resource, ResourceAdditions, Revisions};
 use crate::PanelUser;
-use crate::schema::Breadcrumb;
+use crate::action::RecordAction;
+use crate::form::Operation;
+use crate::macro_support::untrashed_condition;
+use crate::schema::{Breadcrumb, BuiltinActionName};
 use crate::table::TableSpec;
 
 /// A declared resource: its parts, its typed code, and where it stands, as a resource of its own, one of
@@ -44,6 +52,9 @@ pub struct DeclaredResource<'a, U> {
     typed: Arc<dyn TypedResource<U> + 'a>,
     place: Place<'a, U>,
     filtered: Option<Arc<Filtered>>,
+    added: Option<Arc<Additions<U>>>,
+    // What the panel opens to AI in place of the parts' own access.
+    ai: Option<Arc<Exposure>>,
 }
 
 // The list's table and its lenses' with the filters that the panel adds, in place of the parts', each with the
@@ -68,13 +79,20 @@ impl<'a, U: PanelUser> DeclaredResource<'a, U> {
         for lens in &mut parts.lenses {
             lens.table.withhold_as(&parts.table);
         }
-        let problems = replica_problems(&parts);
+        let mut problems = replica_problems(&parts);
+        problems.extend(infolist_problems(&parts));
+        problems.extend(page_problems(&parts));
+        problems.extend(delete_problem(&parts));
+        problems.extend(move_problem(&parts));
+        problems.extend(discussed::problems(&parts, typed.has_own_title()));
         parts.problems.extend(problems);
         Self {
             parts: Arc::new(parts),
             typed: Arc::new(typed),
             place: Place::Own,
             filtered: None,
+            added: None,
+            ai: None,
         }
     }
 
@@ -89,6 +107,8 @@ impl<'a, U: PanelUser> DeclaredResource<'a, U> {
             typed,
             place: Place::Related(related),
             filtered: None,
+            added: None,
+            ai: None,
         }
     }
 
@@ -137,10 +157,18 @@ impl<'a, U: PanelUser> DeclaredResource<'a, U> {
         EditForm {
             form: &self.parts.form,
             attributes: self.parts.edit_attributes.as_deref(),
+            record: &self.parts.record,
             model: self.parts.model,
             writes: self.parts.writes,
             join_row: self.typed.join_row(),
+            versions: self.typed.versions(),
+            untrashed: untrashed_condition::<U>,
         }
+    }
+
+    /// The title of `record` as its write events carry it.
+    pub fn reported_title(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<String>> {
+        self.typed.reported_title(record)
     }
 
     /// The resource nested under `parent`, whose records are those of the parent record.
@@ -156,7 +184,27 @@ impl<'a, U: PanelUser> DeclaredResource<'a, U> {
                 slug: format!("{}/{}", parent.path, self.parts.labels.slug),
                 breadcrumbs: parent.breadcrumbs,
             },
-            filtered: self.filtered.clone(),
+            filtered: if parent.is_managed {
+                self.without_trashed_filter()
+            } else {
+                self.filtered.clone()
+            },
+            added: self.added.clone(),
+            ai: self.ai.clone(),
+        }))
+    }
+
+    // A nested resource has no lenses.
+    fn without_trashed_filter(&self) -> Option<Arc<Filtered>> {
+        if !self.table().has_trashed_filter() {
+            return self.filtered.clone();
+        }
+        let mut table = self.table().clone();
+        table.remove_trashed_filter();
+        Some(Arc::new(Filtered {
+            table,
+            revisions: Revisions::default(),
+            lenses: Vec::new(),
         }))
     }
 
@@ -211,31 +259,56 @@ impl<U: PanelUser> DeclaredResource<'static, U> {
             typed: Arc::clone(&self.typed),
             place: Place::Lens(index),
             filtered: self.filtered.clone(),
+            added: self.added.clone(),
+            ai: self.ai.clone(),
         }))
     }
 
-    /// The resource with `filters` after its list's own and each of its lenses'. None but for a resource of its own.
-    pub fn add_filters(&self, filters: PanelFilters) -> Option<Self> {
+    /// The resource with what the panel adds to it: its filters after its list's own and each of its lenses', its
+    /// actions, its columns and what it opens to AI. None but for a resource of its own, and for one that a filter can't
+    /// narrow, as a store's isn't.
+    pub fn add(&self, additions: ResourceAdditions<U>) -> Option<Self> {
         if !matches!(self.place, Place::Own) {
             return None;
         }
-        let filtered = |table: &TableSpec| {
-            let mut table = table.clone();
-            table.add_filters(&filters.0);
-            table
-        };
-        let lenses = self.parts.lenses.iter();
-        Some(DeclaredResource {
-            parts: Arc::clone(&self.parts),
-            typed: Arc::clone(&self.typed),
-            place: Place::Own,
-            filtered: Some(Arc::new(Filtered {
+        let ResourceAdditions {
+            actions,
+            columns,
+            filters,
+            ai,
+        } = additions;
+        let filtered = if filters.0.is_empty() {
+            self.filtered.clone()
+        } else if self.parts.model.is_none() {
+            return None;
+        } else {
+            let filtered = |table: &TableSpec| {
+                let mut table = table.clone();
+                table.add_filters(&filters.0);
+                table
+            };
+            let lenses = self.parts.lenses.iter();
+            Some(Arc::new(Filtered {
                 table: filtered(&self.parts.table),
                 revisions: Revisions::default(),
                 lenses: lenses
                     .map(|lens| (filtered(lens.table()), Revisions::default()))
                     .collect(),
-            })),
+            }))
+        };
+        let added = (!actions.is_empty() || !columns.is_empty()).then(|| Arc::new(Additions { actions, columns }));
+        let ai = match ai {
+            AiOpening::Declared => self.ai.clone(),
+            AiOpening::Opened => Some(Arc::new(self.parts.ai.opened())),
+            AiOpening::Closed => Some(Arc::new(Exposure::none())),
+        };
+        Some(DeclaredResource {
+            parts: Arc::clone(&self.parts),
+            typed: Arc::clone(&self.typed),
+            place: Place::Own,
+            filtered,
+            added,
+            ai,
         })
     }
 }
@@ -319,12 +392,95 @@ impl<U: PanelUser> ResourceCapabilities<U> for DeclaredResource<'_, U> {
         self.parts.facts.has_development.then_some(self)
     }
 
-    fn nest(self: Arc<Self>, parent: ParentRecord) -> laravel::Result<Arc<dyn Resource<U>>> {
+    fn nest(&self, parent: ParentRecord) -> laravel::Result<Arc<dyn Resource<U>>> {
         self.nested(parent)
     }
 }
 
-// A copy leaves out a related value by its field's name, which the form must keep.
+fn infolist_problems<U: Send + Sync + 'static>(parts: &ResourceParts<U>) -> Vec<String> {
+    let Some(infolist) = &parts.infolist else {
+        return Vec::new();
+    };
+    let runs = |name: &str| parts.record_actions.offers(name) || parts.view_actions.offers(name);
+    let mut problems = infolist.problems();
+    problems.extend(infolist.action_problems(runs));
+    let slug = &parts.labels.slug;
+    problems
+        .into_iter()
+        .map(|problem| format!("the resource `{slug}`: {problem}"))
+        .collect()
+}
+
+fn page_problems<U: Send + Sync + 'static>(parts: &ResourceParts<U>) -> Vec<String> {
+    let (slug, pages) = (&parts.labels.slug, parts.facts.record_pages);
+    if !parts.facts.has_pages {
+        return Vec::new();
+    }
+    let lists = [&parts.record_actions, &parts.edit_actions, &parts.view_actions];
+    [
+        (BuiltinActionName::Edit, "EditAction", pages.edit, "without_edit_page"),
+        (BuiltinActionName::View, "ViewAction", pages.view, "without_view_page"),
+    ]
+    .into_iter()
+    .filter(|(builtin, _, has_page, _)| !has_page && lists.iter().any(|actions| actions.has_builtin(*builtin)))
+    .map(|(_, action, _, opt_out)| {
+        format!(
+            "the resource `{slug}` lists `{action}`, which opens the page that `{opt_out}` leaves out: remove the \
+             action, or the opt-out"
+        )
+    })
+    .collect()
+}
+
+// A move in the table's tree saves the parent as the edit page's field does, with its rules and its lock.
+fn move_problem<U>(parts: &ResourceParts<U>) -> Option<String> {
+    let tree = parts.table.shown_tree().filter(|_| parts.table.is_reorderable())?;
+    let writes_parent = parts.form.fields().any(|field| {
+        field.name() == tree.parent
+            && field
+                .relationship()
+                .is_some_and(|options| options.parent().is_some() && options.is_ignoring_record())
+    });
+    (!writes_parent).then(|| {
+        format!(
+            "the resource `{}`: its table's `tree(..)` writes `{}` through the form's field of the same column, which \
+             the form doesn't have: add a `Select::tree(..)` with `ignore_record()`, or drop `reorderable(..)` for a \
+             tree to read",
+            parts.labels.slug, tree.parent
+        )
+    })
+}
+
+// `POST {resource}/{record}/actions/delete` names no button, so it can't tell two writes apart. The macro gives a
+// resource without an Edit page the default header of one, which no page shows.
+fn delete_problem<U: Send + Sync + 'static>(parts: &ResourceParts<U>) -> Option<String> {
+    let pages = parts.facts.record_pages;
+    let mut writes = [
+        (true, &parts.record_actions),
+        (pages.edit, &parts.edit_actions),
+        (pages.view, &parts.view_actions),
+    ]
+    .into_iter()
+    .filter(|(is_shown, _)| *is_shown)
+    .filter_map(|(_, actions)| actions.find(BuiltinActionName::Delete.as_str()).ok())
+    .map(RecordAction::replaced_delete);
+    let first = writes.next()?;
+    let differs = writes.any(|write| match (first, write) {
+        (None, None) => false,
+        (Some(first), Some(write)) => !first.is_same_as(write),
+        _ => true,
+    });
+    differs.then(|| {
+        format!(
+            "the resource `{}`'s `DeleteAction`s share one URL, and their `delete_with` differs: give each the same \
+             function, without captured values, or give the resource a `delete_record`. A resource that declares no \
+             `edit_header_actions` has a `DeleteAction` on its Edit page",
+            parts.labels.slug
+        )
+    })
+}
+
+// A copy leaves out a related value, and takes the items of a repeater, by its field's name, which the form must keep.
 fn replica_problems<U: Send + Sync + 'static>(parts: &ResourceParts<U>) -> Vec<String> {
     let slug = &parts.labels.slug;
     let keeps = |name: &str| {
@@ -333,22 +489,49 @@ fn replica_problems<U: Send + Sync + 'static>(parts: &ResourceParts<U>) -> Vec<S
             .fields()
             .any(|field| field.name() == name && field.related_value().is_some())
     };
+    let repeats = |name: &str| {
+        parts.form.fields().any(|field| {
+            field.name() == name
+                && field.is_writable_on(Operation::Create)
+                && field.items().is_some_and(|items| items.key().is_some())
+        })
+    };
     let places = [
         &parts.record_actions,
         &parts.edit_actions,
         &parts.view_actions,
         &parts.hidden_actions,
     ];
-    let problems: BTreeSet<String> = places
-        .into_iter()
-        .flat_map(|actions| actions.excluded_related_values())
-        .filter(|(_, name)| !keeps(name))
-        .map(|(action, name)| {
-            format!(
+    let mut problems = BTreeSet::new();
+    for (action, replica) in places.into_iter().flat_map(|actions| actions.replicas()) {
+        for (hook, exposure) in [("ai", &parts.ai), ("api", &parts.api)] {
+            if exposure.actions().contains(&action) {
+                problems.insert(format!(
+                    "the resource `{slug}`'s `{hook}` opens the action `{action}`, which only the panel's pages run: open \
+                     creating a record, which takes the values of the copy"
+                ));
+            }
+        }
+        for name in replica.excluded_related_values().iter().filter(|name| !keeps(name)) {
+            problems.insert(format!(
                 "the resource `{slug}`'s `{action}` action leaves the related value `{name}` out of its copies, but no \
                  field of its form keeps one under that name: name a field that `CustomField::related` declares"
-            )
-        })
-        .collect();
+            ));
+        }
+        for name in replica.copied_items() {
+            if !repeats(name) {
+                problems.insert(format!(
+                    "the resource `{slug}`'s `{action}` action copies the items of `{name}`, which the create form has \
+                     no repeater of: add one, or leave it out of `copied_items`"
+                ));
+            }
+            if replica.excludes(name) {
+                problems.insert(format!(
+                    "the resource `{slug}`'s `{action}` action both copies `{name}` and leaves it out: name it in \
+                     `copied_items` or in `excluded_attributes`"
+                ));
+            }
+        }
+    }
     problems.into_iter().collect()
 }

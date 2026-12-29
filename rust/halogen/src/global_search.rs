@@ -29,12 +29,15 @@
 //! [`SearchMode::Contains`](crate::table::SearchMode::Contains) does. A column that the table shows
 //! only to some users is searched only for them, so that which records match never tells a value that
 //! the user may not see. The most relevant records to a full-text search come first, then those that
-//! `modify_global_search_query` orders first, then those of the highest keys.
+//! `modify_global_search_query` orders first, then those of the highest keys. With
+//! `rank_global_search_results`, those that the hook orders first come first, then those that hold the
+//! whole search in one of the columns, then those with a column that starts with it, and then the most
+//! relevant. The database reads every match to compare them.
 //!
 //! Each record found is a result only when the policy lets the user `view` or `update` it, and it
 //! carries its title, the details the resource returns, its URL and its URL actions, never the record
 //! itself. The results of a resource come as a group under its navigation label, as its sidebar item
-//! names it, and each detail's label is words or a key of a [`Catalog`](crate::i18n::Catalog), worded
+//! names it, and each detail's label is, worded
 //! in the request's locale.
 //!
 //! The optional hooks of the resource's [`ResourceHooks`](crate::ResourceHooks):
@@ -43,8 +46,8 @@
 //! |---|---|
 //! | `fn modify_global_search_query(query: Builder<Post>, search: &str) -> Builder<Post>` | The query as it is, after the scope and the terms, which the highest key orders last |
 //! | `fn global_search_result_title(record: &Post) -> String` | The record's title, as its pages show it |
-//! | `fn global_search_result_details(record: &Post) -> Vec<(Label, String)>` | None, each label words or a catalog's key |
-//! | `fn global_search_result_url(record: &Post) -> Option<String>` | The View page when the policy has a `view` that allows it, else the Edit page |
+//! | `fn global_search_result_details(record: &Post) -> Vec<(Label, String)>` | None, each label |
+//! | `fn global_search_result_url(record: &Post) -> Option<String>` | The Edit page when the policy's `update` allows it, else the View page. A record without either is no result |
 //! | `fn global_search_result_actions() -> Vec<UrlAction<Post>>` | None |
 //!
 //! A custom URL replaces the page's for a record that the policy already admits, and must be
@@ -109,12 +112,17 @@ pub const RESULTS_LIMIT: u64 = 10;
 /// and its error fails the search, as a resource's does. A result whose URL or link has a scheme
 /// that the panel doesn't link to, such as `javascript:`, is dropped and reported through
 /// `laravel::report`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a provider of the global search for a `{U}`",
+    label = "no `impl halogen::global_search::GlobalSearchProvider<{U}>` for this type",
+    note = "implement `halogen::global_search::GlobalSearchProvider<{U}>` for `{Self}` with `id`, `label` and `results`"
+)]
 pub trait GlobalSearchProvider<U>: Send + Sync + 'static {
     /// The provider's ID among the panel's providers, in kebab case, as `help-center`, which its
     /// group names on the wire.
     fn id(&self) -> &'static str;
 
-    /// What the palette heads the provider's group with, words or a catalog's key, worded in the
+    /// What the palette heads the provider's group with, worded in the
     /// request's locale.
     fn label(&self) -> Label;
 
@@ -193,6 +201,17 @@ impl GlobalSearchColumn {
     }
 }
 
+/// What a user searches the panel's records for.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct SearchText<'a> {
+    /// The text as typed.
+    pub text: &'a str,
+    /// Whether the panel searches for the whole phrase, as
+    /// [`without_split_global_search_terms`](crate::Panel::without_split_global_search_terms) sets it.
+    pub is_phrase: bool,
+}
+
 /// A resource's global search, which `#[halogen::resource]` builds from its arguments.
 #[derive(Debug)]
 pub struct GlobalSearch {
@@ -200,6 +219,7 @@ pub struct GlobalSearch {
     results_limit: u64,
     sort: Option<i32>,
     split_terms: Option<bool>,
+    is_ranked: bool,
 }
 
 impl GlobalSearch {
@@ -210,6 +230,7 @@ impl GlobalSearch {
             results_limit: RESULTS_LIMIT,
             sort: None,
             split_terms: None,
+            is_ranked: false,
         }
     }
 
@@ -245,6 +266,18 @@ impl GlobalSearch {
         self
     }
 
+    /// Puts the records that hold the whole search in a column first, then those with a column that
+    /// starts with it.
+    pub fn rank_results(mut self) -> Self {
+        self.is_ranked = true;
+        self
+    }
+
+    /// Whether the search puts the closest records first.
+    pub fn is_ranked(&self) -> bool {
+        self.is_ranked
+    }
+
     /// How many records the search returns at most.
     pub fn limit(&self) -> u64 {
         self.results_limit
@@ -256,12 +289,12 @@ impl GlobalSearch {
     }
 
     /// The table that the search matches its terms as, from `table`, the table that the user sees:
-    /// its term splitting, unless the search sets its own, and its search mode.
-    pub fn table(&self, table: &TableSpec) -> TableSpec {
+    /// its term splitting, unless the search sets its own or the panel's `search` is one phrase, and its search mode.
+    pub fn table(&self, table: &TableSpec, search: SearchText<'_>) -> TableSpec {
         let mut table = table.clone();
-        if let Some(split) = self.split_terms {
-            table.split_search_terms = split;
-        }
+        table.split_search_terms = self
+            .split_terms
+            .unwrap_or(table.split_search_terms && !search.is_phrase);
         table
     }
 
@@ -320,20 +353,20 @@ impl GlobalSearch {
         Ok(visible)
     }
 
-    /// The result of `record` titled `title`, at `page`, the URL of the page that the policy lets the
-    /// user open, or at `custom`, the resource's own URL for it, with the `details` and the URL
-    /// `actions` the resource gives it. None when the custom URL has a scheme that the panel doesn't
-    /// link to, which is reported, as the record's resource has a bug.
+    /// The result of `record` titled `title`, at `custom`, the resource's own URL for it, or else at
+    /// `page`, the URL of the page that the policy lets the user open, with the `details` and the URL
+    /// `actions` the resource gives it. None without either URL, or when the custom one has a scheme
+    /// that the panel doesn't link to, which is reported, as the record's resource has a bug.
     pub fn result(
         &self,
         record: &ErasedRecord<'_>,
         title: String,
-        (page, custom): (String, Option<String>),
+        (page, custom): (Option<String>, Option<String>),
         details: Vec<(Label, String)>,
         actions: &[UrlActionSpec],
     ) -> Option<schema::GlobalSearchResult> {
         let url = match custom {
-            None => page,
+            None => page?,
             Some(url) if is_safe_url(&url) => url,
             Some(_) => {
                 laravel::report(laravel::Error::msg(format!(
@@ -394,14 +427,15 @@ pub(crate) async fn groups<U: PanelUser>(
     with_providers: bool,
 ) -> laravel::Result<Vec<GlobalSearchResultGroup>> {
     let deadline = Instant::now() + BUDGET;
+    let text = panel.search_text(search);
     let found = task::map(resources, CONCURRENCY, async |resource: &Arc<dyn Resource<U>>| {
         let Some(searchable) = resource.global_search() else {
             return Ok(None);
         };
         let found = match resource.identity().parent_model() {
-            None => searchable.search(user, search),
+            None => searchable.search(user, text),
             Some(_) => match panel.parent_of(&**resource) {
-                Some(parent) => searchable.search_nested(user, search, &**parent),
+                Some(parent) => searchable.search_nested(user, text, &**parent),
                 None => return Ok(None),
             },
         };
@@ -433,6 +467,7 @@ pub(crate) async fn groups<U: PanelUser>(
                 resource: None,
                 provider: Some(id.to_owned()),
                 label: provider.label().text(),
+                all_results_url: None,
                 results: safe_results(id, results?),
             })),
             Err(_) => {
@@ -479,6 +514,7 @@ pub(crate) fn searched<U>(panel: &AnyPanel<U>) -> Vec<&Arc<dyn Resource<U>>> {
 mod tests {
     use super::*;
     use crate::model_column::fixtures::{Post, User};
+    use crate::ready::ready;
     use crate::table::{SearchMode, Table, TextColumn};
 
     fn search() -> GlobalSearch {
@@ -503,14 +539,6 @@ mod tests {
 
     fn view_body(viewer: &Viewer) -> bool {
         viewer.is_editor
-    }
-
-    fn ready<T>(future: impl Future<Output = T>) -> T {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match std::pin::pin!(future).poll(&mut context) {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future isn't ready"),
-        }
     }
 
     #[test]
@@ -604,8 +632,24 @@ mod tests {
     #[test]
     fn the_search_splits_its_terms_as_the_table_unless_it_says_otherwise() {
         let table = || TableSpec::from(Table::<Post>::new().without_split_search_terms());
-        assert_eq!(search().table(&table()).search_terms("rust release"), ["rust release"]);
-        let split = search().split_search_terms().table(&table());
+        let typed = |is_phrase| SearchText {
+            text: "rust release",
+            is_phrase,
+        };
+        let words = TableSpec::from(Table::<Post>::new());
+        assert_eq!(
+            search().table(&table(), typed(false)).search_terms("rust release"),
+            ["rust release"]
+        );
+        assert_eq!(
+            search().table(&words, typed(false)).search_terms("rust release"),
+            ["rust", "release"]
+        );
+        assert_eq!(
+            search().table(&words, typed(true)).search_terms("rust release"),
+            ["rust release"]
+        );
+        let split = search().split_search_terms().table(&table(), typed(true));
         assert_eq!(split.search_terms("rust \"release notes\""), ["rust", "release notes"]);
         assert_eq!(search().limit(), RESULTS_LIMIT);
         assert_eq!(search().results_limit(3).sort(2).sort_order(), Some(2));
@@ -617,7 +661,7 @@ mod tests {
             search().result(
                 &ErasedRecord::new("posts", &Post),
                 "Hello".into(),
-                ("/admin/posts/1/edit".into(), custom.map(str::to_owned)),
+                (Some("/admin/posts/1/edit".into()), custom.map(str::to_owned)),
                 vec![("Author".into(), "Ann".into())],
                 &[],
             )
@@ -630,6 +674,18 @@ mod tests {
             "https://forge.example/hello"
         );
         assert_eq!(result(Some("javascript:alert(1)")), None);
+        let without_a_page = |custom: Option<&str>| {
+            let urls = (None, custom.map(str::to_owned));
+            search().result(
+                &ErasedRecord::new("posts", &Post),
+                "Hello".into(),
+                urls,
+                Vec::new(),
+                &[],
+            )
+        };
+        assert_eq!(without_a_page(None), None);
+        assert_eq!(without_a_page(Some("/blog/hello")).unwrap().url, "/blog/hello");
     }
 
     #[test]
@@ -648,7 +704,7 @@ mod tests {
             .result(
                 &ErasedRecord::new("posts", &Post),
                 "Hello".into(),
-                ("/p".into(), None),
+                (Some("/p".into()), None),
                 Vec::new(),
                 &actions,
             )

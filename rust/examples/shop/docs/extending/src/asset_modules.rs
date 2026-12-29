@@ -1,7 +1,6 @@
-//! The samples of docs/rust/extending/asset-modules.md.
+//! The samples of docs/customization/custom-components.md.
 
 pub mod new {
-    //#region extending/asset-modules/1
     use halogen::{AssetModule, CustomElements, Panel};
     use halogen_react::React;
 
@@ -11,6 +10,7 @@ pub mod new {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
+            //#region extending/asset-modules/1
             .asset_module(
                 AssetModule::new(React, "/build/halogen-extensions/extensions.js")
                     .components(["StockStepper", "StockLevel", "StockLevelEntry"])
@@ -20,8 +20,24 @@ pub mod new {
                 AssetModule::new(CustomElements, "/halogen/elements.js")
                     .components(["LoginHelp"]),
             )
+        //#endregion extending/asset-modules/1
     }
-    //#endregion extending/asset-modules/1
+}
+
+pub mod stylesheet {
+    use halogen::Panel;
+    use halogen_react::React;
+
+    use crate::models::User;
+    use crate::policies::AdminPolicy;
+
+    pub fn panel() -> Panel<User> {
+        Panel::new(AdminPolicy::view_panel)
+            .renderer::<React>()
+            //#region extending/asset-modules/stylesheet
+            .stylesheet("/css/print.css")
+        //#endregion extending/asset-modules/stylesheet
+    }
 }
 
 pub mod embedded {

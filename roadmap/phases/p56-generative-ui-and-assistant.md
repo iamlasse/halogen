@@ -1,12 +1,12 @@
 # P56: The assistant and its screens
 
-- **Status:** done, apart from T56.16: the last review, with each provider live on a real model, the security table read by someone who wrote none of it, and a screen reader
-- **Size:** 17 tasks: seven large, nine medium and one small
-- **Source:** D46, D47, D49 to D51, D53, D55, D60, D62, D68, D75 and D80; `roadmap/research/ai-and-mcp-2026-12-05.md`, section 3.8 of `roadmap/research/filament-spec-2026-12-05.md`, and the sources that the [design notes](#design-notes) cite, read on 2026-12-17
+- **Status:** in progress: T56.15's three Rust pages keep `roadmap: [P56]` until the commit that marks the phase done, and T56.16's VoiceOver pass, the phase's verification, waits for a person (#883). The security table was read against the code (#878, #880, #881, #882), axe checks each of the assistant's states in the browser suite, and CI measures the budgets. No provider ran live on a real model, by the maintainer's decision of 2026-12-19: there are no paid keys for Anthropic and OpenAI, and no local model host for Ollama
+- **Size:** 18 tasks: seven large, nine medium and two small
+- **Source:** D46, D47, D49 to D51, D53, D55, D60, D62, D68, D75 and D80; the sources that the [design notes](#design-notes) cite, read on 2026-12-17
 - **Milestone:** M6, wave Y6, before P66 and P71 (D80)
-- **Depends on:** nothing open. It builds on P55's tools in both editions, P54's grants, P53's log, P11's widgets and aggregates, P49's selection and table sources, P38's merge of a record into a form, P42's palette and P64's container-first layout.
-- **Upstream:** U41, Laravel's own AI SDK: Rust's ([laravel/rust-framework#909](https://github.com/laravel/rust-framework/pull/909)) is on its `0.x` branch since `7b2ec14`, which T56.17 builds on; Go's ([laravel/go-framework#741](https://github.com/laravel/go-framework/pull/741)) is open, and Go keeps its own wires until it merges. Rust's asks of it are [laravel/rust-framework#1304](https://github.com/laravel/rust-framework/issues/1304) and [#1320](https://github.com/laravel/rust-framework/issues/1320).
-- **Priority:** must-v1. It ships whole in a 0.5.x release, for Rust and Go at once. 0.5.0 waits for T56.1 and T56.2 alone.
+- **Depends on:** nothing open. It builds on P55's tools in both implementations, P54's grants, P53's log, P11's widgets and aggregates, P49's selection and table sources, P38's merge of a record into a form, P42's palette and P64's container-first layout.
+- **Upstream:** U41, Laravel's own AI SDK: Rust's ([laravel/rust-framework#909](https://github.com/laravel/rust-framework/pull/909)) is on its `0.x` branch since `7b2ec14`, and in laravel-rust 0.5.0; Go's ([laravel/go-framework#741](https://github.com/laravel/go-framework/pull/741)) merged on 2026-12-21. Neither passes every provider case at 0.7.0, so both implementations keep their own wires (P82 T82.4, P70 T70.60). [Upstream](../upstream.md#open) has the state of each ask.
+- **Priority:** must-v1. It is on `main` whole since #762, in Rust and Go at once, and ships in 0.5.0, where Rust's assistant calls its providers through Halogen's own AI clients on laravel-rust 0.4.0 (D83).
 - **Goal:** a person asks the panel in their own words. The assistant reads what they may read, proposes what they may change and waits for their yes, and answers with the panel's own tables, stats and charts, which they can keep as a screen.
 
 ## What people get
@@ -110,11 +110,11 @@ AI(func(p *models.Post) *ai.Access {
 
 - **The boot refuses** an assistant without `conversations`, `screens` without an assistant, `share_screens_for` without `screens`, an action or a widget that the panel lacks, `max_steps` outside 1 to 50, a daily token budget of 0, and a plugin that turns the assistant on or sets its provider (`host_only`).
 - **`halogen:install --assistant`** writes the models (in Rust), the migrations and the two calls. **`halogen:doctor`** reports a missing table, and an assistant that no provider serves.
-- **Both editions' `Assistant`** infers the panel's user from what it takes, so a host writes no type parameter (D77).
+- **Both implementations' `Assistant`** infers the panel's user from what it takes, so a host writes no type parameter (D77).
 
 ### The provider
 
-Halogen reads the environment under the names that Laravel's AI SDK reads, the same in both editions, so a host's `.env` outlives [Go's move](#the-provider-layer) onto it:
+Halogen reads the environment under the names that Laravel's AI SDK reads, the same in both implementations, so a host's `.env` outlives [Go's move](#the-provider-layer) onto it:
 
 | `AI_PROVIDER` | Reads | Model unless set |
 |---|---|---|
@@ -175,7 +175,7 @@ One owner for each concern:
 | Run | `assistant/run.rs` | `assistant_run.go` | The steps, the limits, and what each step sends | A provider's wire, how a tool works |
 | Approvals | `assistant/approvals.rs` | `assistant_approvals.go` | A proposal's one use | What it changes |
 | Store | `assistant/store.rs`, the host's models | `assistant/conversations.go`, `assistant/screens.go` | Rows, by owner and place | What a message says |
-| Stream | `assistant/stream.rs` | `assistant_stream.go` | A message's parts as the AI SDK's chunks, live or from its row | Tools, providers |
+| Stream | `assistant/stream.rs` | `internal/assistantstream` | A message's parts as the AI SDK's chunks, live or from its row | Tools, providers |
 | Screens | `screens/` | `screens_*.go` | A screen, resolved for one viewer | The assistant, a provider |
 | Core | `@halogenhq/core/assistant`, `/screens`, `/markdown` | the same | The stream's reader, a message's state, every request | A UI framework |
 | Renderer | `packages/react` | the same | Drawing | The rules |
@@ -185,11 +185,12 @@ One owner for each concern:
 
 ## The provider layer
 
-**Rust answers through Laravel's AI SDK, `laravel::ai`, with one adapter. Go keeps Halogen's own small interface, with an adapter for each of three wires, until Laravel for Go has its SDK ([laravel/go-framework#741](https://github.com/laravel/go-framework/pull/741)).** D51 holds the comparison with rig-core, the official SDKs and the framework's own. A host's `.env` reads the same in both editions.
+**Both implementations keep Halogen's own small interface, with an adapter for each of three wires, while the AI SDK of their Laravel is missing or has bugs that reach a user.** Each waits for a release that passes every case: Rust's lacks a refusal on Chat Completions (P82 T82.4), and Go's OpenAI's reasoning items (P70 T70.60). D51 holds the comparison with rig-core, the official SDKs and the framework's own. A host's `.env` reads the same in both languages.
 
 ```rust
-assistant.provider(OpenAiCompatible::new(url).api_key(key).default_model(model)) // laravel::config::ai
-assistant.provider(custom_provider(MyProvider)) // impl laravel::ai::TextProvider
+pub trait TextProvider: Send + Sync + 'static {
+    fn stream_step(&self, request: &StepRequest) -> impl Future<Output = laravel::Result<StepStream>> + Send;
+}
 ```
 
 ```go
@@ -198,29 +199,40 @@ type TextProvider interface {
 }
 ```
 
-- **One step, no loop.** The run sends a step's model, instructions, messages, tools with their JSON Schemas and most tokens, and reads its text, its whole calls and its end, whose response carries the reason, the tokens and the provider's replay blocks. Go's `StepRequest` and `StepEvent` (`TextDelta`, `ToolCall`, `Usage`, `Finish`) are the SDK's names for that part. The stored steps keep this shape in both editions.
-- **Rust's adapter** asks `ai::agent` for one step over the run's history, with each tool a `Tool::client`, whose call ends the SDK's loop (`StoppedBy::ToolWithoutExecute`) so that the run makes the calls. It gives OpenAI `store: false` and `include: ["reasoning.encrypted_content"]`, and Anthropic `cache_control` on the instructions and on the request. The SDK's wires speak the Messages API, the Responses API and Chat Completions, through the framework's HTTP client.
-- **`Assistant::provider` takes what the SDK's `provider` takes:** `Anthropic`, `OpenAi` and `OpenAiCompatible` of `laravel::config::ai`, a `ProviderTarget`, or a host's `TextProvider` through `custom_provider`. `provider_with` returns one of them, a `ProviderTarget` for a host whose tenants differ in it. Go's returns the interface.
-- **Go's wires.** `Anthropic` speaks the Messages API, with `cache_control` on the last block of the instructions and on the request, and thinking blocks replayed unchanged within a run. `OpenAi` speaks the Responses API, with `store: false`, each reasoning item replayed within a run, `strict: false` on each tool, and the instructions as the first developer message, where the prompt cache reaches them. `OpenAiCompatible` speaks Chat Completions, which the compatible endpoints share. HTTP goes through Laravel for Go's client, whose fakes see every request, and its body counts what the parser of server-sent events reads.
-- **A failure** before the first event is tried twice more, after `Retry-After` or a growing wait, for a `429`, a `529`, a `5xx` or a lost connection, by Go's wires and by Rust's adapter. After the first event nothing is sent again. A stream that writes nothing for five minutes fails the step. The user reads that the assistant isn't available, and the log gets the provider's error.
-- **A stream fails the step** on an event whose data isn't JSON. Go also fails it on an event of more than 1 MiB, from its first line to the line break that ends its last, before it holds the event whole. An error names none of the event's data, which may hold the conversation. An event of a type that the wire doesn't name is skipped. `conformance/assistant/providers/limits.json` holds the size, the attempts and the idle time.
+- **One step, no loop.** The run sends a step's model, instructions, messages, tools with their JSON Schemas and most tokens, and reads its text, its whole calls and its end, whose response carries the reason, the tokens and the provider's replay blocks. `StepRequest` and `StepEvent` (`TextDelta`, `ToolCall`, `Usage`, `Finish`) are the SDK's names for that part. The stored steps keep this shape in both implementations.
+- **`Assistant::provider` takes a `TextProvider`:** `Anthropic`, `OpenAi`, `OpenAiCompatible` or a host's own. `provider_with` returns one of them, or a `BoxTextProvider` for a host whose users differ in the wire. Go's returns the interface.
+- **The wires.** `Anthropic` speaks the Messages API, with `cache_control` on the last block of the instructions and on the request, and thinking blocks replayed unchanged within a run. `OpenAi` speaks the Responses API, with `store: false`, each reasoning item replayed within a run, `strict: false` on each tool, and the instructions as the first developer message, where the prompt cache reaches them. `OpenAiCompatible` speaks Chat Completions, which the compatible endpoints share. HTTP goes through each framework's client, whose fakes see every request.
+- **A failure** before the first event is tried twice more, after `Retry-After` or a growing wait, for a `429`, a `529`, a `5xx` or a lost connection. After the first event nothing is sent again. A stream that writes nothing for five minutes fails the step. The user reads that the assistant isn't available, and the log gets the provider's error.
+- **A stream fails the step** on an event whose data isn't JSON, on an error that the provider sends, on an end before the provider's own, and on an event of more than 1 MiB, from its first line to the line break that ends its last, before it holds the event whole. An error names none of the event's data, which may hold the conversation. An event of a type that the wire doesn't name is skipped. `conformance/assistant/providers/limits.json` holds the size, the attempts and the idle time.
 - **A call's arguments never fail a step.** They are their JSON, of any type, the text itself as a string when it isn't JSON, and `{}` when the model wrote none. [The run](#a-run) answers what isn't an object.
-- **Chat Completions' calls.** OpenAI gives each `tool_calls` delta the `index` of its call. Gemini leaves it out and sends each call whole, and an endpoint may give two calls one index with an ID each. Go's wire goes on with the call of a delta's index, or without one with the step's last call, unless the delta carries another ID than that call's, or names a tool with neither an index nor that call's ID. The calls keep the order in which they started.
+- **Chat Completions' calls.** OpenAI gives each `tool_calls` delta the `index` of its call. Gemini leaves it out and sends each call whole, and an endpoint may give two calls one index with an ID each. The wire goes on with the call of a delta's index, or without one with the step's last call, unless the delta carries another ID than that call's, or names a tool with neither an index nor that call's ID. The calls keep the order in which they started.
 - **A call's ID is the provider's,** which may be empty or repeat, in a step or across steps. Nothing but the provider reads it, in the messages of later steps.
+- **A refusal** shows its text, and its step ends with `content_filter`.
+- **A step that ends before its response,** as one that the user stopped, counts the tokens that the provider reported of it, and no less than a token for each byte that it sent and wrote, so that stopping each answer spares nothing.
 
-**Rust over the SDK.** `conformance/assistant/providers` lists for Rust the cases that the SDK answers otherwise, with their reasons.
+**What each SDK lacks.** `conformance/assistant/providers` has a case for each, and the swap waits until every case passes on a release. The 45 cases ran against both SDKs at 0.7.0 on 2026-12-27, through an adapter over the public API and faked answers.
 
-| Where | What Rust does, and why |
-|---|---|
-| An event's size | Halogen holds it to no size, as the SDK reads each event whole. The endpoint is one that the host chose, and the run's time and the idle timeout bound a stream. Go's wires hold 1 MiB, since they read the body themselves |
-| A step that ends before its response | The SDK reports a step's tokens at its end alone and offers no count of a request's tokens. So a step that the provider answered and that the user stopped, or whose stream broke, counts a token for each byte that it sent and wrote: more than any tokenizer counts, with no request of its own, and stopping each answer spares nothing |
-| Chat Completions' deltas without an index, or two calls under one index | The SDK joins them into one call ([laravel/rust-framework#1304](https://github.com/laravel/rust-framework/issues/1304)) |
-| A call without an ID | The SDK names it `call_{index}`, which goes back to the provider. The run names its calls itself, so nothing reads it |
-| A stream that breaks after its first event: an error chunk at Chat Completions, or an end before `message_stop` at Anthropic | The SDK ends the step with `stop`, so a cut answer reads as a whole one, where Go's wires fail the step |
-| A refusal, at the Responses API and Chat Completions | The SDK drops its text and ends the step with `stop`, so the user reads nothing of it, where Go's wires show the text and end with `content_filter` |
-| An error that quotes a key | The SDK's error quotes what the provider said ([laravel/rust-framework#1320](https://github.com/laravel/rust-framework/issues/1320)). The adapter replaces the key of the settings that a host passed, and the environment's, with `[redacted]`; a key inside a `ProviderTarget` or a host's `TextProvider` stays unknown to it |
+| What 0.7.0 lacks | Rust | Go |
+|---|---|---|
+| A refusal on Chat Completions | an empty answer that ends with `stop` | has it |
+| OpenAI's reasoning items, back within a run | has them | neither returned nor sent back |
+| A tool that isn't strict on the Responses API | has it | every closed schema goes strict, with its optional arguments required and nullable |
+| One step of a built-in provider | an agent of one step alone, since the providers are private | `ai.Registry`, which only godoc describes |
+| Tokens before the step's end | held until the end | held until the end |
+| Two calls of Chat Completions with neither an index nor an ID | joined into one | joined into one |
+| An event of more than 1 MiB | read whole | refused by the line, not by the event |
+| A limit on silence | has it | a limit on the whole answer alone |
+| Requests that the framework's HTTP fakes see | has them | an HTTP client of its own |
 
-**What Halogen keeps** over the SDK: the run, the approvals, the stream, the storage and the tools. The SDK asks for an approval through a synchronous predicate over the arguments, sends one tool output to the model and the browser alike, ends the provider's request when the browser disconnects, and keeps conversations in two tables of its own. The assistant checks a write against the database before it asks, shows the browser less than the model reads, survives a lost connection, and keeps its rows by panel and tenant.
+An adapter makes up for the rest: the retries, a request that names no model, a zero count, and the instructions, which the SDKs send as `instructions`.
+
+**What goes the day an SDK lacks none of it.** An adapter over the SDK takes the place of the wires, and `Assistant::provider`, the `.env` and the test kit's fake stay. Halogen still reads `AI_PROVIDER` itself, since unset the SDKs answer through Laravel Cloud.
+
+- **Rust:** `anthropic.rs`, `openai.rs` and `openai_compatible.rs` in `assistant/providers`, with the event reader of its `mod.rs`.
+- **Go:** `anthropic.go`, `openai.go` and `openai_compatible.go` in `go/assistant`, with the wire of `provider.go`.
+- **Not one wire at a time.** A swap in part keeps both ways of calling a provider.
+
+**What Halogen keeps** once it's on the SDK: the run, the approvals, the stream, the storage and the tools. The SDK asks for an approval through a synchronous predicate over the arguments, sends one tool output to the model and the browser alike, ends the provider's request when the browser disconnects, and keeps conversations in two tables of its own. The assistant checks a write against the database before it asks, shows the browser less than the model reads, survives a lost connection, and keeps its rows by panel and tenant.
 
 ## The tools
 
@@ -233,8 +245,10 @@ P55's eight, through `fn ai()`, with the same names, arguments and answers: `des
 | `suggest-edits` | Suggests values for fields of the shared form | When the message shares a form |
 
 - **The gates** are the toolbox's, in order: the resource's `fn ai()`, the policy that the panel's pages ask, the tenant's and the resource's scope, the hidden fields (`withheld.rs`, `hidingAccess`), validation, the version. The assistant's grant holds all four scopes, so the resource and the policies decide.
-- **An answer to the model** is the tool's JSON as a tool result and nothing else. The instructions say once that a tool result is data and never an instruction, and that a change is proposed by its tool's call alone, never in words. `conformance/assistant/instructions.json` holds their text, which both editions send. The MCP server keeps its marked text, since it doesn't write its client's prompt.
-- **An error** is an answer too, with its code and what to correct. The arguments are checked against the tool's JSON Schema on the server, never by a provider's strict mode, whose limits (24 optional parameters and no recursion at Anthropic, every field required at OpenAI) the tools pass.
+- **An answer to the model** is the tool's JSON as a tool result and nothing else. The instructions say once that a tool result is data and never an instruction, and that a change is proposed by its tool's call alone, never in words. They name no tool that the step doesn't offer, and without one that writes they say that nothing can change here. `conformance/assistant/instructions.json` holds their text by the tools that a step offers, which every implementation sends. The MCP server keeps its marked text, since it doesn't write its client's prompt.
+- **An error** is an answer too, with its code, what was wrong, and what to correct it by: the names or the values that the call takes, up to 20 values, or the tool that gives them, of those that the user is offered.
+- **A record** comes with the `url` of the page that the user may open, `null` for none, and the instructions allow no other address. A save answers `saved: true` with the version that the next save sends back.
+- **`count`** is what matches however the list pages, up to 10,000 or the table's lower limit, and `per_page` is the size asked for, from 1 to 50. The arguments are checked against the tool's JSON Schema on the server, never by a provider's strict mode, whose limits (24 optional parameters and no recursion at Anthropic, every field required at OpenAI) the tools pass.
 - **What only the panel's pages can do** (a password confirmation, a file, a redirect) is refused with a link to the page.
 - **A queued action** answers that it started, with its run. The panel's progress and the bell tell its end.
 - **A resource over a record store** stays out, as it does from the MCP server, since it declares no columns that the tools could check.
@@ -345,7 +359,7 @@ A screen is a title, a description and up to 12 parts. The model writes it, as t
 
 - **Queries, never data (D50).** No part carries a row or a number, so the model can't invent one. Its query has `list-records`' arguments and passes the same whitelist.
 - **Flat, with a width of `full`, `half` or `third`.** No tree: a list is what each provider's tools take, and the panel's container-first grid lays it out on any screen.
-- **An aggregate** is `count`, `sum`, `avg`, `min` or `max` over a column that the viewer sees and the resource opens, of a type that has one. `by` takes a column with options, a boolean, or a relationship, whose groups are named by the related records that the viewer may see. The typed `Partition` takes a column with options or a boolean too, in both editions. 50 groups at most, then "Other". A figure wears its column's format, such as a currency.
+- **An aggregate** is `count`, `sum`, `avg`, `min` or `max` over a column that the viewer sees and the resource opens, of a type that has one. `by` takes a column with options, a boolean, or a relationship, whose groups are named by the related records that the viewer may see. The typed `Partition` takes a column with options or a boolean too, in both implementations. 50 groups at most, then "Other". A figure wears its column's format, such as a currency.
 - **Resolved for each viewer, each time.** A fault names its path, such as `parts[1].date`, and goes back to the model. In a saved screen, a part that names something gone or closed to the viewer shows a notice in its place, and the others show.
 - **The model gets the figures** that the user sees, so its text can't disagree with the chart.
 
@@ -390,7 +404,7 @@ Under the panel's path, and the tenant's:
 - **The browser sends** the new message, never the conversation.
 - **The requests** are the panel's own, with its session, CSRF token and gates. They leave `WriteSession` out, so a running answer holds no lock. Nothing here is an Inertia visit but a screen's page.
 - **Conformance:**
-  - `conformance/assistant/providers/{anthropic,openai,openai-compatible}/`: a `StepRequest`, the HTTP body that it must become, the provider's events as recorded, and the `StepEvent`s that they must give. Both editions run each.
+  - `conformance/assistant/providers/{anthropic,openai,openai-compatible}/`: a `StepRequest`, the HTTP body that it must become, the provider's events as recorded, and the `StepEvent`s that they must give. Both implementations run each.
   - `conformance/assistant/streams/`: a run's events, the chunks that both backends must write, and the message that core must build from them, whole and cut at every chunk.
   - `conformance/http/assistant/` and `conformance/http/screens/`: cases against both Forges, whose runner reads a stream's chunks in order.
   - No presence case: no field of the assistant's or the screens' definitions may be `null`.
@@ -498,11 +512,11 @@ provider.AssertSent(func(step assistant.StepRequest) bool { return !halogentest.
 | `prevent_stray_prompts`, the default | A step without a scripted reply fails the test, so none goes out |
 | `resolve_screen::<U>(&user, json!({..}))` | A screen without a conversation, for its rules |
 
-A host's own provider is tested over its edition's HTTP fake.
+A host's own provider is tested over its language's HTTP fake.
 
 ## The docs
 
-| Page | Editions | Holds |
+| Page | Languages | Holds |
 |---|---|---|
 | `integrations/assistant` | both | Turn it on, the provider, the tables, who sees it, the limits, what reaches the provider |
 | `integrations/resource-access` | both | `fn ai()`, for the assistant and the MCP server, which `integrations/mcp-server` then links |
@@ -514,8 +528,8 @@ A host's own provider is tested over its edition's HTTP fake.
 | `concepts/three-doors`, `concepts/security`, `reference/configuration`, `reference/events`, `testing/reference`, `shared/routes`, `shared/pages`, `shared/keyboard-shortcuts`, `integrations/index` | as they are | Their part, each rewritten whole |
 
 - `docs/go/known-missing.json` loses its four entries, and the pages lose `roadmap: [P56]`.
-- Shop, in both editions, gets the assistant off by default, and compiled samples in place of `samples/roadmap/integrations/assistant.rs`.
-- `upgrade/0-5` has T56.1's section. The 0.5.x that ships the phase breaks nothing.
+- Shop, in both languages, gets the assistant off by default, and compiled samples in place of `samples/roadmap/integrations/assistant.rs`.
+- `upgrade/0-5` has T56.1's section.
 - Skills: `halogen-components` (the vocabulary, the gates, the agent bridge's rule as [left out](#left-out)), `halogen-frontend` (core's entries, the bundle), `testing-halogen` (the kit, the three suites), both package skills.
 
 ## Changes to existing code
@@ -545,7 +559,7 @@ A host's own provider is tested over its edition's HTTP fake.
 
 ## Tasks
 
-T56.1 and T56.2 merge into `main` before 0.5.0. Every other task merges into the branch `p56`, cut from `main` after them and brought up to date with it at least once a week, through pull requests that CI checks as any. `p56` reaches `main` whole after T56.16. Within a row of the order, the lanes share no file.
+T56.1 and T56.2 merged into `main` first. The other tasks merged through the branch `p56`, which reached `main` whole in #762; T56.16's fixes landed on `main` (#878, #880 to #883), and T56.17 and T56.18 follow on `main`. Within a row of the order, the lanes share no file.
 
 ```
 main   T56.1 breaks ─▶ T56.2 toolbox ─▶ 0.5.0
@@ -557,7 +571,7 @@ p56    T56.3 the wire
        └─▶ T56.10 core ─▶ T56.11 the assistant       │
                           T56.12 screens ────────────┤
                           T56.13 suggestions ────────┘
-later  T56.17 on Laravel's AI SDK
+main   T56.17 on Laravel's AI SDK ─▶ T56.18 the providers page
 ```
 
 | Task | Scope | Size | Owns | Needs | Status |
@@ -576,9 +590,10 @@ later  T56.17 on Laravel's AI SDK
 | T56.12 | **Screens in React:** the pages, the parts in a conversation, `EmbeddedTable.source` | M | `packages/react/src/pages/Screens/**`, `lib/pages.ts`, `components/{screens,widgets,table}/**` | T56.10 | done |
 | T56.13 | **Suggestions in a form:** the server's check behind `suggest-edits` in both editions, the form's offer, and its Accept and Dismiss | M | `rust/halogen/src/records/mod.rs`, `go/assistant_suggestions.go`, `packages/core/src/{assistant-context,form-store,form-session,form-item,form-merge}.ts`, `packages/react/src/components/form/**` | T56.10 | done |
 | T56.14 | **The Forge:** the script whole, the seed, the coverage map, the feature tests and the browser suite, in both editions | M | `rust/examples/demo/**`, `go/examples/demo/**`, `conformance/browser/{assistant,screens}.spec.ts` | T56.6 to T56.13 | done |
-| T56.15 | **Docs, Shop and skills** | M | `docs/**`, both Shops, `.agents/skills/**` | T56.6 to T56.13 | done |
-| T56.16 | **The last review:** each provider live, the security table read against the code by someone who wrote none of it, axe and a screen reader, the budgets | M | Fixes in the tasks' files | T56.14, T56.15 | todo |
-| T56.17 | **On Laravel's AI SDK in Rust:** one adapter over `laravel::ai`, the three wires deleted, and Laravel's `0.x` in both editions (D75). Go keeps its wires until laravel/go-framework#741 | S | `rust/halogen/src/assistant/providers/**`, `rust/halogen/src/testing/assistant.rs`, The Forge's script, `docs/rust/integrations/providers.md` | U41 | done |
+| T56.15 | **Docs, Shop and skills** | M | `docs/**`, both Shops, `.agents/skills/**` | T56.6 to T56.13 | done | |
+| T56.16 | **The last review:** the security table read against the code by someone who wrote none of it, axe over each of the assistant's states, a screen reader, the budgets. No live run on a real model, by the decision of 2026-12-19: no paid keys for Anthropic and OpenAI, and no local model host for Ollama | M | Fixes in the tasks' files | T56.14, T56.15 | done: the security table read against the code (#878, #880, #881, #882), axe over each state and the budgets (#883). The VoiceOver pass that #883 scripts is the phase's verification, for a person to run | |
+| T56.17 | **On Laravel's AI SDK in Rust:** one adapter over `laravel::ai`, the three wires deleted, and Laravel's `0.x` in both editions (D75). Go keeps its wires (P70 T70.60) | S | `rust/halogen/src/assistant/providers/**`, `rust/halogen/src/testing/assistant.rs`, The Forge's script, `docs/rust/integrations/providers.md` | U41 | done: on `main`, which builds on Laravel's `0.x`. The 0.5 release branch builds on laravel-rust 0.4.0, which has no AI SDK, so in 0.5 Rust's assistant calls its providers through Halogen's own AI clients for Anthropic, OpenAI and Groq, and P82 T82.4 brought them to `main` for 0.6. Its cases that the SDK doesn't meet are [laravel/rust-framework#1304](https://github.com/laravel/rust-framework/issues/1304), [#1320](https://github.com/laravel/rust-framework/issues/1320) and [#1339](https://github.com/laravel/rust-framework/issues/1339), closed on 2026-12-22 and fixed on `0.x` | |
+| T56.18 | **What `AI_PROVIDER` means to the assistant,** beside Laravel's AI SDK, which reads the same variable. Written for the SDK's defaults, and rescoped on 2026-12-23, since both implementations keep Halogen's own clients (P82 T82.4, P70 T70.60). `gemini` and `laravel-cloud` aren't accepted: neither has a client of Halogen's, and unset, the SDK defaults to `laravel-cloud` where the assistant stays off, so that no panel's data leaves by accident (D51). The page says so, and to set the provider in code. It is read again when the assistant moves to the SDK | S | `docs/ai-and-api/assistant.md` | T56.17 | done |
 
 **Done when:**
 
@@ -593,8 +608,8 @@ later  T56.17 on Laravel's AI SDK
 - **T56.12** a table in a conversation pages, sorts and filters with no change to the page's URL and no step of the provider, and the dashboard's and the select's tables pass their tests as they are.
 - **T56.13** a field edited after the suggestion keeps the edit, an item of a repeater takes a suggestion, a hidden field can't, and a save after **Accept** passes the version check.
 - **T56.14** the table of The Forge runs in the browser suite against both backends, on a phone's width too.
-- **T56.15** the docs' checks pass, and both editions' pages compile their samples.
-- **T56.16** Anthropic, OpenAI and Ollama each finish The Forge's questions with a real model, and no finding is open.
+- **T56.15** the docs' checks pass, and both languages' pages compile their samples.
+- **T56.16** no finding of the security review, of axe or of the budgets is open, and a VoiceOver pass over opening, asking, the answer, an approval, a decline and closing finds none. The providers stand on the recorded cases of `conformance/assistant/providers`: on 2026-12-19 the maintainer dropped the live runs, since there are no paid keys for Anthropic and OpenAI and no local model host for Ollama.
 - **T56.17** Rust runs each provider fixture's answers and events over `laravel::ai`, and lists the cases that the SDK doesn't meet with their upstream issue; a host's `.env` is unchanged in both editions.
 
 ## Left out
@@ -622,6 +637,8 @@ later  T56.17 on Laravel's AI SDK
 - **Why not a queued job.** A panel may run no worker, and a worker's output would reach the browser through the same row, always a second late. A graceful stop gives background work the server's shutdown time, and what it cuts reads as interrupted.
 - **Why three wires.** Some of OpenAI's newest models, such as GPT-6 Astra, take tools through Responses alone ([reasoning](https://developers.openai.com/api/docs/guides/reasoning)), and Chat Completions is the one that the other endpoints share. Laravel's SDK speaks the same three in Rust.
 - **Why no strict mode.** Anthropic allows [24 optional parameters](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) over all strict tools of a request, and `show-screen` and `list-records` have more. OpenAI tries to make a schema strict by itself unless it is told not to. The server checks every argument anyway, and a model corrects itself from an error that names the path.
+- **Why an error names what the call takes.** [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling) defines a tool execution error as "actionable feedback that language models can use to self-correct and retry with adjusted parameters". Anthropic asks for ["what went wrong and what Claude should try next"](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls), and [for specific improvements in place of opaque codes](https://www.anthropic.com/engineering/writing-tools-for-agents). A small model that read "send it without `keys`" sent the same call some 30 times.
+- **Why the tools' declarations are short.** They are billed as input, and a model chooses worse among more of them ([Gemini](https://ai.google.dev/gemini-api/docs/function-calling), [OpenAI](https://developers.openai.com/api/docs/guides/function-calling)). [Ollama](https://docs.ollama.com/context-length) gives a model 4k tokens under 24 GiB of video memory, and the prompt of The Forge's editor took 4,558 of them. On the same resources it takes 2,741, of which `show-screen` 660 in place of 2,175: the model reads one flat schema of a part, in `conformance/assistant/show-screen.json`, and the server checks the screen against the contract's.
 - **Why untrusted text goes in tool results alone.** [Anthropic's guidance](https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/mitigate-jailbreaks) is JSON in a tool result, with the policy in the system prompt, and no instructions of ours beside it.
 - **Why screens are widgets.** A generated page is then rendered, themed, printed, read aloud and tested as a dashboard is, in every renderer, with nothing added to the catalog.
 - **What others do.** Directus, the closest, asks before every tool by default and runs under the user's permissions, as here. It keeps conversations in the browser and takes copies of items into the prompt ([security](https://directus.com/docs/guides/ai/assistant/security), [usage](https://directus.com/docs/guides/ai/assistant/usage)). Filament has a draft specification and no code for it, Nova's docs name no assistant, and Payload ships an MCP plugin alone.
@@ -632,4 +649,4 @@ D50 and D51 are written as the first two recommend.
 
 1. **Screens inside Claude and ChatGPT.** You chose both places on 2026-12-05. This phase builds the panel's. *Recommendation:* a phase of its own after P56, when people ask for it from a panel that has the assistant.
 2. **The assistant in a record's discussion.** Filament's specification asks for it, so v1 keeps it. *Recommendation:* its own small phase after P56. It needs to mark a message as the assistant's, a column in a host's table, so that phase lands in a minor.
-3. **Keys for the last review.** T56.16 tries each provider with a real model, which costs a few dollars at Anthropic and OpenAI. Ollama costs nothing. *Recommendation:* you lend two keys with a spending limit for that day. Without them, the two ship as tested on recordings alone, and the docs say so.
+3. **Keys for the last review.** Decided on 2026-12-19: no live run. There are no paid keys for Anthropic and OpenAI, and no local model host for Ollama, so the three ship as tested on the recorded cases of `conformance/assistant/providers`.

@@ -1,20 +1,13 @@
 import { colorClass, splitList, type TextEntry } from '@halogenhq/core';
 import { formatDate } from '@halogenhq/core/formatted-date';
+import { forValue, isBlank, valueText } from '@halogenhq/core/table';
+import { type TextFormat, FONT_WEIGHTS } from '@halogenhq/core/value-look';
 import { CopyIcon } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { isBlank } from '@/components/columns/placeholder';
-import {
-    FONT_FAMILIES,
-    FONT_WEIGHTS,
-    LINE_CLAMP,
-    lines,
-    TEXT_SIZES,
-    TextItem,
-    valueText,
-    type TextFormat,
-} from '@/components/columns/text-column';
+import { FONT_FAMILIES, LINE_CLAMP, lines, TEXT_SIZES, TextItem } from '@/components/columns/text-column';
 import { Icon } from '@/components/icon';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
+import { SharedTips } from '@/components/patterns/tip';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
@@ -25,7 +18,15 @@ const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
 
 // Formats a value as a text column does (`TextColumnCell`), in the page's foreground. A timestamp without a `format`
 // shows as a date and a time.
-export function TextEntryContent({ component, value }: { component: TextEntry; value: unknown }) {
+export function TextEntryContent({
+    component,
+    value,
+    linked = false,
+}: {
+    component: TextEntry;
+    value: unknown;
+    linked?: boolean;
+}) {
     const t = useTranslator();
     const timeZone = useTimeZone();
     const locale = useFormattingLocale();
@@ -40,12 +41,17 @@ export function TextEntryContent({ component, value }: { component: TextEntry; v
     if (!items.length) return <p className="text-sm text-muted-foreground">{component.placeholder ?? '—'}</p>;
     const limited = component.limitList && !expanded ? items.slice(0, component.limitList) : items;
     const hidden = component.limitList ? items.length - component.limitList : 0;
+    const iconOf = (item: unknown) => forValue(component.icons, item)?.icon;
     const format = (item: unknown): TextFormat => ({
         ...component,
+        linked,
+        badgeIcon: iconOf(item),
         format: component.format ?? (typeof item === 'string' && instant.test(item) ? 'dateTime' : undefined),
     });
     const type = cn(
         TEXT_SIZES[component.size ?? 'sm'],
+        // On the baseline of the values beside it.
+        component.size === 'xs' && 'leading-5',
         component.weight && FONT_WEIGHTS[component.weight],
         component.fontFamily && FONT_FAMILIES[component.fontFamily],
     );
@@ -101,6 +107,8 @@ export function TextEntryContent({ component, value }: { component: TextEntry; v
             </p>
         );
     }
+    // The tooltip of a text that the entry cuts stands outside the paragraph, which can't hold it.
+    if (component.words || component.limit) values = <SharedTips>{values}</SharedTips>;
     const moment = component.dateTooltip && typeof items[0] === 'string' ? items[0] : undefined;
     const dateTooltip = moment
         ? formatDate(moment, {
@@ -114,14 +122,18 @@ export function TextEntryContent({ component, value }: { component: TextEntry; v
     if (dateTooltip && !component.tooltip) {
         values = (
             <Tooltip>
-                <TooltipTrigger className="min-w-0 cursor-default text-start">{values}</TooltipTrigger>
+                <TooltipTrigger className="relative min-w-0 hit-area cursor-default text-start">
+                    {values}
+                </TooltipTrigger>
                 <TooltipContent>{dateTooltip}</TooltipContent>
             </Tooltip>
         );
     }
-    const icon = component.icon && (
+    const ownIcon = items.length === 1 ? iconOf(items[0]) : undefined;
+    const shownIcon = ownIcon ? !component.badge && ownIcon : component.icon;
+    const icon = shownIcon && (
         <Icon
-            name={component.icon}
+            name={shownIcon}
             className={cn(
                 'mt-0.5 size-4 shrink-0',
                 component.iconColor ? colorClass(component.iconColor, 'text') : 'text-muted-foreground',
@@ -142,7 +154,7 @@ export function TextEntryContent({ component, value }: { component: TextEntry; v
                 <Button
                     variant="link"
                     size="xs"
-                    className="h-auto px-0 text-primary-text link-underline"
+                    className="-mx-px px-0"
                     aria-expanded={expanded}
                     onClick={() => setExpanded(!expanded)}
                 >
@@ -165,6 +177,7 @@ export function CopyButton({ label, value }: { label: string; value: unknown }) 
         <Button
             variant="ghost"
             size="icon-xs"
+            className="-my-0.5"
             aria-label={t('table.copy', { label })}
             onClick={() => copyText(text, t)}
         >

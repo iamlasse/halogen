@@ -210,6 +210,7 @@ impl ExportSpec {
             rows,
             max_rows,
             is_queued: self.is_queued || !format.is_streamed(),
+            // The server reads the body once the panel's middleware has returned.
             body: format.write(columns.clone(), Box::pin(cells)),
             format,
             file_disk: self.file_disk.clone(),
@@ -263,12 +264,6 @@ impl Export {
     /// Whether the list matches more records than the export streams.
     pub fn is_above_row_cap(&self) -> bool {
         self.rows > self.max_rows
-    }
-
-    /// Whether the export runs over a queue batch whatever the list's size: the action is queued, or
-    /// its format can't stream, as a workbook can't.
-    pub fn is_always_queued(&self) -> bool {
-        self.is_queued
     }
 
     /// Whether the export runs over a queue batch: it always does, or the list is above the row cap.
@@ -375,7 +370,7 @@ mod tests {
             Box::pin(stream::iter([])),
             |_| Ok(Value::Null),
         );
-        assert!(workbook.is_always_queued());
+        assert!(workbook.is_queued());
         assert!(!prepare(&xlsx, &table, 0).is_queued(), "its CSV file streams");
         assert!(!ExportSpec::from(ExportAction::<Post>::new()).can_queue());
     }

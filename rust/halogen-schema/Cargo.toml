@@ -1,6 +1,6 @@
 [package]
 name = "halogen-schema"
-description = "Schema types for Halogen, open-source admin panels for Laravel Rust and Laravel Go."
+description = "Schema types for Halogen, open-source admin panels for Laravel."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,12 +11,8 @@ repository.workspace = true
 keywords = ["admin-panel", "laravel", "schema", "serde", "inertia"]
 categories.workspace = true
 
-[lints]
-workspace = true
-
 [dependencies]
-# The plurals of the contract's naming rule (`src/names.rs`): the English rules of the npm package `pluralize`.
-pluralizer = "0.6.0"
+schemars = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_with = { version = "3.25.0", default-features = false, features = ["macros"] }

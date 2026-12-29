@@ -1,20 +1,23 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use laravel::cache;
 use laravel::http::{Middleware, Next, UploadedFile};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::validation::{InvalidInput, Rules, ValidatesRequest};
 
+use super::relation_managers::{check_row_action, offers};
 use super::relation_pages::find_record_page;
+use crate::cache_lock::locked;
 use crate::export::{owner, owner_key};
 use crate::form::{FileRules, Operation, UploadTarget, Wording, keep_upload, pending_upload_bytes, upload_rules};
 use crate::hash::cache_key;
 use crate::http::middleware::request_user;
 use crate::page::{parse_record_page_path, record_page_path};
 use crate::panel::AnyPanel;
-use crate::resource::RunsOn;
-use crate::schema::UploadToken;
+use crate::relation_manager::{ManagerAction, bind_for};
+use crate::resource::{RunsOn, outside_trash};
+use crate::schema::{BuiltinActionName, UploadToken};
 use crate::{Panel, collaboration};
 use crate::{PanelId, PanelUser};
 
@@ -98,6 +101,11 @@ async fn authorize<U: PanelUser>(
 ) -> laravel::Result<(Authorized, FileRules)> {
     let mut document = None;
     let (target, rules) = match (&upload.resource, &upload.page) {
+        (Some(path), None) if let Some((owner, relation)) = path.rsplit_once("/relations/") => {
+            // The actions of a manager take no file.
+            laravel::abort_if(upload.action.is_some(), 404)?;
+            manager_upload(panel, user, (owner, relation), upload.record.as_deref(), &upload.field).await?
+        }
         (Some(slug), None) => {
             let resource = panel.resource_at(user, slug).await?;
             let rules = match &upload.action {
@@ -127,7 +135,7 @@ async fn authorize<U: PanelUser>(
                         None if resource.authorization().can_create(user).await? => Operation::Create,
                         None => return Err(laravel::abort(403)),
                     };
-                    let access = resource.schema().form_access(user).await?;
+                    let access = resource.schema().field_access(user).await?;
                     upload_rules(&fields, &access, &upload.field, operation)?
                 }
             };
@@ -159,6 +167,41 @@ async fn authorize<U: PanelUser>(
     Ok((authorized, rules))
 }
 
+// Checks what the Create or the Edit of the manager's row would, whose save looks for the token under the related
+// resource's slug.
+async fn manager_upload<U: PanelUser>(
+    panel: &AnyPanel<U>,
+    user: &U,
+    (owner, relation): (&str, &str),
+    record: Option<&str>,
+    field: &str,
+) -> laravel::Result<(UploadTarget, FileRules)> {
+    let (slug, key) = owner.rsplit_once('/').ok_or_else(|| laravel::abort(404))?;
+    let decode = |segment: &str| {
+        percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .map(Cow::into_owned)
+            .map_err(|_| laravel::abort(404))
+    };
+    let (key, relation) = (decode(key)?, decode(relation)?);
+    let action = match record {
+        Some(_) => BuiltinActionName::Edit.as_str(),
+        None => ManagerAction::Create.name(),
+    };
+    let manager = bind_for(panel, user, slug, (&key, &relation), action).await?;
+    let operation = if let Some(record) = record {
+        check_row_action(&*manager, user, record, BuiltinActionName::Edit).await?;
+        manager.reads().edit_record(user, record).await?;
+        Operation::Edit
+    } else {
+        laravel::abort_unless(offers(&manager.header_actions_for(user).await?, action), 403)?;
+        Operation::Create
+    };
+    let access = manager.schema().field_access(user).await?;
+    let rules = upload_rules(&manager.schema().form_fields(), &access, field, operation)?;
+    Ok((UploadTarget::Resource(manager.identity().slug().to_owned()), rules))
+}
+
 async fn record_page_upload<U: PanelUser>(
     panel: &AnyPanel<U>,
     user: &U,
@@ -172,6 +215,7 @@ async fn record_page_upload<U: PanelUser>(
         .authorization()
         .owner(user, crate::ResourcePage::View(&key))
         .await?;
+    let owner = outside_trash(&*resource, owner)?;
     let rules = record_page.upload_rules(user, &owner, field).await?;
     let target = UploadTarget::RecordPage(record_page_path(slug, &key, page));
     Ok((target, rules))
@@ -202,16 +246,14 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
     // The user's uploads take turns between the count and the write, so that several at once can't
     // each count the same pending bytes and together pass the quota.
     let turn = cache_key("halogen.uploads.quota", &[&owner_key(&owner)]);
-    let token = cache::lock(&turn, QUOTA_LOCK_SECONDS.seconds())?
-        .block(QUOTA_LOCK_SECONDS.seconds())
-        .get(async || {
-            if pending_upload_bytes(files, &owner).await? + file.file.size() > max {
-                let message = panel.trans("uploads.quota", &[]);
-                return Err(InvalidInput::new().with("file", message).into());
-            }
-            keep().await
-        })
-        .await?;
+    let token = locked(&turn, QUOTA_LOCK_SECONDS, async || {
+        if pending_upload_bytes(files, &owner).await? + file.file.size() > max {
+            let message = panel.trans("uploads.quota", &[]);
+            return Err(InvalidInput::new().with("file", message).into());
+        }
+        keep().await
+    })
+    .await?;
     Ok(Json(UploadToken { token }))
 }
 

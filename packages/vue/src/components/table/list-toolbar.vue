@@ -1,345 +1,387 @@
+<script lang="ts">
+import { lazyPart } from '@/lib/lazy';
+
+// The toolbar's actions and the selection's load apart from the list's own code, as the list shows.
+const DataTableBulkBar = lazyPart(() => import('@/components/table/data-table-bulk-bar/data-table-bulk-bar.vue'));
+const DataTableLive = lazyPart(() => import('@/components/table/data-table-live.vue'));
+const DataTablePolling = lazyPart(() => import('@/components/table/data-table-polling.vue'));
+// Only a list that promotes some of its filters shows them.
+const PromotedFilters = lazyPart(() => import('@/components/filters/promoted-filters.vue'));
+// Only a list with a board or a calendar shows it.
+const ListLayoutSwitch = lazyPart(() => import('@/components/table/list-layout-switch.vue'));
+</script>
+
 <script setup lang="ts">
+import { PauseIcon } from '@lucide/vue';
+import { Button } from '@/components/patterns/button';
 import {
     userStorageKey,
     type BulkActionNames,
     type Column,
+    type ListLayout,
     type RecordActionState,
     type Records,
     type Resource,
-    type SavedViews,
     type SortLevel,
     type TableLayout,
     type TableQuery,
 } from '@halogenhq/core';
+import { filtersInlineFrom, PROMOTED_BESIDE_SEARCH, promotedFilters } from '@halogenhq/core/filters';
 import {
     LIST_PROPS,
     LIST_SEARCH,
     RECORD_PROPS,
     searchDebounce,
     searchPlaceholder,
+    headingsSort,
+    showsCards,
     type Selection,
 } from '@halogenhq/core/table';
-import { SearchIcon } from '@lucide/vue';
-import { computed, defineAsyncComponent, ref, watch } from 'vue';
-import type { ActionRunner } from '@/lib/use-action-runner';
-import type { EmbeddedTable } from '@/components/table/embedded-table';
-import { fieldSurface } from '@/components/fields/control-state';
-import FiltersTrigger from '@/components/filters/filters-trigger.vue';
-import type { FiltersProps } from '@/components/filters/table-filters.vue';
-import AliasedIcon from '@/components/aliased-icon.vue';
-import RenderHook from '@/components/render-hook.vue';
-import Suspense from '@/components/suspense.vue';
-import ReorderToggle from '@/components/table/reorder-toggle.vue';
-import ViewPopover from '@/components/table/view-popover.vue';
-import Input from '@/components/ui/input.vue';
-import { useAuth, usePanel } from '@/lib/panel-context';
-import { useSnapshot } from '@/lib/use-snapshot';
-import { useTranslator } from '@/lib/i18n';
+import { isComposing } from '@ui-sdk/core';
+import { computed, inject, shallowRef, useTemplateRef, watch } from 'vue';
+import type { ActionRunner } from '@/components/actions/action-runner';
+import { FiltersTrigger } from '@/components/filters/filters-button';
+import type { FiltersProps } from '@/components/filters/table-filters';
+import { RenderHook } from '@/components/render-hook';
+import PartSuspense from '@/components/suspense.vue';
+import type { DisplayProps } from '@/components/table/data-table-display';
+import type { EmbeddedTable } from '@/components/table/data-table-props';
+import DisplayPopover from '@/components/table/display-popover.vue';
+import ListSearch from '@/components/table/list-search.vue';
+import { ReorderToggle } from '@/components/table/reorder-controls';
+import { SELECTION_PLACE } from '@/components/table/selection-place';
+import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/cn';
+import { useTranslator } from '@/lib/i18n';
+import { useAuth, usePanel } from '@/lib/panel-context';
+import { useInlineChips } from '@/lib/use-inline-chips';
 
-// The toolbar's actions and the selection bar load apart from the list's own code, as the list shows.
-const DataTableBulkBar = defineAsyncComponent<typeof import('./data-table-bulk-bar.vue')>(
-    () => import('./data-table-bulk-bar.vue'),
-);
-const DataTableLive = defineAsyncComponent<typeof import('./data-table-live.vue')>(
-    () => import('./data-table-live.vue'),
-);
-const DataTablePolling = defineAsyncComponent<typeof import('./data-table-polling.vue')>(
-    () => import('./data-table-polling.vue'),
-);
+const HIDDEN_FROM = { '3xl': '@3xl/list:hidden', '4xl': '@4xl/list:hidden' };
 
 // How often a live list polls in a panel that no Reverb server reaches, in milliseconds.
 const LIVE_POLLING = 15_000;
 
-// The list's toolbar: its search, the actions that run on no record, the selection bar in their place once records
-// are selected, the filters, and the View button.
+// The list's toolbar holds the searches as the user types them, so that a keystroke draws it alone, not the rows.
 const {
     resource,
     base,
     embedded,
-    infinite,
-    // A list that scrolls infinitely polls while it shows its first page alone, which a reload replaces.
-    scrolledOn,
-    // A phone's window, where the filters and View open as bottom sheets.
-    narrow,
-    // The selection bar's: the list's selection and what the bulk actions read of the page.
-    selection,
-    records,
     query,
-    runner,
-    toolbarStates,
-    bulkActions,
-    reorder,
     filters,
-    // The list's region width from which the filters sit beside it rather than behind their button.
     beside,
+    narrow,
     shownColumns,
     layout,
     measure,
     title,
-    savedViews,
-    // The page's, which tells the saved view that the list shows.
-    url,
-    // The searches that the inputs start from, which change only when something other than the inputs changes them.
     searched,
+    ...on
 } = defineProps<{
     resource: Resource;
     base: string;
     embedded?: EmbeddedTable;
     infinite: boolean;
+    // A list that scrolls infinitely polls while it shows its first page alone, which a reload replaces.
     scrolledOn: boolean;
+    // A phone's window, where the filters and Display open as bottom sheets.
     narrow: boolean;
+    // The selection bar's: the list's selection and what the bulk actions read of the page.
     selection: Selection;
     records: Records;
     query: TableQuery;
     runner: ActionRunner;
     toolbarStates: Record<string, RecordActionState>;
     bulkActions: BulkActionNames;
-    reorder?: { reordering: boolean; inTableOrder: boolean };
+    reorder?: { reordering: boolean; inTableOrder: boolean; nested: boolean };
     filters?: FiltersProps;
+    // The list's region width from which the filters sit beside it rather than behind their button.
     beside: '3xl' | '4xl' | null;
-    // What View offers: the columns the viewer shows, whose sortable ones sort the list.
+    // What Display offers: the columns the viewer shows, whose sortable ones sort the list, and the layout they
+    // manage.
     shownColumns: Column[];
     layout: TableLayout;
     measure: (id: string) => number | undefined;
     title: string | undefined;
-    savedViews: SavedViews | null | undefined;
-    url: string;
+    hasViewsMenu: boolean;
+    hasChips: boolean;
+    // The searches that the inputs start from, which change only when something other than the inputs changes them.
     searched: Record<string, string>;
 }>();
-
 const emit = defineEmits<{
+    search: [searches: Record<string, string>];
     sort: [sort: string | undefined];
     group: [group: SortLevel | null];
+    listLayout: [layout: ListLayout | undefined];
     layout: [layout: TableLayout];
-    // Applies the view's address, which the list visits.
-    applyView: [url: string];
-    // Lays the table out as the view keeps it, before its records come.
-    viewLayout: [layout: TableLayout];
-    search: [searches: Record<string, string>];
     reorder: [reordering: boolean];
-    // Moves the focus, since the selection bar, with its count and Clear, is gone.
+    clear: [];
     deselected: [];
-    'apply-filters': [values: FiltersProps['values']];
-    'reset-filters': [];
 }>();
-
+const slots = defineSlots<{
+    // The embedding page's own actions for the table.
+    actions?: () => unknown;
+    // The saved views' menu, which a phone keeps under Display.
+    viewsMenu?: () => unknown;
+    // The applied filters' chips, on the toolbar's own line where they fit, and on one under it otherwise.
+    chips?: () => unknown;
+}>();
 const panel = usePanel();
 const auth = useAuth();
 const t = useTranslator();
+const bar = inject(SELECTION_PLACE);
 
-// The toolbar holds the searches as the user types them, so that a keystroke renders it alone, not the rows. It takes
-// them anew only when something other than the inputs changes them.
-const drafts = ref<Record<string, string>>(searched);
+const drafts = shallowRef(searched);
 watch(
     () => searched,
     (next) => (drafts.value = next),
+    { flush: 'sync' },
 );
-const write = (name: string, value: string) => (drafts.value = { ...drafts.value, [name]: value });
-// The inputs search as the user types, once they have been still for the table's debounce, unless the table searches
-// as an input loses the focus. `search` skips the searches that the list already shows.
+// The inputs search as the user types, once they have been still for the table's debounce, unless the table searches as
+// an input loses the focus. The list skips the searches that it already shows.
 const onBlur = computed(() => resource.table.searchOnBlur === true);
-const debounce = computed(() => searchDebounce(resource.table));
-watch(drafts, (held, _, onCleanup) => {
-    if (onBlur.value) return;
-    const timer = setTimeout(() => emit('search', held), debounce.value);
+watch([drafts, onBlur, () => searchDebounce(resource.table)], ([typed, waits, debounce], _, onCleanup) => {
+    if (waits) return;
+    const timer = setTimeout(() => emit('search', typed), debounce);
     onCleanup(() => clearTimeout(timer));
 });
-const commit = () => emit('search', drafts.value);
+const type = (name: string, value: string) => (drafts.value = { ...drafts.value, [name]: value });
+const search = () => emit('search', drafts.value);
+const committing = computed(() =>
+    onBlur.value
+        ? {
+              onBlur: search,
+              onKeydown: (event: KeyboardEvent) => event.key === 'Enter' && !isComposing(event) && search(),
+          }
+        : {},
+);
+// At once, since nothing more is coming.
+function clearSearch() {
+    type(LIST_SEARCH, '');
+    search();
+}
 
-// A list that polls reloads its records alone, so its query, and with it the selection, stays. A list of a panel
-// that broadcasts refreshes as its records change, or polls when no Reverb server reaches it.
+// A list that polls reloads its records alone, so its query, and with it the selection, stays. A list of a panel that
+// broadcasts refreshes as its records change, or polls when no Reverb server reaches it.
 const live = computed(() => (embedded ? undefined : resource.table.live));
 const polling = computed(
     () => resource.table.pollingInterval ?? (live.value && !panel.value.broadcasting ? LIVE_POLLING : undefined),
 );
-const bulkBar = computed(
-    () => !reorder?.reordering && (resource.table.toolbarActions.length > 0 || !!resource.table.selectable),
+// The Display button holds the sort, the group and the columns.
+// A calendar has its own order, and shows no column.
+const inCalendar = computed(() => query.layout === 'calendar');
+// A board's cards show the columns with a place on them, but for the one that its columns say.
+const board = computed(() => (query.layout === 'board' ? resource.table.board : undefined));
+const managesColumns = computed(
+    () =>
+        !inCalendar.value &&
+        resource.table.columns.some(
+            (column) => column.toggleable && (!board.value || (!!column.card && column.name !== board.value.column)),
+        ),
 );
-// The View button holds the sort, the group, the columns and the saved views, and on a narrow list the filters.
-const managesColumns = computed(() => resource.table.columns.some((column) => column.toggleable));
-const view = computed(() =>
-    shownColumns.some((column) => column.sortable) ||
-    !!resource.table.groups?.length ||
-    managesColumns.value ||
-    !!savedViews
+const hasLayouts = computed(() => !embedded && !!(resource.table.board ?? resource.table.calendar));
+const displaysMore = computed(
+    () => (!query.layout && !!resource.table.groups?.length) || managesColumns.value || (narrow && on.hasViewsMenu),
+);
+const sorts = computed(() => !inCalendar.value && shownColumns.some((column) => column.sortable));
+const promoted = computed(() => promotedFilters(resource.table));
+const promotedBelow = computed(() => promoted.value.length > PROMOTED_BESIDE_SEARCH);
+const inlineFrom = computed(() => filtersInlineFrom(resource.table, beside));
+const columnSearches = computed(() => shownColumns.filter((column) => column.searchableIndividually));
+const controls = computed(
+    () =>
+        resource.table.searchable ||
+        (!!live.value && !live.value.auto && !!panel.value.broadcasting) ||
+        (!!polling.value && !!resource.table.pollingToggle) ||
+        !!on.reorder ||
+        on.hasViewsMenu ||
+        !!panel.value.renderHooks?.some(
+            (item) => item.hook === 'tableToolbarStart' || item.hook === 'tableToolbarEnd',
+        ) ||
+        // Behind their button at every width, or with a filter or a chip on the row.
+        (!!filters && (!beside || promoted.value.length > 0 || on.hasChips)),
+);
+// Where the headings give each order, a Display with nothing but the sort takes no row of its own.
+const display = computed((): DisplayProps | undefined =>
+    hasLayouts.value ||
+    displaysMore.value ||
+    (sorts.value && (controls.value || showsCards(resource, narrow) || !headingsSort(resource.table, shownColumns)))
         ? {
               table: resource.table,
               columns: shownColumns,
               sort: query.sort,
+              onSort: (sort) => emit('sort', sort),
+              listLayout: query.layout ?? undefined,
+              hasLayouts: hasLayouts.value,
+              onListLayout: (next) => emit('listLayout', next),
               group: query.group,
+              onGroup: (group) => emit('group', group),
               columnManager: managesColumns.value
-                  ? { layout, measure, title, onApply: (next: TableLayout) => emit('layout', next) }
-                  : undefined,
-              savedViews: savedViews
-                  ? {
-                        views: savedViews,
-                        url,
-                        base,
-                        layout,
-                        onApply: (next: string) => emit('applyView', next),
-                        onLayout: (next: TableLayout) => emit('viewLayout', next),
-                    }
+                  ? { layout, measure, title, onLayout: (next) => emit('layout', next) }
                   : undefined,
           }
         : undefined,
 );
-const columnSearches = computed(() => shownColumns.filter((column) => column.searchableIndividually));
-// A row with nothing to show takes no room, while it keeps the polling and the selection bar mounted.
-const showsControls = computed(
-    () =>
-        !!resource.table.searchable ||
-        !!embedded?.actions ||
-        !!live.value ||
-        (!!polling.value && !!resource.table.pollingToggle) ||
-        !!reorder ||
-        !!filters ||
-        !!view.value ||
-        !!panel.value.renderHooks?.some((item) => item.hook === 'tableToolbarStart' || item.hook === 'tableToolbarEnd'),
-);
+const hasControls = computed(() => controls.value || !!display.value);
+// Where the row has something to show: an embedded table's actions stand above a narrow one, and filters laid out beside
+// the list leave their button on a narrow one alone.
+const until = () => (hasControls.value || slots.actions || !filters ? undefined : (beside ?? undefined));
 
-const selected = useSnapshot(selection, ({ keys, allMatching }) => allMatching || keys.size > 0);
-const selecting = computed(() => !!bulkBar.value && selected.value);
-
-const storageKey = () => userStorageKey('polling', { auth: auth.value, panel: panel.value }, base);
-const filterValues = computed(() => Object.keys(filters?.values ?? {}).length);
+const toolbar = useTemplateRef('toolbar');
+const chipsPlace = useTemplateRef('chipsPlace');
+useInlineChips(toolbar, chipsPlace, () => on.hasChips);
 </script>
 
 <template>
-    <div v-if="embedded?.actions" class="@xl/list:hidden"><component :is="embedded.actions" /></div>
-    <!-- The selection bar takes the row's place at the row's own height, so nothing under it moves. On a phone it
-         sticks under the top bar, since picking more records scrolls the list a long way from it. -->
+    <div v-if="embedded?.actionsAbove && $slots.actions" class="@xl/list:hidden"><slot name="actions" /></div>
     <div
+        ref="toolbar"
         :class="
             cn(
-                'flex min-h-control min-w-0 items-center gap-2',
-                !showsControls && !selecting && 'hidden',
-                selecting &&
-                    'max-sm:sticky max-sm:top-(--sticky-offset) max-sm:z-sticky max-sm:-my-2 max-sm:bg-background max-sm:py-2',
+                'group/toolbar grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center @max-3xs/list:items-start gap-x-2 data-inline-chips:grid-cols-[minmax(0,auto)_minmax(0,1fr)_auto]',
+                // A row with nothing to show takes no room, while it keeps the polling and the bulk actions mounted.
+                !hasControls &&
+                    !filters &&
+                    (!$slots.actions ? 'hidden' : embedded?.actionsAbove && 'hidden @xl/list:grid'),
+                until() && HIDDEN_FROM[until()!],
             )
         "
+        :data-hidden-from="until()"
     >
-        <RenderHook v-if="!selecting" hook="tableToolbarStart" />
-        <div v-if="!selecting && resource.table.searchable" class="relative min-w-0 flex-1 basis-40 @md/list:max-w-sm">
-            <AliasedIcon
-                alias="tablesSearchField"
-                :fallback="SearchIcon"
-                class="absolute start-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-            />
-            <Input
+        <div class="flex min-h-8 min-w-0 items-center gap-2 @max-3xs/list:flex-wrap">
+            <RenderHook hook="tableToolbarStart" />
+            <ListSearch
+                v-if="resource.table.searchable"
                 :model-value="drafts[LIST_SEARCH] ?? ''"
                 :placeholder="searchPlaceholder(resource.table, t, panel.locale)"
-                :aria-label="t('table.search')"
-                :maxlength="1000"
-                :class="cn('h-control ps-8 text-ellipsis', fieldSurface)"
-                @update:model-value="(value) => write(LIST_SEARCH, value)"
-                @blur="onBlur && commit()"
-                @keydown="(event) => onBlur && event.key === 'Enter' && commit()"
+                :has-shortcut="!embedded"
+                v-bind="committing"
+                @update:model-value="(value) => type(LIST_SEARCH, value)"
+                @clear="clearSearch"
             />
+            <div
+                v-if="filters && promoted.length > 0 && !promotedBelow"
+                class="hidden min-w-0 items-center gap-2 @3xl/list:flex"
+            >
+                <PartSuspense>
+                    <PromotedFilters v-bind="filters" :filters="promoted" />
+                    <template #fallback><Skeleton aria-hidden="true" class="h-8 w-24" /></template>
+                </PartSuspense>
+            </div>
+            <div v-if="filters" :class="cn('flex flex-none', inlineFrom && HIDDEN_FROM[inlineFrom])">
+                <FiltersTrigger v-bind="filters" :sheet="narrow" />
+            </div>
+            <!-- On every page, since a selection made on another page outlives this one's rows. -->
+            <PartSuspense v-if="bar?.shows()">
+                <DataTableBulkBar
+                    :selection="selection"
+                    :resource="resource"
+                    :records="records"
+                    :query="query"
+                    :url="embedded?.url"
+                    :runner="embedded?.runner ?? runner"
+                    :states="toolbarStates"
+                    :allowed="bulkActions"
+                    :table-prop="embedded?.prop"
+                    :offers-page="query.layout === 'board'"
+                    @clear="emit('clear')"
+                    @deselected="emit('deselected')"
+                />
+            </PartSuspense>
+            <!-- On a wide row it grows from what it shows, so that its toolbar measures the row's room rather than its own width. On a narrow one it gives up its room before the search does. -->
+            <div
+                v-if="$slots.actions"
+                :class="
+                    cn(
+                        'min-w-0 @xl/list:block @xl/list:flex-auto',
+                        embedded?.actionsAbove
+                            ? 'hidden'
+                            : 'min-w-9 flex-[0_999_auto] @max-xl/list:pointer-coarse:min-w-11',
+                    )
+                "
+            >
+                <slot name="actions" />
+            </div>
         </div>
-        <!-- Rendered on every page, since a selection made on another page outlives this one's rows. -->
-        <Suspense v-if="bulkBar">
-            <template #fallback><div v-if="selecting" aria-hidden="true" class="selection-bar flex-1" /></template>
-            <DataTableBulkBar
-                :selection="selection"
-                :resource="resource"
-                :records="records"
-                :query="query"
-                :url="embedded?.url"
-                :runner="embedded?.runner ?? runner"
-                :states="toolbarStates"
-                :allowed="bulkActions"
-                :table-prop="embedded?.prop"
-                @deselected="emit('deselected')"
-            />
-        </Suspense>
-        <!-- Grows from what it shows, so that its toolbar measures the row's room rather than its own width. -->
-        <div v-if="embedded?.actions" :class="cn('hidden min-w-0 flex-auto', !selecting && '@xl/list:block')">
-            <component :is="embedded.actions" />
+        <div
+            v-if="hasChips"
+            ref="chipsPlace"
+            class="min-w-0 not-group-data-inline-chips/toolbar:col-span-full not-group-data-inline-chips/toolbar:row-start-2"
+        >
+            <div
+                class="w-fit max-w-full group-data-inline-chips/toolbar:w-max group-data-inline-chips/toolbar:max-w-none not-group-data-inline-chips/toolbar:*:mt-3"
+            >
+                <slot name="chips" />
+            </div>
         </div>
-        <!-- Hidden rather than gone while records are selected, so that the polling goes on. -->
-        <div :class="cn('ms-auto flex shrink-0 items-center gap-2', selecting && 'hidden')">
-            <Suspense v-if="live && panel.broadcasting">
+        <div class="flex shrink-0 items-center gap-2">
+            <PartSuspense v-if="live && panel.broadcasting">
                 <DataTableLive
                     :resource="resource.slug"
                     :auto="!!live.auto"
                     :only="LIST_PROPS"
                     :reset="infinite ? RECORD_PROPS : undefined"
                 />
-            </Suspense>
-            <Suspense v-if="polling">
+            </PartSuspense>
+            <PartSuspense v-if="polling">
                 <DataTablePolling
                     :interval="polling"
                     :only="embedded ? [embedded.prop] : LIST_PROPS"
                     :reset="infinite ? RECORD_PROPS : undefined"
                     :toggle="!!resource.table.pollingToggle"
-                    :storage-key="storageKey()"
+                    :storage-key="userStorageKey('polling', { auth, panel }, base)"
                     :held="scrolledOn"
                 />
-            </Suspense>
-            <ReorderToggle
-                v-if="reorder"
-                :reordering="reorder.reordering"
-                :in-table-order="reorder.inTableOrder"
-                @toggle="emit('reorder', $event)"
-            />
-            <div
-                v-if="filters"
-                :class="
-                    cn(
-                        'flex',
-                        view && 'hidden @md/list:flex',
-                        beside === '3xl' && '@3xl/list:hidden',
-                        beside === '4xl' && '@4xl/list:hidden',
-                    )
-                "
-            >
-                <FiltersTrigger
-                    v-bind="filters"
-                    :sheet="narrow"
-                    @apply="(values) => emit('apply-filters', values)"
-                    @reset="emit('reset-filters')"
-                />
+                <template v-if="resource.table.pollingToggle" #fallback>
+                    <Button variant="outline" size="icon" aria-hidden="true" disabled>
+                        <PauseIcon aria-hidden="true" />
+                    </Button>
+                </template>
+            </PartSuspense>
+            <ReorderToggle v-if="reorder" v-bind="reorder" @toggle="(next) => emit('reorder', next)" />
+            <slot v-if="!narrow && hasViewsMenu" name="viewsMenu" />
+            <div v-if="hasLayouts" class="hidden @2xl/list:block">
+                <PartSuspense>
+                    <ListLayoutSwitch
+                        compact
+                        :table="resource.table"
+                        :layout="query.layout ?? undefined"
+                        @layout="(next) => emit('listLayout', next)"
+                    />
+                    <template #fallback><Skeleton aria-hidden="true" class="h-8 w-20" /></template>
+                </PartSuspense>
             </div>
-            <ViewPopover
-                v-if="view"
-                v-bind="view"
+            <!-- The toolbar's own switch leaves a button that holds nothing else empty. -->
+            <DisplayPopover
+                v-if="display"
+                :display="display"
                 :sheet="narrow"
-                :class="filters ? 'hidden @md/list:flex' : undefined"
-                @sort="emit('sort', $event)"
-                @group="emit('group', $event)"
-                @apply="emit('applyView', $event)"
-                @layout="emit('viewLayout', $event)"
-            />
-            <ViewPopover
-                v-if="view && filters"
-                v-bind="view"
-                :sheet="narrow"
-                class="@md/list:hidden"
-                :filters="filters"
-                :active-filters="filterValues"
-                @sort="emit('sort', $event)"
-                @group="emit('group', $event)"
-                @apply="emit('applyView', $event)"
-                @layout="emit('viewLayout', $event)"
-                @apply-filters="(values) => emit('apply-filters', values)"
-                @reset-filters="emit('reset-filters')"
-            />
+                :class="cn(!displaysMore && !sorts && '@2xl/list:hidden')"
+            >
+                <template v-if="narrow && hasViewsMenu" #viewsMenu><slot name="viewsMenu" /></template>
+            </DisplayPopover>
             <RenderHook hook="tableToolbarEnd" />
         </div>
     </div>
+
+    <div v-if="filters && promotedBelow" class="hidden flex-wrap items-center gap-2 @3xl/list:flex">
+        <PartSuspense>
+            <PromotedFilters v-bind="filters" :filters="promoted" />
+            <template #fallback><Skeleton aria-hidden="true" class="h-8 w-24" /></template>
+        </PartSuspense>
+    </div>
+
     <div v-if="columnSearches.length > 0" class="flex flex-wrap items-center gap-2">
         <Input
             v-for="column in columnSearches"
             :key="column.name"
             :model-value="drafts[column.name] ?? ''"
+            v-bind="committing"
             :placeholder="t('table.search_column', { label: column.label })"
             :aria-label="t('table.search_column', { label: column.label })"
-            :maxlength="1000"
-            :class="cn('h-control max-w-48 min-w-0 flex-1 basis-32 text-ellipsis', fieldSurface)"
-            @update:model-value="(value) => write(column.name, value)"
-            @blur="onBlur && commit()"
-            @keydown="(event) => onBlur && event.key === 'Enter' && commit()"
+            maxlength="1000"
+            class="max-w-48 min-w-0 flex-1 basis-32 text-ellipsis"
+            @update:model-value="(value) => type(column.name, String(value ?? ''))"
         />
     </div>
 </template>

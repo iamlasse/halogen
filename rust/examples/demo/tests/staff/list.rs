@@ -12,7 +12,7 @@ use laravel::model::create;
 use laravel::testing::prelude::*;
 use serde_json::Value;
 
-use crate::support::{Masthead, forge, staff};
+use crate::support::{Masthead, anvil, forge, staff};
 
 /// The names of the list's columns, as `user` receives them.
 fn columns(page: &AssertableHalogenPage) -> Vec<String> {
@@ -123,6 +123,10 @@ async fn only_admins_see_what_the_magazine_paid_each_writer(app: Application) ->
     create!(Post::factory() { user: &writer, fee: 500_000, reading_time: 7 })
         .recycle(&forge)
         .await?;
+    // The Anvil paid for this one.
+    create!(Post::factory() { user: &writer, fee: 900_000, reading_time: 30 })
+        .recycle(&anvil().await?)
+        .await?;
 
     let page = app
         .halogen()
@@ -200,12 +204,19 @@ async fn the_list_tells_what_each_role_may_do_to_each_member(app: Application) -
         .equals("canCreate", true)
         .equals(&format!("can.{}", admin.id), ["view", "update"])
         .equals(&format!("can.{}", editor.id), ["view", "update", "delete"])
-        .equals("resource.table.toolbarActions.0.group.0.name", "delete")
+        .equals(
+            "resource.table.toolbarActions.0.group.0.name",
+            "download-fee-statements",
+        )
+        .equals("resource.table.toolbarActions.0.group.1.name", "delete")
         .equals(
             &format!("bulkActions.{}", editor.id),
-            ["delete", "assign-roles-in-bulk"],
+            ["download-fee-statements", "delete", "assign-roles-in-bulk"],
         )
-        .equals(&format!("bulkActions.{}", admin.id), ["assign-roles-in-bulk"]);
+        .equals(
+            &format!("bulkActions.{}", admin.id),
+            ["download-fee-statements", "assign-roles-in-bulk"],
+        );
 
     // Writers reach only their own record; moderators have no staff list.
     let author = &masthead.author;
@@ -263,7 +274,7 @@ async fn staff_are_deleted_one_by_one_or_from_the_selection(app: Application) ->
         .with_cookies_from(&deleted)
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Deleted.")
+        .assert_notified(Status::Success, "Staff member deleted")
         .assert_can_not_see_table_records([leaving.id]);
     app.assert_database_missing("users", json!({ "id": leaving.id })).await;
     app.halogen()
@@ -281,7 +292,7 @@ async fn staff_are_deleted_one_by_one_or_from_the_selection(app: Application) ->
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Warning, "Deleted 1, skipped 1.");
+        .assert_notified(Status::Warning, "Deleted 1, skipped 1");
     app.assert_database_missing("users", json!({ "id": departed.id })).await;
     app.assert_database_has("users", json!({ "id": admin.id })).await;
     Ok(())
@@ -320,7 +331,7 @@ async fn a_writer_with_posts_is_deleted_once_they_are_handed_over(app: Applicati
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Warning, "Deleted 1, skipped 1.");
+        .assert_notified(Status::Warning, "Deleted 1, skipped 1");
     app.assert_database_has("users", json!({ "id": writer.id })).await;
     app.assert_database_missing("users", json!({ "id": departed.id })).await;
 
@@ -377,12 +388,10 @@ async fn pages_receive_only_the_attributes_they_show(app: Application) -> larave
         .acting_as_past_challenge(&admin)
         .await
         .assert_halogen();
-    edit.equals("record.name", "Tess")
-        .equals("record.api_token", "tok_secret");
+    edit.equals("record.name", "Tess").missing("record.api_token");
     assert_eq!(
         attributes(edit.prop("record")),
         [
-            "api_token",
             "avatar",
             "bio",
             "categories",

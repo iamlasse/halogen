@@ -3,8 +3,11 @@ package halogen
 import (
 	"crypto/rand"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 
+	"go.laravel.com/config"
 	"go.laravel.com/urls"
 	"go.laravel.com/vite"
 	"go.laravel.com/web"
@@ -137,7 +140,7 @@ func (p *Panel[U]) ContentSecurityPolicyReportTo(url string) *Panel[U] {
 // to the panel's own POST {panel}/csp-reports, which logs it at the warning
 // level, with the page's path, the directive, the refused source and where
 // in which script it happened, and never the page's query or a sample of the
-// refused code. Each address sends at most 60 reports a minute, of at most
+// refused code. Each network sends at most 60 reports a minute, of at most
 // 64 KB. It sets where the reports go, as ContentSecurityPolicyReportTo
 // does.
 func (p *Panel[U]) ContentSecurityPolicyReportToPanel() *Panel[U] {
@@ -159,19 +162,41 @@ func (p *Panel[U]) ContentSecurityPolicyReportOnly() *Panel[U] {
 	return p
 }
 
+// The URL of the application's running Vite development server, which serves no page outside of debug mode.
+func devServer(r *web.Request) (string, bool) {
+	if !config.From(r).App.Debug {
+		return "", false
+	}
+
+	return vite.From(r).HotURL()
+}
+
 // The policy is appended, so that a page that forbids more keeps its own too.
 func (p *panel) sendContentSecurityPolicy(r *web.Request, next web.Next) *web.Response {
 	nonce := rand.Text()
 	res := next(r.WithContext(vite.WithCSPNonce(r.Context(), nonce)))
 	reportURL := p.served.reports
 	if reportURL == reportsPanel {
-		reportURL = urls.To(r, p.path+cspReportsPath)
+		reportURL = urls.To(r, p.basePath()+cspReportsPath)
 	}
 	name := "Content-Security-Policy"
 	if p.served.reportOnly {
 		name = "Content-Security-Policy-Report-Only"
 	}
-	res.Header.Add(name, csp.Header(p.served.sources, nonce, reportURL))
+	sources := p.served.sources
+	if url, isRunning := devServer(r); isRunning {
+		// The socket of Vite's client. A policy can't name [::1], which Vite may listen on.
+		socket := "ws:"
+		if strings.HasPrefix(url, "https:") {
+			socket = "wss:"
+		}
+		sources = maps.Clone(sources)
+		if sources == nil {
+			sources = map[string][]string{}
+		}
+		sources[string(DirectiveConnectSrc)] = append(slices.Clone(sources[string(DirectiveConnectSrc)]), socket)
+	}
+	res.Header.Add(name, csp.Header(sources, nonce, reportURL))
 	if reportURL != "" {
 		res.Header.Set("Reporting-Endpoints", csp.ReportGroup+`="`+reportURL+`"`)
 	}

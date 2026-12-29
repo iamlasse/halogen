@@ -1,25 +1,23 @@
-// Package admin holds the samples of the Go edition's page "Search a table"
-// (docs/go/tables/search.md).
+// Package admin holds the samples of the page "Searching"
+// (docs/tables/searching.md).
 package admin
 
-//#region tables/search/1
 import (
 	"halogenhq.dev/halogen/table"
 
 	"shop/models"
 )
 
-// OrdersTable finds an order by its number, its customer's name, its ID or
-// the country it ships to.
-func OrdersTable(o *models.Order) *table.Table {
+//#region tables/searching/extra-fields
+
+// FindByCountry also searches the ID and the country, which no column shows.
+func FindByCountry(o *models.Order) *table.Table {
 	return table.New(
-		table.NewTextColumn(&o.Number).Prefix("#").Searchable(),
-		table.NewRelationshipTextColumn(&o.Customer, "name").Label("Customer").Searchable(),
-		table.NewTextColumn(&o.Total).Money("USD"),
+		table.NewTextColumn(&o.Number).Searchable(),
 	).Searchable(&o.ID, &o.ShippingCountry)
 }
 
-//#endregion tables/search/1
+//#endregion tables/searching/extra-fields
 
 //#region tables/search/2
 
@@ -38,7 +36,7 @@ func NotesTable(o *models.Order) *table.Table {
 func FindByEmail(o *models.Order) *table.Table {
 	return table.New(
 		table.NewTextColumn(&o.Number).Searchable(),
-	).Searchable(&o.ID, table.NewRelatedSearch(&o.Customer, "email"))
+	).Searchable(&o.ID, &o.Customer.Email)
 }
 
 //#endregion tables/search/7

@@ -1,22 +1,26 @@
 // The newsroom asks The Forge's assistant, whose provider is the script that both Forges read,
 // `conformance/assistant/script.json`: it makes the panel's own tool calls as the user, and words its answer from what
-// they returned. Minh Nguyen, an editor, finds the posts in review in a table of the answer that sorts in place, and
+// they returned. Minh Nguyen, an editor, finds the posts in review in the answer, whose table sorts in place in a wider panel, and
 // opens it as a page with the assistant beside it; his publish of the ready posts is `assistant-publish.spec.ts`, which
 // runs last. He also shares a draft's form, whose excerpt takes the assistant's suggestion as he accepts it, while the
-// title that he typed stays. On a phone the assistant covers the page and the table stacks as cards. Chi Vo, a
+// title that he typed stays. On a phone the assistant covers the page, over everything else, and the table stacks as
+// cards; Escape closes it, and the sidebar closes as its link opens the screens, which show uncovered. Chi Vo, a
 // moderator, approves the pending comments that she filed for the run and undoes it from the step. Dung Hoang, a
-// viewer, is refused with who may, and a question that the script doesn't know says that it is a script. An answer
-// that a poisoned record would lead to, with an image and links out of the panel, makes no request out of it. Minh and
-// Chi read the panel in Vietnamese, whose missing messages are Halogen's English.
+// viewer, is refused with who may, and a question that the script doesn't know says that it is a script. She also
+// opens an earlier conversation from the panel's header, renames it and deletes another. An answer that a poisoned
+// record would lead to, with an image and links out of the panel, makes no request out of it. Minh and Chi read the
+// panel in Vietnamese, whose missing messages are Halogen's English.
 import type { Locator, Page } from '@playwright/test';
 
-import { fill, newsroom, words } from './backend';
+import { fill, translated, words } from './forge';
 import {
     answers,
     ask,
     audit,
+    cellsOf,
     closing,
     expect,
+    filePending,
     navigation,
     openAssistant,
     records,
@@ -28,30 +32,28 @@ import {
 
 const vi = words('vi');
 /** The title of the script's screen of the posts in review, in Vietnamese. */
-const REVIEW_DESK = newsroom('vi')['assistant.review_screen'];
+const REVIEW_DESK = translated('vi', 'Review desk');
 const en = words('en');
 const PHONE = { width: 390, height: 800 };
 
-/** Files a reader's pending comment from `name` on a seeded post. */
-async function pendingComment(page: Page, name: string) {
-    await page.goto('/admin/forge/comments/create');
-    await page.getByRole('combobox', { name: 'Bài viết', exact: true }).fill('React 19 in practice');
-    await page.getByRole('option', { name: 'React 19 in practice', exact: true }).click();
-    await page.getByLabel('Tên người bình luận', { exact: true }).fill(name);
-    await page
-        .getByLabel('Email người bình luận', { exact: true })
-        .fill(`${name.toLowerCase().replaceAll(' ', '.')}@example.net`);
-    await page.getByLabel('Nội dung', { exact: true }).fill('Thanks for the write-up.');
-    await page.getByRole('combobox', { name: 'Trạng thái', exact: true }).click();
-    await page.getByRole('option', { name: 'Chờ duyệt', exact: true }).click();
-    await page.getByRole('button', { name: vi['resources.form.create'], exact: true }).click();
-    await page.waitForURL(/\/admin\/forge\/comments\/\d+\/edit$/);
-}
+/** The points of `element`'s box, 40 px apart, where something outside it lies on top. */
+const coveredIn = (element: Locator) =>
+    element.evaluate((box) => {
+        const { left, top, right, bottom } = box.getBoundingClientRect();
+        const covered: string[] = [];
+        for (let y = top + 4; y < bottom; y += 40) {
+            for (let x = left + 4; x < right; x += 40) {
+                const shown = document.elementFromPoint(x, y);
+                if (!shown || !box.contains(shown)) covered.push(`${Math.round(x)},${Math.round(y)}`);
+            }
+        }
+        return covered;
+    });
 
-const titlesOf = (table: Locator) => records(table).getByRole('cell').first().allInnerTexts();
+const titlesOf = (table: Locator) => cellsOf(records(table)).first().allInnerTexts();
 // The number on a badge, which a count of none hides.
 const count = (text: string) => Number(text.match(/\d+/)?.[0] ?? 0);
-const pendingTab = async (page: Page) => count(await page.getByRole('tab', { name: /^Chờ duyệt/ }).innerText());
+const pendingTab = async (page: Page) => count(await page.getByRole('tab', { name: /^Đang chờ/ }).innerText());
 const sidebarBadge = async (page: Page) => {
     // `has` looks inside each item, so the link's locator starts from the page.
     const link = page.getByRole('link', { name: 'Bình luận', exact: true });
@@ -60,7 +62,9 @@ const sidebarBadge = async (page: Page) => {
     );
 };
 
-test('an editor finds the posts in review in a table of the answer, which sorts in place', async ({ page }) => {
+test('an editor finds the posts in review in the answer, which sorts in place as a table in a wider panel', async ({
+    page,
+}) => {
     await signIn(page, 'editor');
     await page.goto('/admin/forge');
     const panel = await openAssistant(page, vi);
@@ -70,10 +74,17 @@ test('an editor finds the posts in review in a table of the answer, which sorts 
     // The step says what it did, and the screen's own title heads its card alone.
     await expect(desk.getByText(vi['assistant.did.showed'], { exact: true })).toBeVisible();
     const screen = desk.getByRole('region', { name: REVIEW_DESK, exact: true });
-    const table = screen.getByRole('table');
-    await expect(records(table).first(), 'the seed has posts in review').toBeVisible();
+    const found = screen.getByRole('list', { name: 'Bài viết', exact: true }).getByRole('listitem');
+    await expect(found.first(), 'the seed has posts in review').toBeVisible();
     await expect(screen.getByRole('link', { name: vi['assistant.screen.open'], exact: true })).toBeVisible();
     await audit(page, 'a screen in the assistant');
+
+    // The panel takes a share of the window at most.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await panel.getByRole('separator').focus();
+    for (let step = 0; step < 20; step++) await page.keyboard.press('ArrowLeft');
+    const table = screen.getByRole('table');
+    await expect(records(table).first(), 'a wider panel holds the table').toBeVisible();
 
     // The table sorts in place, from the part's own URL, and no second question goes.
     const sorted = (descending: boolean) =>
@@ -83,12 +94,14 @@ test('an editor finds the posts in review in a table of the answer, which sorts 
                 /\/screen\/0$/.test(url.pathname) && url.searchParams.get('sort') === (descending ? '-title' : 'title')
             );
         });
+    const title = table.getByRole('columnheader', { name: 'Tiêu đề', exact: true });
     let sorting = sorted(false);
-    await table.getByRole('button', { name: 'Tiêu đề', exact: true }).click();
+    await title.getByRole('button').click();
     await sorting;
+    await expect(title, 'the answer sorts the table').toHaveAttribute('aria-sort', 'ascending');
     const ascending = await titlesOf(table);
     sorting = sorted(true);
-    await table.getByRole('button', { name: 'Tiêu đề', exact: true }).click();
+    await title.getByRole('button').click();
     await sorting;
     if (ascending.length > 1) await expect.poll(() => titlesOf(table)).not.toEqual(ascending);
     await expect(answers(panel, vi), 'the table paged in place').toHaveCount(1);
@@ -109,6 +122,7 @@ test('the assistant covers a phone, and its table stacks as cards', async ({ bro
     const panel = await openAssistant(page, vi, 'dialog');
     const box = await panel.boundingBox();
     expect(box?.width, 'the assistant takes the whole width').toBe(PHONE.width);
+    expect(await coveredIn(panel), 'nothing lies over the assistant').toEqual([]);
 
     const desk = await ask(panel, vi, 'What waits for a review?');
     const cards = desk.getByRole('list', { name: 'Bài viết', exact: true }).getByRole('listitem');
@@ -116,6 +130,23 @@ test('the assistant covers a phone, and its table stacks as cards', async ({ bro
     await audit(page, 'the assistant on a phone');
     await page.getByRole('button', { name: vi['layout.close'], exact: true }).click();
     await expect(panel).toHaveCount(0);
+
+    // Escape closes it over the page, rather than sending the focus to the page that it covers.
+    const opener = page.getByRole('button', { name: vi['assistant.open'], exact: true });
+    await openAssistant(page, vi, 'dialog');
+    await panel.getByRole('textbox', { name: vi['assistant.composer.label'], exact: true }).focus();
+    await page.keyboard.press('Escape');
+    await expect(panel).toHaveCount(0);
+    await expect(opener).toBeFocused();
+
+    // The sidebar over the page closes as its link visits the assistant's screens, which then show uncovered.
+    await page.getByRole('main').getByRole('button', { name: vi['layout.sidebar.toggle'], exact: true }).click();
+    const sidebar = page.getByRole('dialog', { name: vi['layout.sidebar.heading'], exact: true });
+    await sidebar.getByRole('link', { name: vi['screens.title'], exact: true }).click();
+    await page.waitForURL(/\/admin\/forge\/screens$/);
+    await expect(sidebar).toHaveCount(0);
+    const heading = page.getByRole('heading', { level: 1, name: vi['screens.title'], exact: true });
+    expect(await coveredIn(heading), 'nothing lies over the screens').toEqual([]);
 });
 
 test('a moderator approves the pending comments through the assistant, then undoes it from the step', async ({
@@ -124,7 +155,7 @@ test('a moderator approves the pending comments through the assistant, then undo
 }) => {
     await signIn(page, 'moderator');
     const readers = [`Assistant reader one ${run}`, `Assistant reader two ${run}`];
-    for (const reader of readers) await pendingComment(page, reader);
+    for (const reader of readers) await filePending(page, reader, 'vi');
     const pending = `/admin/forge/comments?tab=pending&search=${run}`;
     const rows = () => records(page.getByRole('table', { name: 'Bình luận', exact: true }));
     await page.goto(pending);
@@ -156,12 +187,18 @@ test('a moderator approves the pending comments through the assistant, then undo
     await page.goto(pending);
     await expect(page.getByText(fill(vi['table.no_results.heading'], { label: 'bình luận' }))).toBeVisible();
     const reopened = await openAssistant(page, vi);
-    const undo = answers(reopened, vi).last().getByRole('button', { name: vi['actions.undo.label'], exact: true });
+    const answer = answers(reopened, vi).last();
+    const undo = answer.getByRole('button', { name: vi['actions.undo.label'], exact: true });
     await undo.click();
     await toast(page, vi['actions.undo.undone'], vi['notifications.heading']).waitFor();
     await expect(undo, 'the step offers its undo once').toHaveCount(0);
+    const undone = vi['assistant.undone.all'].replace(':step', '');
+    await expect(answer, 'the step says that it was undone').toContainText(undone);
     await page.goto(pending);
     await expect(rows(), 'the comments are pending again').toHaveCount(2);
+    const reloaded = answers(await openAssistant(page, vi), vi).last();
+    await expect(reloaded, 'the step still says so after a reload').toContainText(undone);
+    await expect(reloaded.getByRole('button', { name: vi['actions.undo.label'], exact: true })).toHaveCount(0);
 });
 
 test("an editor shares a draft's form and accepts the suggested excerpt, keeping the title that he typed", async ({
@@ -221,22 +258,98 @@ test('a viewer is offered the question that shows a refusal, and one that the sc
     await page.goto('/admin/forge');
     const panel = await openAssistant(page, en);
     const suggestions = panel.getByRole('list', { name: en['assistant.suggestions'], exact: true });
-    await expect(suggestions.getByRole('button'), 'the viewer may do none of the questions, and sees one refused').toHaveText([
-        offered,
-    ]);
+    await expect(
+        suggestions.getByRole('button'),
+        'the viewer may do none of the questions, and sees one refused',
+    ).toHaveText([offered]);
 
     const refused = await ask(panel, en, offered);
-    await expect(refused).toContainText('Only moderators and editors moderate comments.');
+    await expect(refused).toContainText(script.failed.forbidden);
     await expect(refused.getByRole('region', { name: en['assistant.proposal.heading'] })).toHaveCount(0);
 
     // The script's answer to any other question lists the one that the viewer is offered alone.
     const other = await ask(panel, en, 'What is the weather in Hanoi?');
-    await expect(other).toContainText(newsroom('en')[script.otherwise].split(':questions')[0].trim());
+    await expect(other).toContainText(script.otherwise.split(':questions')[0].trim());
     for (const { ask: question } of script.questions) {
         if (question === offered) await expect(other).toContainText(question);
         else await expect(other).not.toContainText(question);
     }
     await audit(page, 'the assistant after a refusal');
+});
+
+test('a viewer opens an earlier conversation, renames it, and deletes the one that another tab shows', async ({
+    page,
+    context,
+    errors,
+}) => {
+    // The other tab writes to the conversation that this one deleted.
+    errors.allow(/status of 404/);
+    // A retry finds the conversations of the run before.
+    const run = Date.now();
+    const spring = `Who wrote the spring issue ${run}`;
+    const summer = `When does the summer issue ${run} close`;
+    const renamed = `Spring writers ${run}`;
+    await signIn(page, 'viewer');
+    await page.goto('/admin/forge');
+    const panel = await openAssistant(page, en);
+    await ask(panel, en, spring);
+    await panel.getByRole('button', { name: en['assistant.new'], exact: true }).click();
+    await ask(panel, en, summer);
+
+    const history = panel.getByRole('button', { name: en['assistant.history.title'], exact: true });
+    const list = page.getByRole('dialog', { name: en['assistant.history.title'], exact: true });
+    const row = (title: string) => list.getByRole('button', { name: new RegExp(`^${title}`) });
+    const menu = (title: string) =>
+        list.getByRole('button', { name: en['table.actions.open_for'].replace(':title', title), exact: true });
+    const choose = async (title: string, item: string) => {
+        await menu(title).click();
+        await page.getByRole('menuitem', { name: item, exact: true }).click();
+    };
+    await history.focus();
+    await page.keyboard.press('Enter');
+    await expect(row(summer)).toHaveAttribute('aria-current', 'true');
+    await expect(list).toBeFocused();
+    await audit(page, "the user's conversations");
+
+    // Another tab opens the conversation that this one deletes.
+    const other = await context.newPage();
+    await other.goto('/admin/forge');
+    const beside = await openAssistant(other, en);
+    await expect(answers(beside, en)).toHaveCount(1);
+
+    await choose(spring, en['screens.rename']);
+    const rename = page.getByRole('dialog', { name: en['screens.rename'], exact: true });
+    await rename.getByRole('textbox', { name: en['screens.title_label'], exact: true }).fill(renamed);
+    await page.keyboard.press('Enter');
+    await expect(rename).toBeHidden();
+    await expect(row(renamed)).toBeVisible();
+    await expect(menu(renamed), 'the focus goes back to what opened the dialog').toBeFocused();
+
+    const question = page.getByRole('alertdialog');
+    await choose(summer, en['actions.delete']);
+    await page.keyboard.press('Escape');
+    await expect(menu(summer), 'and so it does where the user cancels').toBeFocused();
+    await choose(summer, en['actions.delete']);
+    await expect(question).toContainText(en['screens.delete.heading'].replace(':title', summer));
+    await question.getByRole('button', { name: en['actions.delete'], exact: true }).click();
+    await expect(row(summer)).toHaveCount(0);
+    await expect(row(renamed), 'the focus goes to the next conversation').toBeFocused();
+    await expect(answers(panel, en), 'the deleted one was open').toHaveCount(0);
+
+    await page.keyboard.press('Enter');
+    await expect(list).toBeHidden();
+    await expect(panel.getByRole('article').filter({ hasText: spring })).toBeVisible();
+    await expect(panel.getByRole('textbox', { name: en['assistant.composer.label'], exact: true })).toBeFocused();
+
+    await beside
+        .getByRole('textbox', { name: en['assistant.composer.label'], exact: true })
+        .fill('And the autumn one?');
+    await other.keyboard.press('Enter');
+    await expect(beside.getByText(en['assistant.history.gone'], { exact: true })).toBeVisible();
+    await other.reload();
+    await expect(
+        (await openAssistant(other, en)).getByRole('list', { name: en['assistant.suggestions'] }),
+    ).toBeVisible();
 });
 
 // The words of an answer that a poisoned record led the model to write, as the panel's stream sends them, which the
@@ -283,7 +396,7 @@ test("an answer's image and outside links draw nothing that leaves the panel", a
     );
     const panel = await openAssistant(page, en);
     const answer = await ask(panel, en, 'Summarise the report');
-    await expect(answer).toContainText('Done.');
+    await expect(answer).toContainText('Done');
     await expect(answer.getByRole('img'), 'the image is not drawn').toHaveCount(0);
     await expect(answer.getByRole('link'), 'the only link stays in the panel').toHaveCount(1);
     await expect(answer.getByRole('link', { name: 'the post', exact: true })).toHaveAttribute(

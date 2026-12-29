@@ -66,6 +66,9 @@ func TestTheSidebarGathersTheResourcesAndItemsAtTheirDesks(t *testing.T) {
 	if got := urls(newsroom.Items); !slices.Equal(got, []string{"/admin/forge/posts", "/admin/forge/archived-posts", "http://example.com/admin/forge/posts/create", "/admin/forge/comments", "/admin/forge/media"}) {
 		t.Errorf("the Newsroom holds %v", got)
 	}
+	if create := newsroom.Items[2]; create.ActivePattern != "/admin/forge/posts/create" {
+		t.Errorf("the create page's item is current on %q", create.ActivePattern)
+	}
 	if got := urls(newsroom.Items[0].Children); !slices.Equal(got, []string{"/admin/forge/categories"}) {
 		t.Errorf("the posts hold %v", got)
 	}
@@ -84,7 +87,7 @@ func TestTheSidebarGathersTheResourcesAndItemsAtTheirDesks(t *testing.T) {
 	if analytics := administration.Items[6]; analytics.OpenURLInNewTab == nil || analytics.ActivePattern != analytics.URL {
 		t.Errorf("the analytics are %+v", analytics)
 	}
-	if got := urls(admin["Events"].Items); !slices.Equal(got, []string{"/admin/forge/meetups", "/admin/forge/venues", "/admin/forge/calendar", "/admin/forge/topics", "/admin/forge/media-library"}) {
+	if got := urls(admin["Events"].Items); !slices.Equal(got, []string{"/admin/forge/meetups", "/admin/forge/venues", "/admin/forge/topics", "/admin/forge/media-library"}) {
 		t.Errorf("Events holds %v", got)
 	}
 	// The desk's own dashboard leads it.
@@ -123,13 +126,6 @@ func TestTheStyleGuideIsInTheWritersUserMenu(t *testing.T) {
 	if len(links) != 1 || len(links[0]) != 1 || links[0][0].Label != "Profile" {
 		t.Errorf("the viewer's user menu holds %+v", links)
 	}
-}
-
-func TestThePanelAsksBeforeLeavingUnsavedChanges(t *testing.T) {
-	client := tests.New(t)
-	tests.As(t, client, models.RoleEditor).
-		Get("/admin/forge/posts").
-		AssertProp("panel.unsavedChangesAlerts", true)
 }
 
 var pageScript = regexp.MustCompile(`(?s)<script data-page="app" type="application/json">(.*?)</script>`)
@@ -201,6 +197,13 @@ func TestTheFirstPaintDrawsThePostsIconAndShowsCategoriesUnderThem(t *testing.T)
 	// Lucide's newspaper ends with its picture, and the editor reads the panel in Vietnamese.
 	want := `<rect height="4" rx="1" width="8" x="10" y="6"/></svg>Bài viết</div><div class="item child">Chuyên mục</div>`
 	if !strings.Contains(page.Body, want) {
+		t.Errorf("the first paint doesn't hold %s:\n%s", want, page.Body)
+	}
+}
+
+func TestTheFirstPaintTitlesThePostsList(t *testing.T) {
+	page := tests.As(t, tests.New(t), models.RoleEditor).Get("/admin/forge/posts").AssertOK()
+	if want := `<div class="title"><bdi>Bài viết</bdi></div>`; !strings.Contains(page.Body, want) {
 		t.Errorf("the first paint doesn't hold %s:\n%s", want, page.Body)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"halogenhq.dev/halogen/accounts"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/accountflows"
+	"halogenhq.dev/halogen/internal/callsite"
 )
 
 // The login and password reset pages as the panel boots them.
@@ -23,7 +24,7 @@ type accountPages struct {
 //	panel.Login(accounts.NewLogin[struct{}]().Form(staffLogin))
 func (p *Panel[U]) Login[D any](page *accounts.Page[D, accounts.LoginFields]) *Panel[U] {
 	p.engine.checks.sets("Login")
-	p.engine.account.login = page.BindPage()
+	p.engine.account.login = page.BindPage[accounts.LoginFields]()
 
 	return p
 }
@@ -34,7 +35,8 @@ func (p *Panel[U]) Login[D any](page *accounts.Page[D, accounts.LoginFields]) *P
 func (p *Panel[U]) PasswordResetPages[D, E any](request *accounts.Page[D, accounts.RequestPasswordResetFields], reset *accounts.Page[E, accounts.ResetPasswordFields]) *Panel[U] {
 	p.engine.checks.sets("PasswordResetPages")
 	p.engine.passwordReset = true
-	p.engine.account.requestPasswordReset, p.engine.account.resetPassword = request.BindPage(), reset.BindPage()
+	p.engine.account.requestPasswordReset = request.BindPage[accounts.RequestPasswordResetFields]()
+	p.engine.account.resetPassword = reset.BindPage[accounts.ResetPasswordFields]()
 
 	return p
 }
@@ -48,7 +50,7 @@ func (p *panel) accountPageProblems() []error {
 	var problems []error
 	problem := func(page string, err error) {
 		if err != nil {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel's %s page: %w", p.id, page, err))
+			problems = append(problems, callsite.Within(fmt.Sprintf("halogen: the %s panel's %s page", p.id, page), err))
 		}
 	}
 	var err error

@@ -10,17 +10,18 @@ use super::problem::ApiPaths;
 use crate::ai::admission::{self, Limits};
 use crate::ai::oauth::servers::Server;
 use crate::ai::resource_server::{self, AiCaller, Credential};
-use crate::ai::{Decision, Scope};
+use crate::ai::{Decision, TokenRefusal};
 use crate::events::{ACTOR, AuthorizationDenied, Origin, PANEL, dispatch_security};
 use crate::http::middleware::panel_access;
 use crate::http::user_decisions;
 use crate::panel::AnyPanel;
+use crate::panel_user::enter_user;
 use crate::{Admin, Panel, PanelId, PanelUser};
 
 // RFC 9728, section 3.1.
 pub(crate) const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
-// Runs after the API's throttle per address and before its limits per user.
+// Runs after the API's throttle per network and before its limits per user.
 pub(crate) struct AuthenticateApi<U, P: PanelId = Admin>(pub Panel<U, P>);
 
 impl<U: PanelUser, P: PanelId> Middleware for AuthenticateApi<U, P> {
@@ -33,8 +34,9 @@ impl<U: PanelUser, P: PanelId> Middleware for AuthenticateApi<U, P> {
                 return Err(unauthorized(&resource, None));
             };
             let audience = Server::Api.called_url(panel, &request);
-            let Some(caller) = resource_server::caller(panel, bearer, &[audience.as_str()]).await? else {
-                return Err(unauthorized(&resource, Some("invalid_token")));
+            let caller = match resource_server::caller(panel, bearer, &[audience.as_str()]).await? {
+                Ok(caller) => caller,
+                Err(refusal) => return Err(unauthorized(&resource, Some(refusal))),
             };
             let (method, path) = (request.method().clone(), request.uri().path().to_owned());
             let actor = serde_json::to_value(caller.user.auth_id())?;
@@ -52,6 +54,7 @@ impl<U: PanelUser, P: PanelId> Middleware for AuthenticateApi<U, P> {
                 return Err(error);
             }
             laravel::context::add_hidden(ACTOR, caller.user.auth_id());
+            enter_user(&caller.user).await;
             laravel::context::add_hidden(PANEL, panel.path.clone());
             panel.enter_as(&request, &caller.user);
             panel.share_forms(&request).await;
@@ -115,23 +118,17 @@ pub(crate) fn authorize<U>(panel: &AnyPanel<U>, request: &Request, decision: Dec
                 metadata_url(&resource_url(panel, request))
             ),
         )),
+        Decision::Unsubscribed(message) => Err(laravel::abort_with(402, message)),
         Decision::Denied(access) => access.authorize(),
     }
 }
 
-fn unauthorized(resource: &str, error: Option<&str>) -> laravel::Error {
-    let mut challenge = format!(
-        "Bearer resource_metadata=\"{}\", scope=\"{}\"",
-        metadata_url(resource),
-        Scope::Read
+fn unauthorized(resource: &str, refusal: Option<TokenRefusal>) -> laravel::Error {
+    let detail = refusal.map_or(
+        "Send a personal access token or an OAuth access token in an `Authorization: Bearer` header.",
+        TokenRefusal::description,
     );
-    let detail = match error {
-        Some(error) => {
-            challenge.push_str(&format!(", error=\"{error}\""));
-            "The credential is unknown, expired, revoked or for another server: send a token that works here."
-        }
-        None => "Send a personal access token or an OAuth access token in an `Authorization: Bearer` header.",
-    };
+    let challenge = resource_server::bearer_challenge(resource, refusal);
     laravel::abort_with(401, detail).with_header(header::WWW_AUTHENTICATE, challenge)
 }
 

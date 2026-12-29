@@ -13,8 +13,9 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/assistant"
-	"halogenhq.dev/halogen/internal/accountsession"
+	"halogenhq.dev/halogen/internal/accountflows"
 	"halogenhq.dev/halogen/internal/providers"
+	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
@@ -32,7 +33,7 @@ func (p *panel) assistantServes(r *web.Request) error {
 	if settings == nil || p.ai.conversations == nil || settings.Provider == nil && p.ai.provider == nil && providers.Fake(r) == nil {
 		return notFound
 	}
-	if r.HasSession() && r.Session().Has(accountsession.ImpersonatorKey) {
+	if accountflows.IsImpersonated(r) {
 		return notFound
 	}
 	if settings.VisibleFor != nil {
@@ -47,10 +48,11 @@ func (p *panel) assistantServes(r *web.Request) error {
 	return nil
 }
 
-// conversationPlace is where the request's conversations are: the panel's
-// path, and the tenant's key under tenants.
+// conversationPlace is where the request's conversations and screens are:
+// the panel's path after its domain, since two panels on two hosts may share
+// a path, and the tenant's key under tenants.
 func (p *panel) conversationPlace(r *web.Request) string {
-	return viewScope(r, p.path)
+	return viewScope(r, p.channelPath())
 }
 
 func (p *panel) indexConversations(r *web.Request) *web.Response {
@@ -96,10 +98,20 @@ func (p *panel) showConversation(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	shown := schema.ConversationMessages{Conversation: conversationOf(conversation), Messages: make([]schema.ConversationMessage, len(stored))}
+	var undone map[string]schema.UndoneRun
 	for i, message := range stored {
 		if shown.Messages[i], err = messageOf(conversation.ID, message); err != nil {
 			return web.Fail(err)
 		}
+		if message.Role == string(schema.MessageRoleUser) {
+			asked, err := stepsOf(message)
+			if err != nil {
+				return web.Fail(err)
+			}
+			undone = asked.Undone
+			continue
+		}
+		settleUndos(shown.Messages[i].Parts, undone, date.Now(r))
 	}
 
 	return web.JSON(shown)
@@ -154,6 +166,12 @@ func messageOf(conversation string, stored assistant.StoredMessage) (schema.Conv
 	}
 	if stored.Role == string(schema.MessageRoleAssistant) {
 		message.Metadata.Status = schema.MessageStatus(stored.Status)
+	} else {
+		steps, err := stepsOf(stored)
+		if err != nil {
+			return message, err
+		}
+		message.Metadata.Shared = steps.Labels
 	}
 	if len(stored.Parts) > 0 {
 		if err := json.Unmarshal(stored.Parts, &message.Parts); err != nil {
@@ -170,10 +188,24 @@ func (p *panel) pruneConversations(ctx context.Context) error {
 	if p.ai.assistant == nil || p.ai.conversations == nil {
 		return nil
 	}
-	if _, err := p.ai.conversations.Prune(ctx, p.path, p.tenancy != nil, date.Now(ctx).Add(-p.ai.assistant.Retention)); err != nil {
+	if _, err := p.ai.conversations.Prune(ctx, p.channelPath(), p.tenancy != nil, p.nestedPlaces(ctx), date.Now(ctx).Add(-p.ai.assistant.Retention)); err != nil {
 		return err
 	}
 
 	// A day's budget reads a day at most, in any time zone.
 	return p.ai.conversations.PruneSpent(ctx, date.Now(ctx).Add(-48*time.Hour))
+}
+
+// nestedPlaces are the places of the application's panels at a path under the panel's, as /admin/desk is under
+// /admin, which keep their users' rows apart from its tenants'.
+func (p *panel) nestedPlaces(ctx context.Context) []string {
+	under := p.channelPath() + "/"
+	var nested []string
+	for _, other := range registry.From(ctx).All() {
+		if registered, ok := other.(*panel); ok && strings.HasPrefix(registered.channelPath(), under) {
+			nested = append(nested, registered.channelPath())
+		}
+	}
+
+	return nested
 }

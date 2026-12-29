@@ -1,16 +1,59 @@
-# The copies that CI writes (`npm run copies`), and those of the contract and of the development server's tools, which
-# pull requests commit with their sources.
-/rust/halogen-react/dist/** binary linguist-generated
-/go/react/dist/** binary linguist-generated
-/rust/examples/demo/public/build/** binary linguist-generated
-/rust/halogen/resources/lang/en.json linguist-generated
-/go/internal/lang/en.json linguist-generated
-/rust/halogen/resources/icon-nodes.json linguist-generated
-/go/internal/icons/icon-nodes.json linguist-generated
+# The copies that scripts/copies.json lists, whoever commits them. The globs match every renderer's.
+/rust/halogen-*/dist/** binary linguist-generated
+/go/*/dist/** binary linguist-generated
+/php/*/dist/** binary linguist-generated
+/rust/halogen-*/ssr/** binary linguist-generated
+/go/*/ssr/dist/** binary linguist-generated
+/php/*/ssr/** binary linguist-generated
+/rust/halogen-*/mcp/** binary linguist-generated
+/go/react/mcp/** binary linguist-generated
+/go/vue/mcp/** binary linguist-generated
+/go/svelte/mcp/** binary linguist-generated
+/php/react/mcp/** binary linguist-generated
+/php/vue/mcp/** binary linguist-generated
+/php/svelte/mcp/** binary linguist-generated
+/examples/forge/frontend/dist/** binary linguist-generated
+/rust/halogen-*/stubs/** linguist-generated
+/go/*/stubs/** linguist-generated
+/go/console/stubs/** -linguist-generated
+/php/*/stubs/** linguist-generated
+/*/console/stubs/plugin/** linguist-generated
+/*/console/stubs/element.*.stub linguist-generated
+/*/stubs/plugin/** linguist-generated
+/*/stubs/element.*.stub linguist-generated
+/rust/halogen/docs/** linguist-generated
+/go/docs/** linguist-generated
+/php/docs/** linguist-generated
+/rust/halogen/resources/*.json linguist-generated
 /rust/halogen/resources/dev-mcp/*.json linguist-generated
+/rust/halogen/resources/lang/*.json linguist-generated
+/go/internal/*/*.json linguist-generated
 /go/internal/devmcp/resources/*.json linguist-generated
-/rust/halogen-react/stubs/** linguist-generated
-/go/react/stubs/** linguist-generated
+/php/resources/*.json linguist-generated
+/php/resources/dev-mcp/*.json linguist-generated
+/php/resources/lang/*.json linguist-generated
+/go/examples/demo/admin/script.json linguist-generated
+/go/examples/demo/database/seeders/media/** linguist-generated
+/*/examples/demo/themes/forge/dist/theme.css linguist-generated
+/*/examples/demo/plugins/redirects/dist/** linguist-generated
+/*/examples/demo/plugins/redirects/resources/js/** linguist-generated
+/rust/examples/demo/plugins/redirects/lang/vi.json linguist-generated
+/go/examples/demo/plugins/redirects/lang/vi.json linguist-generated
+/go/examples/demo/lang/vi.json linguist-generated
 /go/examples/demo/resources/lang/** linguist-generated
+/plugins/*/*/dist/** linguist-generated
+/plugins/*/*/resources/js/** linguist-generated
+/plugins/*/ui/** -linguist-generated
+/plugins/backup/go/lang/** linguist-generated
+/plugins/feature-flags/go/lang/** linguist-generated
+/plugins/maps/go/lang/** linguist-generated
+/plugins/maps/php/lang/** linguist-generated
+/plugins/maps/rust/lang/** linguist-generated
+/plugins/media-library/go/lang/** linguist-generated
+/plugins/media-library/php/lang/** linguist-generated
+/plugins/media-library/rust/lang/** linguist-generated
+/plugins/permissions/go/lang/** linguist-generated
+/plugins/tags/go/lang/** linguist-generated
 /rust/halogen-schema/contract/v1/** linguist-generated
 /go/schema/contract/v1/** linguist-generated
+/php/resources/contract/v1/** linguist-generated

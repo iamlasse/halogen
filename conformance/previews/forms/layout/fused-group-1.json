@@ -1,0 +1,50 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "FusedGroup",
+                "children": [
+                    {
+                        "component": "TextInput",
+                        "name": "region",
+                        "label": "Region",
+                        "required": false,
+                        "nullable": true
+                    },
+                    {
+                        "component": "TextInput",
+                        "name": "country",
+                        "label": "Country",
+                        "required": true,
+                        "columnSpan": {
+                            "default": 2
+                        }
+                    }
+                ],
+                "label": "Region and country",
+                "columns": {
+                    "default": 1,
+                    "md": 2,
+                    "2xl": 3
+                }
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 3,
+        "name": "Ethan Carter",
+        "email": "ethan.carter@example.com",
+        "phone": "+1 415 555 0142",
+        "region": "California",
+        "country": "United States"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

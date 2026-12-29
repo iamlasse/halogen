@@ -1,35 +1,43 @@
 <script setup lang="ts">
-import { layoutSlot, type CustomLayout } from '@halogenhq/core';
+import { layoutSlot, type Component, type CustomLayout } from '@halogenhq/core';
 import { registeredElement } from '@halogenhq/core/registry';
-import { computed, type VNode } from 'vue';
+import { computed, markRaw, type FunctionalComponent } from 'vue';
+import AfterModuleOf from '@/components/after-module-of.vue';
+import HostBoundary from '@/components/host-boundary.vue';
 import HostComponent from '@/components/host-component.vue';
 import HostElement from '@/components/host-element.vue';
 import { useIsHydrated } from '@/lib/use-hydrated';
 
-// A host's layout, whose asset module registers its component. `slots` holds its children in their order, which a
-// custom element takes in its light DOM under the slots that its order names.
-const { component, slots } = defineProps<{
-    component: CustomLayout;
-    slots: VNode[];
-}>();
+// A host's layout, whose asset module registers its component. The slot draws each of its `components`, which a
+// component gets as the components of its `slots`, and a custom element in its light DOM under the slots that its
+// `slotNames` names.
+const { component, components } = defineProps<{ component: CustomLayout; components: Component[] }>();
+const slots = defineSlots<{ child: (scope: { child: Component }) => unknown }>();
+const isHydrated = useIsHydrated();
+const names = computed(() => components.map((_, index) => layoutSlot(index)));
 
-const hydrated = useIsHydrated();
-const isElement = computed(() => !!registeredElement(component.component));
-const slotNames = computed(() => slots.map((_, index) => layoutSlot(index)));
+// One for each place, so that a render keeps what a child holds.
+const children: FunctionalComponent[] = [];
+const childAt = (index: number) =>
+    (children[index] ??= markRaw(
+        () => (index < components.length ? slots.child({ child: components[index] }) : null) as never,
+    ));
+const given = computed(() => ({
+    component,
+    props: component.props,
+    slots: names.value.map((_, index) => childAt(index)),
+}));
 </script>
 
 <template>
-    <!-- The server runs no asset module, so the browser draws the layout, as `HostComponent` does for a component and
-         `HostElement` for an element. -->
-    <HostComponent v-if="!hydrated || !isElement" :name="component.component" :props="{ component, slots }" />
-    <HostElement v-else :name="component.component" :props="{ component, slotNames }">
-        <div
-            v-for="(slot, index) in slots"
-            :key="slotNames[index]"
-            v-bind="{ slot: slotNames[index] } as Record<string, unknown>"
-            class="min-w-0"
-        >
-            <component :is="slot" />
-        </div>
-    </HostElement>
+    <HostBoundary v-if="isHydrated && registeredElement(component.component)" :name="component.component">
+        <AfterModuleOf :name="component.component">
+            <HostElement :name="component.component" :props="{ component, props: component.props, slotNames: names }">
+                <div v-for="(name, index) in names" :key="name" v-bind="{ slot: name }" class="min-w-0">
+                    <slot name="child" :child="components[index]" />
+                </div>
+            </HostElement>
+        </AfterModuleOf>
+    </HostBoundary>
+    <HostComponent v-else :name="component.component" :props="given" />
 </template>

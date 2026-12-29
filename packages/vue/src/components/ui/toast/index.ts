@@ -1,4 +1,4 @@
-export { createToaster } from '@ui-sdk/vue/toast';
+export { createToaster, toast } from '@ui-sdk/vue/toast';
 export { default as Toast } from './toast.vue';
 export { default as ToastAction } from './toast-action.vue';
 export { default as ToastClose } from './toast-close.vue';

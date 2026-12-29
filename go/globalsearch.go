@@ -3,21 +3,24 @@ package halogen
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/middleware"
 	"go.laravel.com/model"
 	"go.laravel.com/routing"
+	"go.laravel.com/task"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/safeurl"
 	"halogenhq.dev/halogen/schema"
@@ -27,10 +30,13 @@ import (
 // resource's records, under its navigation label, or a provider's results,
 // under its label. It names the one or the other.
 type GlobalSearchGroup struct {
-	Resource string               `json:"resource,omitzero"`
-	Provider string               `json:"provider,omitzero"`
-	Label    string               `json:"label"`
-	Results  []GlobalSearchResult `json:"results"`
+	Resource string `json:"resource,omitzero"`
+	Provider string `json:"provider,omitzero"`
+	Label    string `json:"label"`
+	// AllResultsURL opens the resource's list with the same search, when the
+	// list finds more than Results by the same columns.
+	AllResultsURL string               `json:"allResultsUrl,omitzero"`
+	Results       []GlobalSearchResult `json:"results"`
 }
 
 // GlobalSearchResult is exactly what a resource shows of a matching record.
@@ -62,16 +68,18 @@ type globalSearch struct {
 	limit   *int
 	order   int
 	split   *bool
-	modify  func(query rows.Rows, text string) rows.Rows
+	ranks   bool
+	modify  func(ctx context.Context, query rows.Rows, text string) rows.Rows
 	details func(ctx context.Context, record any) []GlobalSearchDetail
 	title   func(ctx context.Context, record any) string
-	url     func(record any) string
+	url     func(ctx context.Context, record any) (string, error)
 	actions func(ctx context.Context, record any) ([]GlobalSearchAction, error)
 	parent  bind.Relation
 }
 
 // GloballySearchableAttributes opts the resource into the palette. Each
-// pointer names a field of the probe, as in return []any{&p.Title, &p.Excerpt}.
+// pointer names a field of the probe, or a text field of a belongs-to
+// relationship's record, as in return []any{&p.Title, &p.Author.Name}.
 func (r *Resource[M, U]) GloballySearchableAttributes(fields func(*M) []any) *Resource[M, U] {
 	r.engine.search.fields = nil
 	if fields != nil {
@@ -80,33 +88,30 @@ func (r *Resource[M, U]) GloballySearchableAttributes(fields func(*M) []any) *Re
 	return r
 }
 
-type searchRelation func(*bind.Probe) (bind.RelatedColumn, error)
+// The related text column that ptr names through a belongs-to relationship, and whether it names one.
+func searchedRelation(probe *bind.Probe, ptr any) (bind.RelatedColumn, bool, error) {
+	named, name, err := probe.Related(ptr)
+	if named == nil || err != nil {
+		return bind.RelatedColumn{}, named != nil, err
+	}
+	relation, err := probe.Relation(named)
+	if err != nil {
+		return bind.RelatedColumn{}, true, err
+	}
+	if relation.Kind != "belongs_to" {
+		return bind.RelatedColumn{}, true, fmt.Errorf("the global search looks through a belongs_to relationship, but %s is a %s", relation.Name, relation.Kind)
+	}
+	field, err := bind.ColumnOf(relation.Related, name)
+	if err != nil {
+		return bind.RelatedColumn{}, true, err
+	}
+	if bind.ValueType(field.Type).Kind() != reflect.String {
+		return bind.RelatedColumn{}, true, fmt.Errorf("the global search looks in text, but the %s column of %s is a %s", name, relation.Name, field.Type)
+	}
+	column, err := probe.RelatedColumnOf(relation, name)
+	column.Text = true
 
-// GlobalSearchRelationship names a text column of a belongs-to relation
-// alongside the model's fields in GloballySearchableAttributes.
-func GlobalSearchRelationship[R, V any](relation **R, field func(*R) *V) any {
-	return searchRelation(func(probe *bind.Probe) (bind.RelatedColumn, error) {
-		rel, err := probe.Relation(relation)
-		if err != nil {
-			return bind.RelatedColumn{}, err
-		}
-		if rel.Kind != "belongs_to" {
-			return bind.RelatedColumn{}, fmt.Errorf("global search needs a belongs-to relation, got %s", rel.Name)
-		}
-		related, p := bind.NewProbe[R]()
-		col, err := related.Resolve(field(p))
-		if err != nil {
-			return bind.RelatedColumn{}, err
-		}
-		typ := col.Type
-		if typ.Kind() == reflect.Pointer {
-			typ = typ.Elem()
-		}
-		if typ.Kind() != reflect.String {
-			return bind.RelatedColumn{}, fmt.Errorf("global search needs a text column on %s", rel.Name)
-		}
-		return bind.RelatedColumn{Relation: rel.Name, Kind: rel.Kind, Table: related.Table(), Key: rel.OwnerKey, Owner: probe.Table(), ForeignKey: rel.ForeignKey, Column: col.Column, Text: true}, nil
-	})
+	return column, true, err
 }
 
 // GlobalSearchResultsLimit sets the maximum number of matches, ten by
@@ -134,13 +139,22 @@ func (r *Resource[M, U]) WithoutSplitGlobalSearchTerms() *Resource[M, U] {
 	return r
 }
 
-// ModifyGlobalSearchQueryFunc tunes the scoped query, for example to load
-// the relations that a result's details read.
-func (r *Resource[M, U]) ModifyGlobalSearchQueryFunc(modify func(*model.Builder[M], string) *model.Builder[M]) *Resource[M, U] {
+// RankGlobalSearchResults puts a record that has exactly the search in one of
+// the columns first, then one with a column that starts with it. The database
+// reads every match to compare them.
+func (r *Resource[M, U]) RankGlobalSearchResults() *Resource[M, U] {
+	r.engine.search.ranks = true
+	return r
+}
+
+// ModifyGlobalSearchQueryFunc tunes the scoped query for the request on ctx
+// and the text that it searches for, for example to load the relations that
+// a result's details read.
+func (r *Resource[M, U]) ModifyGlobalSearchQueryFunc(modify func(ctx context.Context, query *model.Builder[M], search string) (*model.Builder[M], error)) *Resource[M, U] {
 	r.engine.search.modify = nil
 	if modify != nil {
-		r.engine.search.modify = func(query rows.Rows, text string) rows.Rows {
-			return query.Scope(rows.Narrowed(func(b *model.Builder[M]) *model.Builder[M] { return modify(b, text) }))
+		r.engine.search.modify = func(ctx context.Context, query rows.Rows, text string) rows.Rows {
+			return query.Scope(rows.NarrowedOr(func(b *model.Builder[M]) (*model.Builder[M], error) { return modify(ctx, b, text) }))
 		}
 	}
 	return r
@@ -162,9 +176,11 @@ func (r *Resource[M, U]) GlobalSearchResultTitleFunc(title func(context.Context,
 	return r
 }
 
-// GlobalSearchResultURLFunc replaces a result's link when it returns a URL.
-func (r *Resource[M, U]) GlobalSearchResultURLFunc(link func(*M) string) *Resource[M, U] {
-	r.engine.search.url = valueOver(link)
+// GlobalSearchResultURLFunc links a result to the URL that link returns, or to
+// the record's own page where it returns none. A record that the user may view
+// is a result by that URL without a page of its own too.
+func (r *Resource[M, U]) GlobalSearchResultURLFunc(link func(ctx context.Context, record *M) (string, error)) *Resource[M, U] {
+	r.engine.search.url = readOver(link)
 	return r
 }
 
@@ -180,7 +196,7 @@ func (r *resource) bootSearch(probe *bind.Probe) []error {
 		s.parent, _ = r.nested.relationship(probe)
 	}
 	if s.fields == nil {
-		if s.limit != nil || s.order != 0 || s.details != nil || s.title != nil || s.modify != nil || s.url != nil || s.actions != nil || s.split != nil {
+		if s.limit != nil || s.order != 0 || s.details != nil || s.title != nil || s.modify != nil || s.url != nil || s.actions != nil || s.split != nil || s.ranks {
 			return []error{fmt.Errorf("set GloballySearchableAttributes before configuring the global search")}
 		}
 		return nil
@@ -189,14 +205,18 @@ func (r *resource) bootSearch(probe *bind.Probe) []error {
 	if s.limit != nil && *s.limit < 1 {
 		problems = append(problems, fmt.Errorf("GlobalSearchResultsLimit must be positive"))
 	}
-	for _, ptr := range s.fields(probe) {
-		if relation, ok := ptr.(searchRelation); ok {
-			col, err := relation(probe)
-			if err != nil {
-				problems = append(problems, fmt.Errorf("GloballySearchableAttributes: %w", err))
-				continue
-			}
-			if shown, ok := r.list.Related[col.Relation+"__"+col.Column]; ok {
+	fields, err := bind.Declared(func() ([]any, error) { return s.fields(probe), nil })
+	if err != nil {
+		return append(problems, callsite.Within("GloballySearchableAttributes", err))
+	}
+	for _, ptr := range fields {
+		col, isRelated, err := searchedRelation(probe, ptr)
+		if err != nil {
+			problems = append(problems, callsite.Within("GloballySearchableAttributes", err))
+			continue
+		}
+		if isRelated {
+			if shown, ok := r.resolved.list.Related[col.Relation+"__"+col.Column]; ok {
 				col.Exact = shown.Exact
 			}
 			s.related = append(s.related, col)
@@ -204,10 +224,10 @@ func (r *resource) bootSearch(probe *bind.Probe) []error {
 		}
 		f, err := probe.Resolve(ptr)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("GloballySearchableAttributes: %w", err))
+			problems = append(problems, callsite.Within("GloballySearchableAttributes", err))
 			continue
 		}
-		if r.ownerField != nil && f.Column == r.ownerField.Column {
+		if r.resolved.ownerField != nil && f.Column == r.resolved.ownerField.Column {
 			problems = append(problems, fmt.Errorf("leave the tenant column %s out of GloballySearchableAttributes", f.Column))
 		}
 		s.columns = append(s.columns, f.Column)
@@ -229,91 +249,129 @@ type foundRecord struct {
 	record   any
 }
 
-func (r *resource) searchRecords(ctx context.Context, text string) ([]foundRecord, error) {
+// searchRecords returns the records that the search finds, and the query string of the list with the same search when it
+// has more, "" when it hasn't or searches another way.
+func (r *resource) searchRecords(ctx context.Context, text string) ([]foundRecord, string, error) {
 	if r.search.fields == nil || strings.TrimSpace(strings.ReplaceAll(text, `"`, "")) == "" {
-		return nil, nil
+		return nil, "", nil
 	}
 	if ok, err := isAllowed(r.authorizeViewAny(ctx)); !ok {
-		return nil, err
+		return nil, "", err
 	}
 	table, err := r.tableFor(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	list, hidden := table.list, table.hidden
 	s := &r.search
 	searched := *list
 	searched.Searchable = slices.DeleteFunc(slices.Clone(s.columns), func(name string) bool { return slices.Contains(hidden, name) })
-	searched.SearchRelated = slices.DeleteFunc(slices.Clone(s.related), func(c bind.RelatedColumn) bool {
+	searched.SearchRelated = slices.DeleteFunc(list.Shown(s.related), func(c bind.RelatedColumn) bool {
 		return slices.Contains(hidden, c.Name()) || r.keptOut(ctx).Holds(c.Name())
 	})
 	if len(searched.Searchable)+len(searched.SearchRelated) == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	if searched.SearchMode == schema.SearchModeEngine && (len(hidden) > 0 || !slices.Equal(searched.Searchable, list.Searchable)) {
 		searched.SearchMode = schema.SearchModeContains
 	}
 	terms := text
 	panel, _ := ctx.Value(panelKey{}).(*panel)
-	if (s.split != nil && !*s.split) || (s.split == nil && panel != nil && panel.palette.withoutSplit) {
-		terms = `"` + strings.ReplaceAll(text, `"`, "") + `"`
+	if s.split != nil {
+		searched.WholeSearch = !*s.split
+	} else if panel != nil && panel.palette.withoutSplit {
+		searched.WholeSearch = true
+	}
+	if searched.WholeSearch {
+		terms = strings.ReplaceAll(text, `"`, "")
 	}
 	narrow := func(b rows.Rows) rows.Rows {
 		b = r.underParents(ctx, b)
 		if s.modify == nil {
 			return b
 		}
-		return s.modify(b, text)
+		return s.modify(ctx, b, text)
 	}
 	limit := 10
 	if s.limit != nil {
 		limit = *s.limit
 	}
-	records, err := bind.Found(ctx, r.scoped(ctx), searched.Searched(), terms, r.keyColumn, narrow, limit)
+	reading, span := newTrace(r, "global_search").span(ctx, "query")
+	records, err := bind.Found(reading, r.scoped(ctx), searched.Searched(), terms, r.resolved.keyColumn, narrow, s.ranks, limit+1)
+	span.End()
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	all := ""
+	if len(records) > limit {
+		records = records[:limit]
+		if r.nested == nil && list.FindsLike(text, searched.Searched(), terms) {
+			all, _ = list.QueryOfAll(text)
+		}
 	}
 	var found []foundRecord
 	for _, record := range records {
 		resource, err := r.forParent(ctx, record)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if resource != nil {
 			found = append(found, foundRecord{resource, record})
 		}
 	}
 
-	return found, nil
+	return found, all, nil
 }
 
-func (r *resource) searchGlobally(ctx context.Context, text string) ([]GlobalSearchResult, error) {
-	found, err := r.searchRecords(ctx, text)
+func (r *resource) searchGlobally(ctx context.Context, text string) (GlobalSearchGroup, error) {
+	found, all, err := r.searchRecords(ctx, text)
 	if err != nil {
-		return nil, err
+		return GlobalSearchGroup{}, err
 	}
-	var results []GlobalSearchResult
+	group := GlobalSearchGroup{Resource: r.labels.Slug, Label: r.Labels().In(ctx).NavigationLabel}
 	for _, one := range found {
 		result, err := one.resource.searchResult(ctx, one.record)
 		if err != nil {
-			return nil, err
+			return GlobalSearchGroup{}, err
 		}
 		if result != nil {
-			results = append(results, *result)
+			group.Results = append(group.Results, *result)
 		}
 	}
+	if all != "" {
+		list, err := pageURL(ctx, r, "index", "")
+		if err != nil {
+			return GlobalSearchGroup{}, err
+		}
+		group.AllResultsURL = list + "?" + all
+	}
 
-	return results, nil
+	return group, nil
 }
 
 func (r *resource) searchResult(ctx context.Context, record any) (*GlobalSearchResult, error) {
+	s := &r.search
 	location, err := r.openURL(ctx, record)
-	if err != nil || location == "" {
+	if err != nil {
 		return nil, err
 	}
-	s := &r.search
+	if location == "" {
+		if s.url == nil {
+			return nil, nil
+		}
+		if reached, err := r.reaches(ctx, record); !reached {
+			return nil, err
+		}
+	}
 	if s.url != nil {
-		location = cmp.Or(s.url(record), location)
+		replaced, err := s.url(ctx, record)
+		if err != nil {
+			return nil, err
+		}
+		location = cmp.Or(replaced, location)
+	}
+	if location == "" {
+		return nil, nil
 	}
 	if !safeurl.IsSafe(location) {
 		laravel.Report(ctx, fmt.Errorf("halogen: %s returned an unsafe global search URL", r.labels.Slug))
@@ -365,8 +423,8 @@ func (p *Panel[U]) WithoutSplitGlobalSearchTerms() *Panel[U] {
 // GlobalSearchDebounce sets how long the palette waits after a keystroke.
 func (p *Panel[U]) GlobalSearchDebounce(delay time.Duration) *Panel[U] {
 	p.engine.checks.sets("GlobalSearchDebounce")
-	if delay < 0 || delay > 5*time.Second {
-		p.engine.checks.problem(fmt.Errorf("GlobalSearchDebounce must be between zero and five seconds"))
+	if delay < 0 {
+		p.engine.checks.problem(errors.New("GlobalSearchDebounce cannot be negative"))
 	}
 	p.engine.palette.debounce = &delay
 	return p
@@ -409,13 +467,34 @@ func (p *panel) globalSearch(r *web.Request) *web.Response {
 	}
 	groups := []GlobalSearchGroup{}
 	if text != "" {
-		var err error
-		groups, err = p.searchGroups(r, text, p.searched(), p.palette.providers)
+		// The route passes the panel's own gate alone.
+		searched, err := p.subscribedTo(r, p.searched())
+		if err != nil {
+			return web.Fail(err)
+		}
+		groups, err = p.searchGroups(r, text, searched, p.palette.providers)
 		if err != nil {
 			return web.Fail(err)
 		}
 	}
 	return web.JSON(groups).WithHeader("Cache-Control", "no-store")
+}
+
+// subscribedTo leaves out of resources those that need a subscription which ctx's tenant lacks.
+func (p *panel) subscribedTo(ctx context.Context, resources []*resource) ([]*resource, error) {
+	var open []*resource
+	for _, resource := range resources {
+		err := p.refusesUnsubscribed(ctx, resource, bind.Operation{Kind: bind.OperationSearch})
+		if web.StatusOf(err) == http.StatusPaymentRequired {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		open = append(open, resource)
+	}
+
+	return open, nil
 }
 
 // The resources that the global search reads: a clone beside its resource shows the same records again.
@@ -436,10 +515,8 @@ func (p *panel) searchGroups(ctx context.Context, text string, searched []*resou
 	byOrder := slices.SortedStableFunc(slices.Values(searched), func(a, b *resource) int { return cmp.Compare(a.search.order, b.search.order) })
 	var searches []search[GlobalSearchGroup]
 	for _, resource := range byOrder {
-		labels := resource.Labels()
-		searches = append(searches, search[GlobalSearchGroup]{"resource", labels.Slug, func(ctx context.Context) (GlobalSearchGroup, error) {
-			results, err := resource.searchGlobally(ctx, text)
-			return GlobalSearchGroup{Resource: labels.Slug, Label: labels.In(ctx).NavigationLabel, Results: results}, err
+		searches = append(searches, search[GlobalSearchGroup]{"resource", resource.Labels().Slug, func(ctx context.Context) (GlobalSearchGroup, error) {
+			return resource.searchGlobally(ctx, text)
 		}})
 	}
 	for _, provider := range providers {
@@ -461,32 +538,21 @@ type search[T any] struct {
 // searchAll answers what the searches find, in their order, four of them at once. One that runs over the two seconds
 // that they share finds nothing.
 func searchAll[T any](ctx context.Context, searches []search[T]) ([]T, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	found := make([]T, len(searches))
-	failures := make([]error, len(searches))
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, 4)
-	for i, search := range searches {
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			result, err := search.find(ctx)
-			if ctx.Err() == context.DeadlineExceeded {
-				slog.WarnContext(ctx, "Global search timed out", search.kind, search.name)
-				return
-			}
-			found[i], failures[i] = result, err
-		})
-	}
-	wg.Wait()
-	for _, err := range failures {
-		if err != nil {
-			return nil, err
-		}
-	}
+	deadline := time.Now().Add(2 * time.Second)
 
-	return found, nil
+	return task.Map(ctx, searches, 4, func(ctx context.Context, search search[T]) (T, error) {
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		// A panic of a search that ran out of time is no failure either.
+		found, err := task.Go(ctx, search.find).Wait()
+		if ctx.Err() == context.DeadlineExceeded {
+			slog.WarnContext(ctx, "Global search timed out", search.kind, search.name)
+			var nothing T
+			return nothing, nil
+		}
+
+		return found, err
+	})
 }
 
 func (r *resource) scopedKeys(ctx context.Context, column string) any {

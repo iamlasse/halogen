@@ -9,10 +9,14 @@ import {
 } from '@inertiajs/core';
 import { createValidator, type ValidationConfig } from 'laravel-precognition';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Component, FormAction } from './contract.gen';
+import type { Component, FormAction, SaveButton } from './contract.gen';
+import { optionParent } from './form-around';
+import { isHidden } from './form-layout';
 import { createFormSession, type FormSessionOptions } from './form-session';
 import { translator } from './i18n';
 import { endSession } from './session-ended';
+import { shownPanel } from './toast';
+import { isVisitingConfirmation } from './writes';
 
 const inFlight = vi.hoisted(() => ({ writing: false, visiting: false, listeners: new Set<() => void>() }));
 
@@ -27,6 +31,8 @@ vi.mock('./writes', async (original) => ({
 }));
 
 vi.mock('./session-ended', () => ({ endSession: vi.fn() }));
+
+vi.mock('./toast', async (original) => ({ ...(await original<typeof import('./toast')>()), shownPanel: vi.fn() }));
 
 type FakeValidator = {
     validate: ReturnType<typeof vi.fn>;
@@ -224,6 +230,144 @@ describe('a form session', () => {
         expect(form().errors).toEqual({ title: 'Invalid' });
         session.setErrors({ title: 'Required' });
         expect(form().errors).toEqual({ title: 'Required' });
+    });
+});
+
+describe("a changed field's error", () => {
+    const errors = { title: 'Required', slug: 'Required', notes: 'Too short' };
+    const post = [text('title'), text('slug', { deriveFrom: { field: 'title', using: 'slug' } }), text('notes')];
+
+    it('goes, with the errors of the fields that follow it, and leaves the others', () => {
+        const { session, form } = open({ components: post });
+        session.setErrors(errors);
+        session.setValue('title', '');
+        expect(form().errors).toEqual(errors);
+        session.setValue('title', 'Hello');
+        expect(form().values.slug).toBe('hello');
+        expect(form().errors).toEqual({ notes: 'Too short' });
+    });
+
+    it('goes where the page brought it, until the page brings another', () => {
+        const options = { components: post, operation: 'create', t, notify } as const;
+        const { session, form } = open({ ...options, errors });
+        session.setValue('notes', 'Longer');
+        session.setOptions({ ...options, errors: { ...errors } });
+        expect(form().errors).toEqual({ title: 'Required', slug: 'Required' });
+        session.setOptions({ ...options, errors: { notes: 'Too long' } });
+        expect(form().errors).toEqual({ notes: 'Too long' });
+    });
+
+    it('stays until the answer for a field that the server validates as the user leaves it', () => {
+        const components = [text('title', { liveValidation: true })];
+        const { session, form } = open({ components, endpoint: { method: 'post', url: '/admin/posts' } });
+        session.setErrors({ title: 'Required' });
+        session.setValue('title', 'Hello');
+        expect(form().errors).toEqual({ title: 'Required' });
+        const modal = open({ components, endpoint: { method: 'post', url: '/x', wrap: (input) => ({ input }) } });
+        modal.session.setErrors({ title: 'Required' });
+        modal.session.setValue('title', 'Hello');
+        expect(modal.form().errors).toEqual({});
+    });
+
+    it("goes in the locale that the user types in, and leaves the other locales'", () => {
+        const { session, form } = open({
+            components: [text('title', { translatable: true })],
+            locales: {
+                available: [
+                    { code: 'en', label: 'English' },
+                    { code: 'vi', label: 'Vietnamese' },
+                ],
+                active: 'en',
+            },
+        });
+        session.setErrors({ 'title.en': 'Required', 'title.vi': 'Required' });
+        session.setValue('title', 'Hello');
+        expect(form().errors).toEqual({ 'title.vi': 'Required' });
+    });
+
+    it("goes for an item's field alone, and moves with the item", () => {
+        const list = { component: 'Repeater', name: 'speakers', label: 'Speakers', required: false };
+        const { session, form } = open({
+            components: [{ ...list, children: [text('name'), text('role')] }] as Component[],
+            record: { speakers: [{ name: '' }, { name: '' }] },
+        });
+        const first = { 'speakers.0.name': 'Required', 'speakers.0.role': 'Required' };
+        session.setErrors({ speakers: 'Too few', ...first, 'speakers.1.name': 'Taken' });
+        session.item('speakers', 0).setValue('name', 'An');
+        expect(form().errors).toEqual({ 'speakers.0.role': 'Required', 'speakers.1.name': 'Taken' });
+        session.moveItems('speakers', [1, 0]);
+        expect(form().errors).toEqual({ 'speakers.1.role': 'Required', 'speakers.0.name': 'Taken' });
+        session.moveItems('speakers', [1]);
+        expect(form().errors).toEqual({ 'speakers.0.role': 'Required' });
+    });
+});
+
+describe('what an item reads of the forms around it', () => {
+    const online = (field: string) => ({ op: 'isTrue', field });
+    const seats = {
+        component: 'Repeater',
+        name: 'seats',
+        label: 'Seats',
+        required: false,
+        children: [text('row', { disabledWhen: online('../../online') })],
+    };
+    const meetup = {
+        components: [
+            text('title', { translatable: true }),
+            { component: 'Toggle', name: 'online', label: 'Online', required: false },
+            {
+                component: 'Repeater',
+                name: 'rooms',
+                label: 'Rooms',
+                required: false,
+                children: [
+                    text('floor', { hiddenWhen: online('../online') }),
+                    text('note', { requiredWhen: { op: 'eq', field: '../title', value: 'Rust' } }),
+                    { component: 'Section', heading: 'Seats', visibleWhen: online('../online'), children: [seats] },
+                ],
+            },
+        ] as unknown as Component[],
+        operation: 'edit',
+        record: { title: { en: 'Rust', vi: 'Go' }, online: false, rooms: [{ seats: [{}] }] },
+        locales: {
+            available: [
+                { code: 'en', label: 'English' },
+                { code: 'vi', label: 'Vietnamese' },
+            ],
+            active: 'vi',
+        },
+    } satisfies Partial<FormSessionOptions>;
+
+    it('settles its conditions, and those of an item in it, over what the forms submit', () => {
+        const { session } = open(meetup);
+        const room = session.item('rooms', 0);
+        const seat = room.item('seats', 0);
+        const section = meetup.components[2] as { children: Component[] };
+        const states = () => [
+            room.getField('floor').state.hidden,
+            isHidden(section.children[2], room, 'edit'),
+            seat.getField('row').state.disabled,
+        ];
+        expect(states()).toEqual([false, true, false]);
+        expect(room.getField('note').state.required).toBe(true);
+        session.setValue('online', true);
+        expect(states()).toEqual([true, false, true]);
+    });
+
+    it('settles again only once something that it reads changes', () => {
+        const { session } = open(meetup);
+        const { states } = session.item('rooms', 0).getSnapshot();
+        session.setErrors({ online: 'Required' });
+        expect(session.item('rooms', 0).getSnapshot().states).toBe(states);
+        session.setValue('online', true);
+        expect(session.item('rooms', 0).getSnapshot().states).not.toBe(states);
+    });
+
+    it('finds the field that its options depend on, and its label', () => {
+        const { session } = open(meetup);
+        const seat = session.item('rooms', 0).item('seats', 0);
+        expect(optionParent(seat.getSnapshot(), '../../online')).toEqual({ value: false, label: 'Online' });
+        expect(optionParent(seat.getSnapshot(), 'row')).toEqual({ value: '', label: 'row' });
     });
 });
 
@@ -450,6 +594,37 @@ describe("a session's live fields", () => {
         expect(form().values).toMatchObject({ capacity: 30, notes: 'Bring a badge' });
     });
 
+    it("keeps a field's change that still waits when another field changes", async () => {
+        vi.useFakeTimers();
+        const { session, form } = open({ components: meetup, live });
+        session.setValue('venue', 'Toong');
+        session.updateState('venue', 500);
+        session.updateState('capacity');
+        expect(asked.map(({ config }) => config.data)).toMatchObject([
+            { field: 'capacity', state: { venue: 'Toong' } },
+        ]);
+        await asked[0].answer({});
+        vi.advanceTimersByTime(500);
+        expect(asked[1].config.data).toMatchObject({ field: 'venue' });
+        await asked[1].answer({ state: { capacity: 120 } });
+        expect(form().values).toMatchObject({ capacity: 120 });
+    });
+
+    it("sends a field's change once another field's is answered, with what that answer set", async () => {
+        const { session, form } = open({ components: meetup, live });
+        session.updateState('venue');
+        session.updateState('capacity');
+        session.updateState('notes');
+        expect(asked).toHaveLength(1);
+        await asked[0].answer({ state: { capacity: 120 } });
+        expect(asked).toHaveLength(2);
+        expect(asked[1].config.data).toMatchObject({ field: 'capacity', state: { capacity: 120 } });
+        await asked[1].refuse(500, 'Failed');
+        expect(asked[2].config.data).toMatchObject({ field: 'notes' });
+        await asked[2].answer({ state: { notes: 'Bring a badge' } });
+        expect(form().values).toMatchObject({ capacity: 120, notes: 'Bring a badge' });
+    });
+
     it('waits for a write before it sends a change', () => {
         const { session } = open({ components: meetup, live });
         inFlight.writing = true;
@@ -562,6 +737,35 @@ describe("a session's save", () => {
         expect(form().errors).toEqual({ title: 'Required' });
     });
 
+    it.each([
+        ['offline', false],
+        ['unreachable', true],
+    ])('keeps a save that the network dropped as %s, and sends it again with the latest values', (failure, onLine) => {
+        vi.stubGlobal('navigator', { onLine });
+        const { session, form } = open({ components: post });
+        session.setValue('title', 'Hello');
+        session.submit('post', '/admin/posts?_another=1');
+        visits[0].options.onNetworkError?.(new Error('dropped'));
+        visits[0].options.onFinish?.({} as never);
+        expect(form().failure).toBe(failure);
+        session.setValue('title', 'Hello, world');
+        session.retry();
+        expect(visits[1]).toMatchObject({ url: '/admin/posts?_another=1', data: { title: 'Hello, world' } });
+        expect(form().failure).toBeNull();
+    });
+
+    it('says that the server refused a save, and nothing of one that landed', async () => {
+        const { session, form } = open({ components: post });
+        session.submit('post', '/admin/posts');
+        await land(visits[0], page({}, { toasts: [{ status: 'danger', title: 'Not yours' }] }));
+        expect(form().failure).toBe('refused');
+        session.retry();
+        await land(visits[1], page({}));
+        expect(form().failure).toBeNull();
+        session.retry();
+        expect(visits).toHaveLength(2);
+    });
+
     it('starts over from the record as saved, and keeps what the user typed while the autosave ran', async () => {
         vi.useFakeTimers();
         const { session, form } = open({
@@ -583,6 +787,51 @@ describe("a session's save", () => {
         expect(visits[1].data).toMatchObject({ version: 2 });
     });
 
+    it('starts over from the record as saved, and keeps what the user typed while the save ran', async () => {
+        const { session, form } = open({ components: post, operation: 'edit', record });
+        session.setValue('title', 'Hello, world');
+        session.submit('patch', '/admin/posts/1');
+        session.setValue('excerpt', 'Short, and more');
+        await land(visits[0], page({ record: { title: 'Hello, World', excerpt: 'Short', version: 2 } }));
+        expect(form().values).toEqual({ title: 'Hello, World', excerpt: 'Short, and more' });
+        expect(form().isDirty).toBe(true);
+        session.submit('patch', '/admin/posts/1');
+        expect(visits[1].data).toEqual({ title: 'Hello, World', excerpt: 'Short, and more', version: 2 });
+    });
+
+    it("saves nothing again on its own that the user's save was refused, until the next change", async () => {
+        vi.useFakeTimers();
+        const { session } = open({
+            components: post,
+            operation: 'edit',
+            record,
+            endpoint: { method: 'patch', url: '/p/1' },
+            autosave: { delay: 1000 },
+        });
+        session.setValue('title', '');
+        session.submit('patch', '/admin/posts/1');
+        visits[0].options.onStart?.({} as never);
+        visits[0].options.onError?.({ title: 'Required.' });
+        visits[0].options.onFinish?.({} as never);
+        vi.advanceTimersByTime(2000);
+        expect(visits).toHaveLength(1);
+        session.setValue('title', 'Hello, world');
+        vi.advanceTimersByTime(1000);
+        expect(visits.map(({ url }) => url)).toEqual(['/admin/posts/1', '/p/1?_autosave=1']);
+    });
+
+    it('counts what the user typed while the save of a form without a record ran as changed', async () => {
+        const { session, form } = open({ components: post });
+        session.setValue('title', 'Hello');
+        session.submit('patch', '/admin/settings');
+        session.setValue('title', 'Hello, world');
+        await land(visits[0], page({}));
+        expect(form().values.title).toBe('Hello, world');
+        expect(form().isDirty).toBe(true);
+        session.setValue('title', 'Hello');
+        expect(form().isDirty).toBe(false);
+    });
+
     it("saves a section's fields alone and keeps the user's changes to the others", async () => {
         const fields = [text('name'), text('password', { type: 'password' })];
         const { session, form } = open({
@@ -600,6 +849,183 @@ describe("a session's save", () => {
         });
         await land(visits[0], page({ record: { name: 'Tess', version: 2 } }));
         expect(form().values).toEqual({ name: 'Tessa', password: '' });
+    });
+
+    it('keeps what the user typed while a section saved when the save conflicts, and saves the section again', async () => {
+        const { session } = open({
+            components: post,
+            operation: 'edit',
+            record,
+            endpoint: { method: 'patch', url: '/p/1' },
+        });
+        session.setValue('title', 'Mine');
+        session.saveAlone(['title']);
+        session.setValue('title', 'Mine, and more');
+        session.setValue('excerpt', 'Typed meanwhile');
+        await land(visits[0], page({}, { conflict: { theirs: { title: 'Hello', excerpt: 'Short' }, version: 2 } }));
+        expect(session.getSnapshot().values).toEqual({ title: 'Mine, and more', excerpt: 'Typed meanwhile' });
+        expect(visits[1].data).toEqual({ title: 'Mine, and more', version: 2 });
+    });
+
+    describe('with items that the user changes while it runs', () => {
+        const chapters = {
+            component: 'Repeater',
+            name: 'chapters',
+            label: 'Chapters',
+            required: false,
+            children: [text('title'), { component: 'FileUpload', name: 'cover', label: 'Cover', required: false }],
+        } as unknown as Component;
+        const one = { id: 1, title: 'One', cover: null };
+        const added = { title: 'Two', cover: 'token' };
+        const saved = { chapters: [one, { id: 2, title: 'Two', cover: 'covers/two.jpg' }], version: 2 };
+
+        // The autosave of a chapter that the user added goes, `edit` runs, and the save lands.
+        async function during(edit: (session: ReturnType<typeof open>['session']) => void) {
+            vi.useFakeTimers();
+            const { session, form } = open({
+                components: [chapters],
+                operation: 'edit',
+                record: { chapters: [one], version: 1 },
+                endpoint: { method: 'patch', url: '/p/1' },
+                autosave: { delay: 1000 },
+            });
+            session.moveItems('chapters', [0, -1]);
+            session.setValue('chapters', [one, added]);
+            vi.advanceTimersByTime(1000);
+            expect(visits[0].data.chapters).toEqual([one, added]);
+            edit(session);
+            await land(visits[0], page({ record: saved }));
+            return form().values.chapters;
+        }
+
+        it('gives an edited item its saved key and file', async () => {
+            const kept = await during((session) => session.setValue('chapters', [one, { ...added, title: 'Second' }]));
+            expect(kept).toEqual([one, { id: 2, title: 'Second', cover: 'covers/two.jpg' }]);
+        });
+
+        it('follows a moved item', async () => {
+            const kept = await during((session) => {
+                session.moveItems('chapters', [1, 0]);
+                session.setValue('chapters', [added, one]);
+            });
+            expect(kept).toEqual([saved.chapters[1], one]);
+        });
+
+        it('gives an item added before another no key', async () => {
+            const kept = await during((session) => {
+                session.moveItems('chapters', [-1, 0, 1]);
+                session.setValue('chapters', [{ title: 'Preface', cover: null }, one, added]);
+            });
+            expect(kept).toEqual([{ title: 'Preface', cover: null }, one, saved.chapters[1]]);
+        });
+
+        it('leaves out a deleted item', async () => {
+            const kept = await during((session) => {
+                session.moveItems('chapters', [1]);
+                session.setValue('chapters', [added]);
+            });
+            expect(kept).toEqual([saved.chapters[1]]);
+        });
+    });
+
+    it("replaces an upload's token in a text that the user goes on typing", async () => {
+        vi.useFakeTimers();
+        const body = { component: 'MarkdownEditor', name: 'body', label: 'Body', required: false } as Component;
+        const { session, form } = open({
+            components: [body],
+            operation: 'edit',
+            record: { body: '', version: 1 },
+            endpoint: { method: 'patch', url: '/p/1' },
+            autosave: { delay: 1000 },
+        });
+        session.setValue('body', 'See ![a](token)');
+        vi.advanceTimersByTime(1000);
+        session.setValue('body', 'See ![a](token) and');
+        await land(visits[0], page({ record: { body: 'See ![a](/storage/a.jpg)', version: 2 } }));
+        expect(form().values.body).toBe('See ![a](/storage/a.jpg) and');
+    });
+});
+
+describe("a session's save buttons", () => {
+    const publish: SaveButton = { name: 'publish', label: 'Publish', values: { status: 'live' } };
+    const components = [
+        text('title'),
+        text('status', { default: 'draft' }),
+        text('slug', { disabledWhen: { op: 'eq', field: 'status', value: 'live' } }),
+        text('excerpt', { visibleWhen: { op: 'eq', field: 'status', value: 'live' } }),
+    ];
+    const endpoint = { method: 'patch' as const, url: '/admin/posts/1?tab=mine' };
+    const record = { title: 'Rust', status: 'draft', slug: 'rust', excerpt: null, version: 3 };
+    const names = (form: { saveButtons: SaveButton[] }) => form.saveButtons.map(({ name }) => name);
+
+    it("sends the form's own values and those of the fields that the button opens", () => {
+        const { session } = open({ operation: 'edit', record, components, endpoint, saveButtons: [publish] });
+
+        session.setValue('slug', 'rust-1');
+        session.saveWith(publish);
+        expect(visits[0]).toMatchObject({
+            method: 'patch',
+            url: '/admin/posts/1?tab=mine&_button=publish',
+            data: { title: 'Rust', status: 'draft', slug: 'rust-1', excerpt: '', version: 3 },
+        });
+    });
+
+    it('shows what a refused save asks for, and keeps the values, until another answer', async () => {
+        const { session, form } = open({ operation: 'edit', record, components, endpoint, saveButtons: [publish] });
+
+        expect(form().states.get('excerpt')?.hidden).toBe(true);
+        session.saveWith(publish);
+        visits[0].options.onError?.({ excerpt: 'Required' }, {} as never);
+        visits[0].options.onFinish?.({} as never);
+        expect(form().states.get('excerpt')?.hidden).toBe(false);
+        expect(form().states.get('slug')?.disabled).toBe(false);
+        expect(form().values.status).toBe('draft');
+        expect(names(form())).toEqual(['publish']);
+
+        session.setValue('excerpt', 'Fast');
+        session.submit('patch', endpoint.url);
+        expect(visits[1].data).toEqual({ title: 'Rust', status: 'draft', slug: 'rust', version: 3 });
+        await visits[1].options.onSuccess?.(page({ record }), {} as never);
+        expect(form().states.get('excerpt')?.hidden).toBe(true);
+    });
+
+    it('goes again with the button after a save that overtook it, or that failed', async () => {
+        const { session } = open({ operation: 'edit', record, components, endpoint, saveButtons: [publish] });
+
+        session.saveWith(publish);
+        const conflict = { version: 4, theirs: { title: 'Rust 2', status: 'draft', slug: 'rust', excerpt: null } };
+        await visits[0].options.onSuccess?.(page({}, { conflict }), {} as never);
+        visits[0].options.onFinish?.({} as never);
+        expect(visits[1]).toMatchObject({ url: '/admin/posts/1?tab=mine&_button=publish', data: { version: 4 } });
+
+        visits[1].options.onNetworkError?.(new Error('Offline') as never);
+        visits[1].options.onFinish?.({} as never);
+        session.retry();
+        expect(visits[2].url).toBe('/admin/posts/1?tab=mine&_button=publish');
+    });
+
+    it('are those that would change the form, and whose fields the user may write', () => {
+        const saveButtons: SaveButton[] = [
+            publish,
+            { name: 'on-create', label: 'On create', values: { status: 'live' }, hiddenOn: ['edit'] },
+            { name: 'missing', label: 'Missing', values: { status: 'live', reviewer: 1 } },
+            { name: 'locked', label: 'Locked', values: { author: 'Ada' } },
+            { name: 'closing', label: 'Closing', values: { status: 'live', slug: 'x' } },
+            {
+                name: 'untitled',
+                label: 'Untitled',
+                values: { status: 'live' },
+                hiddenWhen: { op: 'filled', field: 'title' },
+            },
+        ];
+        const all = [...components, text('author', { disabledOn: ['edit'] })];
+        const { session, form } = open({ operation: 'edit', record, components: all, endpoint, saveButtons });
+
+        expect(names(form())).toEqual(['publish']);
+        session.setValue('title', '');
+        expect(names(form())).toEqual(['publish', 'untitled']);
+        session.setValue('status', 'live');
+        expect(names(form())).toEqual([]);
     });
 });
 
@@ -842,6 +1268,28 @@ describe("a session's actions", () => {
         expect(form().runningAction).toBeNull();
     });
 
+    it('visits the confirm page for an action that asks who runs it, with what the action sent', async () => {
+        const leaving: boolean[] = [];
+        vi.mocked(router.post).mockImplementation((url, data) => {
+            leaving.push(isVisitingConfirmation());
+            visits.push({ method: 'post', url: String(url), data: data as Visit['data'], options: {} });
+        });
+        const { session, form } = open({
+            components: fields,
+            actions: { url: '/admin/posts/form-actions', action: 'create', states: { publish: {} } },
+        });
+        session.setValue('title', 'Hello');
+        session.runAction({ name: 'publish' } as FormAction);
+        await asked[0].refuse(423, "Confirm it's you.");
+        expect(visits).toEqual([
+            { method: 'post', url: '/admin/posts/form-actions/publish', data: asked[0].config.data, options: {} },
+        ]);
+        expect(leaving).toEqual([true]);
+        expect(isVisitingConfirmation()).toBe(false);
+        expect(notify).not.toHaveBeenCalled();
+        expect(form().runningAction).toBeNull();
+    });
+
     it("saves once the action's answer applied", async () => {
         const { session } = open({
             components: fields,
@@ -854,5 +1302,36 @@ describe("a session's actions", () => {
         await asked[0].answer({ state: { status: 'published' } });
         expect(visits).toHaveLength(1);
         expect(visits[0].data).toEqual({ title: 'Hello', slug: '', status: 'published' });
+    });
+
+    describe('that requires a confirmation', () => {
+        const publish = { name: 'publish', requiresPasswordConfirmation: true } as FormAction;
+        const actions = { url: '/admin/posts/form-actions', action: 'create', states: { publish: {} } } as const;
+        beforeEach(() => {
+            const panel = { path: '/admin', locale: 'en', passwordConfirmationUrl: '/admin/confirm-password' };
+            vi.mocked(shownPanel).mockReturnValue(panel as never);
+        });
+        afterEach(() => void vi.mocked(shownPanel).mockReset());
+
+        it('saves once its answer applied, though the user saved while the server was asked who runs it', async () => {
+            const { session, form } = open({ components: fields, actions });
+            session.setValue('title', 'Hello');
+            session.runAction(publish);
+            session.submit('post', '/admin/posts');
+            expect(form().runningAction).toBe('publish');
+            await asked[0].answer({ confirmed: true });
+            expect(asked[1].config.url).toBe('/admin/posts/form-actions/publish');
+            expect(visits).toHaveLength(0);
+            await asked[1].answer({ state: { status: 'published' } });
+            expect(visits.map(({ data }) => data)).toEqual([{ title: 'Hello', slug: '', status: 'published' }]);
+        });
+
+        it('runs nothing once the form has left the page', async () => {
+            const { session } = open({ components: fields, actions });
+            session.runAction(publish);
+            stops.pop()?.();
+            await asked[0].answer({ confirmed: true });
+            expect(asked).toHaveLength(1);
+        });
     });
 });

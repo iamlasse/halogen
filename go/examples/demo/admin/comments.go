@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.laravel.com/db"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen"
@@ -19,7 +20,6 @@ import (
 	"halogenhq.dev/halogen/table"
 	"halogenhq.dev/halogen/widgets"
 
-	"demo/admin/newsroom"
 	"demo/events"
 	"demo/models"
 	"demo/policies"
@@ -44,9 +44,6 @@ func Comments() *Resource[models.Comment] {
 		return &schema.NavigationBadge{Label: strconv.Itoa(n), Color: schema.ColorWarning}, nil
 	}
 	return comments.
-		ModelLabel(newsroom.Words.Label("comments.model")).
-		PluralModelLabel(newsroom.Words.Label("comments.plural")).
-		NavigationLabel(newsroom.Words.Label("comments.navigation")).
 		TenantOwnershipRelationship(func(c *models.Comment) **models.Post { return &c.Post }).
 		SoftDeletes(func(c *models.Comment) **time.Time { return &c.DeletedAt }).
 		// Two moderators work the queue at once, and an edit never undoes a colleague's decision.
@@ -71,7 +68,7 @@ func Comments() *Resource[models.Comment] {
 			return api.NewReadAccess().BulkAction[ApproveSelected]().BulkAction[MarkSelectedAsSpam]()
 		}).
 		// A comment reads with its post, which its title names.
-		QueryFunc(func(_ context.Context, query *model.Builder[models.Comment], _ *models.User) *model.Builder[models.Comment] {
+		Scope(func(query *model.Builder[models.Comment]) *model.Builder[models.Comment] {
 			return query.With("post")
 		}).
 		RecordTitleAttribute(func(c *models.Comment) *string { return &c.AuthorName }).
@@ -80,13 +77,20 @@ func Comments() *Resource[models.Comment] {
 			return form.New(
 				// The magazine has thousands of posts, so a moderator searches
 				// them, or narrows their own table by author, section and date.
-				form.NewSelect(&c.PostID).Relationship(&c.Post, "title").Label(newsroom.Words.Label("comments.post")).Searchable().TableSelect().Required(),
-				form.NewTextInput(&c.AuthorName).Required().MaxLength(255),
-				form.NewTextInput(&c.AuthorEmail).Email().Required(),
-				form.NewMarkdownEditor(&c.Body).Required().MaxLength(10000).FileAttachmentsDirectory("comments").MaxHeight("32rem"),
-				form.NewSelect(&c.Status).EnumOptions(moderation...).Required(),
-				form.NewTextInput(&c.IPAddress).Label(newsroom.Words.Label("comments.ip_address")).ReadOnly(),
-			)
+				form.NewSelect(&c.PostID).Relationship(&c.Post, &c.Post.Title).Label("Post").Searchable().TableSelect().Required(),
+				form.NewTextInput(&c.AuthorName).Required().MaxLength(255).ColumnSpan(1),
+				form.NewTextInput(&c.AuthorEmail).Email().Required().ColumnSpan(1),
+				form.NewMarkdownEditor(&c.Body).Required().MaxLength(10000).
+					ToolbarButtons(
+						[]schema.MarkdownEditorTool{schema.MarkdownEditorToolBold, schema.MarkdownEditorToolItalic, schema.MarkdownEditorToolLink},
+						[]schema.MarkdownEditorTool{schema.MarkdownEditorToolBlockquote, schema.MarkdownEditorToolCodeBlock, schema.MarkdownEditorToolBulletList, schema.MarkdownEditorToolOrderedList},
+						[]schema.MarkdownEditorTool{schema.MarkdownEditorToolAttachFiles},
+						[]schema.MarkdownEditorTool{schema.MarkdownEditorToolUndo, schema.MarkdownEditorToolRedo},
+					).
+					FileAttachmentsDirectory("comments").MaxHeight("32rem"),
+				form.NewSelect(&c.Status).EnumOptions(moderation...).Required().ColumnSpan(1),
+				form.NewTextInput(&c.IPAddress).Label("IP address").ReadOnly().ColumnSpan(1),
+			).Columns(2)
 		}).
 		// The queue picks up new comments while a moderator works through it:
 		// a reader's comment as the website announces it, the other
@@ -95,23 +99,36 @@ func Comments() *Resource[models.Comment] {
 		// row's chevron opens the whole comment under it.
 		Table(func(c *models.Comment) *table.Table {
 			return table.New(
-				table.NewTextColumn(&c.AuthorName).Label(newsroom.Words.Label("comments.author")).Searchable().Description(&c.AuthorEmail).CardTitle(),
-				table.NewTextColumn(&c.Body).Searchable().Markdown().LineClamp(2).Grow().CardDescription(),
+				table.NewTextColumn(&c.AuthorName).Label("Author").Searchable().Description(&c.AuthorEmail).CardTitle(),
+				table.NewTextColumn(&c.Body).Searchable().Markdown().LineClamp(2).Grow().CardDescription().
+					Summarize(table.NewCount().Label("Comments")),
+				// What the comment answers, whose headline, stage and writer open
+				// beside it before a moderator approves it.
+				table.NewTextColumn(&c.Post.Title).Label("Post").Limit(40).
+					PeekFunc(func(p *models.Post) *entries.Peek {
+						return entries.NewPeek(&p.Excerpt, &p.Stage, &p.User.Name)
+					}).CardMeta(),
 				table.NewSelectColumn(&c.Status).EnumOptions(moderation...).DisabledFunc(func(c *models.Comment) bool { return c.DeletedAt != nil }).Width("8rem").CardMeta(),
-				table.NewTextColumn(&c.CreatedAt).Label(newsroom.Words.Label("comments.received")).Since().DateTimeTooltip().Sortable().CardMeta(),
+				// The groups name the day already, so a narrow list leaves the
+				// room to the comment.
+				table.NewTextColumn(&c.CreatedAt).Label("Received").Since().DateTimeTooltip().Sortable().VisibleFrom(schema.ContainerSize5XL).CardMeta(),
 			).RecordActionsPosition(schema.RecordActionsPositionBeforeColumns).Filters(
-				table.NewRelationshipSelectFilter(&c.Post, "title").Label(newsroom.Words.Label("comments.post")).Searchable(),
-				table.NewDateFilter(&c.CreatedAt).Label(newsroom.Words.Label("comments.received")).Time(),
-				table.NewTrashedFilter().Label(newsroom.Words.Label("comments.deleted")),
+				table.NewRelationshipSelectFilter(&c.Post, &c.Post.Title).Label("Post").Searchable(),
+				table.NewDateFilter(&c.CreatedAt).Label("Received").Time(),
+				table.NewTrashedFilter().Label("Deleted comments"),
 			).Tabs(
-				table.NewTab("pending").Label(newsroom.Words.Label("comments.tab_pending")).Icon(schema.IconClock).Filter(&c.Status, models.CommentStatusPending).BadgeCount().BadgeColor(schema.ColorWarning),
-				table.NewTab("approved").Label(newsroom.Words.Label("comments.tab_approved")).Icon(schema.IconCheck).Filter(&c.Status, models.CommentStatusApproved),
-				table.NewTab("spam").Label(newsroom.Words.Label("comments.tab_spam")).Icon(schema.IconShieldX).Filter(&c.Status, models.CommentStatusSpam).BadgeCount().BadgeColor(schema.ColorDanger),
-			).DefaultSort(&c.CreatedAt, table.SortDirectionDesc).DefaultGroup(table.NewDateGroup(&c.CreatedAt).Label(newsroom.Words.Label("comments.received")).Descending()).
-				EmptyStateHeading(newsroom.Words.Label("comments.empty_heading")).EmptyStateDescription(newsroom.Words.Label("comments.empty_description")).EmptyStateIcon(schema.IconMessageSquare).
+				table.NewTab("pending").Label("Pending").Icon(schema.IconClock).Filter(&c.Status, models.CommentStatusPending).BadgeCount().BadgeColor(schema.ColorWarning),
+				table.NewTab("approved").Label("Approved").Icon(schema.IconCheck).Filter(&c.Status, models.CommentStatusApproved),
+				table.NewTab("spam").Label("Spam").Icon(schema.IconShieldX).Filter(&c.Status, models.CommentStatusSpam).BadgeCount().BadgeColor(schema.ColorDanger),
+			).DefaultSort(&c.CreatedAt, table.SortDirectionDesc).
+				// The queue by the day each comment arrived, the newest day first,
+				// each day with how many of its comments the tab holds, those that
+				// the moderator hasn't reached yet too.
+				DefaultGroup(table.NewDateGroup(&c.CreatedAt).Label("Received").Descending()).
+				EmptyStateHeading("No comments yet").EmptyStateDescription("Comments show here once a reader writes one").EmptyStateIcon(schema.IconMessageSquare).
 				LiveOnChannel[events.CommentPosted]("comments.{tenant}").Poll(30 * time.Second).PollingToggle().
 				WithoutSplitSearchTerms().InfiniteScroll().MaxSelectableRecords(500).RecordClick(schema.RecordClickSelect).
-				Expand(entries.New(entries.NewTextEntry(&c.Body).Label(newsroom.Words.Label("comments.comment")))).ExpandSingle().
+				Expand(entries.New(entries.NewTextEntry(&c.Body).Label("Comment"))).ExpandSingle().
 				Density(schema.TableDensityComfortable).
 				RecordColorFunc(func(c *models.Comment) schema.Color {
 					if c.Status == models.CommentStatusSpam {
@@ -122,14 +139,17 @@ func Comments() *Resource[models.Comment] {
 		}).
 		// A moderator who opened the list on another tab, or searched it, gets back to the queue with its
 		// count from the header.
-		IndexHeaderActions(action.NewResourceURLAction("Pending").Label(newsroom.Words.Label("comments.pending")).
+		IndexHeaderActions(action.NewResourceURLAction("Pending").Label("Pending").
 			URLFunc(func(ctx context.Context, _ *models.User) (string, error) {
 				return widgets.NewListURL(comments).Tab("pending").URL(ctx)
 			}).
 			VisibleFor(policies.CreateComment).
 			CountBadgeFunc(waiting)).
-		RecordActions(action.NewActionGroup(action.NewRecordAction(Approve{}), action.NewRecordAction(MarkAsSpam{})).ButtonGroup(),
+		RecordActions(action.NewRecordAction(Approve{}), action.NewRecordAction(MarkAsSpam{}),
 			action.NewActionGroup(action.NewEditAction(), action.NewDeleteAction(), action.NewRestoreAction(), action.NewForceDeleteAction())).
+		// A long comment is judged on its page, with its post and its sender in view, and the next one of the tab is a
+		// key away.
+		EditHeaderActions(action.NewRecordAction(Approve{}), action.NewRecordAction(MarkAsSpam{}), action.NewViewAction(), action.NewDeleteAction()).
 		ToolbarActions(action.NewActionGroup(action.NewBulkAction(ApproveSelected{}), action.NewBulkAction(MarkSelectedAsSpam{}), action.NewDeleteBulkAction(), action.NewRestoreBulkAction(), action.NewForceDeleteBulkAction()))
 }
 
@@ -140,43 +160,26 @@ func commentTitle(ctx context.Context, comment *models.Comment) string {
 		return comment.AuthorName
 	}
 
-	return newsroom.Words.MessageWith(ctx, "comments.title", map[string]string{"author": comment.AuthorName, "post": comment.Post.Title})
+	return lang.Get(ctx, "Comment by :author on :post", "author", comment.AuthorName, "post", comment.Post.Title)
 }
 
 // PostComments moderates a single thread under its post.
 func PostComments() *halogen.RelationManager[models.Post, models.Comment, models.User] {
 	return panels.NewRelationManager(func(p *models.Post) *[]models.Comment { return &p.Comments }).
-		Title(newsroom.Words.Label("posts.comments")).
+		Title("Comments").
 		Icon(schema.IconMessageSquare).RecordTitleAttribute(func(c *models.Comment) *string { return &c.AuthorName }).
 		Form(func(c *models.Comment) *form.Form {
-			return form.New(form.NewTextInput(&c.AuthorName).Label(newsroom.Words.Label("comments.author")).Required().MaxLength(255), form.NewMarkdownEditor(&c.Body).Required())
+			return form.New(form.NewTextInput(&c.AuthorName).Label("Author").Required().MaxLength(255), form.NewMarkdownEditor(&c.Body).Required())
 		}).
 		Table(func(c *models.Comment) *table.Table {
 			return table.New(
-				table.NewTextColumn(&c.AuthorName).Label(newsroom.Words.Label("comments.author")).Searchable(), table.NewTextColumn(&c.Body).Label(newsroom.Words.Label("comments.body")).Searchable().Markdown().LineClamp(2).Grow(),
-				table.NewTextColumn(&c.Status).Label(newsroom.Words.Label("comments.status")).Badge().Labels(moderationLabels()...).Colors(moderationColors()...),
-				table.NewTextColumn(&c.CreatedAt).Label(newsroom.Words.Label("comments.received")).Since().Sortable(),
-			).Filters(table.NewSelectFilter(&c.Status).Label(newsroom.Words.Label("comments.status")).EnumOptions(moderation...))
+				table.NewTextColumn(&c.AuthorName).Label("Author").Searchable(),
+				table.NewTextColumn(&c.Body).Searchable().Markdown().LineClamp(2).Grow(),
+				table.NewTextColumn(&c.Status).Badge().EnumLabels(moderation...).EnumColors(moderation...),
+				table.NewTextColumn(&c.CreatedAt).Label("Received").Since().Sortable(),
+			).Filters(table.NewSelectFilter(&c.Status).EnumOptions(moderation...))
 		}).
 		HeaderActions().RecordActions(action.NewRecordAction(Approve{}), action.NewRecordAction(MarkAsSpam{}), action.NewDeleteAction()).ToolbarActions()
-}
-
-func moderationLabels() []i18n.ValueLabel {
-	labels := make([]i18n.ValueLabel, len(moderation))
-	for i, status := range moderation {
-		labels[i] = table.ValueLabel(string(status), status.Label())
-	}
-
-	return labels
-}
-
-func moderationColors() []schema.ValueColor {
-	colors := make([]schema.ValueColor, len(moderation))
-	for i, status := range moderation {
-		colors[i] = table.ValueColor(string(status), status.Color())
-	}
-
-	return colors
 }
 
 type moderate struct{}
@@ -190,9 +193,9 @@ func decision(d *action.Definition[models.Comment, struct{}], status models.Comm
 	d.VisibleFunc(func(c *models.Comment) bool { return c.Status != status }).
 		Optimistic(func(c *models.Comment) *action.RowPatch { return action.NewRowPatch().Set(&c.Status, status) })
 	if status == models.CommentStatusApproved {
-		return d.Label(newsroom.Words.Label("comments.approve")).Undoable()
+		return d.Label("Approve").PastLabel("Approved").Undoable()
 	}
-	return d.Label(newsroom.Words.Label("comments.mark_as_spam"))
+	return d.Label("Mark as spam").PastLabel("Marked as spam")
 }
 
 // Approve shows a comment on the website, from the comment queue or a
@@ -204,24 +207,24 @@ type Approve struct{ moderate }
 // Definition shows the comment and when it was posted in the modal, and
 // offers to undo an approval.
 func (Approve) Definition(d *action.Definition[models.Comment, struct{}]) *action.Definition[models.Comment, struct{}] {
-	return decision(d, models.CommentStatusApproved).Icon(schema.IconCheck).Color(schema.ColorSuccess).IconButton().Tooltip(newsroom.Words.Label("comments.approve_tooltip")).
+	return decision(d, models.CommentStatusApproved).Icon(schema.IconCheck).Color(schema.ColorSuccess).Tooltip("Show on the website").
 		ModalHeadingFunc(func(_ context.Context, c *models.Comment) i18n.Label {
-			return newsroom.Words.LabelWith("comments.approve_heading", map[string]string{"author": c.AuthorName})
+			return i18n.LabelWith("Approve :author's comment?", "author", c.AuthorName)
 		}).
 		Content(func(c *models.Comment) *entries.Infolist {
 			return entries.New(
 				entries.NewTextEntry(&c.Body).HiddenLabel(),
-				entries.NewTextEntry(&c.CreatedAt).Label(newsroom.Words.Label("comments.posted")).Since(),
+				entries.NewTextEntry(&c.CreatedAt).Label("Posted").Since(),
 			)
 		}).
-		ModalSubmitActionLabel(newsroom.Words.Label("comments.approve")).ModalIcon(schema.IconCheck).ModalIconColor(schema.ColorSuccess).
+		ModalSubmitActionLabel("Approve").ModalIcon(schema.IconCheck).ModalIconColor(schema.ColorSuccess).
 		KeyBindings(action.NewKeyBinding(action.KeyA)).
 		RequiresVersion()
 }
 
 // Handle publishes the reader's comment.
 func (Approve) Handle(ctx context.Context, c *models.Comment, _ *models.User, _ struct{}) (*action.Result, error) {
-	return action.Success(newsroom.Words.Message(ctx, "comments.approved")), model.Update(ctx, c, db.Values{"status": models.CommentStatusApproved, "lock_version": nextVersion})
+	return action.Success(lang.Get(ctx, "Comment approved")), model.Update(ctx, c, db.Values{"status": models.CommentStatusApproved, "lock_version": nextVersion})
 }
 
 // ApproveSelected publishes a selection.
@@ -243,12 +246,12 @@ type MarkAsSpam struct{ moderate }
 // Definition hides the action on spam, and sets it apart from a deletion
 // in the warning color.
 func (MarkAsSpam) Definition(d *action.Definition[models.Comment, struct{}]) *action.Definition[models.Comment, struct{}] {
-	return decision(d, models.CommentStatusSpam).Icon(schema.IconShieldX).Color(schema.ColorWarning).IconButton().Tooltip(newsroom.Words.Label("comments.mark_as_spam_tooltip"))
+	return decision(d, models.CommentStatusSpam).Icon(schema.IconShieldX).Color(schema.ColorWarning).Tooltip("Hide from the website as spam").AuthorizationTooltip().RequiresVersion()
 }
 
 // Handle marks one comment as spam.
 func (MarkAsSpam) Handle(ctx context.Context, c *models.Comment, _ *models.User, _ struct{}) (*action.Result, error) {
-	return action.Success(newsroom.Words.Message(ctx, "comments.marked_as_spam")), model.Update(ctx, c, db.Values{"status": models.CommentStatusSpam, "lock_version": nextVersion})
+	return action.Success(lang.Get(ctx, "Comment marked as spam")), model.Update(ctx, c, db.Values{"status": models.CommentStatusSpam, "lock_version": nextVersion})
 }
 
 // MarkSelectedAsSpam clears spam from the queue.

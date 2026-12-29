@@ -1,18 +1,23 @@
 //! Categories: a simple resource, created and edited in its list's modal, found by their slug,
 //! which follows the name and keeps clear of the website's reserved paths, a name unique among the
-//! top-level sections, the parent, which never nests a section under one of its own, and the list
-//! that holds every section on one page, which the browser sorts and searches. The editors keep them.
+//! top-level sections, the parent, which leaves the menu two levels, and the list that holds every
+//! section on one page, which the browser sorts and searches. The editors keep them.
 
 use app::admin::resources::CategoryResource;
-use app::models::{Category, Role, User};
-use halogen::Status;
+use app::models::{Category, CategoryPolicy, Post, Role, User};
+use app::policies::AdminPolicy;
 use halogen::action::{DeleteAction, DeleteBulkAction};
 use halogen::macro_support::ResourceCapabilities;
+use halogen::table::{Table, TextColumn};
 use halogen::testing::prelude::*;
+use halogen::{Panel, PanelId, Status};
+use halogen_react::React;
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use serde_json::{Value, json};
 
-use crate::support::{forge, staff};
+use crate::support::{Queries, forge, staff};
 
 const LIST: &str = "/admin/forge/categories";
 
@@ -120,6 +125,52 @@ async fn the_list_sends_every_section_for_the_browser_to_sort_and_search(app: Ap
     Ok(())
 }
 
+#[halogen::resource(model = Category, policy = CategoryPolicy, without_tenant_scope, user = User, slug = "sections")]
+impl halogen::ResourceHooks for BriefSectionResource {
+    fn table(table: Table<Category>) -> Table<Category> {
+        table
+            .columns((TextColumn::new(Category::name).searchable_individually(),))
+            .client_side()
+    }
+}
+
+struct Brief;
+
+impl PanelId for Brief {
+    const ID: &'static str = "brief";
+}
+
+fn with_brief() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            providers.add(
+                Panel::new(AdminPolicy::view_panel)
+                    .id::<Brief>()
+                    .path("/brief")
+                    .renderer::<React>()
+                    .resource::<BriefSectionResource>(),
+            );
+        })
+        .create()
+}
+
+#[laravel::test(app = with_brief)]
+async fn a_columns_own_search_of_a_client_side_table_is_the_browsers(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    for (name, slug) in [("News", "news"), ("Opinion", "opinion")] {
+        create!(Category::factory() { name, slug }).recycle(&forge).await?;
+    }
+
+    app.get("/brief/sections?search_columns[name]=opinion")
+        .acting_as(&editor)
+        .await
+        .assert_halogen()
+        .equals("query.searchColumns", json!({ "name": "opinion" }))
+        .has_count("records.data", 2);
+    Ok(())
+}
+
 #[laravel::test]
 async fn the_slug_follows_the_name_and_keeps_clear_of_reserved_paths(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
@@ -138,7 +189,7 @@ async fn the_slug_follows_the_name_and_keeps_clear_of_reserved_paths(app: Applic
         .resource::<CategoryResource>();
     let slug = create.form_field(Category::slug);
     assert_eq!(slug["deriveFrom"], json!({ "field": "name", "using": "slug" }));
-    assert_eq!(slug["hint"], "Follows the name until you edit it");
+    assert_eq!(slug["hint"], "Created from the name");
     assert_eq!(slug["prefix"], "/categories/");
     assert_eq!(
         slug["hintActions"][0]["transform"],
@@ -197,7 +248,7 @@ async fn a_name_is_unique_among_the_top_level_categories(app: Application) -> la
         .header("accept", "application/json")
         .await
         .assert_unprocessable()
-        .assert_invalid_messages(&[("name", "A top-level category already has this name.")]);
+        .assert_invalid_messages(&[("name", "Another category already uses this name")]);
 
     // News › Releases and Events › Releases share a name.
     app.halogen()
@@ -308,7 +359,7 @@ async fn the_parent_exists_and_is_another_category(app: Application) -> laravel:
 }
 
 #[laravel::test]
-async fn a_category_never_nests_under_a_section_of_its_own(app: Application) -> laravel::Result<()> {
+async fn a_category_nests_under_any_at_the_top_but_its_own_branch(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let editor = staff(Role::Editor).await?;
     let news = create!(Category::factory() { name: "News", slug: "news" })
@@ -317,50 +368,52 @@ async fn a_category_never_nests_under_a_section_of_its_own(app: Application) -> 
     let releases = create!(Category::factory() { name: "Releases", slug: "releases", parent_id: news.id })
         .recycle(&forge)
         .await?;
-    let archive = create!(Category::factory() { name: "Archive", slug: "archive", parent_id: releases.id })
-        .recycle(&forge)
-        .await?;
     let reviews = create!(Category::factory() { name: "Reviews", slug: "reviews" })
         .recycle(&forge)
         .await?;
-
-    // The tree leaves them out in the browser, and the server refuses a crafted write that names a
-    // section under the category, however deep, since it would close a loop out of the tree.
-    for below in [releases.id, archive.id] {
+    let save = async |slug: &str, name: &str, parent: Option<i64>| {
         app.halogen()
             .tenant(&forge)
-            .update::<CategoryResource>("news", section("News", "news").set(Category::parent_id, Some(below)))
+            .update::<CategoryResource>(slug, section(name, slug).set(Category::parent_id, parent))
             .acting_as_past_challenge(&editor)
             .header("accept", "application/json")
+            .await
+    };
+
+    // News has a section of its own, which under another would be a third level.
+    for parent in [releases.id, reviews.id] {
+        save("news", "News", Some(parent))
             .await
             .assert_unprocessable()
             .assert_invalid(&["parent_id"]);
     }
+    save("reviews", "Reviews", Some(releases.id))
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["parent_id"]);
+    app.halogen()
+        .tenant(&forge)
+        .store::<CategoryResource>(section("Betas", "betas").set(Category::parent_id, Some(releases.id)))
+        .acting_as_past_challenge(&editor)
+        .header("accept", "application/json")
+        .await
+        .assert_unprocessable()
+        .assert_invalid(&["parent_id"]);
     assert_eq!(Category::find_or_fail(news.id).await?.parent_id, None);
 
-    // A section moves under any other, and one that sits under it moves out from under it.
-    app.halogen()
-        .tenant(&forge)
-        .update::<CategoryResource>(
-            "news",
-            section("News", "news").set(Category::parent_id, Some(reviews.id)),
-        )
-        .acting_as_past_challenge(&editor)
-        .from(LIST)
-        .await
-        .assert_redirect_to(LIST);
-    app.halogen()
-        .tenant(&forge)
-        .update::<CategoryResource>(
-            "archive",
-            section("Archive", "archive").set(Category::parent_id, Some(news.id)),
-        )
-        .acting_as_past_challenge(&editor)
-        .from(LIST)
-        .await
-        .assert_redirect_to(LIST);
-    assert_eq!(Category::find_or_fail(news.id).await?.parent_id, Some(reviews.id));
-    assert_eq!(Category::find_or_fail(archive.id).await?.parent_id, Some(news.id));
+    for parent in [Some(news.id), None] {
+        app.halogen()
+            .tenant(&forge)
+            .update::<CategoryResource>(
+                "reviews",
+                section("Reviews", "reviews").set(Category::parent_id, parent),
+            )
+            .acting_as_past_challenge(&editor)
+            .from(LIST)
+            .await
+            .assert_redirect_to(LIST);
+        assert_eq!(Category::find_or_fail(reviews.id).await?.parent_id, parent);
+    }
     Ok(())
 }
 
@@ -424,7 +477,7 @@ async fn the_editors_keep_the_sections(app: Application) -> laravel::Result<()> 
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "The editors keep the sections.");
+        .assert_notified(Status::Danger, "The editors keep the sections");
     app.halogen()
         .tenant(&forge)
         .index::<CategoryResource>()
@@ -461,5 +514,41 @@ async fn the_policys_view_lets_every_reader_open_a_section(app: Application) -> 
         .await
         .assert_halogen()
         .equals("can.news", ["view", "update", "delete"]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn one_query_draws_each_sections_posts_per_week(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let busy = create!(Category::factory() { slug: "busy" }).recycle(&forge).await?;
+    for weeks in [0, 0, 2, 40] {
+        let published_at = laravel::now().minus(weeks.weeks()).timestamp();
+        create!(Post::factory().published() { category: &busy, published_at })
+            .recycle(&forge)
+            .await?;
+    }
+    let emptied = create!(Category::factory() { slug: "emptied" }).recycle(&forge).await?;
+    create!(Post::factory().published() { category: &emptied, published_at: laravel::now().timestamp() })
+        .recycle(&forge)
+        .await?
+        .delete()
+        .await?;
+    let trends = Queries::matching(|sql| sql.contains("from posts") && sql.contains("published_at >="));
+
+    let page = app
+        .halogen()
+        .tenant(&forge)
+        .index::<CategoryResource>()
+        .acting_as_past_challenge(&staff(Role::Editor).await?)
+        .await
+        .assert_halogen();
+    let drawn = |slug: &str| {
+        let rows = page.prop("records.data").and_then(Value::as_array).expect("the rows");
+        let row = rows.iter().find(|row| row["slug"] == slug).expect("the section");
+        row["posts_trend_published_at"].clone()
+    };
+    assert_eq!(drawn("busy"), json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2]));
+    assert_eq!(drawn("emptied"), json!(vec![0; 12]), "a post in the trash isn't drawn");
+    assert_eq!(trends.count(), 1);
     Ok(())
 }

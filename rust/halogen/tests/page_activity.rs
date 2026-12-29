@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 pub mod support;
 
 use support::renderer::Fixture;
-use support::{EDITOR, User, WRITER, boot_report};
+use support::{EDITOR, User, WRITER};
 
 pub struct DeskPolicy;
 
@@ -137,13 +137,6 @@ impl halogen::Page for AccountPage {
     }
 }
 
-#[halogen::page(policy = DeskPolicy::view, user = User, without_activity_log)]
-impl halogen::Page for AboutPage {
-    fn components(form: Form<()>) -> Form<()> {
-        form
-    }
-}
-
 /// The entries of every test of the file, each of which saves a page of its own.
 static ENTRIES: Mutex<Vec<(String, NewActivity)>> = Mutex::new(Vec::new());
 
@@ -165,15 +158,15 @@ impl ActivityLogStore<User> for Log {
         _per_page: u64,
         cursor_name: &str,
     ) -> laravel::Result<ActivityTimelinePage<User>> {
-        Ok(ActivityTimelinePage {
-            entries: Vec::new(),
-            scroll: ScrollMetadata {
+        Ok(ActivityTimelinePage::new(
+            Vec::new(),
+            ScrollMetadata {
                 page_name: cursor_name.to_owned(),
                 previous_page: None,
                 next_page: None,
                 current_page: None,
             },
-        })
+        ))
     }
 
     async fn list(query: &ActivityQuery) -> laravel::Result<Vec<StoredActivity<User>>> {
@@ -188,20 +181,23 @@ impl ActivityLogStore<User> for Log {
                     .is_some_and(|resource| query.resources.contains(resource))
                     && query.before.as_ref().is_none_or(|before| id < before)
             })
-            .map(|(id, entry)| StoredActivity {
-                id: id.clone(),
-                actor: [EDITOR, WRITER].into_iter().find(|user| entry.user == user.id),
-                origin: entry.origin.clone(),
-                resource: entry.resource.clone(),
-                record_key: entry.record_key.clone(),
-                event: entry.event.clone(),
-                batch: None,
-                batch_size: None,
-                tenant: entry.tenant.clone(),
-                changes: entry.changes.clone(),
-                created_at: "2026-12-17T09:00:00Z".to_owned(),
+            .map(|(id, entry)| {
+                let mut stored = StoredActivity::new(id.as_str(), entry.event.as_str(), "2026-12-17T09:00:00Z");
+                stored.actor = [EDITOR, WRITER].into_iter().find(|user| entry.user == user.id);
+                stored.origin = entry.origin.clone();
+                stored.resource = entry.resource.clone();
+                stored.record_key = entry.record_key.clone();
+                stored.record_title = entry.record_title.clone();
+                stored.tenant = entry.tenant.clone();
+                stored.changes = entry.changes.clone();
+                stored.restored_from = entry.restored_from.clone();
+                stored
             })
             .collect())
+    }
+
+    async fn find(_panel: &str, _ids: &[String]) -> laravel::Result<Vec<StoredActivity<User>>> {
+        Ok(Vec::new())
     }
 
     async fn actors(_panel: &str) -> laravel::Result<Vec<User>> {
@@ -320,7 +316,7 @@ async fn a_run_of_a_pages_action_shows_to_whom_the_page_opens(app: Application) 
     };
     assert_eq!(
         runs(&EDITOR).await,
-        [(json!("Recount the budget"), json!("budget"), json!("action"))]
+        [(json!("Ran Recount the budget"), json!("budget"), json!("action"))]
     );
     assert!(runs(&WRITER).await.is_empty());
 }
@@ -347,13 +343,4 @@ async fn a_page_without_activity_log_dispatches_its_event_and_records_nothing(ap
             && saved.change("name").is_some_and(|change| change.new == "The Anvil")
             && saved.change("api_key").is_some_and(|change| change.new == "[redacted]")
     });
-}
-
-#[test]
-fn the_boot_refuses_to_leave_a_page_that_does_nothing_out_of_the_log() {
-    let report = boot_report(&panel().page::<AboutPage>());
-    assert!(
-        report.contains("has no `submit` and no header actions, so the activity log records nothing of it"),
-        "{report}"
-    );
 }

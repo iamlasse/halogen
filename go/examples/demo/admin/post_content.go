@@ -15,7 +15,6 @@ import (
 	"halogenhq.dev/halogen/richcontent"
 	"halogenhq.dev/halogen/schema"
 
-	"demo/admin/newsroom"
 	"demo/models"
 )
 
@@ -83,12 +82,11 @@ func upcomingMeetups(ctx context.Context) ([]form.SelectOption, error) {
 }
 
 // Images stay on the private disk. During review, the writer and the editor write the article together, in a draft that
-// reaches the post only when one of them saves. Once the editor passes the post as ready, the copy is frozen.
+// reaches the post only when one of them saves. Once the editor passes the post as ready, the copy is frozen,
+// which the edit page's editor adds.
 func contentEditor(p *models.Post) *form.RichEditor {
 	return form.NewRichEditor(&p.Content).
 		Collaborative().
-		DisabledWhen(form.Field(&p.Stage).Eq(models.StageReady)).
-		Hint(newsroom.Words.Label("posts.content_locked")).
 		ToolbarItems(
 			[]form.ToolbarItem{
 				form.Tool(schema.RichEditorToolBold),
@@ -100,7 +98,7 @@ func contentEditor(p *models.Post) *form.RichEditor {
 				form.Tool(schema.RichEditorToolLink),
 			},
 			[]form.ToolbarItem{
-				form.NewToolbarButtonGroup(newsroom.Words.Label("posts.heading_tools"), schema.RichEditorToolH2, schema.RichEditorToolH3, schema.RichEditorToolH4).TextualButtons(),
+				form.NewToolbarButtonGroup("Heading", schema.RichEditorToolH2, schema.RichEditorToolH3, schema.RichEditorToolH4).TextualButtons(),
 				form.Tool(schema.RichEditorToolLead),
 			},
 			[]form.ToolbarItem{
@@ -132,13 +130,15 @@ func contentEditor(p *models.Post) *form.RichEditor {
 			schema.RichEditorToolGridDelete,
 		).
 		CustomBlock(meetupCard).
-		Mentions[models.User]("name", "name", "email").
+		Mentions(func(u *models.User) *string { return &u.Name }, func(u *models.User) []any { return []any{&u.Name, &u.Email} }).
 		MinHeight("20rem").
 		ResizableImages().
 		FileAttachmentsDisk("local").
 		FileAttachmentsDirectory("posts").
 		FileAttachmentsAcceptedFileTypes("image/jpeg", "image/png", "image/webp").
 		FileAttachmentsMaxSize(4096).
+		// The Media library keeps an article's images for another one.
+		WithoutDeletingFilesWithRecord().
 		ColumnSpanFull()
 }
 

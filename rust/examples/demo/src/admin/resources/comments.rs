@@ -2,24 +2,23 @@ use std::time::Duration;
 
 use halogen::action::{
     ActionGroup, Actions, BulkActionGroup, BulkActions, DeleteAction, DeleteBulkAction, EditAction, ForceDeleteAction,
-    ForceDeleteBulkAction, ResourceUrlAction, RestoreAction, RestoreBulkAction,
+    ForceDeleteBulkAction, ResourceUrlAction, RestoreAction, RestoreBulkAction, ViewAction,
 };
 use halogen::ai::AiAccess;
 use halogen::api::ApiAccess;
 use halogen::entries::{Infolist, TextEntry};
 use halogen::form::{Form, MarkdownEditor, MarkdownEditorTool, Select, TextInput};
-use halogen::i18n::Catalog;
 use halogen::table::{
-    DateFilter, Group, RecordActionsPosition, RecordClick, SelectColumn, SelectFilter, SortDirection, Tab, Table,
-    TableDensity, TextColumn, TrashedFilter,
+    ContainerSize, Count, DateFilter, Group, RecordActionsPosition, RecordClick, SelectColumn, SelectFilter,
+    SortDirection, Tab, Table, TableDensity, TextColumn, TrashedFilter,
 };
 use halogen::widgets::ListUrl;
 use halogen::{Badge, Color, Icon, ability};
 use laravel::db::Builder;
+use laravel::lang;
 
 use crate::admin::actions::{Approve, ApproveSelected, MarkAsSpam, MarkSelectedAsSpam};
 use crate::admin::navigation::Desk;
-use crate::admin::newsroom::Newsroom;
 use crate::admin::resources::PostResource;
 use crate::events::CommentPosted;
 use crate::models::{Comment, CommentPolicy, CommentStatus, Post, Publication, User};
@@ -29,9 +28,9 @@ use crate::models::{Comment, CommentPolicy, CommentStatus, Post, Publication, Us
 #[halogen::resource(
     model = Comment,
     policy = CommentPolicy,
-    model_label = Newsroom::CommentsModel,
-    plural_model_label = Newsroom::CommentsPlural,
-    navigation_label = Newsroom::CommentsNavigation,
+    model_label = "comment",
+    plural_model_label = "comments",
+    navigation_label = "Comments",
     tenant = Publication,
     tenant_ownership_relationship = Comment::post,
     navigation_icon = Icon::MessageSquare,
@@ -54,7 +53,11 @@ impl halogen::ResourceHooks for CommentResource {
     fn record_title(comment: &Comment) -> String {
         match comment.post.try_loaded() {
             Some(post) => {
-                Newsroom::CommentTitle.message_with(&[("author", &comment.author_name), ("post", &post.title)])
+                lang::get!(
+                    "Comment by :author on :post",
+                    author = comment.author_name,
+                    post = post.title
+                )
             }
             None => comment.author_name.clone(),
         }
@@ -72,14 +75,17 @@ impl halogen::ResourceHooks for CommentResource {
     fn form(form: Form<Comment>) -> Form<Comment> {
         use MarkdownEditorTool::*;
 
-        form.components((
+        form.columns(2).components((
             Select::relationship(Comment::post_id, Post::title)
-                .label(Newsroom::CommentPost)
+                .label("Post")
                 .searchable()
                 .table_select::<PostResource>()
                 .required(),
-            TextInput::new(Comment::author_name).required().max_length(255),
-            TextInput::new(Comment::author_email).email().required(),
+            TextInput::new(Comment::author_name)
+                .required()
+                .max_length(255)
+                .column_span(1),
+            TextInput::new(Comment::author_email).email().required().column_span(1),
             MarkdownEditor::new(Comment::body)
                 .required()
                 .max_length(10_000)
@@ -91,11 +97,12 @@ impl halogen::ResourceHooks for CommentResource {
                 ])
                 .file_attachments_directory("comments")
                 .max_height("32rem"),
-            Select::new(Comment::status).enum_options().required(),
+            Select::new(Comment::status).enum_options().required().column_span(1),
             TextInput::new(Comment::ip_address)
-                .label(Newsroom::CommentIpAddress)
+                .label("IP address")
                 .ip()
-                .read_only(),
+                .read_only()
+                .column_span(1),
         ))
     }
 
@@ -115,7 +122,7 @@ impl halogen::ResourceHooks for CommentResource {
         table
             .columns((
                 TextColumn::new(Comment::author_name)
-                    .label(Newsroom::CommentAuthor)
+                    .label("Author")
                     .searchable()
                     .description_with(|comment: &Comment| comment.author_email.clone())
                     .card_title(),
@@ -124,59 +131,67 @@ impl halogen::ResourceHooks for CommentResource {
                     .markdown()
                     .line_clamp(2)
                     .grow()
-                    .card_description(),
+                    .card_description()
+                    .summarize(Count::new().label("Comments")),
+                // What the comment answers, whose teaser, stage and writer open beside it before a moderator approves it.
+                TextColumn::relationship(Comment::post, Post::title)
+                    .label("Post")
+                    .limit(40)
+                    .peek_with(|post| {
+                        post.entry(Post::excerpt)
+                            .entry(Post::stage)
+                            .relationship(Post::user, User::name)
+                    })
+                    .card_meta(),
                 // A deleted comment waits in the trash, where moderating it means nothing.
                 SelectColumn::new(Comment::status)
                     .enum_options()
                     .disabled_with(|comment: &Comment| comment.deleted_at.is_some())
                     .width("8rem")
                     .card_meta(),
+                // The groups name the day already, so a narrow list leaves the room to the comment.
                 TextColumn::new(Comment::created_at)
-                    .label(Newsroom::CommentReceived)
+                    .label("Received")
                     .since()
                     .date_time_tooltip()
                     .sortable()
+                    .visible_from(ContainerSize::Xl5)
                     .card_meta(),
             ))
             .record_actions_position(RecordActionsPosition::BeforeColumns)
             .filters((
                 SelectFilter::relationship(Comment::post, Post::title)
-                    .label(Newsroom::CommentPost)
+                    .label("Post")
                     .searchable(),
                 // The moderators narrow a burst of spam to the minutes it arrived in.
-                DateFilter::new(Comment::created_at)
-                    .label(Newsroom::CommentReceived)
-                    .time(),
+                DateFilter::new(Comment::created_at).label("Received").time(),
                 // The trash, where an editor finds a comment that a moderator deleted by mistake.
-                TrashedFilter::new().label(Newsroom::DeletedComments),
+                TrashedFilter::new().label("Deleted comments"),
             ))
             .tabs([
                 Tab::new("pending")
-                    .label(Newsroom::CommentsTabPending)
+                    .label("Pending")
                     .icon(Icon::Clock)
                     .filter(Comment::status, CommentStatus::Pending)
                     .badge_count()
                     .badge_color(Color::Warning),
                 Tab::new("approved")
-                    .label(Newsroom::CommentsTabApproved)
+                    .label("Approved")
                     .icon(Icon::Check)
                     .filter(Comment::status, CommentStatus::Approved),
                 Tab::new("spam")
-                    .label(Newsroom::CommentsTabSpam)
+                    .label("Spam")
                     .icon(Icon::ShieldX)
                     .filter(Comment::status, CommentStatus::Spam)
                     .badge_count()
                     .badge_color(Color::Danger),
             ])
             .default_sort(Comment::created_at, SortDirection::Desc)
-            // The queue by the day each comment arrived, the newest day first.
-            .default_group(
-                Group::date(Comment::created_at)
-                    .label(Newsroom::CommentReceived)
-                    .descending(),
-            )
-            .empty_state_heading(Newsroom::NoComments)
-            .empty_state_description(Newsroom::NoCommentsDescription)
+            // The queue by the day each comment arrived, the newest day first, each day with how many of its comments the
+            // tab holds, those that the moderator hasn't reached yet too.
+            .default_group(Group::date(Comment::created_at).label("Received").descending())
+            .empty_state_heading("No comments yet")
+            .empty_state_description("Comments show here once a reader writes one")
             .empty_state_icon(Icon::MessageSquare)
             .live_on_channel::<CommentPosted>("comments.{tenant}")
             .poll(Duration::from_secs(30))
@@ -187,7 +202,7 @@ impl halogen::ResourceHooks for CommentResource {
             .max_selectable_records(500)
             .record_click(RecordClick::Select)
             .record_color_with(|comment: &Comment| (comment.status == CommentStatus::Spam).then_some(Color::Danger))
-            .expand(Infolist::new().components((TextEntry::new(Comment::body).label(Newsroom::CommentWhole),)))
+            .expand(Infolist::new().components([TextEntry::new(Comment::body).label("Comment")]))
             .expand_single()
             .density(TableDensity::Comfortable)
     }
@@ -197,7 +212,7 @@ impl halogen::ResourceHooks for CommentResource {
     fn index_header_actions(actions: Actions<Self>, _: &()) -> Actions<Self> {
         actions.add_resource_url(
             ResourceUrlAction::new("Pending")
-                .label(Newsroom::PendingQueue)
+                .label("Pending")
                 .url_with(|_user: &User| ListUrl::<Self>::new().tab("pending").url())
                 .visible_for(ability!(CommentPolicy::create))
                 .count_badge_with(|user: User| async move { Self::pending_badge(&user).await }),
@@ -205,15 +220,23 @@ impl halogen::ResourceHooks for CommentResource {
     }
 
     fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add::<Approve>().add::<MarkAsSpam>().group(
+            ActionGroup::new()
+                .add::<EditAction>()
+                .add::<DeleteAction>()
+                .add::<RestoreAction>()
+                .add::<ForceDeleteAction>(),
+        )
+    }
+
+    /// A long comment is judged on its page, with its post and its sender in view, and the next one of the tab is a
+    /// key away.
+    fn edit_header_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
-            .group(ActionGroup::new().button_group().add::<Approve>().add::<MarkAsSpam>())
-            .group(
-                ActionGroup::new()
-                    .add::<EditAction>()
-                    .add::<DeleteAction>()
-                    .add::<RestoreAction>()
-                    .add::<ForceDeleteAction>(),
-            )
+            .add::<Approve>()
+            .add::<MarkAsSpam>()
+            .add::<ViewAction>()
+            .add::<DeleteAction>()
     }
 
     fn toolbar_actions(actions: BulkActions<Self>) -> BulkActions<Self> {

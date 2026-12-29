@@ -58,7 +58,24 @@ describe('initialValue', () => {
         ['no tags', field('TagsInput'), null, []],
         ['pairs', field('KeyValue'), { a: '1' }, { a: '1' }],
         ['no pairs', field('KeyValue'), null, {}],
+        [
+            'pairs in order',
+            field('KeyValue', { reorderable: true }),
+            [
+                ['b', '2'],
+                ['a', '1'],
+            ],
+            [
+                ['b', '2'],
+                ['a', '1'],
+            ],
+        ],
+        ['no pairs in order', field('KeyValue', { reorderable: true }), null, []],
         ['a color', field('ColorPicker'), '#fff', '#fff'],
+        ['a phone number', field('PhoneInput'), '+842438260199', '+842438260199'],
+        ['no number of a nullable column', field('PhoneInput', { nullable: true }), null, null],
+        ['an icon', field('IconPicker'), 'newspaper', 'newspaper'],
+        ['no icon', field('IconPicker', { nullable: true }), '', null],
         ['no color of a nullable column', field('ColorPicker', { nullable: true }), null, null],
         ['a time', field('TimePicker'), '18:30:00', '18:30:00'],
         ['no time', field('TimePicker'), '', null],
@@ -155,6 +172,15 @@ describe('followers', () => {
         expect(followers(fields, { title: 'Hello World', slug: 'hello' })).toEqual(new Set());
     });
 
+    it('are the empty fields whose sources are empty, whatever text their template has', () => {
+        const label = (template: string) =>
+            field('TextInput', { name: 'label', deriveFrom: { field: 'code', using: { template } } });
+        for (const template of ['{code} {name}', 'No. {code}']) {
+            expect(followers([label(template)], { code: '', name: null, label: '' })).toEqual(new Set(['label']));
+            expect(followers([label(template)], { code: 'A1', name: null, label: '' })).toEqual(new Set());
+        }
+    });
+
     it('follow every field that their template names', () => {
         const name = field('TextInput', {
             name: 'name',
@@ -192,6 +218,19 @@ describe('list items', () => {
         expect(chosenOptionLabel(chosen, ['7'], false)).toBe(chosen);
         expect(chosenOptionLabel('Ada', 1, false)).toBe('Ada');
         expect(chosenOptionLabel(undefined, 1, true)).toBeUndefined();
+    });
+
+    it("picks an item's record of a polymorphic relation by its type, which another type's record may share a key with", () => {
+        const leads = [
+            { value: '3', label: 'Rust 2027', parent: 'post' },
+            { value: '3', label: 'Rust Hanoi #12', parent: 'meetup' },
+        ];
+        expect(chosenOptionLabel(leads, 3, true, 'meetup')).toBe('Rust Hanoi #12');
+        expect(chosenOptionLabel(leads, '3', true, 'post')).toBe('Rust 2027');
+        expect(chosenOptionLabel(leads, 3, true, 'video')).toBeUndefined();
+        expect(chosenOptionLabel(leads, 3, true, null)).toBeUndefined();
+        // A dependent select's options name no parent, so its own value picks one.
+        expect(chosenOptionLabel(chosen, 9, true, 'en')).toBe('Async in practice');
     });
 
     it('takes what the other items chose, but blanks and the own choice', () => {

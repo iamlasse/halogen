@@ -4,13 +4,13 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { cn } from '@/lib/cn';
 
 const {
-    title,
-    description,
+    title = 'Command Palette',
+    description = 'Search for a command to run...',
     showCloseButton = false,
     class: className,
 } = defineProps<{
-    title: string;
-    description: string;
+    title?: string;
+    description?: string;
     showCloseButton?: boolean;
     class?: HTMLAttributes['class'];
 }>();

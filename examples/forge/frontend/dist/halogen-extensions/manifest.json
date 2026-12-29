@@ -1,0 +1,17 @@
+{
+  "react/components/next-meetup.tsx": {
+    "file": "next-meetup-DpyJ7sMs.js",
+    "name": "next-meetup",
+    "src": "react/components/next-meetup.tsx",
+    "isDynamicEntry": true
+  },
+  "react/halogen-extensions.ts": {
+    "file": "extensions.js",
+    "name": "halogen-extensions",
+    "src": "react/halogen-extensions.ts",
+    "isEntry": true,
+    "dynamicImports": [
+      "react/components/next-meetup.tsx"
+    ]
+  }
+}

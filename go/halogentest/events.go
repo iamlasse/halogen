@@ -10,17 +10,20 @@ import (
 )
 
 // WriteEvent is the event of a write of a resource or of a page's form,
-// which a panel dispatches inside the write's transaction.
+// which a panel dispatches inside the write's transaction, but for
+// FilesNotDeleted, which follows its commit.
 type WriteEvent interface {
-	halogen.RecordCreated | halogen.RecordUpdated | halogen.RecordDeleted | halogen.PageSaved
+	halogen.RecordCreated | halogen.RecordUpdated | halogen.RecordDeleted | halogen.FilesNotDeleted | halogen.PageSaved
 }
 
 // SecurityEvent is the event of a moment of a panel's security, such as a
 // failed login.
 type SecurityEvent interface {
 	AccountEvent | AIEvent | halogen.LoginFailed | halogen.Lockout | halogen.LoggedIn | halogen.LoggedOut |
-		halogen.PasswordResetRequested | halogen.PasswordReset |
-		halogen.AuthorizationDenied | halogen.ExportDownloaded | halogen.ImportStarted |
+		halogen.LoggedOutForInactivity |
+		halogen.SecondFactorChanged | halogen.RecoveryCodesRegenerated | halogen.SecondFactorFailed |
+		halogen.PasswordResetRequested | halogen.PasswordReset | halogen.PasswordChanged |
+		halogen.OtherDevicesLoggedOut | halogen.AuthorizationDenied | halogen.ExportDownloaded | halogen.ImportStarted |
 		halogen.ImportEnded
 }
 

@@ -1,14 +1,14 @@
-// What the assistant's routes do for one user in one place, the panel's path with the tenant's key: their
+// What the assistant's routes do for one user in one place, the panel's domain and path with the tenant's key: their
 // conversations, a message and the run that answers it, the answers to its proposals, a stop. Every read filters by
 // the user and the place, so another user's conversation is a `404`, as is the assistant while an admin acts as
 // someone else, for a user that it isn't open to, and without a provider.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::http::StatusCode;
 use laravel::prelude::*;
-use laravel::rate_limit;
 use laravel::validation::InvalidInput;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -20,9 +20,11 @@ use super::run::Run;
 use super::steps::{self, Steps};
 use super::store::{ConversationCursor, ConversationRow, Conversations, MessageRow, NewConversation, NewMessage};
 use super::transcript::Transcript;
-use super::{Assistant, stream};
+use super::{Assistant, stream, undone};
 use crate::PanelUser;
+use crate::ai::Operation;
 use crate::panel::AnyPanel;
+use crate::records::Interface;
 use crate::schema::{
     ApprovalsWrite, Conversation, ConversationMessage, ConversationMessageMetadata, ConversationMessageWrite,
     ConversationMessages, ConversationPage, ConversationPart, MessageRole, MessageStatus, SharedContext,
@@ -39,7 +41,7 @@ const RENAMED_LENGTH: usize = 255;
 const SHARED: usize = 10;
 /// The conversations of a page.
 const PAGE: u64 = 20;
-/// The messages that a step sends.
+/// The messages before the answer that a step sends.
 const WINDOW: u64 = 40;
 /// The messages that a conversation shows.
 const SHOWN: u64 = 1_000;
@@ -105,6 +107,16 @@ impl MessageState {
     }
 }
 
+/// Whether `now`, an answer's row as a transaction reads it, is the row that a request read before: in the same state,
+/// with the same steps. An answer that went on to other proposals since waits again, but not for the same ones.
+pub(crate) fn is_unchanged(read: &MessageRow, now: &MessageRow) -> bool {
+    is_unchanged_at(read, now, laravel::now().timestamp())
+}
+
+fn is_unchanged_at(read: &MessageRow, now: &MessageRow, at: laravel::time::Timestamp) -> bool {
+    MessageState::at(read, at) == MessageState::at(now, at) && read.steps == now.steps
+}
+
 fn is_silent(updated_at: &str, now: laravel::time::Timestamp) -> bool {
     let Ok(updated_at) = updated_at.parse::<laravel::time::Timestamp>() else {
         return false;
@@ -137,7 +149,7 @@ fn rfc3339(time: &str) -> String {
 /// The first message's words, as a title: on one line, cut at the last space within 80 characters,
 /// or at 80 when its first word is longer.
 pub(crate) fn title_of(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = text.squish();
     if line.chars().count() <= TITLE_LENGTH {
         return line;
     }
@@ -150,36 +162,44 @@ pub(crate) fn title_of(text: &str) -> String {
 
 /// The assistant of one user in one place of the panel.
 pub(crate) struct Assisted<U> {
-    panel: Arc<AnyPanel<U>>,
-    user: U,
-    store: Conversations<U>,
+    pub(super) panel: Arc<AnyPanel<U>>,
+    pub(super) user: U,
+    pub(super) store: Conversations<U>,
     place: String,
 }
 
 impl<U: PanelUser> Assisted<U> {
     /// The assistant of `user`, when it is theirs here.
     pub(crate) async fn of(panel: Arc<AnyPanel<U>>, user: U, is_impersonating: bool) -> laravel::Result<Self> {
+        Self::serving(panel, user, is_impersonating)
+            .await?
+            .ok_or_else(|| laravel::abort(404))
+    }
+
+    /// The assistant of `user`, or none where it isn't theirs.
+    pub(crate) async fn serving(
+        panel: Arc<AnyPanel<U>>,
+        user: U,
+        is_impersonating: bool,
+    ) -> laravel::Result<Option<Self>> {
         let (Some(assistant), Some(store)) = (&panel.ai.assistant, &panel.ai.conversations) else {
-            return Err(laravel::abort(404));
+            return Ok(None);
         };
         let outside_tenant = panel.tenancy.is_enabled() && crate::tenancy::current_key().is_none();
         if is_impersonating || outside_tenant || !assistant.has_provider().await || !assistant.admits(&user).await? {
-            return Err(laravel::abort(404));
+            return Ok(None);
         }
         let store = Arc::clone(store);
-        let place = match crate::tenancy::current_key().filter(|_| panel.tenancy.is_enabled()) {
-            Some(key) => format!("{}/{key}", panel.path),
-            None => panel.path.to_string(),
-        };
-        Ok(Self {
+        let place = crate::screens::place(&panel);
+        Ok(Some(Self {
             panel,
             user,
             store,
             place,
-        })
+        }))
     }
 
-    fn assistant(&self) -> &Assistant<U> {
+    pub(super) fn assistant(&self) -> &Assistant<U> {
         self.panel
             .ai
             .assistant
@@ -242,7 +262,19 @@ impl<U: PanelUser> Assisted<U> {
     pub(crate) async fn show(&self, id: &str) -> laravel::Result<ConversationMessages> {
         let row = self.conversation(id).await?;
         let rows = self.store.messages(&row.id, SHOWN).await?;
-        let messages = rows.iter().map(|message| shown(&row.id, message)).collect();
+        let now = laravel::now().timestamp();
+        let mut undone = BTreeMap::new();
+        let mut messages = Vec::new();
+        for message in &rows {
+            let steps = Steps::read(&message.steps);
+            let mut drawn = shown(&row.id, message, steps.labels);
+            if message.role == "user" {
+                undone = steps.undone;
+            } else {
+                undone::settle(&mut drawn.parts, &undone, now);
+            }
+            messages.push(drawn);
+        }
         Ok(ConversationMessages {
             conversation: self.summary(row).await?,
             messages,
@@ -334,20 +366,20 @@ impl<U: PanelUser> Assisted<U> {
         let write: ConversationMessageWrite = read(blank("text", body))?;
         let text = write.text.trim().to_owned();
         self.check(&text, &write.context)?;
-        let assistant = self.assistant();
-        let Some(provider) = assistant.provider_for(&self.user).await? else {
+        let context = self.opened(write.context);
+        let Some(provider) = self.assistant().provider_for(&self.user).await? else {
             return Err(laravel::abort(404));
         };
-        let key = format!(
-            "halogen.assistant|{}|messages|{}",
-            self.panel.channel_path(),
-            serde_json::to_string(&self.user.auth_id())?
-        );
-        rate_limit::attempt(&key, assistant.rate_limit).await??;
+        self.attempt().await??;
         if let Some(over) = self.over_budget().await? {
-            return Ok(over);
+            return Ok(over.into_response());
         }
-        let labels = self.labels(&write.context).await?;
+        let labels = self.labels(&context).await?;
+        let undone = match &row {
+            Some(row) => undone::note(&self.store.messages(&row.id, WINDOW).await?),
+            None => None,
+        };
+        let (note, told) = undone.unzip();
         let asked = NewMessage {
             id: laravel::str::ulid().to_string(),
             position: 0,
@@ -358,9 +390,10 @@ impl<U: PanelUser> Assisted<U> {
                 state: Some(TextState::Done),
             })]),
             steps: Steps {
-                messages: vec![Message::user(self.prompt(&text, &write.context))],
-                shared: write.context.clone(),
+                messages: vec![Message::user(self.prompt(&text, &context, note.as_deref()))],
+                shared: context.clone(),
                 labels,
+                told: told.unwrap_or_default(),
                 ..Steps::default()
             }
             .value(),
@@ -392,11 +425,11 @@ impl<U: PanelUser> Assisted<U> {
                 row.id
             }
         };
-        let rows = self.store.messages(&conversation, WINDOW).await?;
+        let rows = self.store.messages(&conversation, WINDOW + 1).await?;
         let Some((answer, before)) = rows.split_last().filter(|(last, _)| last.id == answer_id) else {
             return Err(laravel::abort(409));
         };
-        self.answer(conversation, answer.clone(), before, provider, write.context, None)
+        self.answer(conversation, answer.clone(), before, provider, context, None)
     }
 
     // A message of a conversation that has some: one run at a time, and a message sent instead of answering a proposal
@@ -410,31 +443,27 @@ impl<U: PanelUser> Assisted<U> {
             Some(id) => self.store.message(&row.id, id).await?,
             None => None,
         };
-        let state = running.as_ref().map(MessageState::of);
-        if state == Some(MessageState::Running) {
-            return Err(laravel::abort(409));
-        }
+        let settled = match running.as_ref().map(|running| (MessageState::of(running), running)) {
+            Some((MessageState::Running, _)) => return Err(laravel::abort(409)),
+            Some((MessageState::AwaitingApproval, waiting)) => Some(declined(waiting.clone())?),
+            Some((MessageState::Interrupted, interrupted)) => Some(MessageRow {
+                status: MessageState::Interrupted.stored().to_owned(),
+                ..interrupted.clone()
+            }),
+            _ => None,
+        };
         if !self
             .store
-            .admit(&row.id, row.running_message_id.as_deref(), vec![asked, answer])
+            .admit(
+                &row.id,
+                row.running_message_id.as_deref(),
+                running.as_ref(),
+                settled,
+                vec![asked, answer],
+            )
             .await?
         {
             return Err(laravel::abort(409));
-        }
-        if let (Some(running), Some(state)) = (running, state) {
-            match state {
-                MessageState::AwaitingApproval => self.decline(&row.id, running).await?,
-                MessageState::Interrupted => {
-                    let interrupted = MessageRow {
-                        status: MessageState::Interrupted.stored().to_owned(),
-                        ..running
-                    };
-                    self.store
-                        .save_message(&row.id, MessageState::Running.stored(), &interrupted)
-                        .await?;
-                }
-                _ => {}
-            }
         }
         // The answers before the last read their records again: what they read goes from the rows.
         let answers: Vec<&MessageRow> = rows.iter().filter(|message| message.role == "assistant").collect();
@@ -448,49 +477,6 @@ impl<U: PanelUser> Assisted<U> {
                 self.store.save_message(&row.id, &message.status, &emptied).await?;
             }
         }
-        Ok(())
-    }
-
-    // Declines every proposal of an answer that waited, which the model reads with the next message.
-    async fn decline(&self, conversation: &str, waiting: MessageRow) -> laravel::Result<()> {
-        let mut steps = Steps::read(&waiting.steps);
-        let parts: Vec<ConversationPart> = serde_json::from_value(waiting.parts.clone()).unwrap_or_default();
-        let mut transcript = Transcript::of(parts);
-        let mut results = std::mem::take(&mut steps.results);
-        for frozen in &mut steps.proposals {
-            if frozen.approved.is_some() {
-                continue;
-            }
-            frozen.approved = Some(false);
-            transcript.answer(&frozen.id, false, None);
-            transcript.deny(&frozen.tool_call_id);
-            results.push(super::provider::ToolResult {
-                id: frozen.tool_call_id.clone(),
-                name: frozen.tool.clone(),
-                output: json!({
-                    "error": "declined",
-                    "message": "The user sent a message instead of approving this call, so nothing ran.",
-                })
-                .to_string(),
-                failed: false,
-                denied: true,
-            });
-        }
-        steps.messages.push(Message {
-            role: Role::Tool,
-            content: results.into_iter().map(ContentPart::ToolResult).collect(),
-            replay_blocks: Vec::new(),
-        });
-        steps.settle();
-        let declined = MessageRow {
-            status: MessageState::Completed.stored().to_owned(),
-            parts: serde_json::to_value(&transcript.parts)?,
-            steps: steps.value(),
-            ..waiting
-        };
-        self.store
-            .save_message(conversation, MessageState::AwaitingApproval.stored(), &declined)
-            .await?;
         Ok(())
     }
 
@@ -532,7 +518,7 @@ impl<U: PanelUser> Assisted<U> {
             return Err(unanswered());
         }
         let waiting = &waiting;
-        let rows = self.store.messages(&row.id, WINDOW).await?;
+        let rows = self.store.messages(&row.id, WINDOW + 1).await?;
         if !self.store.resume(&row.id, waiting).await? {
             return Err(laravel::abort(409));
         }
@@ -547,7 +533,7 @@ impl<U: PanelUser> Assisted<U> {
             .iter()
             .rev()
             .find(|message| message.role == "user")
-            .map(|asked| Steps::read(&asked.steps).shared)
+            .map(|asked| self.opened(Steps::read(&asked.steps).shared))
             .unwrap_or_default();
         self.answer(
             row.id,
@@ -565,7 +551,7 @@ impl<U: PanelUser> Assisted<U> {
         conversation: String,
         answer: MessageRow,
         before: &[MessageRow],
-        provider: super::Provider,
+        provider: super::BoxTextProvider,
         shared: Vec<SharedContext>,
         answers: Option<Vec<crate::schema::ApprovalAnswer>>,
     ) -> laravel::Result<Response> {
@@ -583,6 +569,7 @@ impl<U: PanelUser> Assisted<U> {
             max_steps: assistant.max_steps,
             budget: assistant.daily_token_budget,
             conversation,
+            question: before.last().map(|asked| asked.id.clone()),
             row: answer,
             history,
             shared,
@@ -631,6 +618,32 @@ impl<U: PanelUser> Assisted<U> {
         Ok(())
     }
 
+    // What of `context` the assistant may read, which is all that it hears of: a page, a selection or a form of a
+    // resource that isn't open to AI shares nothing.
+    fn opened(&self, mut context: Vec<SharedContext>) -> Vec<SharedContext> {
+        let opens = |slug: &str, operation: Operation<'_>| {
+            let mut resources = self.panel.resources.iter();
+            resources
+                .find(|resource| resource.identity().slug() == slug)
+                .is_some_and(|resource| Interface::Ai.exposure(&**resource).allows(&operation))
+        };
+        context.retain(|shared| match shared {
+            SharedContext::Record(record) => opens(&record.resource, Operation::Read),
+            SharedContext::List(list) => opens(&list.resource, Operation::List),
+            SharedContext::Selection(selection) => opens(&selection.resource, Operation::Read),
+            SharedContext::Form(form) => {
+                let write = if form.key.is_some() {
+                    Operation::Update
+                } else {
+                    Operation::Create
+                };
+                opens(&form.resource, Operation::Read) || opens(&form.resource, write)
+            }
+            SharedContext::Screen(_) => true,
+        });
+        context
+    }
+
     fn check(&self, text: &str, context: &[SharedContext]) -> laravel::Result<()> {
         let mut invalid = InvalidInput::new();
         if text.is_empty() {
@@ -655,27 +668,9 @@ impl<U: PanelUser> Assisted<U> {
         }
     }
 
-    // A `429` until the next day of the panel's time zone, once the user's tokens of the day are spent.
-    async fn over_budget(&self) -> laravel::Result<Option<Response>> {
-        let Some(budget) = self.assistant().daily_token_budget else {
-            return Ok(None);
-        };
-        let (today, tomorrow) = super::budget_day(&self.panel.localization.timezone)?;
-        let spent = self.store.spent_tokens(&self.user, &today.to_string()).await?;
-        if spent < budget {
-            return Ok(None);
-        }
-        let seconds = tomorrow.duration_since(laravel::now().timestamp()).as_secs().max(1);
-        let message = self.panel.trans("assistant.errors.budget", &[]);
-        Ok(Some(
-            (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "message": message })))
-                .with_header("retry-after", seconds.to_string()),
-        ))
-    }
-
     // The user's words for the provider, with what goes with them: the date, the locale and what they share, which
-    // the model reads through a tool rather than here.
-    fn prompt(&self, text: &str, context: &[SharedContext]) -> String {
+    // the model reads through a tool rather than here, and what they undid.
+    fn prompt(&self, text: &str, context: &[SharedContext], undone: Option<&str>) -> String {
         let today = laravel::time::today();
         let locale = crate::i18n::locale();
         let mut about = format!("Today is {today} (UTC). The user's locale is {locale}.");
@@ -685,6 +680,10 @@ impl<U: PanelUser> Assisted<U> {
                 " The user shares {}: call {SHARED_CONTEXT} to read it.",
                 shared.join("; ")
             ));
+        }
+        if let Some(undone) = undone {
+            about.push(' ');
+            about.push_str(undone);
         }
         format!("{text}\n\n<context>\n{about}\n</context>")
     }
@@ -707,6 +706,45 @@ impl<U: PanelUser> Assisted<U> {
     }
 }
 
+// An answer that waited, with each of its proposals declined, which the model reads with the next message.
+fn declined(waiting: MessageRow) -> laravel::Result<MessageRow> {
+    let mut steps = Steps::read(&waiting.steps);
+    let parts: Vec<ConversationPart> = serde_json::from_value(waiting.parts.clone()).unwrap_or_default();
+    let mut transcript = Transcript::of(parts);
+    let mut results = std::mem::take(&mut steps.results);
+    for frozen in &mut steps.proposals {
+        if frozen.approved.is_some() {
+            continue;
+        }
+        frozen.approved = Some(false);
+        transcript.answer(&frozen.id, false, None);
+        transcript.deny(&frozen.tool_call_id);
+        results.push(super::provider::ToolResult {
+            id: frozen.tool_call_id.clone(),
+            name: frozen.tool.clone(),
+            output: json!({
+                "error": "declined",
+                "message": "The user sent a message instead of approving this call, so nothing ran.",
+            })
+            .to_string(),
+            failed: false,
+            denied: true,
+        });
+    }
+    steps.messages.push(Message {
+        role: Role::Tool,
+        content: results.into_iter().map(ContentPart::ToolResult).collect(),
+        replay_blocks: Vec::new(),
+    });
+    steps.settle();
+    Ok(MessageRow {
+        status: MessageState::Completed.stored().to_owned(),
+        parts: serde_json::to_value(&transcript.parts)?,
+        steps: steps.value(),
+        ..waiting
+    })
+}
+
 // What a message shares, by reference, for the model.
 fn describe(shared: &SharedContext) -> String {
     match shared {
@@ -719,10 +757,9 @@ fn describe(shared: &SharedContext) -> String {
 }
 
 // A message as the browser draws it.
-fn shown(conversation: &str, row: &MessageRow) -> ConversationMessage {
+fn shown(conversation: &str, row: &MessageRow, labels: Vec<SharedContextLabel>) -> ConversationMessage {
     let is_user = row.role == "user";
     let state = MessageState::of(row);
-    let steps = Steps::read(&row.steps);
     ConversationMessage {
         id: row.id.clone(),
         role: if is_user {
@@ -732,7 +769,7 @@ fn shown(conversation: &str, row: &MessageRow) -> ConversationMessage {
         },
         metadata: ConversationMessageMetadata {
             status: (!is_user).then(|| state.status()),
-            ..metadata(conversation, &row.created_at, steps.labels, state)
+            ..metadata(conversation, &row.created_at, labels, state)
         },
         parts: serde_json::from_value(row.parts.clone()).unwrap_or_default(),
     }
@@ -813,5 +850,39 @@ mod tests {
             MessageState::at(&row("awaiting_approval", "2026-12-17T09:30:00Z"), now),
             MessageState::AwaitingApproval
         );
+    }
+
+    fn waiting_for(proposal: &str) -> MessageRow {
+        MessageRow {
+            steps: json!({ "proposals": [{ "id": proposal, "toolCallId": "call-1-0", "tool": "create-record",
+                "arguments": {}, "expiresAt": "2026-12-17T10:30:00Z" }] }),
+            ..row("awaiting_approval", "2026-12-17T09:30:00Z")
+        }
+    }
+
+    #[test]
+    fn an_answer_that_waits_again_for_other_proposals_isn_t_the_one_that_a_request_read() {
+        let now: laravel::time::Timestamp = "2026-12-17T09:31:00Z".parse().unwrap();
+        let first = waiting_for("01KCV8Y41B7H2C9D3E5F6G8H0K");
+        assert!(is_unchanged_at(&first, &first.clone(), now));
+        // The approval of the first round ran, and the model proposed again.
+        let second = waiting_for("01KCV8Y41B7H2C9D3E5F6G8H0M");
+        assert!(!is_unchanged_at(&first, &second, now));
+        // Another request resumed it, and its run goes on.
+        let resumed = MessageRow {
+            status: "running".to_owned(),
+            updated_at: "2026-12-17T09:30:59Z".to_owned(),
+            ..first.clone()
+        };
+        assert!(!is_unchanged_at(&first, &resumed, now));
+    }
+
+    #[test]
+    fn a_silent_run_that_wrote_since_isn_t_interrupted_anymore() {
+        let now: laravel::time::Timestamp = "2026-12-17T09:31:00Z".parse().unwrap();
+        let silent = row("running", "2026-12-17T09:30:00Z");
+        assert!(is_unchanged_at(&silent, &silent.clone(), now));
+        let beating = row("running", "2026-12-17T09:30:58Z");
+        assert!(!is_unchanged_at(&silent, &beating, now));
     }
 }

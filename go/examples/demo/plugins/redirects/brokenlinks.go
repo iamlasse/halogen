@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 	"go.laravel.com/urls"
 	"go.laravel.com/web"
@@ -38,17 +39,17 @@ func BrokenLinks(ctx context.Context, links PostLinks) ([]Redirect, error) {
 	if err != nil {
 		return nil, err
 	}
-	slugs, err := links.Slugs(ctx)
+	endings, err := links.LinkEndings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	served := make(map[string]bool, len(slugs))
-	for _, slug := range slugs {
-		served[slug] = true
+	served := make(map[string]bool, len(endings))
+	for _, ending := range endings {
+		served[ending] = true
 	}
 	var broken []Redirect
 	for _, redirect := range redirects {
-		if slug, ok := strings.CutPrefix(redirect.ToPath, postPath); ok && !served[slug] {
+		if ending, ok := strings.CutPrefix(redirect.ToPath, postPath); ok && !served[ending] {
 			broken = append(broken, redirect)
 		}
 	}
@@ -69,8 +70,8 @@ func (p *Plugin[U]) brokenLinksNotice(ctx context.Context) (BrokenLinksNoticePro
 	return BrokenLinksNoticeProps{
 		Count:    len(broken),
 		URL:      url,
-		Lead:     Text.MessageCount(ctx, "broken.lead", len(broken), nil),
-		Download: Text.Message(ctx, "broken.download"),
+		Lead:     lang.Choice(ctx, len(broken), ":count redirect leads nowhere", ":count redirects lead nowhere"),
+		Download: lang.Get(ctx, "Download the list"),
 	}, err
 }
 

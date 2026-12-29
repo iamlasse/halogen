@@ -1,6 +1,10 @@
 package schema
 
-import "encoding/json/jsontext"
+import (
+	"encoding/json/jsontext"
+	"strconv"
+	"strings"
+)
 
 // Chart is the data of a `ChartWidget`: a value of each dataset per label, or for a scatter or
 // bubble chart, each dataset's points. A pie, doughnut or polar area chart shows its first dataset,
@@ -52,6 +56,9 @@ type ChartDataset struct {
 	Label string `json:"label"`
 	// Points is the points of a scatter or bubble chart.
 	Points []ChartPoint `json:"points,omitzero"`
+	// URLs is the list of the records behind each value or point, in their order, nil for one without a
+	// list. Absent when none has one that the user may open.
+	URLs []*string `json:"urls,omitzero"`
 }
 
 // ChartFilter is a chart's filter: the option that the chart shows, and the options that the viewer
@@ -145,7 +152,8 @@ type Stat struct {
 	Chart []float64 `json:"chart,omitzero"`
 	// ChartColor is the color of the sparkline.
 	ChartColor Color `json:"chartColor,omitzero"`
-	// Color is the color of the description and of the sparkline, unless they set their own.
+	// Color is the color of the description and of the sparkline, unless they set their own, and of
+	// the target's bar, unless its thresholds do.
 	Color Color `json:"color,omitzero"`
 	// Comparison is how the value compares with the one of the period before it.
 	Comparison *StatComparison `json:"comparison,omitzero"`
@@ -165,6 +173,14 @@ type Stat struct {
 	Label string `json:"label"`
 	// Numeric is how the renderer formats a number, such as an amount of money in a currency.
 	Numeric *NumberFormat `json:"numeric,omitzero"`
+	// Progress is the target that the value fills a bar toward.
+	Progress *StatProgress `json:"progress,omitzero"`
+	// Range is the range that the value and its comparison cover, one of `ranges`: the one that the
+	// viewer picked, which the query string carries as `{widget}[range]=value`, or the stat's default.
+	// The stats of one overview that offer ranges share the widget's key.
+	Range StatRange `json:"range,omitzero"`
+	// Ranges is the ranges that the viewer picks from to reload the widget, in order.
+	Ranges []StatRange `json:"ranges,omitzero"`
 	// URL is the page that the stat leads to, such as the list of the records it counts.
 	URL *string `json:"url,omitzero"`
 	// Value is a number, or under `numeric` the text of an exact one, as a sum of a decimal column
@@ -174,6 +190,17 @@ type Stat struct {
 	// ValueFormat is how the renderer writes `value`, a moment, a size or a length of time. A stat
 	// has it or `numeric`, never both.
 	ValueFormat *ValueFormat `json:"valueFormat,omitzero"`
+}
+
+// StatProgress is the target of a stat's value, which a bar under the value fills toward, as a
+// [ProgressColumn]'s does.
+type StatProgress struct {
+	// MaxValue is the target, a number or the text of an exact one, which the renderer formats as the
+	// value. Without one above zero, the stat shows no bar.
+	MaxValue jsontext.Value `json:"maxValue,omitzero"`
+	// Thresholds is the colors of the bar from a share of its maximum up, where the highest that the
+	// value reaches wins.
+	Thresholds []ProgressThreshold `json:"thresholds,omitzero"`
 }
 
 // FormattedValue is a value with how the renderer writes it, in the reader's locale and a moment
@@ -216,8 +243,50 @@ type StatComparison struct {
 	// Change is the change as a fraction of the previous value, as `0.12` for 12% more, or null when
 	// the previous value was zero or none.
 	Change *float64 `json:"change"`
-	// Days is how many days each of the two periods spans.
+	// Days is how many days each of the two periods spans, or under a `range` of `mtd`, `qtd` or
+	// `ytd`, the days of the month, the quarter or the year so far, today's included.
 	Days int64 `json:"days"`
+}
+
+// StatRange is a range that a stat covers, up to the current moment: `{n}d` for the last `n` times
+// 24 hours, as `30d`, which StatRangeDays gives, `mtd` for the month so far, `qtd` for the quarter
+// so far and `ytd` for the year so far. The last three start at midnight in the time zone that the
+// page shows its dates in.
+type StatRange string
+
+// The values of StatRange that aren't days.
+const (
+	// The month so far, from its first day.
+	StatRangeMonthToDate StatRange = "mtd"
+	// The quarter so far, from the first day of January, April, July or October.
+	StatRangeQuarterToDate StatRange = "qtd"
+	// The year so far, from its first day.
+	StatRangeYearToDate StatRange = "ytd"
+)
+
+// StatRangeDays returns the range of the last days days, one or more, as
+// "30d".
+func StatRangeDays(days int) StatRange {
+	return StatRange(strconv.Itoa(days) + "d")
+}
+
+// Days returns the days of a range of days, and false for any other range,
+// or text that isn't a range.
+func (r StatRange) Days() (int, bool) {
+	digits, ok := strings.CutSuffix(string(r), "d")
+	if !ok || digits == "" || digits[0] == '0' || strings.Trim(digits, "0123456789") != "" {
+		return 0, false
+	}
+	days, err := strconv.Atoi(digits)
+
+	return days, err == nil
+}
+
+// IsValid reports whether r is a range that the contract describes.
+func (r StatRange) IsValid() bool {
+	_, days := r.Days()
+
+	return days || r == StatRangeMonthToDate || r == StatRangeQuarterToDate || r == StatRangeYearToDate
 }
 
 // StatsOverview is the data of a `StatsOverviewWidget`.

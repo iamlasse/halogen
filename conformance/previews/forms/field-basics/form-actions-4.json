@@ -1,0 +1,46 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "TextInput",
+                "name": "name",
+                "label": "Name",
+                "required": true
+            },
+            {
+                "component": "TextInput",
+                "hintActions": [
+                    {
+                        "name": "generate-from-name",
+                        "label": "Generate from name",
+                        "view": "link",
+                        "requiresConfirmation": false,
+                        "transform": {
+                            "type": "set",
+                            "field": "slug",
+                            "from": "name",
+                            "using": "slug"
+                        }
+                    }
+                ],
+                "name": "slug",
+                "label": "Slug",
+                "required": true
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 1,
+        "name": "Aria Wireless Headphones",
+        "slug": "aria-headphones"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

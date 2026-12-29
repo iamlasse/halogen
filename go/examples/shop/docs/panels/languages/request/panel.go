@@ -1,8 +1,7 @@
-// Package admin holds the panel that picks each request's language, of the
-// Go edition's page "Translate a panel" (docs/go/panels/languages.md).
+// Package admin holds the panel that picks each request's language for
+// docs/panels/languages.md.
 package admin
 
-//#region panels/languages/6
 import (
 	"strings"
 
@@ -19,7 +18,8 @@ import (
 func Panel() *halogen.Panel[models.User] {
 	return halogen.NewPanel("admin", policies.ViewPanel).
 		Renderer(react.New()).
-		Translations("es", []byte(`{"resources.created": "Creado."}`)).
+		//#region panels/languages/6
+		Translations("es", []byte(`{"resources.created": "Creado"}`)).
 		LocaleFunc(func(r *web.Request, user *models.User) (string, error) {
 			if user != nil && user.Locale != nil {
 				return *user.Locale, nil
@@ -29,6 +29,5 @@ func Panel() *halogen.Panel[models.User] {
 
 			return strings.TrimSpace(language), nil
 		})
+	//#endregion panels/languages/6
 }
-
-//#endregion panels/languages/6

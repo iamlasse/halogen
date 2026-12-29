@@ -25,7 +25,7 @@ func Posts() *Resource[models.Post] {
 
 func publishing(p *models.Post) *form.Section {
 	return form.NewSection("Publishing").Schema(
-		form.NewSelect(&p.AuthorID).Relationship(&p.Author, "name").Searchable(),
+		form.NewSelect(&p.AuthorID).Relationship(&p.Author, &p.Author.Name).Searchable(),
 		form.NewDatePicker(&p.DueOn),
 		form.NewTextInput(&p.Title),
 	)
@@ -62,7 +62,7 @@ func TestTheImporterStubWritesAColumnForEachFieldOfTheForm(t *testing.T) {
 	// nothing.
 	want := "\treturn imports.New(\n" +
 		"\t\timports.NewColumn(&p.Title).RequiredMapping(),\n" +
-		"\t\timports.NewRelationshipColumn(&p.Author, \"name\"),\n" +
+		"\t\timports.NewColumn(&p.Author.Name),\n" +
 		"\t\timports.NewColumn(&p.DueOn),\n" +
 		"\t)\n"
 	if !strings.Contains(string(source), "func PostImport(p *models.Post) *imports.Importer {") || !strings.Contains(string(source), want) {
@@ -78,38 +78,22 @@ func TestTheImporterStubWritesAColumnForEachFieldOfTheForm(t *testing.T) {
 	}
 }
 
-func TestTheExporterStubExportsTheTableOrWithGenerateTheModelsColumns(t *testing.T) {
-	models := map[string]modelStruct{"Post": {fields: []modelField{
-		{name: "ID", column: "id"},
-		{name: "Title", column: "title"},
-		{name: "CreatedAt", column: "created_at"},
-		{name: "Notes", column: "notes", hidden: true},
-		{name: "Author", column: "author", relation: "belongs_to"},
-	}}}
-	for _, generate := range []bool{false, true} {
-		data, err := exporterData(models, "Post", generate)
+func TestTheExporterStubExportsTheTable(t *testing.T) {
+	models := map[string]modelStruct{"Post": {fields: []modelField{{name: "Title", column: "title"}}}}
+	for _, workbook := range []bool{false, true} {
+		data, err := exporterData(models, "Post")
 		if err != nil {
 			t.Fatal(err)
 		}
-		data["Package"], data["Module"], data["Workbook"] = "admin", "app", generate
+		data["Package"], data["Module"], data["Workbook"] = "admin", "app", workbook
 		source, err := render(t.TempDir(), "exporter.go.stub", data)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := []string{"func PostExport(p *models.Post) *export.Exporter {", "return export.New()"}
-		if generate {
-			want = []string{"export.NewColumn(&p.Title),\n\t).Formats(xlsx.Workbook{}, export.CSV{})", `"halogenhq.dev/halogen/export/xlsx"`}
+		if workbook {
+			want = []string{"return export.New().Formats(xlsx.Workbook{}, export.CSV{})", `"halogenhq.dev/halogen/export/xlsx"`}
 		}
-		for _, line := range want {
-			if !strings.Contains(string(source), line) {
-				t.Errorf("the export doesn't hold %s:\n%s", line, source)
-			}
-		}
-		if strings.Contains(string(source), "CreatedAt") || strings.Contains(string(source), "&p.ID") {
-			t.Errorf("the export writes the columns that the database fills:\n%s", source)
-		}
-		if strings.Contains(string(source), "Notes") {
-			t.Errorf("the export writes a column that the model keeps out of JSON:\n%s", source)
-		}
+		assertHolds(t, string(source), want...)
 	}
 }

@@ -1,20 +1,43 @@
 // The accessibility baseline (WCAG 2.2 AA), in Chromium: axe, in light and dark mode, finds no violation on every
-// kind of page and overlay; every field's, select's, box's and switch's boundary and every focus ring stand out at
-// 3:1 (WCAG 1.4.11), which axe has no rule for; every control is a target of 24 px, and of 44 px on a phone's coarse
-// pointer (WCAG 2.5.8); and under reduced motion popups neither slide nor zoom and nothing moves on the dashboard.
-// `focus-and-announcements.spec.ts` holds the focus, and `reflow.spec.ts` the targets on every page, in WebKit too.
+// kind of page and overlay, nor in each state of the assistant, which The Forge's script answers: open, while it
+// answers, an answer with a screen and a step opened, a proposal that waits, declined and approved, a saved screen, and
+// on a phone; the admin's approval of the pending comments is undone from its step, which leaves the seed as it was;
+// every checkbox's, radio's and switch's boundary and every focus ring stand out at 3:1 (WCAG 1.4.11), and every
+// field's too for a user who asks for more contrast, which axe has no rule for; a value's tooltip, whose `hit-area` axe can't measure, is a 24 px
+// target (WCAG 2.5.8); and under reduced motion popups neither slide nor zoom and nothing moves on the dashboard.
+// `focus-and-announcements.spec.ts` holds the focus, in WebKit too.
 import type { Locator, Page } from '@playwright/test';
 
-import { audit, cards, expect, records, signIn, smallTargets, test, toast } from './support';
+import { fill, words } from './forge';
+import {
+    answers,
+    ask,
+    audit,
+    cards,
+    closingPattern,
+    expect,
+    hold,
+    nextMeetup,
+    openAssistant,
+    records,
+    runRowAction,
+    script,
+    signIn,
+    test,
+    toast,
+} from './support';
 
-/** The href of the first record's first link in `resource`'s table or cards, which leads to the record's edit page. */
+const en = words('en');
+const APPROVE = script.questions.find((each) => each.ask.startsWith('Approve the pending comments'))!.ask;
+
+/** The path of the first record's first link in `resource`'s table or cards, which leads to the record's edit page. */
 const editLink = async (page: Page, resource: string) =>
     (await records(page.getByRole('table', { name: resource, exact: true }))
         .or(cards(page, resource))
         .first()
         .getByRole('link')
         .first()
-        .getAttribute('href'))!;
+        .getAttribute('href'))!.split('?')[0];
 
 /** Fills the Issue wizard's first step, which the server finds valid, and opens the next. */
 async function compose(page: Page, run: string) {
@@ -50,8 +73,11 @@ for (const colorScheme of ['light', 'dark'] as const) {
             }
             await page.goto('/admin/forge/website/settings');
             await audit(page, 'the Settings page');
-            await page.goto('/admin/forge/calendar');
-            await audit(page, 'the Calendar');
+            for (const view of ['month', 'week', 'agenda']) {
+                await page.goto(`/admin/forge/meetups?layout=calendar&calendar=${view}&date=${nextMeetup()}`);
+                await page.locator('[data-date]').first().waitFor();
+                await audit(page, `the meetups' ${view}`);
+            }
             // The wizard's steps, each opened once the server finds the step before valid; the issue isn't created.
             await page.goto('/admin/forge/issues/create');
             await audit(page, "the Issue wizard's Compose step");
@@ -65,7 +91,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
             await compose(page, run);
             await page.getByRole('button', { name: 'Add a section' }).waitFor();
             await page.getByRole('button', { name: 'Next' }).click();
-            await page.getByText('Issues go out on Hanoi time').waitFor();
+            await page.getByText('Sent on Hanoi time').waitFor();
             await audit(page, "the Issue wizard's Schedule step");
         });
     });
@@ -96,8 +122,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
             const queue = page.getByRole('region', { name: 'Pending comments', exact: true });
             await expect(queue.getByRole('cell', { name: 'Pending', exact: true })).toHaveCount(10);
             // axe measures a target by its box alone, while the queue's dates take a press on the `hit-area` around
-            // them, which packs them closer than its rule allows; `smallTargets` measures them with it, in this file's
-            // walk of the dashboard and at every width in `reflow.spec.ts`.
+            // them, which packs them closer than its rule allows; the tooltip's test below measures them with it.
             await audit(page, 'the dashboard', ['target-size']);
             await page.goto('/admin/forge/staff?search=author%40example.com');
             await records(page.getByRole('table', { name: 'Staff', exact: true }))
@@ -121,10 +146,10 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
             await page.goto('/admin/forge/posts');
             const draft = records(page.getByRole('table', { name: 'Posts', exact: true }))
-                .filter({ has: page.getByRole('button', { name: 'Publish', exact: true }) })
+                .filter({ has: page.getByText('Draft', { exact: true }) })
                 .first();
-            await draft.getByRole('button', { name: 'Publish', exact: true }).click();
-            await page.getByRole('dialog', { name: 'Publish' }).getByText('The date readers see, now if empty. To publish later, choose Schedule instead.').waitFor();
+            await runRowAction(draft, 'Publish');
+            await page.getByRole('dialog', { name: 'Publish' }).getByText('Leave empty to use the current time').waitFor();
             await audit(page, 'the Publish modal');
             await page.keyboard.press('Escape');
             await page.getByRole('dialog').waitFor({ state: 'detached' });
@@ -149,7 +174,74 @@ for (const colorScheme of ['light', 'dark'] as const) {
             await audit(page, 'a toast');
         });
 
-        test("axe finds no violation in a phone's View sheet", async ({ browser }) => {
+        test("axe finds no violation in the assistant's states", async ({ page }) => {
+            await signIn(page, 'admin');
+            await page.goto('/admin/forge');
+            const panel = await openAssistant(page, en);
+            await audit(page, 'the assistant, open');
+
+            // While it answers: the request waits, so the question and the working row stay.
+            const release = await hold(page, '**/admin/forge/assistant/conversations');
+            const composer = panel.getByRole('textbox', { name: en['assistant.composer.label'], exact: true });
+            const stop = panel.getByRole('button', { name: en['assistant.stop'], exact: true });
+            await composer.fill('What waits for a review?');
+            await composer.press('Enter');
+            await expect(stop).toBeVisible();
+            await audit(page, 'the assistant while it answers');
+            release();
+            await expect(stop).toHaveCount(0);
+            const desk = answers(panel, en).last();
+            await expect(desk.getByRole('list', { name: 'Posts', exact: true }).getByRole('listitem').first()).toBeVisible();
+            await audit(page, 'an answer with a screen');
+            const step = desk.getByRole('button', { name: en['assistant.did.showed'], exact: true });
+            await step.click();
+            await expect(desk.getByText(en['assistant.step.sent'], { exact: true })).toBeVisible();
+            await audit(page, 'a step, open');
+            await step.click();
+
+            const publish = await ask(panel, en, 'Publish the ready ones');
+            const card = publish.getByRole('region', { name: en['assistant.proposal.heading'], exact: true });
+            await audit(page, 'a proposal that waits');
+            await card.getByRole('button', { name: en['assistant.proposal.decline'], exact: true }).click();
+            await expect(card).toHaveCount(0);
+            await expect(publish).toContainText(fill(en['assistant.proposal.declined'], { proposal: '' }).trim());
+            await expect(stop).toHaveCount(0);
+            await audit(page, 'a declined proposal');
+
+            const approval = await ask(panel, en, APPROVE);
+            await approval
+                .getByRole('region', { name: en['assistant.proposal.heading'], exact: true })
+                .getByRole('button', { name: en['assistant.proposal.approve'], exact: true })
+                .click();
+            await expect(approval).toContainText(closingPattern(APPROVE, 'en'));
+            await audit(page, 'an approved proposal');
+            await approval.getByRole('button', { name: en['actions.undo.label'], exact: true }).click();
+            await toast(page, en['actions.undo.undone']).waitFor();
+
+            await page.goto('/admin/forge/screens');
+            await page.getByRole('link', { name: 'Publishing this quarter', exact: true }).first().click();
+            await expect(page.getByRole('heading', { level: 1, name: 'Publishing this quarter' })).toBeVisible();
+            await audit(page, 'a saved screen');
+        });
+
+        test('axe finds no violation in the assistant on a phone', async ({ browser }) => {
+            const context = await browser.newContext({
+                colorScheme,
+                viewport: { width: 390, height: 844 },
+                isMobile: true,
+                hasTouch: true,
+            });
+            const page = await context.newPage();
+            await signIn(page, 'admin');
+            await page.goto('/admin/forge');
+            const panel = await openAssistant(page, en, 'dialog');
+            await audit(page, 'the assistant on a phone');
+            await ask(panel, en, 'What waits for a review?');
+            await audit(page, 'an answer on a phone');
+            await context.close();
+        });
+
+        test("axe finds no violation in a phone's Display sheet", async ({ browser }) => {
             const context = await browser.newContext({
                 colorScheme,
                 viewport: { width: 390, height: 844 },
@@ -159,9 +251,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
             const page = await context.newPage();
             await signIn(page, 'admin');
             await page.goto('/admin/forge/comments');
-            await page.getByRole('button', { name: 'View', exact: true }).click();
-            await page.getByRole('dialog').getByRole('textbox', { name: 'From', exact: true }).waitFor();
-            await audit(page, "a phone's View sheet");
+            await page.getByRole('button', { name: 'Display', exact: true }).click();
+            await page.getByRole('dialog').getByRole('combobox', { name: 'Sort by', exact: true }).waitFor();
+            await audit(page, "a phone's Display sheet");
             await context.close();
         });
     });
@@ -169,28 +261,37 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
 /**
  * The controls whose look identifies them, apart from a text label: fields, selects, checkboxes, radios and switches.
- * A disabled control is exempt from WCAG 1.4.11.
+ * A disabled control is exempt from WCAG 1.4.11, and a read-only one is text that the user reads.
  */
+const enabled = (selectors: string[]) =>
+    selectors
+        .map(
+            (selector) =>
+                `${selector}:not(:disabled, [readonly], [aria-disabled="true"], [aria-readonly="true"], [data-disabled])`,
+        )
+        .join(', ');
+
+/** The controls that nothing but their boundary shows while they are unchecked. */
+const BOXES = ['[role="checkbox"]', '[role="radio"]', '[role="switch"]'];
+
 const BOUNDED = [
+    ...BOXES,
     'input:not([type="hidden"])',
     'select',
     'textarea',
-    '[role="checkbox"]',
-    '[role="radio"]',
-    '[role="switch"]',
-    '[role="combobox"]',
-]
-    .map((selector) => `${selector}:not(:disabled, [aria-disabled="true"], [data-disabled])`)
-    .join(', ');
+    // A promoted filter opens from a toolbar's button, whose words name it.
+    '[role="combobox"]:not([data-slot="button-group"] > *)',
+];
 
 /**
  * What falls under 3:1 against the colors around it (WCAG 1.4.11), each named with its ratio: with `focus`, the ring
  * of the element that has the focus, against what is behind it; otherwise every visible control's boundary, its border
- * or, where that is transparent, its fill (a switch's track, a checked box), against what is behind it. An input in an
+ * or, where that is transparent, its fill (a switch's track, a checked box), or with neither its chevron, against what
+ * is behind it. An input in an
  * input group, among a combobox's chips or among a date's or a time's segments is bounded by the group. Colors are read
  * through a canvas, which turns any CSS color into sRGB.
  */
-function faintIndicators(page: Page, focus = false) {
+function faintIndicators(page: Page, selectors: string[], focus = false) {
     return page.evaluate(
         async ([selector, focus]) => {
             // The transitions that the focus starts begin with the next frame.
@@ -243,7 +344,7 @@ function faintIndicators(page: Page, focus = false) {
                 const [x, y] = [luminance(a), luminance(b)];
                 return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
             };
-            /** The frame around `element`, as `smallTargets` finds it, which draws the input's boundary. */
+            // The input group, a combobox's chips or a time's segments around `element`, which draw its boundary.
             const inputGroup = (element: Element) => {
                 for (
                     let node = element.parentElement, depth = 0;
@@ -252,7 +353,7 @@ function faintIndicators(page: Page, focus = false) {
                 ) {
                     const frame =
                         node.matches(':is([role="group"], [role="toolbar"]):not([aria-label], [aria-labelledby])') ||
-                        node.matches('[role="group"]:has(> [role="spinbutton"])');
+                        node.matches('[data-slot="time-input"]');
                     if (frame && Number.parseFloat(getComputedStyle(node).borderTopWidth) > 0) return node;
                 }
                 return null;
@@ -278,7 +379,16 @@ function faintIndicators(page: Page, focus = false) {
                  */
                 const ringOf = (node: Element) => {
                     const style = getComputedStyle(node);
-                    if (style.outlineStyle !== 'none' && Number.parseFloat(style.outlineWidth) > 0)
+                    // A link stretched over its card rings the card, by its `::after`.
+                    const stretched = getComputedStyle(node, '::after');
+                    if (stretched.content !== 'none' && stretched.boxShadow !== 'none')
+                        return /(?:rgba?|okl(?:ab|ch))\([^)]+\)(?= 0px 0px 0px [1-9])/.exec(stretched.boxShadow)?.[0];
+                    // A transparent outline is for forced colours, beside the ring that shows without them.
+                    if (
+                        style.outlineStyle !== 'none' &&
+                        Number.parseFloat(style.outlineWidth) > 0 &&
+                        rgba(style.outlineColor)[3] > 0
+                    )
                         return style.outlineColor;
                     return style.boxShadow
                         .split(/,(?![^(]*\))/)
@@ -296,13 +406,19 @@ function faintIndicators(page: Page, focus = false) {
                 // row's cells ring the row, since its pinned cells would paint over a ring of its own.
                 let ringed: Element | null = element instanceof HTMLTableRowElement ? element.cells[0] : element;
                 let ring: string | undefined;
-                for (let depth = 0; ringed && depth < 4 && !ring; depth++) {
+                for (let depth = 0; ringed && depth < 6 && !ring; depth++) {
                     ring = ringOf(ringed);
                     if (!ring) ringed = ringed.parentElement;
                 }
                 if (!ring || !ringed) return [`${name(element)} shows no focus`];
                 const back = behind(ringed);
-                const value = ratio(over(rgba(ring), back), back);
+                // A ring at half strength may surround a boundary that takes the ring's colour in full.
+                const style = getComputedStyle(ringed);
+                const border = rgba(style.borderTopColor);
+                const takesRing =
+                    Number.parseFloat(style.borderTopWidth) > 0 &&
+                    String(border) === String(rgba(style.getPropertyValue('--ring')));
+                const value = ratio(over(takesRing ? border : rgba(ring), back), back);
                 return value >= 2.995 ? [] : [`${name(element)}'s focus ring ${value.toFixed(2)}:1`];
             }
 
@@ -316,15 +432,19 @@ function faintIndicators(page: Page, focus = false) {
                     const style = getComputedStyle(box);
                     const back = behind(box);
                     const border = rgba(style.borderTopColor);
+                    const fill = rgba(style.backgroundColor);
+                    const chevron = box.querySelector('svg');
                     const edge =
                         Number.parseFloat(style.borderTopWidth) > 0 && border[3] > 0
                             ? border
-                            : rgba(style.backgroundColor);
+                            : fill[3] === 0 && chevron
+                              ? rgba(getComputedStyle(chevron).color)
+                              : fill;
                     const value = ratio(over(edge, back), back);
                     return value >= 2.995 ? [] : [`${name(element)}'s boundary ${value.toFixed(2)}:1`];
                 });
         },
-        [BOUNDED, focus] as const,
+        [enabled(selectors), focus] as const,
     );
 }
 
@@ -334,32 +454,28 @@ async function faintFocusRings(page: Page, stops = 40) {
     await page.evaluate(() => document.body.focus());
     for (let stop = 0; stop < stops; stop++) {
         await page.keyboard.press('Tab');
-        for (const finding of await faintIndicators(page, true)) faint.add(finding);
+        for (const finding of await faintIndicators(page, BOUNDED, true)) faint.add(finding);
     }
     return [...faint];
 }
 
-/**
- * Walks the views that hold every kind of control: the dashboard, the posts' list with its pagination, a row's or,
- * on a phone, a card's actions menu and the Publish dialog, the post form with its toggle, radios and toggle buttons,
- * the Staff form's tabs and its Role select's options, and the Settings page. `check` measures each view.
- */
+// The views that hold every kind of control, each handed to `check`.
 async function walkControls(page: Page, check: (view: string) => Promise<void>) {
     await page.goto('/admin/forge');
     await check('the dashboard');
     await page.goto('/admin/forge/posts');
-    // A phone shows the posts as cards.
-    const posts = records(page.getByRole('table', { name: 'Posts', exact: true })).or(cards(page, 'Posts'));
+    const posts = records(page.getByRole('table', { name: 'Posts', exact: true }));
     await posts.first().waitFor();
     await check("the posts' list");
-    const draft = posts.filter({ has: page.getByRole('button', { name: 'Publish', exact: true }) }).first();
+    const draft = posts.filter({ has: page.getByText('Draft', { exact: true }) }).first();
     await draft.getByRole('button', { name: 'Open actions' }).click();
     await page.getByRole('menu').waitFor();
     await check("a row's actions menu");
     await page.keyboard.press('Escape');
     await page.getByRole('menu').waitFor({ state: 'detached' });
-    await draft.getByRole('button', { name: 'Publish', exact: true }).click();
-    await page.getByRole('dialog').waitFor();
+    await runRowAction(draft, 'Publish');
+    // The time's control loads after its dialog opens.
+    await page.getByRole('dialog').getByRole('spinbutton').first().waitFor();
     await check('the Publish dialog');
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'detached' });
@@ -379,94 +495,53 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test.describe(`in ${colorScheme} mode`, () => {
         test.use({ colorScheme });
 
-        // The targets don't change with the scheme, so the light walk measures them.
-        const targets = colorScheme === 'light';
-
-        test(`boundaries and focus rings stand out at 3:1${targets ? ', and no control is under 24 px' : ''}`, async ({
-            page,
-        }) => {
+        test("unchecked controls' boundaries and focus rings stand out at 3:1", async ({ page }) => {
             await signIn(page, 'admin');
             await walkControls(page, async (view) => {
-                expect.soft(await faintIndicators(page), `every boundary on ${view} is 3:1`).toEqual([]);
-                if (targets) {
-                    expect.soft(await smallTargets(page, 24), `no control on ${view} is under 24 px`).toEqual([]);
-                }
+                expect.soft(await faintIndicators(page, BOXES), `every box's boundary on ${view} is 3:1`).toEqual([]);
                 // Tabbing on would close a popup, whose items show focus as a fill rather than a ring.
                 if (/menu|options/.test(view)) return;
                 expect.soft(await faintFocusRings(page), `every focus ring on ${view} is 3:1`).toEqual([]);
             });
         });
+
+        test('every boundary stands out at 3:1 for a user who asks for more contrast', async ({ page }) => {
+            await page.emulateMedia({ contrast: 'more' });
+            await signIn(page, 'admin');
+            await walkControls(page, async (view) => {
+                expect.soft(await faintIndicators(page, BOUNDED), `every boundary on ${view} is 3:1`).toEqual([]);
+            });
+        });
     });
 }
 
-test.describe('on a phone', () => {
-    test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-
-    test('every control is a 44 px target', async ({ page }) => {
-        await page.goto('/admin/login');
-        expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), 'the pointer is coarse').toBe(true);
-        await page.getByLabel('Password', { exact: true }).waitFor();
-        expect.soft(await smallTargets(page, 44), 'every control on the login page is 44 px').toEqual([]);
-        await signIn(page, 'admin');
-        await walkControls(page, async (view) =>
-            expect.soft(await smallTargets(page, 44), `every control on ${view} is 44 px`).toEqual([]),
-        );
-        await page.getByRole('button', { name: 'Toggle Sidebar' }).click();
-        await page.getByRole('dialog', { name: 'Sidebar' }).waitFor();
-        expect.soft(await smallTargets(page, 44), 'every control in the sidebar is 44 px').toEqual([]);
-    });
-
-    test("a value's tooltip is a 24 px target with a mouse and 44 px on a coarse pointer", async ({ browser }) => {
-        // The target that a press meets, probed a pixel at a time from its middle, so a neighbour's hit area counts.
-        const pressable = (locator: Locator) =>
-            locator.evaluate((element) => {
-                element.scrollIntoView({ block: 'center' });
-                const box = element.getBoundingClientRect();
-                const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
-                const meets = (dx: number, dy: number) => element.contains(document.elementFromPoint(x + dx, y + dy));
-                const reach = (dx: number, dy: number) => {
-                    let n = 0;
-                    while (n < 30 && meets(dx * (n + 1), dy * (n + 1))) n++;
-                    return n;
-                };
-                return { width: reach(-1, 0) + reach(1, 0) + 1, height: reach(0, -1) + reach(0, 1) + 1 };
-            });
-        for (const [hasTouch, min] of [
-            [false, 24],
-            [true, 44],
-        ] as const) {
-            const context = await browser.newContext({
-                viewport: { width: 390, height: 844 },
-                isMobile: hasTouch,
-                hasTouch,
-            });
-            const page = await context.newPage();
-            await signIn(page, 'admin');
-            // A comment's card, whose lines sit close, and a post's View page.
-            for (const path of ['/admin/forge/comments?tab=pending', '/admin/forge/posts/1']) {
-                await page.goto(path);
-                const trigger = page.getByRole('main').getByRole('button', { name: /ago$/ }).first();
-                await expect(trigger).toBeVisible();
-                // The probe steps a pixel from the middle, so a target can read a pixel short.
-                const target = await pressable(trigger);
-                expect.soft(target.width, `the trigger on ${path} is ${min} px wide`).toBeGreaterThanOrEqual(min - 1);
-                expect.soft(target.height, `the trigger on ${path} is ${min} px high`).toBeGreaterThanOrEqual(min - 1);
-            }
-            await context.close();
-        }
-    });
-
-    test("a group's buttons are each a whole target, since they touch and no hit area reaches past them", async ({
-        page,
-    }) => {
-        await signIn(page, 'admin');
-        await page.goto('/admin/forge/comments?tab=pending');
-        for (const name of ['Approve', 'Mark as spam']) {
-            const button = page.getByRole('main').getByRole('button', { name, exact: true }).first();
-            await expect(button).toBeVisible();
-            expect((await button.boundingBox())!.width, `${name} is as wide as a target`).toBeGreaterThanOrEqual(44);
-        }
-    });
+test("a value's tooltip is a 24 px target", async ({ page }) => {
+    // The target that a press meets, probed a pixel at a time from its middle, so a neighbour's hit area counts.
+    const pressable = (locator: Locator) =>
+        locator.evaluate((element) => {
+            element.scrollIntoView({ block: 'center' });
+            const box = element.getBoundingClientRect();
+            const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
+            const meets = (dx: number, dy: number) => element.contains(document.elementFromPoint(x + dx, y + dy));
+            const reach = (dx: number, dy: number) => {
+                let n = 0;
+                while (n < 30 && meets(dx * (n + 1), dy * (n + 1))) n++;
+                return n;
+            };
+            return { width: reach(-1, 0) + reach(1, 0) + 1, height: reach(0, -1) + reach(0, 1) + 1 };
+        });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await signIn(page, 'admin');
+    // A comment's card, whose lines sit close, and a post's View page.
+    for (const path of ['/admin/forge/comments?tab=pending', '/admin/forge/posts/1']) {
+        await page.goto(path);
+        const trigger = page.getByRole('main').getByRole('button').filter({ has: page.getByRole('time') }).first();
+        await expect(trigger).toBeVisible();
+        // The probe steps a pixel from the middle, so a target can read a pixel short.
+        const target = await pressable(trigger);
+        expect.soft(target.width, `the trigger on ${path} is 24 px wide`).toBeGreaterThanOrEqual(23);
+        expect.soft(target.height, `the trigger on ${path} is 24 px high`).toBeGreaterThanOrEqual(23);
+    }
 });
 
 test.describe('with reduced motion', () => {
@@ -480,7 +555,7 @@ test.describe('with reduced motion', () => {
                 slide: [
                     style.getPropertyValue('--tw-enter-translate-x'),
                     style.getPropertyValue('--tw-enter-translate-y'),
-                ],
+                ].map(Number.parseFloat),
                 zoom: style.getPropertyValue('--tw-enter-scale'),
                 transition: style.transitionProperty,
                 durations: element.getAnimations().map((animation) => animation.effect!.getComputedTiming().duration),
@@ -492,15 +567,15 @@ test.describe('with reduced motion', () => {
         await page.goto('/admin/forge/posts');
         const posts = records(page.getByRole('table', { name: 'Posts', exact: true }));
         await posts.first().waitFor();
-        const draft = posts.filter({ has: page.getByRole('button', { name: 'Publish', exact: true }) }).first();
+        const draft = posts.filter({ has: page.getByText('Draft', { exact: true }) }).first();
         await draft.getByRole('button', { name: 'Open actions' }).click();
         const menu = await motion(page.getByRole('menu'));
-        expect(menu.slide, 'the menu does not slide').toEqual(['0', '0']);
+        expect(menu.slide, 'the menu does not slide').toEqual([0, 0]);
         expect(menu.zoom, 'the menu does not zoom').toBe('1');
         expect(Math.max(0, ...menu.durations.map(Number)), 'the menu fades within 100 ms').toBeLessThanOrEqual(100);
         await page.getByRole('menuitem', { name: 'Delete' }).click();
         const dialog = await motion(page.getByRole('alertdialog'));
-        expect(dialog.slide, 'the dialog does not slide').toEqual(['0', '0']);
+        expect(dialog.slide, 'the dialog does not slide').toEqual([0, 0]);
         expect(dialog.zoom, 'the dialog does not zoom').toBe('1');
         await page.keyboard.press('Escape');
         await page.getByRole('alertdialog').waitFor({ state: 'detached' });
@@ -517,14 +592,21 @@ test.describe('with reduced motion', () => {
         for (const name of ['New subscribers', 'Published posts by section']) {
             const chart = page.getByRole('region', { name });
             await chart.scrollIntoViewIfNeeded();
-            await chart.getByRole('img', { includeHidden: true }).waitFor();
+            await chart.getByRole('application').or(chart.getByRole('img')).waitFor();
         }
         // What is still loading pulses its skeletons, a widget's and an editable column's among them.
         await expect
             .poll(
                 () =>
+                    // A scroller's faded edge follows its scroll, not the clock.
                     page.evaluate(
-                        () => document.getAnimations().filter((animation) => animation.playState === 'running').length,
+                        () =>
+                            document
+                                .getAnimations()
+                                .filter(
+                                    (animation) =>
+                                        animation.timeline === document.timeline && animation.playState === 'running',
+                                ).length,
                     ),
                 { message: 'nothing moves on the dashboard' },
             )

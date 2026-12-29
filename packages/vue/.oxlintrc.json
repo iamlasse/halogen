@@ -4,8 +4,9 @@
     "plugins": ["vue"],
     "jsPlugins": ["eslint-plugin-better-tailwindcss"],
     // The merge tables, as `cn build` writes them.
-    "ignorePatterns": ["src/lib/cn-tables.gen.ts"],
     "rules": {
+        // It takes the parameters of a page's `layout` for variables of the setup.
+        "vue/valid-define-options": "off",
         // In place of the base's patterns, which keep a framework out of the packages that name none.
         "no-restricted-imports": [
             "error",
@@ -28,18 +29,6 @@
                 },
                 "restrict": [
                     {
-                        "pattern": "-\\[[^\\]]+\\](?:/[^:\\s]+)?!?$",
-                        "message": "Name the value as a token of core's `css/tokens.css` instead of an arbitrary value."
-                    },
-                    {
-                        "pattern": "(?:^|:)\\[[a-z-]+:[^\\]]+\\]!?$",
-                        "message": "Write the property as a utility of core's CSS instead of an arbitrary property."
-                    },
-                    {
-                        "pattern": "(?:^|:)-?(?:top|bottom)-[0-9]{2}!?$",
-                        "message": "Name the offset as a token of core's `css/tokens.css`."
-                    },
-                    {
                         "pattern": "(?:^|[:-])data-selected[:/]",
                         "message": "UI SDK's state attributes are empty strings, which `data-selected:` never matches: write `data-[selected]:`."
                     }
@@ -53,14 +42,13 @@
             "rules": { "i18next/no-literal-string": "off" }
         },
         {
-            // The harness's fixture, which speaks the wire's words.
-            "files": ["preview/**"],
-            "rules": { "i18next/no-literal-string": "off" }
+            // The registry's files keep its classes and its words.
+            "files": ["src/components/ui/**"],
+            "rules": { "better-tailwindcss/no-restricted-classes": "off", "i18next/no-literal-string": "off" }
         },
         {
-            // The primitives copy the class strings of the React renderer's, which are shadcn's registry files.
-            "files": ["src/components/ui/**"],
-            "rules": { "better-tailwindcss/no-restricted-classes": "off" }
+            "files": ["src/test/**", "preview/**", "samples/**", "**/*.test.ts"],
+            "rules": { "better-tailwindcss/no-restricted-classes": "off", "i18next/no-literal-string": "off" }
         }
     ]
 }

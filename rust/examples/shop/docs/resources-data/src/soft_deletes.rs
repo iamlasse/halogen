@@ -1,4 +1,4 @@
-//! The samples of docs/rust/resources/soft-deletes.md.
+//! The samples of docs/resources/deleting-records.md.
 
 pub mod store_deletion_time {
     //#region resources/soft-deletes/1
@@ -86,12 +86,13 @@ pub mod configure_resource {
 
         fn table(table: Table<Customer>) -> Table<Customer> {
             table
-                .columns((TextColumn::new(Customer::name)
+                .columns([TextColumn::new(Customer::name)
                     .description(Customer::email)
-                    .searchable(),))
-                .filters((TrashedFilter::new().label("Deleted customers"),))
+                    .searchable()])
+                .filters([TrashedFilter::new().label("Deleted customers")])
         }
 
+        //#region resources/listing-records/restore
         fn record_actions(actions: Actions<Self>) -> Actions<Self> {
             actions.group(
                 ActionGroup::new()
@@ -108,10 +109,84 @@ pub mod configure_resource {
                 .add::<RestoreBulkAction>()
                 .add::<ForceDeleteBulkAction>()
         }
+        //#endregion resources/listing-records/restore
     }
     //#endregion resources/soft-deletes/3
 
     pub fn form(form: halogen::form::Form<Customer>) -> halogen::form::Form<Customer> {
         <CustomerResource as halogen::ResourceHooks>::form(form)
     }
+}
+
+pub mod usage {
+    //#region resources/soft-deletes/trashed-filter-1
+    use halogen::action::{
+        ActionGroup, Actions, DeleteAction, ForceDeleteAction, RestoreAction,
+    };
+    use halogen::form::{Form, TextInput};
+    use halogen::table::{FiltersLayout, Table, TextColumn, TrashedFilter};
+
+    use crate::models::{Product, ProductPolicy};
+
+    #[halogen::resource(
+        model = Product,
+        policy = ProductPolicy,
+        record_title_attribute = Product::name,
+        soft_deletes = Product::deleted_at
+    )]
+    impl halogen::ResourceHooks for ProductResource {
+        fn form(form: Form<Product>) -> Form<Product> {
+            form.components([TextInput::new(Product::name).required().max_length(255)])
+        }
+
+        fn table(table: Table<Product>) -> Table<Product> {
+            table
+                .columns([TextColumn::new(Product::name).searchable()])
+                .filters_layout(FiltersLayout::AboveContent)
+                .filters([TrashedFilter::new()
+                    .name("deleted")
+                    .label("Deleted products")
+                    .always_visible()])
+        }
+
+        fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+            actions.group(
+                ActionGroup::new()
+                    .add::<DeleteAction>()
+                    .add::<RestoreAction>()
+                    .add::<ForceDeleteAction>(),
+            )
+        }
+    }
+    //#endregion resources/soft-deletes/trashed-filter-1
+}
+
+pub mod restoring_deleting_good {
+    //#region resources/soft-deletes/trashed-filter-3
+    use laravel::auth::{Access, policy};
+
+    use crate::models::{Product, User};
+
+    pub struct ProductPolicy;
+    #[policy]
+    impl ProductPolicy {
+        // view_any, create, update and delete, then the two abilities of the trash:
+
+        pub fn restore(user: &User, _product: &Product) -> Access {
+            if user.is_admin() {
+                Access::allow()
+            } else {
+                Access::deny("Only an admin changes the catalog.")
+            }
+        }
+
+        pub fn force_delete(user: &User, _product: &Product) -> Access {
+            if user.is_admin() {
+                Access::allow()
+            } else {
+                Access::deny("Only an admin changes the catalog.")
+            }
+        }
+    }
+    //#endregion resources/soft-deletes/trashed-filter-3
 }

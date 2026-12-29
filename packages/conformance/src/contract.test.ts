@@ -26,7 +26,10 @@ const caseSchema = pathToFileURL(join(corpus, 'case.schema.json')).href;
 ajv.addSchema(json(join(corpus, 'case.schema.json')) as object, caseSchema);
 
 function problems(errors: ErrorObject[] | null | undefined): string[] {
-    return (errors ?? []).map((error) => `${error.instancePath || '/'} ${error.message} (${error.schemaPath})`);
+    return (errors ?? []).map(({ instancePath, message, params, schemaPath }) => {
+        const property: string | undefined = params.additionalProperty ?? params.unevaluatedProperty;
+        return `${instancePath || '/'} ${message}${property ? `: '${property}'` : ''} (${schemaPath})`;
+    });
 }
 
 // `ref` is a contract file's definition, such as `schema.schema.json#/$defs/Form`, or the case schema's URL.
@@ -83,6 +86,17 @@ function presenceDocument(document: Record<string, unknown>, testCase: PresenceC
     return { ...rest, [testCase.field]: testCase.state === 'null' ? null : testCase.value };
 }
 
+describe('the broadcast channels', () => {
+    it.each([
+        ['halogen-user.1', true],
+        ['halogen-user.customer.1', true],
+        ['halogen-user.', false],
+        ['halogen-user.shop.customer.1', false],
+    ])('%s is a channel of the contract: %s', (channel, isValid) => {
+        expect(validate('broadcast.schema.json#/$defs/BroadcastChannel', channel).length === 0).toBe(isValid);
+    });
+});
+
 describe('the presence cases', () => {
     for (const file of readdirSync(presence).filter((name) => name.endsWith('.json'))) {
         const { ref, document, cases } = json(join(presence, file)) as PresenceFile;
@@ -132,8 +146,11 @@ describe('icons', () => {
             if ($ref?.endsWith('#/$defs/Icon') && !/^(icon|.+Icon|icons\[\])$/.test(name)) misnamed.push(name);
             for (const [property, value] of Object.entries(properties)) visit(value, property);
             visit(additionalProperties, `${name}[]`);
-            // A map's keys, such as the icons of `IconNodes`, name no icon of a value.
-            for (const [key, value] of Object.entries(rest)) if (key !== 'propertyNames') visit(value, name);
+            // A map's keys, such as the icons of `IconNodes`, name no icon of a value, and the endpoint that answers
+            // `IconOptions` sends the drawings of its own list.
+            for (const [key, value] of Object.entries(rest)) {
+                if (key !== 'propertyNames' && key !== 'IconOptions') visit(value, name);
+            }
         };
         for (const file of files) visit(json(join(contract, file)), file);
         expect(misnamed).toEqual([]);

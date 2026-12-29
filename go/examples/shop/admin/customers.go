@@ -82,7 +82,7 @@ func Customers() *Resource[models.Customer] {
 					ColumnSpanFull(),
 				entries.NewTextEntry(&c.Email).
 					Icon(schema.IconMail).
-					URLFunc(func(c *models.Customer) string { return "mailto:" + c.Email }).
+					URLFunc(func(_ context.Context, c *models.Customer) (string, error) { return "mailto:" + c.Email, nil }).
 					Copyable(),
 				entries.NewTextEntry(&c.Phone).Icon(schema.IconPhone).Placeholder("No phone"),
 				entries.NewTextEntry(&c.Country),
@@ -95,8 +95,8 @@ func Customers() *Resource[models.Customer] {
 							entries.NewTextEntry(&o.Number).Prefix("#"),
 							entries.NewTextEntry(&o.Status).
 								Badge().
-								Labels(statusLabels(models.OrderStatuses)...).
-								Colors(statusColors(models.OrderStatuses)...),
+								EnumLabels(models.OrderStatuses...).
+								EnumColors(models.OrderStatuses...),
 							entries.NewTextEntry(&o.Total).Money("USD"),
 							entries.NewTextEntry(&o.PlacedAt).Date(),
 						}
@@ -125,7 +125,6 @@ func Customers() *Resource[models.Customer] {
 							entries.NewTextEntry(&a.Country),
 						}
 					}).
-					WithoutMaxItemsForProcessing().
 					ColumnSpanFull(),
 			)
 		}).
@@ -145,10 +144,10 @@ func Customers() *Resource[models.Customer] {
 		})
 }
 
-func hasOrders(_ context.Context, query *model.Builder[models.Customer], _ *models.User, value bool) *model.Builder[models.Customer] {
+func hasOrders(_ context.Context, query *model.Builder[models.Customer], _ *models.User, value bool) (*model.Builder[models.Customer], error) {
 	if value {
-		return query.Has("orders")
+		return query.Has("orders"), nil
 	}
 
-	return query.DoesntHave("orders")
+	return query.DoesntHave("orders"), nil
 }

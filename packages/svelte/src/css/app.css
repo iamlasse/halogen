@@ -1,0 +1,14 @@
+@import '@ui-sdk/core/layer.css';
+
+/*
+ * The Svelte renderer's stylesheet, which the panel loads as `app.css` and which `@halogenhq/svelte/app.css` exports to a
+ * host's theme (`Panel::theme`, `make:halogen-theme`). The theme imports it before anything else, so that UI SDK's
+ * cascade layer stays under every other, adds its own components' files as sources and replaces `app.css` in the page,
+ * so that Tailwind orders every utility in one pass. The fonts are a stylesheet of their own
+ * (`@halogenhq/core/fonts.css`).
+ */
+@import 'tailwindcss' source(none);
+@import '@halogenhq/core/preset.css';
+@import '@halogenhq/core/tokens.css';
+@import '@halogenhq/core/controls.css';
+@source '..';

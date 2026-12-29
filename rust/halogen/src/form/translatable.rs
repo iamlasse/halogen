@@ -16,6 +16,11 @@ use crate::schema::{ContentLocale, FormLocales, RECORD_LOCALES};
 const CONTENT_LOCALES: &str = "halogen.content_locales";
 const SHOWN_LOCALE: &str = "halogen.content_locale";
 
+tokio::task_local! {
+    // The content locale of a list that the request reads beside its own page, in place of the page's.
+    static LIST_LOCALE: String;
+}
+
 // The request's own, since a driver isn't data that a job could carry.
 type RequestDriver = Arc<OnceLock<Arc<dyn TranslationDriver>>>;
 
@@ -40,6 +45,11 @@ pub struct Translation {
 /// package. Each method takes its locale, since laravel-rust keeps none of its own, and the record,
 /// a record of the resource's model, so that the package runs the model's own mutator, accessor and
 /// fallback, and dispatches its events.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a translation driver",
+    label = "no `impl halogen::form::TranslationDriver` for this type",
+    note = "implement `halogen::form::TranslationDriver` for `{Self}`, or pass the driver of a translations plugin"
+)]
 pub trait TranslationDriver: Send + Sync + 'static {
     /// Whether `column` of the model `model` holds translations, which the boot asks of each
     /// translatable field.
@@ -118,14 +128,30 @@ pub(crate) async fn share(
         .collect();
     let codes: Vec<&str> = available.iter().map(|locale| locale.code.as_str()).collect();
     let active = active(&codes, &i18n::locale()).to_owned();
-    let shown = asked
-        .and_then(|asked| codes.iter().find(|code| code.eq_ignore_ascii_case(asked)))
-        .map_or_else(|| active.clone(), |code| (*code).to_owned());
+    let shown = shown_among(&codes, asked, &active);
     laravel::context::add_hidden(CONTENT_LOCALES, FormLocales { available, active });
     laravel::context::add_hidden(SHOWN_LOCALE, shown);
     if let (Some(driver), Some(shared)) = (driver, request_driver().await) {
         let _ = shared.set(Arc::clone(driver));
     }
+}
+
+// The locale that a query string asks for with `asked`, when the panel lists it, else the one that a form shows first.
+fn shown_among(codes: &[&str], asked: Option<&str>, active: &str) -> String {
+    asked
+        .and_then(|asked| codes.iter().find(|code| code.eq_ignore_ascii_case(asked)))
+        .map_or(active, |code| code)
+        .to_owned()
+}
+
+/// Runs `work`, which reads the list whose query string is `query`, in the content locale that the list shows.
+pub(crate) async fn in_locale_of<F: Future>(query: &str, work: F) -> F::Output {
+    let Some(locales) = current() else {
+        return work.await;
+    };
+    let codes: Vec<&str> = locales.available.iter().map(|locale| locale.code.as_str()).collect();
+    let shown = shown_among(&codes, asked_locale(query).as_deref(), &locales.active);
+    LIST_LOCALE.scope(shown, work).await
 }
 
 /// The `?locale=` of a request's query string.
@@ -141,6 +167,9 @@ pub(crate) fn current() -> Option<FormLocales> {
 
 /// The content locale that the request's tables and infolists show.
 pub(crate) fn shown() -> Option<String> {
+    if let Ok(locale) = LIST_LOCALE.try_with(Clone::clone) {
+        return Some(locale);
+    }
     Context::current().and_then(|_| laravel::context::get_hidden(SHOWN_LOCALE))
 }
 
@@ -374,16 +403,16 @@ impl Translating {
         model: &ModelFacts,
         record: &ErasedRecord<'_>,
     ) -> laravel::Result<Map<String, Value>> {
-        let mut copy = model.copy(record)?;
+        let mut copy = model.record().copy(record)?;
         let mut values = Map::new();
         for (column, sent) in &self.sent {
-            for (locale, change) in changes(&model.attribute(record, column)?, sent, &self.locales) {
+            for (locale, change) in changes(&model.record().attribute(record, column)?, sent, &self.locales) {
                 match change {
                     Some(value) => self.driver.set_translation(&mut copy, column, locale, value).await?,
                     None => self.driver.forget_translation(&mut copy, column, locale).await?,
                 }
             }
-            values.insert((*column).to_owned(), model.attribute(&copy, column)?);
+            values.insert((*column).to_owned(), model.record().attribute(&copy, column)?);
         }
         Ok(values)
     }
@@ -493,9 +522,6 @@ pub(crate) fn problems(
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use laravel::validation::{Rules, ValidationError};
     use serde_json::json;
 
@@ -503,14 +529,8 @@ mod tests {
     use crate::form::rules::locale_rules_in;
     use crate::form::{Form, SchemaError, TextInput};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
     use crate::testing::FakeTranslations;
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        match pin!(future).as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
-    }
 
     fn locales() -> Vec<ContentLocale> {
         [("en", "English"), ("vi", "Vietnamese")]

@@ -9,7 +9,6 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/schema"
 
-	"demo/admin/newsroom"
 	"demo/models"
 	"demo/policies"
 )
@@ -18,16 +17,18 @@ import (
 // Anyone else gets neither the section nor its field, and the server ignores
 // a token that they send.
 func apiAccess(u *models.User) form.Component {
-	return form.NewSection(newsroom.Words.Label("staff.api_access")).
-		Description(newsroom.Words.Label("staff.api_access_help")).
+	return form.NewSection("API access").
+		Description("The magazine's API reads the token").
 		Icon(schema.IconLock).
 		VisibleFor(policies.ManageAPITokens).
 		Schema(
 			form.NewTextInput(&u.APIToken).
-				Label(newsroom.Words.Label("staff.api_token")).
+				Label("API token").
+				Password().
+				Revealable().
 				MinLength(32).
 				MaxLength(255).
-				HelperText(newsroom.Words.Label("staff.api_token_help")).
+				HelperText("Copy a regenerated token before you save: the form shows it once").
 				SuffixAction(action.NewFormAction(RegenerateAPIToken{})).
 				SuffixAction(action.NewCopyClientAction("Copy", &u.APIToken).Icon(schema.IconCopy)),
 		)
@@ -41,12 +42,12 @@ type RegenerateAPIToken struct{}
 // Definition asks the admin to confirm, since the current token stops
 // working.
 func (RegenerateAPIToken) Definition(d *action.Definition[models.User, struct{}]) *action.Definition[models.User, struct{}] {
-	return d.Label("Regenerate").
+	return d.Label("Regenerate").PastLabel("Regenerated the API token").
 		Icon(schema.IconRefreshCw).
 		IconButton().
 		RequiresConfirmation().
 		ModalHeading("Regenerate the API token").
-		ModalDescription("Apps that use the current token stop working once you save.")
+		ModalDescription("Apps that use the current token stop working once you save")
 }
 
 // Authorize lets the admins alone replace a token.

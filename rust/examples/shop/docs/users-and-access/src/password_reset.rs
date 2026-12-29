@@ -1,7 +1,6 @@
-//! The samples of docs/rust/users-and-access/password-reset.md.
+//! The samples of docs/users/password-reset.md.
 
 pub mod enable_recovery_pages {
-    //#region users-and-access/password-reset/1
     use halogen::Panel;
     use halogen_react::React;
 
@@ -11,37 +10,131 @@ pub mod enable_recovery_pages {
     pub fn panel() -> Panel<User> {
         Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
+            //#region users-and-access/password-reset/password-reset
             .password_reset()
+        //#endregion users-and-access/password-reset/password-reset
     }
-    //#endregion users-and-access/password-reset/1
 }
 
-pub mod enable_recovery_pages_2 {
-    //#region users-and-access/password-reset/2
-    use laravel::auth::{Authenticatable, MustVerifyEmail, RememberToken};
-    use laravel::hash::PasswordHash;
-    use laravel::mail::Address;
-    use laravel::model::model;
-    use laravel::time::Timestamp;
-
-    #[model]
-    #[derive(Authenticatable, MustVerifyEmail)]
+pub mod give_mail_address {
     pub struct User {
-        pub id: i64,
         pub name: String,
         pub email: String,
-        pub email_verified_at: Option<Timestamp>,
-        #[serde(skip)]
-        pub password: PasswordHash,
-        #[serde(skip)]
-        pub remember_token: Option<RememberToken>,
     }
+    //#region users-and-access/password-reset/mail-address
+    use laravel::mail::Address;
 
-    /// Where password resets, verification links and email codes go.
+    /// Where the panel mails the user, such as a password reset link.
     impl From<&User> for Address {
         fn from(user: &User) -> Self {
             Address::new(&user.email).with_name(&user.name)
         }
     }
-    //#endregion users-and-access/password-reset/2
+    //#endregion users-and-access/password-reset/mail-address
+}
+
+pub mod customize_request_page {
+    //#region users-and-access/password-reset/request-page
+    use halogen::Status;
+    use halogen::accounts::{RequestPasswordReset, RequestPasswordResetFields};
+    use halogen::form::{Callout, Form};
+
+    use crate::models::User;
+
+    pub struct ForgotPassword;
+
+    impl RequestPasswordReset for ForgotPassword {
+        type User = User;
+        type Data = ();
+
+        fn form(form: Form<()>, fields: RequestPasswordResetFields<()>) -> Form<()> {
+            form.components([Callout::new("Use your work address")
+                .description("The link goes to the address you log in with.")
+                .status(Status::Info)])
+                .components(fields)
+        }
+    }
+    //#endregion users-and-access/password-reset/request-page
+}
+
+pub mod customize_reset_page {
+    //#region users-and-access/password-reset/reset-page
+    use halogen::accounts::{ResetPassword, ResetPasswordFields};
+    use halogen::form::Form;
+
+    use crate::models::User;
+
+    pub struct NewPassword;
+
+    impl ResetPassword for NewPassword {
+        type User = User;
+        type Data = ();
+
+        fn form(form: Form<()>, fields: ResetPasswordFields<()>) -> Form<()> {
+            let ResetPasswordFields {
+                email,
+                password,
+                password_confirmation,
+                ..
+            } = fields;
+            form.components((
+                email,
+                password.helper_text("Choose a strong password."),
+                password_confirmation,
+            ))
+        }
+    }
+    //#endregion users-and-access/password-reset/reset-page
+}
+
+pub mod register_recovery_pages {
+    use super::customize_request_page as forgot_password;
+    use super::customize_reset_page as new_password;
+    use halogen::Panel;
+    use halogen_react::React;
+
+    use crate::models::User;
+    use crate::policies::AdminPolicy;
+
+    pub fn panel() -> Panel<User> {
+        Panel::new(AdminPolicy::view_panel)
+            .renderer::<React>()
+            //#region users-and-access/password-reset/password-reset-pages
+            .password_reset_pages::<
+                forgot_password::ForgotPassword,
+                new_password::NewPassword,
+            >()
+        //#endregion users-and-access/password-reset/password-reset-pages
+    }
+}
+
+pub mod check_reset_request {
+    //#region users-and-access/password-reset/request-check
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use halogen::accounts::RequestPasswordReset;
+    use laravel::http::Request;
+    use laravel::validation::InvalidInput;
+
+    use crate::models::User;
+
+    /// The office's address.
+    const OFFICE: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+
+    pub struct ForgotPassword;
+
+    impl RequestPasswordReset for ForgotPassword {
+        type User = User;
+        type Data = ();
+
+        async fn authenticate(_data: (), request: &Request) -> laravel::Result<()> {
+            if request.ip() == OFFICE {
+                return Ok(());
+            }
+            Err(InvalidInput::new()
+                .with("email", "Ask for a link from the office.")
+                .into())
+        }
+    }
+    //#endregion users-and-access/password-reset/request-check
 }

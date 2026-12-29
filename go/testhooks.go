@@ -23,11 +23,16 @@ func init() {
 		}
 
 		return testhook.Resource{
-			Boot:               resource.boot,
-			Declared:           resource.declaredFor,
-			Query:              resource.tableQuery,
-			Attributes:         resource.attributes,
-			IsSimple:           resource.isSimple,
+			Boot:     resource.boot,
+			Declared: resource.declaredFor,
+			Query:    resource.tableQuery,
+			Attributes: func(ctx context.Context, record any) (schema.ResourceRecord, error) {
+				return resource.attributes(ctx, pageReader, record)
+			},
+			IsSimple: resource.isSimple,
+			Pages: func() testhook.Pages {
+				return testhook.Pages{Create: !resource.pages.withoutCreate, View: !resource.pages.withoutView, Edit: resource.hasEditPage()}
+			},
 			Parent:             func() (string, bool) { labels, ok := resource.parentLabels(); return labels.Slug, ok },
 			RouteKey:           resource.routeKeyOf,
 			RecordKey:          resource.recordKeyOf,
@@ -66,7 +71,7 @@ func init() {
 			return ai.CreatedAccessToken{}, fmt.Errorf(`halogen: the %s panel keeps no personal access tokens: add AccessTokens(ai.NewAccessTokens("halogen_access_tokens"))`, panel)
 		}
 
-		return p.ai.tokens.Create(ctx, user, token)
+		return p.ai.tokens.Create(ctx, p.channelPath(), user, token)
 	}
 	testhook.ResolveScreen = func(ctx context.Context, panel, tenant string, user any, screen jsontext.Value) (schema.ScreenView, []testhook.ScreenFault, error) {
 		viewer, ok := user.(auth.Authenticatable)

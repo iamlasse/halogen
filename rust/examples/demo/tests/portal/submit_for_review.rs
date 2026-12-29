@@ -1,6 +1,6 @@
 //! `SubmitForReview` (T16.9), one action of both panels: a writer sends their draft to the editors from its row on
 //! Posts in `/admin`, and a contributor from the primary button of its edit page in the portal, which words it in
-//! Vietnamese from the `Portal` catalog. Its rule turns away a post that the editors already have in both, and a
+//! Vietnamese from `lang/vi.json`. Its rule turns away a post that the editors already have in both, and a
 //! panel that lists it nowhere doesn't run it.
 
 use app::admin::actions::SubmitForReview;
@@ -46,7 +46,7 @@ async fn a_writer_sends_their_draft_to_the_editors_from_its_row(app: Application
         .follow_redirects()
         .await
         .assert_halogen()
-        .flash("toasts.0.title", "Sent for review.")
+        .flash("toasts.0.title", "Sent for review")
         .flash("toasts.0.body", "Rust on the ESP32")
         .flash("toasts.0.status", "success");
     assert_eq!(Post::find_or_fail(draft.id).await?.stage, Stage::InReview);
@@ -76,7 +76,7 @@ async fn a_contributor_sends_their_draft_from_its_edit_page_in_the_portal(app: A
         .follow_redirects()
         .await
         .assert_halogen()
-        .flash("toasts.0.title", "Đã gửi duyệt.")
+        .flash("toasts.0.title", "Đã gửi duyệt")
         .flash("toasts.0.body", "Rust on the ESP32")
         .flash("toasts.0.status", "success");
     assert_eq!(Post::find_or_fail(draft.id).await?.stage, Stage::InReview);

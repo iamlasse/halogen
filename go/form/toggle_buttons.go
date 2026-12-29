@@ -64,7 +64,7 @@ func (t *ToggleButtons) Options(options ...SelectOption) *ToggleButtons {
 
 // EnumOptions adds an option for each of values, such as each constant of
 // an enum type, labelled by their Label method.
-func (t *ToggleButtons) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *ToggleButtons {
+func (t *ToggleButtons) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *ToggleButtons {
 	for _, value := range values {
 		t.options = append(t.options, enumOption(value, &t.optionKeys))
 	}
@@ -88,6 +88,12 @@ func (t *ToggleButtons) Colors(colors map[string]schema.Color) *ToggleButtons {
 	return t
 }
 
+// EnumColors colors the button of each of values while it is chosen, such as
+// each constant of an enum type, by their Color method.
+func (t *ToggleButtons) EnumColors[E schema.Colored](values ...E) *ToggleButtons {
+	return t.Colors(byOption(values, E.Color))
+}
+
 // Icons shows an icon on the button of each option of their values.
 func (t *ToggleButtons) Icons(icons map[string]schema.Icon) *ToggleButtons {
 	t.icons = icons
@@ -95,8 +101,13 @@ func (t *ToggleButtons) Icons(icons map[string]schema.Icon) *ToggleButtons {
 	return t
 }
 
-// Tooltips explains the button of each option of their values in a
-// tooltip: words, or a catalog's label, which reads in the request's locale.
+// EnumIcons shows an icon on the button of each of values, such as each
+// constant of an enum type, from their Icon method.
+func (t *ToggleButtons) EnumIcons[E schema.Iconed](values ...E) *ToggleButtons {
+	return t.Icons(byOption(values, E.Icon))
+}
+
+// Tooltips explains the button of each option of their values in a tooltip.
 func (t *ToggleButtons) Tooltips[T i18n.Words](given map[string]T) *ToggleButtons {
 	t.tooltips = optionTextsOf("tooltips", given)
 
@@ -104,7 +115,7 @@ func (t *ToggleButtons) Tooltips[T i18n.Words](given map[string]T) *ToggleButton
 }
 
 func (t *ToggleButtons) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
-	return t.tooltips.requestOwnProps()
+	return disabling{t.values(), t.disabledFunc}.props(t.tooltips.requestOwnProps())
 }
 
 // HiddenButtonLabels shows the buttons' icons alone, each named by its
@@ -164,8 +175,9 @@ func (t *ToggleButtons) GridDirection(direction schema.GridDirection) *ToggleBut
 
 // DisabledOptionsFunc shows the buttons of the options whose values
 // disabled reports without letting the user press them, which the panel
-// refuses too.
-func (t *ToggleButtons) DisabledOptionsFunc(disabled func(value string) bool) *ToggleButtons {
+// refuses too. The panel asks it on each request, with the request's ctx,
+// which carries its user and locale.
+func (t *ToggleButtons) DisabledOptionsFunc(disabled func(ctx context.Context, value string) bool) *ToggleButtons {
 	t.disabledFunc = disabled
 
 	return t
@@ -211,30 +223,34 @@ func (t *ToggleButtons) bind(probe *bind.Probe) (schema.Component, []bind.Input,
 	own := []validation.Rule{t.rule()}
 	switch {
 	case t.boolean:
-		own = []validation.Rule{sentBoolean}
+		own = t.booleanRules()
 	case multiple:
 		own = []validation.Rule{rule.List, t.rule()}
 	}
 	if multiple {
 		t.defaultUnlessSet([]string{})
 	}
+	t.needsChoice = needsChoice(column.Type, t.values()...)
 	resolved, err := t.resolve(probe, own...)
 	if err != nil {
 		problems = append(problems, err)
 	}
+	if resolved.base.Default, err = bind.OptionValue(resolved.base.Default); err != nil {
+		problems = append(problems, err)
+	}
+	problems = append(problems, defaultProblem(column.Column, resolved.base.Default, t.values()))
 	if err := errors.Join(problems...); err != nil {
 		return schema.Component{}, nil, err
 	}
 	buttons := &schema.ToggleButtons{
-		FieldBase:       resolved.base,
-		Colors:          t.colors,
-		Columns:         t.columns,
-		DisabledOptions: t.disabledValues(),
-		GridDirection:   t.gridDirection,
-		Icons:           t.icons,
-		Options:         t.options,
-		Size:            t.size,
-		Tooltips:        t.tooltips.words,
+		FieldBase:     resolved.base,
+		Colors:        t.colors,
+		Columns:       t.columns,
+		GridDirection: t.gridDirection,
+		Icons:         t.icons,
+		Options:       t.options,
+		Size:          t.size,
+		Tooltips:      t.tooltips.words,
 	}
 	setFlags(map[**bool]bool{
 		&buttons.Boolean:            t.boolean,
@@ -245,7 +261,9 @@ func (t *ToggleButtons) bind(probe *bind.Probe) (schema.Component, []bind.Input,
 		&buttons.Nullable:           isNullable(column.Type),
 	})
 	input := resolved.input
+	input.Choice = true
 	input.Wire, input.Dehydrate = unwrapped(column.Type)
+	withoutEmptyChoice(&input, column.Type, t.values())
 	component, err := schema.ComponentOf(schema.BuiltinComponent{ToggleButtons: buttons})
 
 	return component, []bind.Input{input}, err

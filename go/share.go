@@ -10,9 +10,12 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
+	"go.laravel.com/config"
 	"go.laravel.com/inertia"
 	"go.laravel.com/web"
 
@@ -32,7 +35,8 @@ func (p *panel) share(r *web.Request) (inertia.Props, error) {
 	// panel on it and the tenant's route identifies the tenant, and a
 	// navigation item's URLFunc builds the panel's URLs, under the tenant
 	// that the path names, as the panel prop's own path is.
-	ctx := context.WithValue(r.Context(), panelKey{}, p)
+	bare := context.WithValue(r.Context(), panelKey{}, p)
+	ctx := bare
 	if _, identified := tenantOf(ctx); !identified && p.tenancy != nil && r.PathValue("tenant") != "" {
 		ctx = p.withTenant(ctx, tenant.Current{Segment: r.PathValue("tenant")})
 	}
@@ -64,32 +68,42 @@ func (p *panel) share(r *web.Request) (inertia.Props, error) {
 	if member {
 		admitted = logged
 	}
-	base := p.openBase(r, member)
-	shared := p.sharePanel(r, base, member)
+	inside, err := p.isInTenant(r, logged, member)
+	if err != nil {
+		return nil, err
+	}
+	if !inside {
+		r = r.WithContext(bare)
+	}
+	base, opens := p.openBase(r, member, inside)
+	shared := p.sharePanel(r, base, member, opens)
 	if logged == nil {
 		shared["loginUrl"] = p.loginURL(r)
 	}
-	home, err := p.homeURLFor(r, admitted)
+	if label := p.homeLabel(r); member && label != "" {
+		shared["homeLabel"] = label
+	}
+	home, err := p.homeURLFor(r, admitted, inside)
 	if err != nil {
 		return nil, err
 	}
 	if !home.IsZero() {
 		shared["homeUrl"] = home
 	}
-	hooks, err := p.visibleHooks(r, member)
+	hooks, err := p.visibleHooks(r, hookPath(r, base), member)
 	if err != nil {
 		return nil, err
 	}
 	if len(hooks) > 0 {
 		shared["renderHooks"] = hooks
 	}
-	if base != "" {
+	if opens {
 		p.shareNavigation(r, shared, logged, base)
 	}
 	if admitted != nil {
-		p.shareUserMenu(r, shared, admitted, base)
+		p.shareUserMenu(r, shared, admitted, base, opens)
 	}
-	hasBadges := member && base != "" && !optional.Value(p.shell.brand.WithoutNavigation) &&
+	hasBadges := member && opens && !optional.Value(p.shell.brand.WithoutNavigation) &&
 		p.shell.hasBadges(logged, p.shell.targets(base, p.resources, p.inSidebar))
 	if hasBadges {
 		shared["hasNavigationBadges"] = true
@@ -99,19 +113,19 @@ func (p *panel) share(r *web.Request) (inertia.Props, error) {
 		"panel": shared,
 	}
 	p.shareTenant(r, shared, props, admitted)
-	if member && p.hasLazyHookProps() {
-		page := p.hookPage(r.URL.Path, cmp.Or(base, p.path))
-		props["renderHookProps"] = inertia.Optional(func(ctx context.Context) (map[string]jsontext.Value, error) {
-			ctx, open, err := p.openPage(ctx, r, logged)
-			if err != nil || !open {
-				return map[string]jsontext.Value{}, err
-			}
-			return p.renderHookProps(ctx, page)
-		})
+	if member {
+		maps.Copy(props, p.hookProps(r, logged, p.hookPlace(hookPath(r, base))))
 	}
 	if member {
-		p.notifications.share(r, props, logged.AuthIdentifier(), p.broadcasting.isConnected())
-		p.shareQueuedRuns(props, logged.AuthIdentifier(), base)
+		p.notifications.share(r, props, p.users.Type(), logged.AuthIdentifier(), p.broadcasting.isConnected())
+		if opens {
+			p.shareQueuedRuns(r, props, logged, base)
+		}
+	}
+	if member && !opens {
+		props["navigationBadges"] = inertia.Optional(func(context.Context) (map[string]schema.NavigationBadge, error) {
+			return map[string]schema.NavigationBadge{}, nil
+		})
 	}
 	if hasBadges {
 		badges := inertia.Optional(func(ctx context.Context) (map[string]schema.NavigationBadge, error) {
@@ -143,7 +157,7 @@ func (p *panel) openPage(ctx context.Context, r *web.Request, user auth.Authenti
 	if p.tenancy == nil || p.isOutsideTenant(r) {
 		return ctx, true, nil
 	}
-	current, err := openTenants(ctx, openTenant{p, r, user})
+	current, err := p.openTenant(r, user)
 	switch {
 	case err == nil:
 		return p.withTenant(ctx, current), true, nil
@@ -154,19 +168,45 @@ func (p *panel) openPage(ctx context.Context, r *web.Request, user auth.Authenti
 	return ctx, false, err
 }
 
-type openTenant struct {
-	panel *panel
-	page  *web.Request
-	user  auth.Authenticatable
+type tenantVisit struct {
+	panel   *panel
+	segment string
+	user    any
 }
 
-// Several props of an error page ask for its tenant.
-var openTenants = laravel.OnceFor(func(_ context.Context, at openTenant) (tenant.Current, error) {
-	return at.panel.tenancy.identify(at.page, at.user)
-})
+type openedTenant struct {
+	once    sync.Once
+	current tenant.Current
+	err     error
+}
 
-// The panel asks its policies under the tenant that the page's route identified, as the page itself does. An error page
-// under a tenant that the user may not access keeps the one that its URL names.
+// The tenant's route and the page's shared props ask for one tenant, which a request identifies once.
+var openedTenants = laravel.OnceFor(func(context.Context, tenantVisit) (*openedTenant, error) { return &openedTenant{}, nil })
+
+func (p *panel) openTenant(r *web.Request, user auth.Authenticatable) (tenant.Current, error) {
+	opened, err := openedTenants(r, tenantVisit{p, r.PathValue("tenant"), user.AuthIdentifier()})
+	if err != nil {
+		return tenant.Current{}, err
+	}
+	opened.once.Do(func() { opened.current, opened.err = p.tenancy.identify(r, user) })
+
+	return opened.current, opened.err
+}
+
+// Whether a member may access the tenant that the page's URL names. A panel without tenants has every page inside.
+func (p *panel) isInTenant(r *web.Request, user auth.Authenticatable, member bool) (bool, error) {
+	if p.tenancy == nil || !member || p.isOutsideTenant(r) {
+		return !p.isOutsideTenant(r), nil
+	}
+	_, err := p.openTenant(r, user)
+	if web.StatusOf(err) == http.StatusNotFound {
+		return false, nil
+	}
+
+	return err == nil, err
+}
+
+// The panel asks its policies under the tenant that the page's route identified, as the page itself does.
 func (p *panel) pageOf(ctx context.Context, r *web.Request, user auth.Authenticatable) (*web.Request, error) {
 	page, open, err := p.openPage(ctx, r, user)
 	if err != nil || !open {
@@ -177,12 +217,13 @@ func (p *panel) pageOf(ctx context.Context, r *web.Request, user auth.Authentica
 }
 
 type panelShell struct {
-	brand        schema.Panel
-	groups       []*navigation.Group
-	items        []*bind.NavigationItem
-	menu         [][]*bind.MenuItem
-	menuActions  map[*bind.MenuItem]*bind.Action
-	menuPosition schema.UserMenuPosition
+	brand          schema.Panel
+	declaredGroups *navigation.Builder
+	groups         []*bind.NavigationGroup
+	items          []*bind.NavigationItem
+	menu           [][]*bind.MenuItem
+	menuActions    map[*bind.MenuItem]*bind.Action
+	menuPosition   schema.UserMenuPosition
 	// registered holds the panel's resources and pages in the order that
 	// they were added, which places each page, and each cluster at its
 	// first member, in the sidebar.
@@ -213,12 +254,19 @@ type navigationEntry struct {
 func creatable(r *web.Request, base string, resources []*resource) ([]schema.CreatableResource, error) {
 	found := []schema.CreatableResource{}
 	for _, resource := range resources {
-		if resource.isNested() {
+		if resource.isNested() || !resource.hasPages() {
 			continue
 		}
 		creates, err := isAllowed(resource.authorizeCreate(r))
 		if err != nil {
 			return nil, err
+		}
+		if creates && resource.isSimple() {
+			// The list draws the modal that a simple resource creates in.
+			creates, err = isAllowed(resource.authorizeViewAny(r))
+			if err != nil {
+				return nil, err
+			}
 		}
 		if !creates {
 			continue
@@ -278,7 +326,7 @@ func (s *panelShell) hasBadges(user auth.Authenticatable, targets []navigationTa
 	return slices.ContainsFunc(s.items, func(item *bind.NavigationItem) bool { return item.Target == nil && item.Badge != nil })
 }
 
-func group(ctx context.Context, declared []*navigation.Group, entries []navigationEntry) []schema.NavigationGroup {
+func group(ctx context.Context, declared []*bind.NavigationGroup, entries []navigationEntry) []schema.NavigationGroup {
 	slices.SortStableFunc(entries, func(a, b navigationEntry) int {
 		switch {
 		case a.item.Sort == nil && b.item.Sort == nil:
@@ -295,10 +343,10 @@ func group(ctx context.Context, declared []*navigation.Group, entries []navigati
 	labels := []i18n.Label{{}}
 	for _, group := range declared {
 		groups = append(groups, group.Schema(ctx))
-		labels = append(labels, group.Label())
+		labels = append(labels, group.Label)
 	}
 	for _, entry := range nest(entries) {
-		index := slices.IndexFunc(labels, entry.group.Equal)
+		index := slices.IndexFunc(labels, func(label i18n.Label) bool { return label.English() == entry.group.English() })
 		if index < 0 {
 			groups = append(groups, schema.NavigationGroup{Label: new(entry.group.Message(ctx)), Items: []schema.NavigationItem{}})
 			labels = append(labels, entry.group)
@@ -322,7 +370,7 @@ func nest(entries []navigationEntry) []navigationEntry {
 		parents[index] = -1
 		if entry.parent != nil {
 			parents[index] = slices.IndexFunc(entries, func(other navigationEntry) bool {
-				return other.parent == nil && other.group.Equal(entry.group) && sameTarget(other.target, entry.parent)
+				return other.parent == nil && other.group.English() == entry.group.English() && sameTarget(other.target, entry.parent)
 			})
 		}
 	}
@@ -368,6 +416,19 @@ func (s *panelShell) userMenu(r *web.Request, profile *schema.MenuItem) (schema.
 	return schema.UserMenu{Groups: groups, IconNodes: icons.Of(groups), Position: s.menuPosition}, nil
 }
 
+// A badge that fails is reported and left out: a count that can't be read
+// holds up neither the page nor the other badges.
+func shownBadge(ctx context.Context, read func(ctx context.Context) (*schema.NavigationBadge, error)) *schema.NavigationBadge {
+	badge, err := read(ctx)
+	if err != nil {
+		laravel.Report(ctx, err)
+
+		return nil
+	}
+
+	return badge
+}
+
 func (s *panelShell) badges(ctx context.Context, user auth.Authenticatable, targets []navigationTarget) (map[string]schema.NavigationBadge, error) {
 	entries, _, err := s.entries(ctx, user, targets)
 	if err != nil {
@@ -378,11 +439,7 @@ func (s *panelShell) badges(ctx context.Context, user auth.Authenticatable, targ
 		if entry.badge == nil {
 			continue
 		}
-		badge, err := entry.badge(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if badge != nil {
+		if badge := shownBadge(ctx, entry.badge); badge != nil {
 			badges[entry.item.URL] = *badge
 		}
 	}
@@ -399,9 +456,6 @@ func (p *panel) fixedPanel() (inertia.Props, error) {
 	panel.LoginField = p.loginField
 	panel.Icons = p.icons()
 	panel.IconNodes = icons.Named(slices.Collect(maps.Values(panel.Icons))...)
-	if p.look.defaultMode != schema.ThemeModeSystem {
-		panel.DefaultThemeMode = p.look.defaultMode
-	}
 	if p.look.withoutSwitcher {
 		panel.WithoutThemeSwitcher = new(true)
 	}
@@ -417,15 +471,19 @@ func (p *panel) fixedPanel() (inertia.Props, error) {
 }
 
 // base is openBase's.
-func (p *panel) sharePanel(r *web.Request, base string, member bool) inertia.Props {
-	path := cmp.Or(base, p.path)
+func (p *panel) sharePanel(r *web.Request, base string, member, opens bool) inertia.Props {
 	panel := maps.Clone(p.fixed)
 	panel["catalogUrl"] = p.catalogURL(r)
 	panel["formattingLocale"] = i18n.FormattingLocale(r)
 	panel["locale"] = i18n.Locale(r)
-	panel["path"] = path
+	panel["path"] = base
 	panel["sidebar"] = p.look.sidebarSchema(r)
 	panel["timezone"] = i18n.Timezone(r).String()
+	if p.look.environment != nil {
+		if indicator := p.look.environment(config.From(r).App.Env); indicator != nil {
+			panel["environment"] = indicator.schema(r)
+		}
+	}
 	if len(p.errorNotifications.statuses) > 0 {
 		panel["errorNotifications"] = p.errorNotifications.worded(r)
 	}
@@ -433,28 +491,42 @@ func (p *panel) sharePanel(r *web.Request, base string, member bool) inertia.Pro
 		panel["assetModules"] = p.assets.moduleSchemas(r)
 	}
 	if member && p.broadcasting.isConnected() {
-		panel["broadcasting"] = p.broadcasting.connectionAt(path)
+		panel["broadcasting"] = p.broadcasting.connectionAt(base)
 	}
-	if palette := p.paletteOptions(); member && base != "" && palette != nil {
+	// A session on a tenant's domain doesn't reach the confirm page's, so a run there leads to it.
+	if member && (p.tenancy == nil || p.tenantOptions.domain == "") {
+		panel["passwordConfirmationUrl"] = p.ownURL(r, p.basePath()+"/confirm-password")
+	}
+	if member && p.account.idleTimeout > 0 {
+		panel["idleTimeout"] = int64(p.account.idleTimeout / time.Second)
+	}
+	if member && p.countsActivity(r) {
+		panel["reportsActivity"] = true
+	}
+	if palette := p.paletteOptions(); member && opens && palette != nil {
 		panel["globalSearch"] = palette
 	}
-	if shown := p.assistantProp(r, path); member && base != "" && shown != nil {
+	if member && opens && p.savedViews != nil {
+		panel["hasSavedViews"] = true
+	}
+	if shown := p.assistantProp(r, base); member && opens && shown != nil {
 		panel["assistant"] = shown
 	}
 
 	return panel
 }
 
-// "" for a denied user and for a member outside a tenant, who have no resources to open yet.
-func (p *panel) openBase(r *web.Request, member bool) string {
+// The path that the renderer builds the URLs of the tenant's pages on, "" at the root of a host, and whether the user has
+// resources to open there, unlike a denied user and a member outside a tenant.
+func (p *panel) openBase(r *web.Request, member, inside bool) (string, bool) {
 	switch {
 	case p.accounts.IsGuestRead(r):
-		return p.path
-	case !member || p.isOutsideTenant(r):
-		return ""
+		return p.basePath(), true
+	case !member || !inside:
+		return p.basePath(), false
 	}
-	// The renderer builds the URLs of the tenant's pages on the path.
-	return p.base(r)
+
+	return p.base(r), true
 }
 
 func (p *panel) shareNavigation(r *web.Request, panel inertia.Props, user auth.Authenticatable, base string) {
@@ -475,13 +547,13 @@ func (p *panel) shareNavigation(r *web.Request, panel inertia.Props, user auth.A
 
 // A member outside a tenant, as on the page that registers one, has the menu
 // too, without the profile, which lives under a tenant.
-func (p *panel) shareUserMenu(r *web.Request, panel inertia.Props, user auth.Authenticatable, base string) {
+func (p *panel) shareUserMenu(r *web.Request, panel inertia.Props, user auth.Authenticatable, base string, opens bool) {
 	if p.look.withoutUserMenu {
 		return
 	}
 	page := func(ctx context.Context) (*web.Request, error) { return p.pageOf(ctx, r, user) }
 	panel["userMenu"] = keptProp("userMenu", page, func(r *web.Request) (schema.UserMenu, error) {
-		if base == "" {
+		if !opens {
 			return p.shell.userMenu(r, nil)
 		}
 		profile, ok, err := p.profileItem(r, base)

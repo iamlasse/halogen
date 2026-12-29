@@ -1,24 +1,18 @@
-use std::pin::pin;
-use std::task::{Context, Poll, Waker};
-
 use laravel::http::StatusCode;
+use laravel::numeric::Decimal;
 use laravel::validation::{self, InvalidInput, Message, Rule, RuleError, Rules, ValidationError, ValidationRule};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::field_rules::UUID;
 use super::*;
-use crate::form::{Checkbox, DateTimePicker, Form, Operation, Select, TextInput, Textarea, Toggle, field};
-use crate::i18n::TestCatalog;
+use crate::action::InputField;
+use crate::form::{
+    Checkbox, DateTimePicker, Form, IconPicker, Operation, Radio, Select, TextInput, Textarea, Toggle, field,
+};
 use crate::model_column::ModelColumn;
 use crate::model_column::fixtures::Post;
-
-fn ready<F: Future>(future: F) -> F::Output {
-    let mut future = pin!(future);
-    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("the future waited"),
-    }
-}
+use crate::ready::ready;
 
 fn input(value: Value) -> Map<String, Value> {
     match value {
@@ -103,8 +97,6 @@ fn required_on_applies_to_one_operation() {
     assert!(secret.is_required_on(Operation::Create));
     assert!(!secret.is_required_on(Operation::Edit));
     assert!(!secret.is_required());
-    assert_eq!(secret.rules_on(Operation::Create).len(), 1);
-    assert!(secret.rules_on(Operation::Edit).is_empty());
 }
 
 #[test]
@@ -137,6 +129,57 @@ fn an_edit_skips_what_it_does_not_require_and_nullable_fields_take_null() {
 }
 
 #[test]
+fn a_choice_takes_no_blank_text_and_an_empty_one_chooses_nothing() {
+    let choices: [Form<Post>; 4] = [
+        Form::new().components((Select::new(Post::BODY).options([("a", "A")]),)),
+        Form::new().components((Radio::new(Post::BODY).options([("a", "A")]),)),
+        Form::new().components((Select::language(Post::BODY),)),
+        Form::new().components((IconPicker::new(Post::BODY),)),
+    ];
+    for form in &choices {
+        assert_eq!(
+            errors(form, Operation::Edit, json!({ "body": "  " })),
+            [("body".to_owned(), vec!["The selected body is invalid.".to_owned()])]
+        );
+        assert_eq!(
+            validated(form, Operation::Edit, json!({ "body": "" })),
+            Ok(json!({ "body": null }))
+        );
+    }
+
+    let named = Form::<Post>::new().components((Select::new(Post::BODY).options([("", "None"), ("a", "A")]),));
+    assert_eq!(
+        validated(&named, Operation::Edit, json!({ "body": "" })),
+        Ok(json!({ "body": "" }))
+    );
+    let required = Form::<Post>::new().components((Select::new(Post::BODY).options([("a", "A")]).required(),));
+    assert_eq!(
+        errors(&required, Operation::Edit, json!({ "body": "  " })),
+        [("body".to_owned(), vec!["The body field is required.".to_owned()])]
+    );
+    // A column that isn't an `Option` has no nothing to choose, so the field asks for a choice, but a write that leaves it
+    // out keeps what the column has.
+    let title = Form::<Post>::new().components((Select::new(Post::TITLE).options([("a", "A")]),));
+    let mark =
+        |form: &Form<Post>| serde_json::to_value(form.spec.to_schema()).unwrap()["components"][0]["required"].clone();
+    assert_eq!(mark(&title), json!(true));
+    assert_eq!(errors(&title, Operation::Edit, json!({ "title": "  " })).len(), 1);
+    for nothing in [json!(""), Value::Null] {
+        let write = title
+            .spec
+            .validate(Operation::Create, input(json!({ "title": nothing })), None, no_unique);
+        let error = ready(write).expect_err("a column that can't be empty");
+        assert_eq!(
+            error.downcast_ref::<InvalidInput>().expect("an error bag").errors()["title"],
+            ["The title field is required."]
+        );
+    }
+    assert_eq!(validated(&title, Operation::Create, json!({})), Ok(json!({})));
+    let none = Form::<Post>::new().components((Select::new(Post::TITLE).options([("", "None"), ("a", "A")]),));
+    assert_eq!(mark(&none), json!(false));
+}
+
+#[test]
 fn hidden_fields_are_not_validated() {
     let form = Form::<Post>::new().components((TextInput::new(Post::TITLE).required().hidden_on(Operation::Edit),));
     assert!(errors(&form, Operation::Edit, json!({})).is_empty());
@@ -153,6 +196,62 @@ fn validated(form: &Form<Post>, operation: Operation, value: Value) -> Result<Va
             .keys()
             .cloned()
             .collect()),
+    }
+}
+
+#[test]
+fn a_rule_over_another_field_answers_the_shared_cases() {
+    #[derive(Deserialize)]
+    struct Vectors {
+        cases: Vec<Case>,
+    }
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        rule: String,
+        field: Compared,
+        other: Compared,
+        passes: bool,
+    }
+    #[derive(Deserialize)]
+    struct Compared {
+        kind: String,
+        value: Option<Value>,
+    }
+    macro_rules! input {
+        ($form:expr, $name:literal, $kind:expr, $rule:expr) => {
+            match $kind {
+                "number" => input!($form, $name, f64: $rule),
+                "decimal" => input!($form, $name, Decimal: $rule),
+                _ => input!($form, $name, String: $rule),
+            }
+        };
+        ($form:expr, $name:literal, $value:ty: $rule:expr) => {{
+            let input = TextInput::new(InputField::<Post, Option<$value>>::new($name));
+            let other = InputField::<Post, Option<String>>::new("other");
+            $form.components((match $rule {
+                "same" => input.same(other),
+                "different" => input.different(other),
+                _ => input,
+            },))
+        }};
+    }
+    let vectors: Vectors =
+        serde_json::from_str(include_str!("../../../../../conformance/vectors/rule-cases.json")).unwrap();
+    for case in vectors.cases {
+        let form = input!(
+            Form::<Post>::new(),
+            "field",
+            case.field.kind.as_str(),
+            case.rule.as_str()
+        );
+        let form = input!(form, "other", case.other.kind.as_str(), "");
+        let sent = [("field", case.field.value), ("other", case.other.value)];
+        let sent = sent
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?)));
+        let refused = validated(&form, Operation::Create, Value::Object(sent.collect()));
+        assert_eq!(refused.is_ok(), case.passes, "{}: {}", case.rule, case.name);
     }
 }
 
@@ -709,6 +808,50 @@ fn a_field_dehydrated_when_hidden_keeps_its_value_while_an_expression_hides_it()
 }
 
 #[test]
+fn the_bounds_of_an_amount_in_minor_units_read_as_amounts() {
+    let form = Form::<Post>::new().components((
+        TextInput::new(Post::VIEWS)
+            .minor_units()
+            .min_value(1000)
+            .max_value(500_000)
+            .multiple_of(5)
+            .gt(Post::RATING)
+            .money("USD")
+            .validation_message(RuleKind::MaxValue, "At most :max."),
+        TextInput::new(Post::RATING),
+    ));
+    let said = |views: i64, rating: i64| -> Vec<String> {
+        messages(&form, Operation::Create, json!({ "views": views, "rating": rating }))
+            .into_iter()
+            .flat_map(|(_, messages)| messages)
+            .collect()
+    };
+    assert!(said(2000, 5).is_empty());
+    assert_eq!(said(1999, 5), ["The views field must be a multiple of 0.05 USD."]);
+    assert_eq!(
+        said(995, 1999),
+        [
+            "The views field must be at least 10.00 USD.",
+            "The views field must be greater than 19.99 USD."
+        ]
+    );
+    assert_eq!(said(500_005, 5), ["At most 5000.00 USD."]);
+    let described = form.fields().next().unwrap().json_schema().to_value();
+    assert_eq!(
+        (&described["description"], &described["minimum"]),
+        (
+            &json!("An amount in the smallest unit of USD: 1999 is 19.99 USD."),
+            &json!(1000)
+        )
+    );
+
+    let unnamed = Form::<Post>::new().components((TextInput::new(Post::VIEWS).minor_units(),));
+    let error = unnamed.spec.check(&[]).unwrap_err();
+    assert_eq!(error.fields(), ["views"]);
+    assert!(error.to_string().contains("without a currency"), "{error}");
+}
+
+#[test]
 fn cross_field_rules_compare_with_other_fields() {
     let form = Form::<Post>::new().components((
         TextInput::new(Post::TITLE).same(Post::BODY),
@@ -958,10 +1101,10 @@ fn text_rules_check_the_format_and_give_the_browser_their_patterns() {
         TextInput::new(Post::BODY).hex_color(),
     ));
     let schema = serde_json::to_value(form.to_schema()).unwrap();
-    assert_eq!(schema["components"][0]["pattern"], json!(r"[\p{L}\p{M}\p{N}_\-]+"));
+    assert_eq!(schema["components"][0]["pattern"], json!(r"^[\p{L}\p{M}\p{N}_\-]+$"));
     assert_eq!(
         schema["components"][1]["pattern"],
-        json!("#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
+        json!("^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
     );
     assert_eq!(
         errors(&form, Operation::Create, json!({ "title": "é_3", "body": "#f59e0b" })).len(),
@@ -1056,14 +1199,12 @@ fn validation_messages_and_attributes_replace_the_rules_own() {
 }
 
 #[test]
-fn validation_messages_and_attributes_may_be_a_catalogs_keys() {
+fn validation_messages_and_attributes_may_be_the_applications() {
     let form = Form::<Post>::new().components((
-        TextInput::new(Post::TITLE)
-            .required()
-            .validation_attribute(TestCatalog::Calendar),
+        TextInput::new(Post::TITLE).required().validation_attribute("Calendar"),
         Checkbox::new(Post::PUBLISHED)
             .accepted()
-            .validation_message(RuleKind::Accepted, TestCatalog::Calendar),
+            .validation_message(RuleKind::Accepted, "Calendar"),
     ));
     assert_eq!(
         errors(&form, Operation::Create, json!({ "published": false })),

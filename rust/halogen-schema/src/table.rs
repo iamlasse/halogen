@@ -35,7 +35,7 @@ pub struct Table {
     /// alike, in turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_sort_then: Vec<DefaultSort>,
-    /// Whether the create page offers "Create & create another".
+    /// Whether the create page offers "Create and add another".
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub create_another: bool,
     /// Whether the table can be searched: it has a column to search in. Otherwise the page shows no
@@ -55,8 +55,8 @@ pub struct Table {
     /// rather than as the user types.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub search_on_blur: bool,
-    /// How the search matches the searchable columns, when not by the text that they contain.
-    #[serde(default, skip_serializing_if = "SearchMode::is_contains")]
+    /// How the search matches the searchable columns, which stays on the server.
+    #[serde(skip)]
     pub search_mode: SearchMode,
     /// The groups that the user may group the records by, `group=name`, each of which keeps its
     /// records together under a row of its own.
@@ -67,10 +67,12 @@ pub struct Table {
     /// The tab that is open until the user opens another, rather than the first.
     pub default_tab: Option<String>,
     /// The import that writes the list's records from a CSV file, which the built-in `import` action
-    /// opens wherever the resource places it.
+    /// opens wherever the resource places it. Absent for a user who may not import, and where the
+    /// resource doesn't place the action.
     pub importer: Option<Importer>,
     /// The export of the list's records, or of the selected ones, which the built-in `export`
-    /// action's dialog chooses the columns and the kind of file of.
+    /// action's dialog chooses the columns and the kind of file of. Absent for a user who may not
+    /// export, and where the resource doesn't place the action.
     pub exporter: Option<Exporter>,
     /// The page sizes that the per-page selector offers, the only ones a request may ask for.
     #[serde(default)]
@@ -104,7 +106,9 @@ pub struct Table {
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub infinite_scroll: bool,
     /// Whether the browser sorts and searches the records, which the list receives all at once, up
-    /// to `maxSelectableRecords`, while its filters and tabs still ask the server.
+    /// to `maxSelectableRecords`, while its filters and tabs still ask the server. The browser sums
+    /// up the records that its search leaves: all of them when the list holds every match, else its
+    /// own.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub client_side: bool,
     /// Whether the rows can be selected without a bulk action that allows them, for the record
@@ -119,15 +123,12 @@ pub struct Table {
     /// placeholders of its rows at once, for a table whose query is slow.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub lazy_loaded: bool,
-    /// Whether the list offers no Views menu, though the panel keeps saved views.
-    #[serde(default, skip_serializing_if = "components::is_false")]
+    /// Whether the list offers no Views menu, though the panel keeps saved views. It stays on the
+    /// server, whose `savedViews` prop is `null`.
+    #[serde(skip)]
     pub without_saved_views: bool,
     /// How dense the rows are until the viewer chooses, compact without one.
     pub density: Option<TableDensity>,
-    /// Where the column manager opens, a dropdown without one.
-    pub column_manager_layout: Option<ColumnManagerLayout>,
-    /// How many columns the column manager lists the table's columns in, one without it.
-    pub column_manager_columns: Option<u8>,
     /// The tabs above the list, each of which keeps the records it matches. The `tab` query string
     /// names the open one, and the first is open without it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -196,9 +197,19 @@ pub struct Table {
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub read_only: bool,
     /// Whether the user may put the records in order, which the list sends to
-    /// `POST {panel}/{resource}/reorderings` as the route keys of every record in their new order.
+    /// `POST {panel}/{resource}/reorderings` as `keys`, the route keys of every record in their new order, and
+    /// `key`, that of the one that the user moved. In a `tree` it sends that one alone, as `key`, `parent`, null
+    /// for the top, and `before`, the sibling that it goes before, null for the last place, beside the record's
+    /// `version` when the page has it.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub reorderable: bool,
+    /// Shows each record under its parent, a record of the same list, while the list is in its own order
+    /// with no search, filter or tab, as `recordParents` then tells of the page.
+    pub tree: Option<TableTree>,
+    /// The board that the list offers beside its rows, which `?layout=board` shows.
+    pub board: Option<Board>,
+    /// The calendar that the list offers beside its rows, which `?layout=calendar` shows.
+    pub calendar: Option<Calendar>,
     /// The names of the list page's header actions that the empty state offers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_state_actions: Vec<String>,
@@ -206,9 +217,6 @@ pub struct Table {
     pub empty_state_component: Option<EmptyStateComponent>,
     /// What a click on a row does: it opens the row's URL without one.
     pub record_click: Option<RecordClick>,
-    /// Whether a row's URL opens in a new tab.
-    #[serde(default, skip_serializing_if = "components::is_false")]
-    pub open_record_url_in_new_tab: bool,
     /// What an expanded row shows of its record, whose entries load as the row expands.
     pub expansion: Option<Infolist>,
     /// Whether expanding a row collapses the one expanded before.
@@ -317,6 +325,9 @@ pub struct TableGroup {
     /// Whether each group's row collapses and expands its records.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub collapsible: bool,
+    /// Whether each collapsible group starts collapsed.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub collapsed: bool,
     /// Whether the groups are days, whose titles are ISO 8601 dates that the renderer shows in the
     /// panel's locale.
     #[serde(default, skip_serializing_if = "components::is_false")]
@@ -358,6 +369,75 @@ impl SearchMode {
     }
 }
 
+/// A layout that groups a table's records into the columns of a board, by the value of a column. A
+/// move of a card writes the column through `PATCH {panel}/{resource}/{key}/columns/{column}`, as a
+/// select column's cell does, and the page's `boardColumns` counts the records of each column.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Board {
+    /// The model's column that a move writes, whose value each record carries.
+    pub column: String,
+    /// The columns of a board by an enum, in order. A board by a relation has none: its columns are
+    /// related records, which the page's `boardColumns` labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<BoardColumn>,
+}
+
+/// A table whose records nest under one another, by a column that holds the key of each record's parent.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TableTree {
+    /// The most levels that a move may make, counted from 1 for the records without a parent. Records
+    /// that are deeper already still show.
+    pub max_depth: Option<u64>,
+}
+
+/// A column of a board: a value of the board's column.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoardColumn {
+    /// The value, as text.
+    pub value: String,
+    /// The value's label.
+    pub label: String,
+    /// The value's color.
+    pub color: Option<Color>,
+    /// The value's icon.
+    pub icon: Option<Icon>,
+}
+
+/// A layout that shows a table's records on a calendar, from the moment that a column of theirs holds.
+/// A record that the user moves writes its columns through
+/// `PATCH {panel}/{resource}/{key}/columns/{start}`, with its new end beside the `value`, and one that
+/// they resize through `PATCH {panel}/{resource}/{key}/columns/{end}`.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Calendar {
+    /// The model's column that holds when a record starts, whose value each record carries.
+    pub start: String,
+    /// The model's column that holds when a record ends, which may be null: the moment itself, or the
+    /// last day for a column of dates.
+    pub end: Option<String>,
+    /// The model's column that names a record, in place of the resource's record title.
+    pub title: Option<String>,
+    /// The color of the records on the days, `primary` unless set.
+    pub color: Option<Color>,
+    /// The view that opens when the query names none, the month unless set.
+    pub default_view: Option<crate::props::CalendarView>,
+    /// Whether the records keep their place.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub without_moves: bool,
+    /// Whether the columns hold dates, which take whole days.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub without_time: bool,
+    /// Whether the columns hold wall times, which no time zone shifts.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub without_timezone: bool,
+}
+
 /// How much room a table's rows take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -366,16 +446,6 @@ pub enum TableDensity {
     Compact,
     /// Taller rows and controls, which read and tap more easily.
     Comfortable,
-}
-
-/// Where a table's column manager opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ColumnManagerLayout {
-    /// A dropdown under its button.
-    Dropdown,
-    /// A modal, for a table with many columns.
-    Modal,
 }
 
 /// Where a table's row actions show. They stay in view as the other columns scroll sideways.

@@ -25,6 +25,8 @@ test('a form that outlives its session saves after a login in another tab', asyn
     const title = page.getByLabel('Title', { exact: true });
     await title.fill(`Written overnight ${run}`);
 
+    // An answer that the session still gave would take the toast away.
+    await page.waitForLoadState('networkidle');
     await context.clearCookies();
     const ended = toast(page, 'Your session has ended');
     for (const time of ['first', 'second']) {
@@ -48,7 +50,7 @@ test('a form that outlives its session saves after a login in another tab', asyn
     await login.waitForURL('/admin/login');
     await login.getByLabel('Email address').fill(STAFF.author);
     await login.getByLabel('Password', { exact: true }).fill('password');
-    await login.getByRole('button', { name: 'Log in' }).click();
+    await login.getByRole('button', { name: 'Log in', exact: true }).click();
     await login.waitForURL('/admin/forge');
     await login.close();
 

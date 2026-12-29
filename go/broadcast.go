@@ -24,6 +24,7 @@ import (
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/pages"
+	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -434,13 +435,13 @@ func live(prop *inertia.Prop, listeners []liveListener) *inertia.Prop {
 }
 
 func (r *resource) liveEvents() []bind.LiveEvent {
-	return r.list.LiveEvents
+	return r.resolved.list.LiveEvents
 }
 
 // What the resource's list and its lenses follow, which the same users open.
 func (r *resource) followedEvents() []bind.LiveEvent {
 	events := r.liveEvents()
-	for _, list := range r.lensLists {
+	for _, list := range r.resolved.lensLists {
 		events = slices.Concat(events, list.liveEvents())
 	}
 
@@ -643,9 +644,11 @@ func (p *panel) channels() *routing.Channels {
 		member := schema.PresenceMember{ID: shown.ID, Name: shown.Name, AvatarURL: shown.AvatarURL}
 		return &broadcast.Member{ID: user.AuthIdentifier(), Info: member}, nil
 	})
-	p.users.Private(channels, "halogen-user.{user}", func(r *web.Request, user auth.Authenticatable) (bool, error) {
-		return user.AuthIdentifier() == r.PathValue("user"), nil
-	})
+	for _, name := range []string{"halogen-user.{user}", "halogen-user.{type}.{user}"} {
+		p.users.Private(channels, name, func(r *web.Request, user auth.Authenticatable) (bool, error) {
+			return user.AuthIdentifier() == r.PathValue("user") && r.PathValue("type") == registry.From(r).UserType(p.users.Type()), nil
+		})
+	}
 	// The endpoint admits the panel's users alone, under a tenant its members alone.
 	p.users.Private(channels, navigationChannel(p.channelPath(), tenant), func(r *web.Request, _ auth.Authenticatable) (bool, error) {
 		return isCurrentTenant(r), nil
@@ -715,7 +718,7 @@ func (p *panel) mayOpen(r *web.Request) (bool, error) {
 }
 
 func (r *resource) findByKey(ctx context.Context, key string) (any, error) {
-	return r.scoped(ctx).FromRouteBy(ctx, key, r.keyColumn)
+	return r.scoped(ctx).FromRouteBy(ctx, key, r.resolved.keyColumn)
 }
 
 func (p *panel) followedChannels() []string {

@@ -39,6 +39,7 @@ use crate::schema::Icon;
 pub use self::billing::BillingProvider;
 pub(crate) use self::billing::{ROUTE_SLUG as BILLING_ROUTE_SLUG, TenantBilling, show as show_billing};
 pub use self::ownership::{Ownership, TenantOwnership};
+pub(crate) use self::ownership::{shared_resources, spans_tenants_in};
 
 /// A tenant of a panel, such as a publication, which [`Panel::tenant`](crate::Panel::tenant) names:
 /// a model, found by its route key or the
@@ -57,6 +58,11 @@ pub use self::ownership::{Ownership, TenantOwnership};
 ///     }
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be the tenant of a panel",
+    label = "no `impl halogen::Tenant` for this type",
+    note = "implement `halogen::Tenant` for `{Self}`, a `#[model]`, with the `name` that the tenant menu shows"
+)]
 pub trait Tenant:
     RouteModel + RouteParam + Serialize + HasKey<Key: Serialize + DeserializeOwned + Clone + Send + Sync>
 {
@@ -89,6 +95,11 @@ pub trait Tenant:
 ///     }
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't tell which `{T}` tenants it belongs to",
+    label = "no `impl halogen::HasTenants<{T}>` for this type",
+    note = "implement `halogen::HasTenants<{T}>` for `{Self}` with `tenants` and `can_access_tenant`"
+)]
 pub trait HasTenants<T: Tenant>: Send + Sync {
     /// The tenants that the user belongs to, which the tenant menu lists, in its order.
     fn tenants(&self) -> impl Future<Output = laravel::Result<Vec<T>>> + Send;
@@ -185,6 +196,9 @@ pub fn is_reserved_slug(slug: &str) -> bool {
 pub(crate) struct Current {
     pub(crate) model: String,
     pub(crate) segment: String,
+    // What the model's route finds it by, which a slug attribute's segment isn't. None in a job that 0.5.0 queued.
+    #[serde(default)]
+    pub(crate) route_key: Option<String>,
     pub(crate) name: String,
     pub(crate) avatar_url: Option<String>,
     pub(crate) label: Option<String>,
@@ -203,6 +217,7 @@ impl Identified {
             current: Current {
                 model: type_name::<T>().to_owned(),
                 segment: segment(tenant, attribute)?,
+                route_key: Some(tenant.to_route_param()),
                 name: tenant.name(),
                 avatar_url: tenant.avatar_url(),
                 label: tenant.current_tenant_label(),
@@ -613,6 +628,9 @@ pub(crate) trait Members<U>: Send + Sync {
 
     fn identify<'a>(&'a self, request: &'a mut Request, user: &'a U, attribute: Option<&'a str>) -> BoxFuture<'a, ()>;
 
+    /// Whether `user` may access the tenant that `request` was identified under.
+    fn is_member<'a>(&'a self, request: &'a Request, user: &'a U) -> BoxFuture<'a, bool>;
+
     fn default_segment<'a>(&'a self, user: &'a U, attribute: Option<&'a str>) -> BoxFuture<'a, Option<String>>;
 
     fn memberships<'a>(&'a self, user: &'a U, attribute: Option<&'a str>) -> BoxFuture<'a, Vec<Membership>>;
@@ -645,6 +663,15 @@ impl<U: PanelUser + HasTenants<T>, T: Tenant> Members<U> for TenantsOf<T> {
             Identified::of(&tenant, attribute)?.enter();
             request.extensions_mut().insert(tenant);
             Ok(())
+        })
+    }
+
+    fn is_member<'a>(&'a self, request: &'a Request, user: &'a U) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            match request.extension::<T>() {
+                Some(tenant) => user.can_access_tenant(tenant).await,
+                None => Ok(false),
+            }
         })
     }
 

@@ -27,6 +27,17 @@ type BulkSelection struct {
 	Versions RecordVersions `json:"versions,omitzero"`
 }
 
+// BoardColumnRecords is a column of a board as the list's query fills it.
+type BoardColumnRecords struct {
+	// Label is the title of the related record that a board by a relation has as the column.
+	Label *string `json:"label,omitzero"`
+	// Total is how many of the matching records the column holds, of which the page has the first
+	// ones.
+	Total int64 `json:"total"`
+	// Value is the column's value as text, or none for the records without a value.
+	Value *string `json:"value"`
+}
+
 // BulkActionNames is the names of the bulk actions that each record of the list's page allows, by
 // route key. A record without any can't be selected.
 type BulkActionNames map[string][]string
@@ -34,6 +45,67 @@ type BulkActionNames map[string][]string
 // FileURLs is URLs of the files that a record's file fields hold, by field and then by path, which
 // preview or download them. A signed URL expires.
 type FileURLs map[string]map[string]string
+
+// FileDetails is a stored file as an entry, a column or a file field shows it. The server tells an
+// image, a PDF, audio and video by the file's first bytes, never by its name or the type that its
+// disk reports, and only such a file has a Viewer: any other one downloads. A file that its disk no
+// longer has carries its Name alone.
+type FileDetails struct {
+	// DownloadURL is the signed URL that downloads the file under its name.
+	DownloadURL *string `json:"downloadUrl,omitzero"`
+	// ExpiresAt is when URL and DownloadURL expire, in seconds since the Unix epoch.
+	ExpiresAt *int64 `json:"expiresAt,omitzero"`
+	// Name is the name that the file had on the computer it came from, where the record keeps it, or
+	// the last segment of its path.
+	Name string `json:"name"`
+	// Size is the file's size, in bytes.
+	Size *int64 `json:"size,omitzero"`
+	// Type is the MIME type that the file's first bytes show, which URL serves it as.
+	Type *string `json:"type,omitzero"`
+	// URL is the URL that shows the file in the page: signed, for an image, audio and video, or the
+	// panel's own for a PDF.
+	URL *string `json:"url,omitzero"`
+	// Viewer is how a renderer shows the file over the page. Absent for one that it only downloads.
+	Viewer FileViewer `json:"viewer,omitzero"`
+}
+
+// FileDetailsByPath is the files that a record's `openable` file fields hold, by field and then by
+// path, as FileURLs keys its URLs.
+type FileDetailsByPath map[string]map[string]FileDetails
+
+// FileViewer is how a renderer shows a file over the page.
+type FileViewer string
+
+// The values of FileViewer.
+const (
+	// The image, which the user zooms.
+	FileViewerImage FileViewer = "image"
+	// The browser's own PDF viewer.
+	FileViewerPDF FileViewer = "pdf"
+	// The browser's audio player.
+	FileViewerAudio FileViewer = "audio"
+	// The browser's video player.
+	FileViewerVideo FileViewer = "video"
+)
+
+// NamedImage is an image that an image column or an image entry shows by its own name, such as one of a
+// record's media.
+type NamedImage struct {
+	// Name is the image's text alternative.
+	Name string `json:"name"`
+	// URL is the URL that shows the image. Absent for a file that has no picture, which shows as an
+	// icon.
+	URL *string `json:"url,omitzero"`
+}
+
+// NamedImage returns the image itself, a [Pictured].
+func (i NamedImage) NamedImage() NamedImage { return i }
+
+// Pictured is an item of a plugin's value that an image column or an image entry shows, such as a media
+// of a collection.
+type Pictured interface {
+	NamedImage() NamedImage
+}
 
 // RecordAbilities is what the user may do to each record of a table's page, by route key.
 type RecordAbilities map[string][]RecordAbility
@@ -68,6 +140,27 @@ type RecordGroup struct {
 	Title *string `json:"title"`
 }
 
+// RecordNavigation is the neighbours of a record page's record in the list that the page's `list` query
+// holds: the nearest before and after it in the list's order whose same page the user may open, and its
+// place among the records that the list matches.
+type RecordNavigation struct {
+	// Next is the route key of the record after it, or none for the last.
+	Next *string `json:"next"`
+	// Position is the record's place in the list, from 1, or none for a record that the list doesn't
+	// match and one past the records that the backend counts.
+	Position *int64 `json:"position"`
+	// Previous is the route key of the record before it, or none for the first.
+	Previous *string `json:"previous"`
+	// Total is how many records the list matches, or none for more than the backend counts: the table's
+	// count limit, and 10,000 at most.
+	Total *int64 `json:"total"`
+}
+
+// RecordParents is the route key of each record's parent in a list that shows as a tree, by the
+// record's own route key. A record without a parent isn't here. One whose parent the list doesn't
+// hold, such as one in the trash, is nil, which the wire sends as null.
+type RecordParents map[string]*string
+
 // RecordURLs is the URLs that a table's `record_url` gives its rows, by route key: nil, which the
 // wire sends as null, for a row that isn't a link. A row the table gives no URL links to its
 // record's page.
@@ -89,10 +182,24 @@ type ColumnSummary struct {
 	Average Nullable[jsontext.Value] `json:"average,omitzero"`
 	// Count is how many records have a value.
 	Count *int64 `json:"count,omitzero"`
+	// Custom is the values of the column's `custom` summaries, by their names: a number, as text for
+	// a `Decimal` or a whole number past what a JavaScript number holds, a moment or text, and `null`
+	// for an aggregate of no values.
+	Custom map[string]jsontext.Value `json:"custom,omitzero"`
+	// Icons is, for a count of its icons, how many records have each value that the column draws an
+	// icon for, in the column's order: `true` then `false` for a `boolean` column, else its `icons`'
+	// values.
+	Icons []SummaryIcon `json:"icons,omitzero"`
 	// Range is the smallest and the largest value, as the records carry them.
 	Range *SummaryRange `json:"range,omitzero"`
 	// Sum is the sum of the values.
 	Sum Nullable[jsontext.Value] `json:"sum,omitzero"`
+}
+
+// SummaryIcon is how many records have Value, a value that an IconColumn draws an icon for.
+type SummaryIcon struct {
+	Count int64          `json:"count"`
+	Value jsontext.Value `json:"value"`
 }
 
 // SummaryRange is the smallest and the largest of a column's values, each a number, text or null.
@@ -104,8 +211,9 @@ type SummaryRange struct {
 // TableSummaries is the summaries of a list's columns: over the records of the page, when they
 // aren't all the matching records, and over all the records that the query matches.
 type TableSummaries struct {
-	// All is the summaries of all the records that the list's search, filters and tab match.
-	All ColumnSummaries `json:"all"`
+	// All is the summaries of all the records that the list's search, filters and tab match: null for
+	// a table over a source whose page holds only some of them.
+	All Nullable[ColumnSummaries] `json:"all"`
 	// Page is the summaries of the page's records, which a list with one page, or one that scrolls on
 	// without pages, has none of.
 	Page ColumnSummaries `json:"page,omitzero"`

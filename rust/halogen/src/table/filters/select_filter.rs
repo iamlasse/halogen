@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::form::json_schema::{self, array_of, one_of};
 use crate::form::{FormValue, OPTIONS_LIMIT, relation_name};
-use crate::i18n::{CatalogLabels, Label};
+use crate::i18n::{KeyLabels, Label};
 use crate::model_column::{HasQuery, HasRelation, Marker, ModelColumn, Searchable};
 use crate::options::{EnumColumn, enum_options};
 use crate::resource::engine::viewer::ErasedUser;
@@ -54,7 +54,7 @@ struct SelectFilterSpec {
     decode: fn(&str) -> Option<Value>,
     value_json_schema: fn() -> Schema,
     options: Vec<String>,
-    option_labels: CatalogLabels<String>,
+    option_labels: KeyLabels<String>,
     relationship: Option<RecordOptions>,
     loader: Option<OptionsLoader>,
     search: Option<Arc<SearchFn>>,
@@ -272,11 +272,24 @@ impl<M, V: EnumColumn, R> SelectFilter<M, V, R> {
 }
 
 impl<M, R: HasQuery> SelectFilter<M, (), R> {
-    /// Narrows the related records that a relationship filter offers with `modify`, which takes the
-    /// query of the related model's records and the panel's user, as in
-    /// `query_with(|query, _user: &User| query.filter(User::role.eq(Role::Author)))`.
-    /// The options keep to the related model's resource's query scope too. A key of a record
-    /// outside them matches no record.
+    /// Narrows the related records that a relationship filter offers with `scope`, which takes the
+    /// query of the related model's records, as in
+    /// `scope(|query| query.filter(User::role.eq(Role::Author)))`. The options keep to the related
+    /// model's resource's query scope too. A key of a record outside them matches no record.
+    /// Beside [`query_with`](Self::query_with), both apply, in the order of the calls.
+    pub fn scope<F>(mut self, scope: F) -> Self
+    where
+        F: Fn(R::Query) -> R::Query + Send + Sync + 'static,
+    {
+        if let Some(options) = &mut self.spec.relationship {
+            options.set_scope(scope);
+        }
+        self
+    }
+
+    /// Narrows the related records for the panel's user, as [`scope`](Self::scope) does for everyone,
+    /// as in `query_with(|query, user: &User| query.filter(User::team_id.eq(user.team_id)))`.
+    /// Beside [`scope`](Self::scope), both apply, in the order of the calls.
     pub fn query_with<U, F>(mut self, modify: F) -> Self
     where
         U: Send + Sync + 'static,
@@ -310,7 +323,7 @@ impl<M, V, R> SelectFilter<M, V, R> {
                 decode,
                 value_json_schema,
                 options: Vec::new(),
-                option_labels: CatalogLabels::default(),
+                option_labels: KeyLabels::default(),
                 relationship: None,
                 loader: None,
                 search: None,
@@ -322,8 +335,7 @@ impl<M, V, R> SelectFilter<M, V, R> {
     }
 
     /// Sets the choices, as `(value, label)` pairs in the order they are shown, each value one of
-    /// the column's, such as `[(Stage::Draft, "Draft")]` or `[(1, "Low"), (2, "High")]`. A label is
-    /// words or a catalog's key, which reads in the request's locale. Only these values filter the
+    /// the column's, such as `[(Stage::Draft, "Draft")]` or `[(1, "Low"), (2, "High")]`. A label reads in the request's locale. Only these values filter the
     /// table then; any other value is ignored.
     ///
     /// # Panics
@@ -344,7 +356,7 @@ impl<M, V, R> SelectFilter<M, V, R> {
         );
         let mut labels = Map::new();
         self.spec.options.clear();
-        self.spec.option_labels = CatalogLabels::default();
+        self.spec.option_labels = KeyLabels::default();
         for (value, label) in options {
             let value = serde_json::to_value(value)
                 .ok()
@@ -448,6 +460,12 @@ impl<M, V, R> SelectFilter<M, V, R> {
     /// [`preload`](Self::preload)s them.
     pub fn searchable(mut self) -> Self {
         self.spec.schema.searchable = true;
+        self
+    }
+
+    // The options come from the filter's own endpoint, which the caller answers.
+    pub(crate) fn searches_server(mut self) -> Self {
+        self.spec.schema.search_results = true;
         self
     }
 
@@ -586,6 +604,16 @@ impl FilterSpec for SelectFilterSpec {
         }
     }
 
+    fn reads(&self, value: &FilterValue) -> bool {
+        match value {
+            FilterValue::Many(values) => {
+                let reads = |value: &String| self.constraint(&FilterValue::Many(vec![value.clone()])).is_some();
+                !values.is_empty() && values.iter().all(reads)
+            }
+            value => self.constraint(value).is_some(),
+        }
+    }
+
     fn record_options(&self) -> Option<&RecordOptions> {
         self.relationship.as_ref()
     }
@@ -616,6 +644,12 @@ impl FilterSpec for SelectFilterSpec {
             problems.push(format!(
                 "{owner}'s `{name}` filter offers no option: give it its `options`, or find them with \
                  `search_results_with`"
+            ));
+        }
+        let is_column = !self.filter.is_query() && self.relationship.is_none();
+        if is_column && self.options.is_empty() && self.loader.is_none() && self.search.is_none() {
+            problems.push(format!(
+                "{owner}'s `{name}` filter offers no option: give it its `options`, or load them with `options_with`"
             ));
         }
         problems
@@ -1062,6 +1096,19 @@ mod tests {
               `search_results_with`"
             ]
         );
+    }
+
+    #[test]
+    fn a_columns_filter_offers_some_option_or_loads_them() {
+        assert_eq!(
+            SelectFilter::<Post>::new(Post::TITLE).spec.problems("Posts"),
+            ["Posts's `title` filter offers no option: give it its `options`, or load them with `options_with`"]
+        );
+        let loaded =
+            SelectFilter::<Post>::new(Post::TITLE).options_with(|(): ()| async { Ok(Vec::<(String, String)>::new()) });
+        assert!(loaded.spec.problems("Posts").is_empty());
+        let related = SelectFilter::<Post>::relationship(Post::user, User::NAME);
+        assert!(related.spec.problems("Posts").is_empty());
     }
 
     #[test]

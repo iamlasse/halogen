@@ -1,0 +1,29 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Halogen\Tests\Fixtures\Wire;
+
+use Halogen\Action\Definition;
+use Halogen\Action\NoInput;
+use Halogen\Action\ResourceAction;
+use Halogen\Tests\Fixtures\Newsroom\Article;
+
+/** @extends ResourceAction<Article, NoInput> */
+final class CountArticles extends ResourceAction
+{
+    public function ability(): string
+    {
+        return 'create';
+    }
+
+    public function definition(Definition $action): Definition
+    {
+        return $action;
+    }
+
+    public function handle(): null
+    {
+        return null;
+    }
+}

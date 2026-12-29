@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"io"
 	"iter"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/codes"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/wire"
 	"halogenhq.dev/halogen/schema"
@@ -136,10 +138,10 @@ type ExportColumn struct {
 	// that the user chose, which With gives them.
 	StateOptions  func(ctx context.Context, record, options any) any
 	FormatOptions func(ctx context.Context, value, options any) string
-	Prefix        string
-	Suffix        string
-	Limit         int
-	Separator     *string
+	// Prefix and Suffix read in the export's locale.
+	Prefix, Suffix i18n.Label
+	Limit          int
+	Separator      *string
 	// Relation and Column are, of a column that writes a relationship's
 	// records, the relationship and the column of its records.
 	Relation, Column string
@@ -228,14 +230,14 @@ func (s Sheet) InLocales(translatable []string, locales []schema.ContentLocale) 
 type Sheet []SheetColumn
 
 // Labels returns the headers of the export's own columns in the locale of
-// ctx: what a catalog or the export calls each, or else what the panel's
+// ctx: what the export calls each, or else what the panel's
 // attribute map calls its column, which a column of the table's name keeps
 // the table's header over.
 func (e *Exporter) Labels(ctx context.Context) []string {
 	labels := make([]string, len(e.Columns))
 	for i, column := range e.Columns {
 		labels[i] = column.Label.Message(ctx)
-		if column.Label.Key() == "" {
+		if column.Label.English() == "" {
 			labels[i] = i18n.AttributeLabel(column.Name).Message(ctx)
 		}
 	}
@@ -244,8 +246,8 @@ func (e *Exporter) Labels(ctx context.Context) []string {
 }
 
 // Sheet returns the columns of a table that the user sees, as columns holds
-// them, but its image columns, which have no text, with the export's own
-// columns, each changing the table's column of its name or added after them,
+// them, but its image and its sparkline columns, which have no text, with the
+// export's own columns, each changing the table's column of its name or added after them,
 // but those of the withheld columns. The dialog starts with the columns
 // checked unless the export is Unselected, but for a column that the table
 // hides until the user shows it. Labels are the export's own, as Labels
@@ -261,7 +263,7 @@ func (e *Exporter) Sheet(columns []schema.Column, labels, withheld []string) She
 		}
 		shown := SheetColumn{Protected: true}
 		switch {
-		case err == nil && builtin.ImageColumn != nil:
+		case err == nil && (builtin.ImageColumn != nil || builtin.SparklineColumn != nil):
 			continue
 		case err == nil && builtin.TextColumn != nil:
 			shown.Name, shown.Label, shown.text = builtin.TextColumn.Name, builtin.TextColumn.Label, builtin.TextColumn
@@ -289,7 +291,7 @@ func (e *Exporter) Sheet(columns []schema.Column, labels, withheld []string) She
 			sheet = append(sheet, SheetColumn{Name: column.Name, Label: cmp.Or(labels[i], Field{Column: column.Name}.Label()), Selected: selected})
 			at = len(sheet) - 1
 		}
-		if column.Label.Key() != "" && labels[i] != "" {
+		if column.Label.English() != "" && labels[i] != "" {
 			sheet[at].Label = labels[i]
 		}
 		sheet[at].Protected, sheet[at].own = !column.Unprotected, column
@@ -358,8 +360,9 @@ type SheetReader struct {
 
 type cellReader struct {
 	SheetColumn
-	read   func(writer *wire.Writer, record any) (jsontext.Value, error)
-	labels []cellLabel
+	read     func(writer *wire.Writer, record any) (jsontext.Value, error)
+	labels   []cellLabel
+	currency func(record any) string
 }
 
 type cellLabel struct {
@@ -375,6 +378,7 @@ func (s Sheet) Reader(ctx context.Context, table *Table, aggregates []Aggregate,
 	for i, column := range s {
 		cells := cellReader{SheetColumn: column, read: column.source(ctx, table, aggregates)}
 		if column.text != nil {
+			cells.currency = table.Currencies[column.Name]
 			for _, label := range column.text.Labels {
 				cells.labels = append(cells.labels, cellLabel{decoded(label.Value), label.Label})
 			}
@@ -448,14 +452,18 @@ func (r *SheetReader) Cells(ctx context.Context, record any) ([]ExportCell, erro
 		if len(value) == 0 {
 			value = jsontext.Value("null")
 		}
-		text := column.cellText(ctx, value, r.zone)
+		currency := ""
+		if column.currency != nil {
+			currency = column.currency(record)
+		}
+		text := column.cellText(ctx, value, r.zone, currency)
 		cells[i] = ExportCell{Text: text, IsNumber: value.Kind() == '0' && text == string(value)}
 	}
 
 	return cells, nil
 }
 
-func (c *cellReader) cellText(ctx context.Context, value jsontext.Value, zone *time.Location) string {
+func (c *cellReader) cellText(ctx context.Context, value jsontext.Value, zone *time.Location, currency string) string {
 	separator := ExportSeparator
 	if c.own != nil && c.own.Separator != nil {
 		separator = *c.own.Separator
@@ -465,7 +473,7 @@ func (c *cellReader) cellText(ctx context.Context, value jsontext.Value, zone *t
 	case c.own != nil && c.own.Format != nil:
 		text = c.own.Format(ctx, decoded(value))
 	case c.text != nil:
-		text = c.formatted(value, zone, separator)
+		text = c.formatted(value, zone, separator, currency)
 	default:
 		text = rawText(value, separator)
 	}
@@ -476,11 +484,11 @@ func (c *cellReader) cellText(ctx context.Context, value jsontext.Value, zone *t
 		text = string([]rune(text)[:c.own.Limit]) + "..."
 	}
 
-	return c.own.Prefix + text + c.own.Suffix
+	return c.own.Prefix.Message(ctx) + text + c.own.Suffix.Message(ctx)
 }
 
 // A date is in ISO 8601 and an instant in zone, with its offset, without what only a screen shows.
-func (c *cellReader) formatted(value jsontext.Value, zone *time.Location, separator string) string {
+func (c *cellReader) formatted(value jsontext.Value, zone *time.Location, separator, currency string) string {
 	if value.Kind() == 'n' && len(c.text.Default) > 0 {
 		value = c.text.Default
 	}
@@ -492,26 +500,27 @@ func (c *cellReader) formatted(value jsontext.Value, zone *time.Location, separa
 		_ = json.Unmarshal(value, &items)
 		texts := make([]string, len(items))
 		for i, item := range items {
-			texts[i] = c.item(item, zone, separator)
+			texts[i] = c.item(item, zone, separator, currency)
 		}
 		return strings.Join(texts, separator)
 	}
 
-	return c.item(value, zone, separator)
+	return c.item(value, zone, separator, currency)
 }
 
-func (c *cellReader) item(value jsontext.Value, zone *time.Location, separator string) string {
+func (c *cellReader) item(value jsontext.Value, zone *time.Location, separator, currency string) string {
 	numeric := c.text.Numeric
-	if numeric != nil && numeric.DivideBy != nil && *numeric.DivideBy != 0 {
+	divisor, places := scaleOf(numeric, currency)
+	if divisor != 0 {
 		if amount, ok := numberOf(value); ok {
-			value = jsontext.Value(strconv.FormatFloat(amount/float64(*numeric.DivideBy), 'f', -1, 64))
+			value = jsontext.Value(strconv.FormatFloat(amount/divisor, 'f', -1, 64))
 		}
 	}
 	text, labelled := c.label(value)
 	switch {
 	case labelled:
-	case value.Kind() == '0' && numeric != nil && numeric.DecimalPlaces != nil:
-		text = fixed(value, *numeric.DecimalPlaces)
+	case value.Kind() == '0' && places != nil:
+		text = fixed(value, *places)
 	default:
 		text = rawText(value, separator)
 		if value.Kind() == '"' && c.text.Format != "" {
@@ -521,7 +530,29 @@ func (c *cellReader) item(value jsontext.Value, zone *time.Location, separator s
 		}
 	}
 
+	// The header names the one currency of a column, and a cell the record's own.
+	if currency != "" && !labelled {
+		text += " " + currency
+	}
+
 	return optional.Value(c.text.Prefix) + text + optional.Value(c.text.Suffix)
+}
+
+// scaleOf returns what divides an amount of currency, the record's own or "" for the format's, and the digits it shows
+// with, 0 and nil for none.
+func scaleOf(numeric *schema.NumberFormat, currency string) (float64, *int) {
+	if numeric == nil {
+		return 0, nil
+	}
+	if currency == "" {
+		currency = optional.Value(numeric.Currency)
+	}
+	if optional.Value(numeric.MinorUnits) && currency != "" {
+		digits := codes.MinorUnits(currency)
+		return math.Pow10(digits), cmp.Or(numeric.DecimalPlaces, &digits)
+	}
+
+	return float64(optional.Value(numeric.DivideBy)), numeric.DecimalPlaces
 }
 
 func (c *cellReader) label(value jsontext.Value) (string, bool) {
@@ -595,11 +626,23 @@ func fixed(number jsontext.Value, places int) string {
 	return text
 }
 
-func sameJSON(a, b jsontext.Value) bool {
+// SameJSON reports whether a and b are JSON of the same value.
+func SameJSON(a, b jsontext.Value) bool {
 	var left, right any
 	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil {
 		return false
 	}
 
 	return reflect.DeepEqual(left, right)
+}
+
+// ValueText returns the text of a value, which a record carries as JSON: a
+// string's own, and any other's JSON, as a number's.
+func ValueText(value jsontext.Value) string {
+	var text string
+	if json.Unmarshal(value, &text) == nil {
+		return text
+	}
+
+	return string(value)
 }

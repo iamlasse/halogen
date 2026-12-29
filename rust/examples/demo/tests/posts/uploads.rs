@@ -14,9 +14,9 @@ use laravel::stream::TryStreamExt;
 use laravel::task;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 
-use crate::edit_of;
-use crate::support::{Masthead, forge, new_post, staff};
+use crate::support::{Masthead, edit_of, forge, new_post, staff};
 
 /// Uploads `file` for the post form's `field` as `user`, in a session of its own.
 async fn upload(app: &Application, user: &User, field: impl IntoFieldPath<Post>, file: Attachment) -> TestResponse {
@@ -96,24 +96,34 @@ async fn a_cover_uploads_then_saves_on_the_disk(app: Application) -> laravel::Re
 }
 
 #[laravel::test]
-async fn deleting_a_post_deletes_its_cover(app: Application) -> laravel::Result<()> {
+async fn deleting_a_post_deletes_its_cover_and_leaves_its_images_to_the_library(
+    app: Application,
+) -> laravel::Result<()> {
     let forge = forge().await?;
     let local = storage::fake("local")?;
     let author = staff(Role::Author).await?;
-    local.put("covers/gone.png", "gone").await?;
-    local.put("covers/kept.png", "kept").await?;
-    let post = covered(&author, "Covered", "covers/gone.png").await?;
-    let other = covered(&author, "Also covered", "covers/kept.png").await?;
+    let stored = async |directory: &str| -> laravel::Result<String> {
+        let path = format!("{directory}/{}.png", laravel::str::random(40));
+        local.put(&path, "image").await?;
+        Ok(path)
+    };
+    let (gone, kept) = (stored("covers").await?, stored("covers").await?);
+    let image = stored("posts").await?;
+    let mut post = covered(&author, "Covered", &gone).await?;
+    let other = covered(&author, "Also covered", &kept).await?;
+    post.update()
+        .content(format!("<p>The kernel.</p><img src=\"\" data-id=\"{image}\">"))
+        .await?;
 
-    // `after_delete` takes the cover off the private disk, and the post's alone.
     app.halogen()
         .tenant(&forge)
         .call_action::<PostResource, DeleteAction>(post.id, ())
         .acting_as_past_challenge(&author)
         .await
         .assert_redirect_to("/admin/forge/posts");
-    local.assert_missing("covers/gone.png").await;
-    local.assert_exists("covers/kept.png").await;
+    local.assert_missing(&gone).await;
+    local.assert_exists(&kept).await;
+    local.assert_exists(&image).await;
     app.assert_database_has("posts", json!({ "id": other.id })).await;
     Ok(())
 }
@@ -356,7 +366,7 @@ async fn a_cover_too_narrow_or_off_its_shape_is_refused_at_upload_and_on_save(ap
     local
         .put(
             &waiting,
-            include_bytes!("../../database/seeders/media/avatars/an-pham.png").as_slice(),
+            include_bytes!("../../../../../examples/forge/media/avatars/an-pham.png").as_slice(),
         )
         .await?;
     app.halogen()
@@ -378,7 +388,8 @@ async fn a_cover_too_narrow_or_off_its_shape_is_refused_at_upload_and_on_save(ap
 }
 
 #[laravel::test]
-async fn a_private_covers_preview_url_expires(app: Application) -> laravel::Result<()> {
+async fn a_private_covers_url_repeats_and_then_expires(app: Application) -> laravel::Result<()> {
+    app.travel_to("2026-12-28T09:01:12Z".parse::<Timestamp>()?);
     let forge = forge().await?;
     let local = storage::fake("local")?;
     let editor = staff(Role::Editor).await?;
@@ -401,21 +412,26 @@ async fn a_private_covers_preview_url_expires(app: Application) -> laravel::Resu
     assert!(url.contains("signature="), "{url}");
     app.get(&url).await.assert_ok();
 
-    let index = app
-        .halogen()
-        .tenant(&forge)
-        .index::<PostResource>()
-        .acting_as_past_challenge(&editor)
-        .await
-        .assert_halogen();
-    let listed = index
-        .prop("records.data.0.cover")
-        .and_then(|url| url.as_str())
-        .expect("the cover's URL in the list")
-        .to_owned();
-    assert!(listed.contains("signature="), "{listed}");
+    let listed = async || {
+        app.halogen()
+            .tenant(&forge)
+            .index::<PostResource>()
+            .acting_as_past_challenge(&editor)
+            .await
+            .assert_halogen()
+            .prop("records.data.0.cover")
+            .and_then(|url| url.as_str())
+            .expect("the cover's URL in the list")
+            .to_owned()
+    };
+    let shown = listed().await;
+    assert!(shown.contains("signature="), "{shown}");
+    app.travel(3.minutes());
+    assert_eq!(listed().await, shown);
+    app.travel(1.minute());
+    assert_ne!(listed().await, shown);
 
-    app.travel(31.minutes());
+    app.travel(36.minutes());
     app.get(&url).await.assert_not_found();
     Ok(())
 }
@@ -625,7 +641,7 @@ async fn uploads_that_no_save_took_count_against_the_quota(app: Application) -> 
         .assert_unprocessable()
         .assert_invalid_messages(&[(
             "file",
-            "Your uploads that no save has taken yet are too large. Save or remove them, then try again.",
+            "Your unsaved uploads are too large. Save or remove them, then try again.",
         )]);
 
     // A save takes an upload, which frees its bytes, and another writer has a quota of their own.

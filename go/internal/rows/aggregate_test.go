@@ -3,14 +3,58 @@ package rows
 import (
 	"encoding/json/v2"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
+	"go.laravel.com/date"
 	"go.laravel.com/numeric"
 
+	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/schema"
 )
+
+// TestARangeComparesWithTheSpanBeforeIt runs every case of
+// conformance/vectors/stat-ranges.json, which every language passes.
+func TestARangeComparesWithTheSpanBeforeIt(t *testing.T) {
+	file, err := os.ReadFile("../../../conformance/vectors/stat-ranges.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Cases []struct {
+			Now      time.Time        `json:"now"`
+			Timezone string           `json:"timezone"`
+			Range    schema.StatRange `json:"range"`
+			Previous [2]time.Time     `json:"previous"`
+			Current  [2]time.Time     `json:"current"`
+			Days     int              `json:"days"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(file, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.Cases) == 0 {
+		t.Fatal("no range cases")
+	}
+	for _, c := range vectors.Cases {
+		zone, err := time.LoadLocation(c.Timezone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spans, err := Spans(c.Range, c.Now.In(zone))
+		if err != nil {
+			t.Fatalf("%s at %s: %v", c.Range, c.Now, err)
+		}
+		if !spans.Previous[0].Equal(c.Previous[0]) || !spans.Previous[1].Equal(c.Previous[1]) || !spans.Current[0].Equal(c.Current[0]) || !spans.Current[1].Equal(c.Current[1]) || spans.Days != c.Days {
+			t.Errorf("%s at %s in %s covers %v after %v over %d days, want %v after %v over %d", c.Range, c.Now, c.Timezone, spans.Current, spans.Previous, spans.Days, c.Current, c.Previous, c.Days)
+		}
+	}
+	if _, err := Spans("07d", time.Now()); err == nil {
+		t.Error("07d reads as a range")
+	}
+}
 
 // TestADecimalAverageRoundsATieAwayFromZero runs every case of
 // conformance/vectors/averages.json, which every language passes.
@@ -44,14 +88,24 @@ func TestADecimalAverageRoundsATieAwayFromZero(t *testing.T) {
 	}
 }
 
+func newYork(t *testing.T) *time.Location {
+	t.Helper()
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return zone
+}
+
 func TestAWeeklyTrendStartsOnMondayFillsEmptyWeeksAndMarksTheCurrentOnePartial(t *testing.T) {
 	calendar := Calendar{Interval: schema.IntervalWeek, WeekStart: time.Monday}
-	now := time.Date(2026, time.December, 2, 15, 0, 0, 0, time.UTC)
-	from, to := calendar.Last(now, 3)
-	if want := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC); !from.Equal(want) {
+	span := calendar.Last(time.Date(2026, time.December, 2, 15, 0, 0, 0, time.UTC), 3)
+	from, to := span.Bounds(false)
+	if want := time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC); from != want {
 		t.Fatalf("the trend starts on %s, not %s", from, want)
 	}
-	if want := time.Date(2026, time.December, 7, 0, 0, 0, 0, time.UTC); !to.Equal(want) {
+	if want := time.Date(2026, time.December, 7, 0, 0, 0, 0, time.UTC); to != want {
 		t.Fatalf("the trend ends before %s, not %s", to, want)
 	}
 	days := []bucket{
@@ -59,7 +113,7 @@ func TestAWeeklyTrendStartsOnMondayFillsEmptyWeeksAndMarksTheCurrentOnePartial(t
 		{start: time.Date(2026, time.November, 19, 0, 0, 0, 0, time.UTC), value: numeric.FromInt(1)},
 		{start: time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC), value: numeric.FromInt(4)},
 	}
-	points := fill(Aggregate{Function: FunctionCount}, calendar, from, to, now, days)
+	points := span.fill(Aggregate{Function: FunctionCount}, days, false)
 	want := []Point{
 		{Start: time.Date(2026, time.November, 16, 0, 0, 0, 0, time.UTC), Aggregate: 3},
 		{Start: time.Date(2026, time.November, 23, 0, 0, 0, 0, time.UTC)},
@@ -71,6 +125,55 @@ func TestAWeeklyTrendStartsOnMondayFillsEmptyWeeksAndMarksTheCurrentOnePartial(t
 	for i, point := range points {
 		if !point.Start.Equal(want[i].Start) || point.Aggregate != want[i].Aggregate || point.Partial != want[i].Partial {
 			t.Errorf("week %d is %+v, not %+v", i, point, want[i])
+		}
+	}
+}
+
+func TestAColumnOfMomentsShiftsByTheOffsetOfEachStretch(t *testing.T) {
+	zone := newYork(t)
+	now := time.Date(2026, time.November, 20, 15, 0, 0, 0, time.UTC)
+	stretches := Calendar{Interval: schema.IntervalMonth}.Last(now.In(zone), 2).stretches()
+	want := []dialect.Stretch{
+		{Until: time.Date(2026, time.November, 1, 6, 0, 0, 0, time.UTC), Offset: -4 * 3600},
+		{Until: time.Date(2026, time.December, 1, 5, 0, 0, 0, time.UTC), Offset: -5 * 3600},
+	}
+	if !slices.Equal(stretches, want) {
+		t.Errorf("the stretches are %v, not %v", stretches, want)
+	}
+	// New York's hours are UTC's, and a clock that keeps to UTC shifts nothing.
+	if hours := (Calendar{Interval: schema.IntervalHour}).Last(now.In(zone), 48).stretches(); hours != nil {
+		t.Errorf("the hours shift by %v", hours)
+	}
+}
+
+func TestAColumnOfDaysKeepsItsOwn(t *testing.T) {
+	zone := newYork(t)
+	span := Calendar{Interval: schema.IntervalDay}.Last(time.Date(2026, time.December, 1, 3, 0, 0, 0, time.UTC).In(zone), 2)
+	from, to := span.Bounds(true)
+	if from != (date.Date{Year: 2026, Month: time.November, Day: 29}) || to != (date.Date{Year: 2026, Month: time.December, Day: 1}) {
+		t.Errorf("the days go from %v to %v", from, to)
+	}
+	points := span.fill(Aggregate{Function: FunctionCount}, []bucket{{start: time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC), value: numeric.FromInt(3)}}, true)
+	if len(points) != 2 || points[0].Aggregate != 0 || points[1].Aggregate != 3 || points[1].Start.Format(time.DateOnly) != "2026-11-30" || !points[1].Partial {
+		t.Errorf("the points are %+v", points)
+	}
+	if span.shifts(true) != nil {
+		t.Error("a column of days shifts")
+	}
+}
+
+func TestAColumnOfDaysStartsARangeOnTheFirstDayThatStartsWithinIt(t *testing.T) {
+	for at, want := range map[string]date.Date{
+		"2026-12-01T05:00:00Z": {Year: 2026, Month: time.December, Day: 1},
+		"2026-12-01T05:00:01Z": {Year: 2026, Month: time.December, Day: 2},
+		"2026-12-01T04:59:59Z": {Year: 2026, Month: time.December, Day: 1},
+	} {
+		moment, err := time.Parse(time.RFC3339, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := FirstDay(moment, newYork(t)); got != want {
+			t.Errorf("the first day from %s is %v, not %v", at, got, want)
 		}
 	}
 }
@@ -87,6 +190,25 @@ func TestAnExactAverageOfWeeksDaysDividesTheirSumsTotal(t *testing.T) {
 	got := combine(average, []bucket{{value: numeric.MustParse("10.00"), count: 2}, {value: numeric.MustParse("0.05"), count: 2}})
 	if got != 2.51 {
 		t.Errorf("the week's average is %v, not 2.51, 10.05 / 4 at the totals' scale", got)
+	}
+}
+
+func TestTheLeastAndTheMostLeaveOutThePartsWithoutAValue(t *testing.T) {
+	least, most := Aggregate{Function: FunctionMin}, Aggregate{Function: FunctionMax}
+	none := bucket{value: numeric.FromInt(0)}
+	if got := combine(least, []bucket{none, {value: numeric.FromInt(3), count: 2}}); got != 3 {
+		t.Errorf("the least is %v, not 3", got)
+	}
+	if got := combine(most, []bucket{none, {value: numeric.FromInt(-4), count: 1}}); got != -4 {
+		t.Errorf("the most is %v, not -4", got)
+	}
+	for _, aggregate := range []Aggregate{least, most} {
+		if got := combine(aggregate, []bucket{none, none}); got != 0 {
+			t.Errorf("no value gives %v, not 0", got)
+		}
+		if other := Other(aggregate, []KeyGroup{{value: numeric.FromInt(0)}}); other != nil {
+			t.Errorf("no value gives an Other of %v", *other)
+		}
 	}
 }
 

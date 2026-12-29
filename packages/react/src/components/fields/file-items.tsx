@@ -1,65 +1,79 @@
-import { type FileUpload } from '@halogenhq/core';
-import { DownloadIcon, ExternalLinkIcon, FileIcon } from 'lucide-react';
-import { type ReactNode } from 'react';
+import type { FileUpload } from '@halogenhq/core';
+import type { FileItemValue } from '@halogenhq/core/files';
+import { DownloadIcon, EyeIcon, FileIcon } from 'lucide-react';
+import { cloneElement, type ReactElement, type ReactNode } from 'react';
+import { DownloadLink } from '@/components/files/download-link';
+import type { FileOpeners } from '@/components/files/use-file-viewer';
 import { SortableItem } from '@/components/fields/sortable';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
+import { Item, ItemActions, ItemContent, ItemHeader, ItemMedia, ItemTitle } from '@/components/ui/item';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
-export type Item = { value: string; label: string; preview?: string; url?: string; downloadUrl?: string };
-
 type ItemProps = {
-    item: Item;
+    item: FileItemValue;
     layout: string;
     component: FileUpload;
+    // For a file that the viewer shows.
+    open?: ReturnType<FileOpeners['opener']>;
     handle?: ReactNode;
+    // The buttons that move it.
+    moves?: ReactNode;
     children: ReactNode;
 };
 
 // With a `handle`, an item of the field's sortable list.
-export function FileItem({ item, layout, component, handle, children }: ItemProps) {
+export function FileItem({ item, layout, component, open, handle, moves, children }: ItemProps) {
     const t = useTranslator();
+    // An openable file that no viewer shows downloads.
+    const download =
+        component.downloadable && item.downloadUrl ? (
+            <a href={item.downloadUrl} download={item.label} />
+        ) : component.openable && !open && item.file?.downloadUrl ? (
+            <DownloadLink file={item.file} />
+        ) : null;
     const links = (
         <>
-            {component.downloadable && item.downloadUrl && (
+            {download && (
                 <Button
                     variant="ghost"
                     size="icon-sm"
                     aria-label={t('forms.fields.file_upload.download', {
                         label: item.label,
                     })}
-                    render={<a href={item.downloadUrl} download={item.label} />}
+                    render={download}
                 >
                     <DownloadIcon aria-hidden="true" />
                 </Button>
             )}
-            {component.openable && item.url && (
+            {open && (
                 <Button
+                    type="button"
                     variant="ghost"
                     size="icon-sm"
                     aria-label={t('forms.fields.file_upload.open', { label: item.label })}
-                    render={<a href={item.url} target="_blank" rel="noopener noreferrer" />}
+                    {...open}
                 >
-                    <ExternalLinkIcon aria-hidden="true" />
+                    <EyeIcon aria-hidden="true" />
                 </Button>
             )}
         </>
     );
-    const row = (className: string, content: ReactNode) =>
+    const inList = (element: ReactElement<{ children?: ReactNode }>, content: ReactNode) =>
         handle ? (
-            <SortableItem value={item.value} className={className} render={<li />}>
+            <SortableItem value={item.value} render={element}>
                 {content}
             </SortableItem>
         ) : (
-            <li className={className}>{content}</li>
+            cloneElement(element, undefined, content)
         );
     // A portrait's buttons sit on its corner, as a profile picture's editor puts them, rather than under it. Their tray
     // is opaque over the picture, on the surface the field shows.
     if (layout === 'avatar') {
-        return row(
-            'relative size-24 shrink-0',
+        return inList(
+            <li className="relative size-18 shrink-0" />,
             <>
-                <Thumbnail preview={item.preview} className="size-24 rounded-full" />
+                <Thumbnail preview={item.preview} className="size-18 rounded-full" />
                 <span className="sr-only">{item.label}</span>
                 <div className="absolute -end-1 -bottom-1 flex items-center rounded-lg border bg-card p-0.5 shadow-xs empty:hidden in-data-halogen-modal:bg-popover in-data-halogen-sheet:bg-popover">
                     {handle}
@@ -70,27 +84,49 @@ export function FileItem({ item, layout, component, handle, children }: ItemProp
         );
     }
     if (layout === 'grid') {
-        return row(
-            'flex min-w-0 flex-col overflow-hidden rounded-md border bg-background',
+        return inList(
+            <Item variant="outline" size="xs" render={<li />} />,
             <>
-                <Thumbnail preview={item.preview} className="aspect-square size-auto w-full rounded-none" />
-                <div className={cn('flex items-center gap-1 p-1', handle ? 'ps-1' : 'ps-2')}>
-                    {handle}
-                    <span className="min-w-0 flex-1 truncate text-sm">{item.label}</span>
+                <ItemHeader className="relative">
+                    <Thumbnail preview={item.preview} className="aspect-square size-auto w-full" />
+                    {/* The card's line has no room for them. */}
+                    {moves && (
+                        <div className="absolute end-1 bottom-1 flex items-center rounded-lg border bg-card p-0.5 shadow-xs in-data-halogen-modal:bg-popover in-data-halogen-sheet:bg-popover">
+                            {moves}
+                        </div>
+                    )}
+                </ItemHeader>
+                {handle}
+                <ItemContent className="min-w-20">
+                    <ItemTitle className="max-w-full">
+                        <span className="truncate">{item.label}</span>
+                    </ItemTitle>
+                </ItemContent>
+                <ItemActions className="ms-auto gap-1 empty:hidden">
                     {links}
                     {children}
-                </div>
+                </ItemActions>
             </>,
         );
     }
-    return row(
-        'flex items-center gap-3 rounded-md border bg-background p-2',
+    return inList(
+        <Item variant="outline" size="sm" render={<li />} />,
         <>
             {handle}
-            <Thumbnail preview={item.preview} />
-            <span className="min-w-0 flex-1 truncate text-sm">{item.label}</span>
-            {links}
-            {children}
+            <ItemMedia variant="image">
+                <Thumbnail preview={item.preview} />
+            </ItemMedia>
+            {/* The buttons go under a name that they would leave too little room. */}
+            <ItemContent className={moves ? 'min-w-24' : 'min-w-40'}>
+                <ItemTitle className="max-w-full">
+                    <span className="truncate">{item.label}</span>
+                </ItemTitle>
+            </ItemContent>
+            <ItemActions className="ms-auto empty:hidden">
+                {links}
+                {moves}
+                {children}
+            </ItemActions>
         </>,
     );
 }
@@ -104,26 +140,26 @@ type PendingProps = {
 
 // A file that waits for the image editor, uploads or failed to.
 export function PendingItem({ name, layout, action, children }: PendingProps) {
+    const grid = layout === 'grid';
     return (
-        <li
-            className={cn(
-                'flex items-center gap-3 rounded-md border bg-background p-2',
-                layout === 'grid' && 'min-w-0 flex-col items-stretch',
-            )}
-        >
-            {layout === 'grid' ? (
-                <Thumbnail className="aspect-square size-auto w-full" />
+        <Item variant="outline" size={grid ? 'xs' : 'sm'} render={<li />}>
+            {grid ? (
+                <ItemHeader>
+                    <Thumbnail className="aspect-square size-auto w-full" />
+                </ItemHeader>
             ) : (
-                <Thumbnail className={cn(layout === 'avatar' && 'size-24 rounded-full')} />
+                <ItemMedia variant="image" className={cn(layout === 'avatar' && 'size-18! rounded-full')}>
+                    <Thumbnail className="size-full" />
+                </ItemMedia>
             )}
-            <div className="flex min-w-0 flex-1 items-center gap-1">
-                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                    <span className="truncate text-sm">{name}</span>
-                    {children}
-                </div>
-                {action}
-            </div>
-        </li>
+            <ItemContent className="min-w-0">
+                <ItemTitle className="max-w-full">
+                    <span className="truncate">{name}</span>
+                </ItemTitle>
+                {children}
+            </ItemContent>
+            {action && <ItemActions>{action}</ItemActions>}
+        </Item>
     );
 }
 

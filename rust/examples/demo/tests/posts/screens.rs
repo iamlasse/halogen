@@ -3,14 +3,16 @@
 //! asks for more than a screen holds is refused at its path.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use app::models::{Category, Post, Role, Stage, User};
 use halogen::HasOptions;
+use halogen::assistant::ContentPart;
 use halogen::schema::{ConversationPart, ScreenPartData};
 use halogen::testing::prelude::*;
 use halogen::testing::{FakesAssistant, Reply, SentStep};
 use halogen::widgets::{Partition, Stat};
-use laravel::ai::ContentPart;
+use laravel::db;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 
@@ -80,13 +82,11 @@ fn refused_at(step: &SentStep, path: &str) -> bool {
         .iter()
         .flat_map(|message| &message.content)
         .any(|part| match part {
-            ContentPart::ToolResult(result) => {
-                serde_json::from_str::<Value>(&result.output.as_text()).is_ok_and(|output| {
-                    output["faults"]
-                        .as_array()
-                        .is_some_and(|faults| faults.iter().any(|fault| fault["path"] == path))
-                })
-            }
+            ContentPart::ToolResult(result) => serde_json::from_str::<Value>(&result.output).is_ok_and(|output| {
+                output["faults"]
+                    .as_array()
+                    .is_some_and(|faults| faults.iter().any(|fault| fault["path"] == path))
+            }),
             _ => false,
         })
 }
@@ -212,6 +212,39 @@ async fn a_shared_screen_counts_the_posts_that_each_viewer_reads(app: Applicatio
 }
 
 #[laravel::test]
+async fn an_editor_who_may_no_longer_share_withdraws_her_shared_screen_and_changes_nothing_that_the_team_sees(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut editor = staff(Role::Editor).await?;
+    let screen = saved(&app, &editor, desk()).await;
+    app.patch(&screen)
+        .json(json!({ "shared": true }))
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_redirect();
+    editor.update().role(Role::Author).await?;
+
+    for change in [json!({ "title": "Read this first" }), json!({ "pinned": true })] {
+        app.patch(&screen)
+            .json(change)
+            .acting_as_past_challenge(&editor)
+            .await
+            .assert_status(403);
+    }
+    app.patch(&screen)
+        .json(json!({ "shared": false }))
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_redirect();
+    app.patch(&screen)
+        .json(json!({ "title": "My desk", "pinned": true }))
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_redirect();
+    Ok(())
+}
+
+#[laravel::test]
 async fn a_screen_that_asks_too_much_is_refused_at_its_path(app: Application) -> laravel::Result<()> {
     let editor = staff(Role::Editor).await?;
     let stat = json!({ "label": "Posts", "resource": "posts", "aggregate": "count" });
@@ -307,7 +340,9 @@ async fn a_screen_resolves_without_a_conversation_for_its_rules(app: Application
         .await
         .assert_fault(
             "parts[0].stats[0].column",
-            "These records have no column `fee` that you may read.",
+            "These records have no column `fee` that you may read. The columns are `id`, `title`, `slug`, `stage`, \
+             `category_id`, `published`, `published_at`, `expires_on`, `featured`, `reading_time`, `submitted_at`, \
+             `comments_enabled`, `cover`, `created_at`.",
         );
     app.halogen()
         .tenant(&forge)
@@ -398,6 +433,35 @@ async fn a_screen_of_an_earlier_answer_still_shows_and_saves(app: Application) -
     Ok(())
 }
 
+// A screen comes out of a conversation, whose rows are encrypted, and its words may name what the conversation read.
+#[laravel::test]
+async fn a_saved_screen_keeps_its_title_and_queries_encrypted(app: Application) -> laravel::Result<()> {
+    let editor = staff(Role::Editor).await?;
+    let parts = json!([{ "type": "table", "resource": "posts", "search": "Rust in production" }]);
+    let screen = saved(&app, &editor, parts).await;
+    let id = screen.rsplit('/').next().expect("the screen's ID");
+
+    for column in ["title", "screen"] {
+        let stored: Option<String> = db::table("halogen_screens")
+            .filter(db::col("id").eq(id))
+            .value(column)
+            .await?;
+        let stored = stored.unwrap_or_default();
+        assert!(!stored.is_empty());
+        assert!(
+            !stored.contains("Publishing") && !stored.contains("Rust in production"),
+            "{column}: {stored}"
+        );
+    }
+    let page = app
+        .get(&screen)
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_halogen();
+    assert_eq!(page.prop("saved.title"), Some(&json!("Publishing this quarter")));
+    Ok(())
+}
+
 #[laravel::test]
 async fn an_admin_acting_as_someone_else_has_none_of_their_screens(app: Application) -> laravel::Result<()> {
     let admin = staff(Role::Admin).await?;
@@ -418,6 +482,41 @@ async fn an_admin_acting_as_someone_else_has_none_of_their_screens(app: Applicat
         .assert_halogen();
     let navigation = page.prop("panel.navigation").expect("the panel shares its navigation");
     assert!(!navigation.to_string().contains("/screens"), "{navigation}");
+    Ok(())
+}
+
+// The sidebar names no screen's owner, so a teammate's pinned screen costs a page no query.
+#[laravel::test]
+async fn the_sidebar_lists_a_teammates_pinned_screen_without_reading_who_saved_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = staff(Role::Admin).await?;
+    let editor = staff(Role::Editor).await?;
+    let screen = saved(&app, &admin, desk()).await;
+    let queries = Arc::new(Mutex::new(0_usize));
+    let counted = Arc::clone(&queries);
+    db::listen(move |_| *counted.lock().unwrap() += 1);
+    let visit = async || {
+        *queries.lock().unwrap() = 0;
+        let page = app
+            .get("/admin/forge")
+            .acting_as_past_challenge(&editor)
+            .await
+            .assert_halogen();
+        let navigation = page.prop("panel.navigation").expect("the panel shares its navigation");
+        (*queries.lock().unwrap(), navigation.to_string())
+    };
+
+    let (alone, navigation) = visit().await;
+    assert!(!navigation.contains("Publishing this quarter"), "{navigation}");
+    app.patch(&screen)
+        .json(json!({ "shared": true, "pinned": true }))
+        .acting_as_past_challenge(&admin)
+        .await
+        .assert_redirect();
+    let (with_the_admins, navigation) = visit().await;
+    assert!(navigation.contains("Publishing this quarter"), "{navigation}");
+    assert_eq!(with_the_admins, alone);
     Ok(())
 }
 

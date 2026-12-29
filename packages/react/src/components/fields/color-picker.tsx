@@ -1,4 +1,4 @@
-import { errorId, type ColorFormat, type ColorPicker, type FieldProps } from '@halogenhq/core';
+import { type ColorFormat, type ColorPicker, type FieldProps } from '@halogenhq/core';
 import { parseColor } from '@ui-sdk/react/color';
 import {
     ColorPickerArea,
@@ -11,14 +11,10 @@ import {
     ColorPickerSwatches,
     ColorPickerSwatchItem,
 } from '@ui-sdk/react/color-picker';
-import { XIcon } from 'lucide-react';
+import { SlashIcon, XIcon } from 'lucide-react';
 import { useState } from 'react';
-import { controlState, groupControlState } from '@/components/fields/control-state';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
-import { Field, FieldError } from '@/components/ui/field';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
 // As the server's rule for a hex color checks it.
@@ -43,13 +39,8 @@ export function ColorPickerField(props: FieldProps<ColorPicker>) {
     const [group, setGroup] = useState<HTMLDivElement | null>(null);
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
-            <InputGroup
-                ref={setGroup}
-                aria-disabled={disabled || undefined}
-                className={cn('h-control', controlState({ readOnly, disabled }))}
-            >
+        <>
+            <InputGroup ref={setGroup} aria-disabled={disabled || undefined}>
                 <InputGroupAddon align="inline-start">
                     <ColorPickerRoot
                         value={color ?? START[format]}
@@ -73,8 +64,10 @@ export function ColorPickerField(props: FieldProps<ColorPicker>) {
                                     <span
                                         aria-hidden="true"
                                         title={t('forms.fields.color.empty')}
-                                        className="absolute inset-0 swatch-none"
-                                    />
+                                        className="absolute inset-0"
+                                    >
+                                        <SlashIcon className="size-full text-destructive" />
+                                    </span>
                                 )}
                             </PopoverTrigger>
                             <PopoverContent anchor={group} align="start" className="w-64">
@@ -130,7 +123,7 @@ export function ColorPickerField(props: FieldProps<ColorPicker>) {
                     pattern={format === 'hex' ? HEX : undefined}
                     spellCheck={false}
                     autoComplete="off"
-                    className={cn('font-mono', groupControlState({ disabled }))}
+                    className="font-mono"
                     onChange={(event) => write(event.target.value)}
                     onBlur={onBlur}
                     aria-invalid={!!error}
@@ -150,8 +143,6 @@ export function ColorPickerField(props: FieldProps<ColorPicker>) {
                     </InputGroupAddon>
                 )}
             </InputGroup>
-            <FieldHelperText component={component} id={id} value={value} />
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </Field>
+        </>
     );
 }

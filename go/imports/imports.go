@@ -21,6 +21,7 @@ import (
 
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/dialogoptions"
 	"halogenhq.dev/halogen/internal/importrun"
 )
@@ -58,6 +59,8 @@ const maxCellBytes = 32 << 10
 // Importer is a resource's import: the columns that it writes, and how it
 // reads a file.
 type Importer struct {
+	importBinding
+
 	columns      []*Column
 	maxRows      int
 	maxBytes     int64
@@ -80,8 +83,14 @@ type fill struct {
 
 // New returns an import that writes columns, in the dialog's order.
 func New(columns ...*Column) *Importer {
-	return &Importer{columns: columns, maxRows: MaxRows, maxBytes: maxBytes, chunkSize: chunkSize}
+	i := &Importer{columns: columns, maxRows: MaxRows, maxBytes: maxBytes, chunkSize: chunkSize}
+	i.importBinding = bind.Placed(i.bindImport)
+
+	return i
 }
+
+// Its own name keeps the binding's type out of the documentation.
+type importBinding = bind.ImportBinding
 
 // MaxRows sets how many rows a file holds at most.
 func (i *Importer) MaxRows(rows int) *Importer {
@@ -178,9 +187,7 @@ func (i *Importer) FileDisk(disk string) *Importer {
 	return i
 }
 
-// BindImport resolves the import's columns over probe, a probe of the
-// resource's model.
-func (i *Importer) BindImport(probe *bind.Probe) (bind.Importer, error) {
+func (i *Importer) bindImport(probe *bind.Probe) (bind.Importer, error) {
 	bound := bind.Importer{
 		MaxRows:          i.maxRows,
 		ChunkSize:        i.chunkSize,
@@ -210,20 +217,20 @@ func (i *Importer) BindImport(probe *bind.Probe) (bind.Importer, error) {
 			problems = append(problems, err)
 		}
 	}
-	reads := func(part string, input reflect.Type) {
+	reads := func(site callsite.Site, part string, input reflect.Type) {
 		if input != nil && (bound.Options != nil || i.options == nil) {
-			problems = append(problems, bound.Options.Problem(part, input))
+			problems = append(problems, site.At(bound.Options.Problem(part, input)))
 		}
 	}
 	for _, column := range i.columns {
 		own, err := column.bind(probe)
 		if err != nil {
-			problems = append(problems, err)
+			problems = append(problems, column.site.At(err))
 			continue
 		}
-		reads("the import's "+own.Name+" column", column.castInput)
+		reads(column.site, "the import's "+own.Name+" column", column.castInput)
 		if slices.ContainsFunc(bound.Columns, func(other bind.ImportColumn) bool { return other.Name == own.Name }) {
-			problems = append(problems, fmt.Errorf("the import has two %s columns: keep one", own.Name))
+			problems = append(problems, column.site.At(fmt.Errorf("the import has two %s columns: keep one", own.Name)))
 			continue
 		}
 		bound.Columns = append(bound.Columns, own)
@@ -248,7 +255,7 @@ func (i *Importer) BindImport(probe *bind.Probe) (bind.Importer, error) {
 			continue
 		}
 		if fill.ofOptions != nil {
-			reads("the import's fill of "+field.Column, fill.input)
+			reads(callsite.Site{}, "the import's fill of "+field.Column, fill.input)
 			bound.FillOptions[field.Column] = fill.ofOptions
 			continue
 		}

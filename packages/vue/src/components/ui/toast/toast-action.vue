@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ToastAction as ToastActionPrimitive } from '@ui-sdk/vue/toast';
 import type { HTMLAttributes } from 'vue';
-import Button from '@/components/ui/button.vue';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 
 const { class: className } = defineProps<{ class?: HTMLAttributes['class'] }>();

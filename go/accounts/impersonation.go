@@ -2,7 +2,6 @@ package accounts
 
 import (
 	"context"
-	"encoding/json/jsontext"
 	"errors"
 	"net/url"
 	"reflect"
@@ -27,25 +26,41 @@ type HasImpersonation interface{ CanImpersonate() bool }
 type ImpersonationStarted struct{ Panel, Actor, Impersonated, IP string }
 
 // ImpersonationStopped records the return to the original account.
-type ImpersonationStopped struct{ Panel, Actor, Impersonated string }
+type ImpersonationStopped struct{ Panel, Actor, Impersonated, IP string }
 
 // ImpersonateAction opens the panel as a user of its user resource, behind
 // a signed link that lasts a minute.
-type ImpersonateAction struct{}
+type ImpersonateAction struct {
+	actionBinding
+
+	check bind.RecordCheck
+}
+
+// Its own name keeps the binding's type out of the documentation.
+type actionBinding = bind.ActionBinding
 
 // NewImpersonateAction returns the built-in action on a record of the
 // panel's user resource.
 func NewImpersonateAction() *ImpersonateAction {
-	return &ImpersonateAction{}
+	a := &ImpersonateAction{}
+	a.actionBinding = a.bindAction
+
+	return a
 }
 
-// BindAction binds the signed handoff to the panel's own user type.
-func (*ImpersonateAction) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+// VisibleFunc shows the action on the users for whom visible holds, and
+// hides it on the others, on whom a run is refused.
+func (a *ImpersonateAction) VisibleFunc[U any](visible func(user *U) bool) *ImpersonateAction {
+	a.check = bind.NewRecordCheck(visible)
+
+	return a
+}
+
+func (a *ImpersonateAction) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	if target.Model != target.User {
 		return bind.ActionItem{}, errors.New("halogen: ImpersonateAction belongs on the panel's user resource")
 	}
 	action := &bind.Action{Type: reflect.TypeFor[ImpersonateAction](), Impersonates: true, Kind: bind.ActionRecord, Schema: schema.Action{Name: "impersonate", Label: "Impersonate", Icon: schema.IconVenetianMask}}
-	action.Prepare = func(context.Context, map[string]jsontext.Value) (any, error) { return nil, nil }
 	action.Authorize = func(ctx context.Context, record any) error {
 		scope := accountsession.From(ctx)
 		if scope == nil || !auth.Check(ctx) {
@@ -58,11 +73,15 @@ func (*ImpersonateAction) BindAction(target bind.ActionTarget) (bind.ActionItem,
 		if scope == nil {
 			return nil, auth.DenyAsNotFound()
 		}
-		link, err := urls.TemporarySignedURL(ctx, scope.Path+"/impersonation/"+url.PathEscape(record.(auth.Authenticatable).AuthIdentifier()), time.Minute, nil)
+		link, err := urls.TemporarySignedURL(ctx, scope.Path+"/impersonation/"+url.PathEscape(record.(auth.Authenticatable).AuthIdentifier()), time.Minute, url.Values{"by": {auth.ID(ctx)}})
 		if err != nil {
 			return nil, err
 		}
 		return &bind.Result{Redirect: link, Leads: bind.LeadsExternal}, nil
+	}
+
+	if err := a.check.ShowOn(action, target); err != nil {
+		return bind.ActionItem{}, err
 	}
 
 	return bind.ActionItem{Action: action}, nil

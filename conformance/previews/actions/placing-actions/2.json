@@ -420,6 +420,7 @@
                     "sortable": false,
                     "searchable": false,
                     "toggleable": false,
+                    "alignment": "end",
                     "card": "meta"
                 },
                 {
@@ -505,7 +506,8 @@
                                 "is_before",
                                 "is_date",
                                 "is_month",
-                                "is_year"
+                                "is_year",
+                                "is_range"
                             ]
                         },
                         {
@@ -518,6 +520,7 @@
                                 "is_date",
                                 "is_month",
                                 "is_year",
+                                "is_range",
                                 "is_filled"
                             ]
                         },

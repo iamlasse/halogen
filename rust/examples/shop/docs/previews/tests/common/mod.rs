@@ -1,19 +1,20 @@
-//! What the targets share: the parts of each kind of scene that both editions compare, read
+//! What the targets share: the parts of each kind of scene that both implementations compare, read
 //! from a sample's builders or from the page that Shop's seeded app answers, and the
 //! harness that compares each with its frozen scene, `conformance/previews/<region>.json`,
-//! which neither edition writes.
+//! or writes its parts there under `HALOGEN_WRITE_SCENES`.
 
 // Each target uses the kinds of scene that its pages show.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use app::models::User;
+use app::models::{Order, OrderStatus, User};
 use app::policies::AdminPolicy;
-use halogen::action::Actions;
+use halogen::action::{Actions, BulkActions};
 use halogen::form::Form;
 use halogen::macro_support::FormSpec;
 use halogen::testing::prelude::*;
@@ -22,11 +23,12 @@ use halogen::{ModelResource, Notification, Panel, Resource, schema};
 use halogen_react::React;
 use laravel::testing::prelude::*;
 use libtest_mimic::{Arguments, Trial};
-use pulldown_cmark::{Event, Parser, Tag};
+use serde::Serialize;
+use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::{Map, Value, json};
 
 /// What a scene's test compares with the frozen scene, by its key there.
-type Parts = Map<String, Value>;
+pub type Parts = Map<String, Value>;
 
 type PageRequest = Box<dyn FnOnce(&Value) -> Result<Parts, String> + Send>;
 
@@ -92,6 +94,28 @@ where
 {
     built([(
         "actions",
+        serde_json::to_value(actions.to_schema()).unwrap(),
+    )])
+}
+
+/// An action's sample that a list draws: the actions of its rows.
+pub fn row_scene<R>(actions: Actions<R>) -> Scene
+where
+    R: ModelResource + Resource<User> + Default,
+{
+    built([(
+        "recordActions",
+        serde_json::to_value(actions.to_schema()).unwrap(),
+    )])
+}
+
+/// A bulk action's sample: the actions of its list's toolbar.
+pub fn bulk_scene<R>(actions: BulkActions<R>) -> Scene
+where
+    R: ModelResource + Resource<User> + Default,
+{
+    built([(
+        "toolbarActions",
         serde_json::to_value(actions.to_schema()).unwrap(),
     )])
 }
@@ -198,8 +222,26 @@ where
         Value::String(key) => key.clone(),
         key => key.to_string(),
     };
+    // The seed gives an order the status of its age, which the actions on it depend on.
+    if let (Some(number), Ok(status)) = (
+        scene["record"]["number"].as_str(),
+        serde_json::from_value::<OrderStatus>(scene["record"]["status"].clone()),
+    ) {
+        let order = Order::query()
+            .filter(Order::number.eq(number))
+            .first()
+            .await;
+        if let Some(mut order) = order.map_err(|error| error.to_string())? {
+            order
+                .update()
+                .status(status)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
     let request = match scene["resourcePage"].as_str() {
         Some("index") => app.halogen::<User>().index::<R>(),
+        Some("create") => app.halogen::<User>().create::<R>(),
         Some("edit") => app.halogen::<User>().edit::<R>(key),
         Some("view") => app.halogen::<User>().show::<R>(key),
         page => {
@@ -225,11 +267,12 @@ where
     Ok(parts)
 }
 
-/// Where a part sits in a frozen scene: a list's table in its resource, every other part
-/// under its own key.
+/// Where a part sits in a frozen scene: a list's table in its resource, the actions of its
+/// rows and its toolbar in that table, every other part under its own key.
 fn pointer(part: &str) -> String {
     match part {
         "table" => "/resource/table".to_owned(),
+        "recordActions" | "toolbarActions" => format!("/resource/table/{part}"),
         part => format!("/{part}"),
     }
 }
@@ -263,7 +306,6 @@ fn difference(expected: &Value, actual: &Value, path: &str) -> Option<String> {
 }
 
 /// The first part of `parts` that differs from the frozen `scene`, named by its pointer.
-/// The part that the sample gives is written under `CARGO_TARGET_TMPDIR` for review.
 fn compare(region: &str, scene: &Value, parts: &Parts) -> Result<(), String> {
     for (part, actual) in parts {
         let at = pointer(part);
@@ -271,39 +313,79 @@ fn compare(region: &str, scene: &Value, parts: &Parts) -> Result<(), String> {
             return Err(format!("{region}'s scene holds no {part} at {at}"));
         };
         if let Some(path) = difference(expected, actual, &at) {
-            let review = review(region, parts);
             let relative = &path[at.len()..];
             return Err(format!(
                 "{region} differs from its scene at {path}: the scene holds {}, the sample gives {}; \
-                 the sample's parts are in {}",
+                 if the sample is right, HALOGEN_WRITE_SCENES=1 writes its parts into the scene",
                 expected
                     .pointer(relative)
                     .map_or("nothing".into(), Value::to_string),
                 actual
                     .pointer(relative)
                     .map_or("nothing".into(), Value::to_string),
-                review.display(),
             ));
         }
     }
     Ok(())
 }
 
-/// Writes the parts that `region`'s sample gives under the target directory, beside the
-/// frozen scene they differ from.
-fn review(region: &str, parts: &Parts) -> PathBuf {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("previews")
-        .join(format!("{region}.json"));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, serde_json::to_string_pretty(parts).unwrap()).unwrap();
-    path
+/// Whether the samples' parts go into their scenes. CI compares, whatever the variable says.
+fn writes() -> bool {
+    env::var_os("HALOGEN_WRITE_SCENES").is_some() && env::var_os("CI").is_none()
 }
 
-/// The regions that the Rust pages include with a `preview`, which the site draws by
-/// name.
+/// Puts `parts` into the `scene` at `path`, whose record, options and states stay.
+fn write(path: &Path, mut scene: Value, parts: &Parts) -> Result<(), String> {
+    let before = scene.clone();
+    for (part, actual) in parts {
+        let at = pointer(part);
+        let frozen = scene
+            .pointer_mut(&at)
+            .ok_or_else(|| format!("{} holds no {part} at {at}", path.display()))?;
+        *frozen = in_order(frozen, actual);
+    }
+    if scene == before {
+        return Ok(());
+    }
+    let mut text = Vec::new();
+    let mut json =
+        Serializer::with_formatter(&mut text, PrettyFormatter::with_indent(b"    "));
+    scene
+        .serialize(&mut json)
+        .map_err(|error| error.to_string())?;
+    text.push(b'\n');
+    fs::write(path, text).map_err(|error| error.to_string())
+}
+
+/// `actual` with its keys in the order of `frozen`, so that a diff shows the change alone.
+fn in_order(frozen: &Value, actual: &Value) -> Value {
+    match (frozen, actual) {
+        (Value::Object(frozen), Value::Object(actual)) => {
+            let kept = frozen.iter().filter_map(|(key, old)| {
+                Some((key.clone(), in_order(old, actual.get(key)?)))
+            });
+            let added = actual
+                .iter()
+                .filter(|(key, _)| !frozen.contains_key(*key))
+                .map(|(key, value)| (key.clone(), value.clone()));
+            Value::Object(kept.chain(added).collect())
+        }
+        (Value::Array(frozen), Value::Array(actual)) => actual
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                frozen
+                    .get(index)
+                    .map_or_else(|| value.clone(), |old| in_order(old, value))
+            })
+            .collect(),
+        _ => actual.clone(),
+    }
+}
+
+/// The regions that the pages include with a `preview`, which the site draws by name.
 fn previewed() -> BTreeSet<String> {
-    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../docs/rust");
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../docs");
     let mut pages = Vec::new();
     files(&docs, &mut pages);
     let mut found = BTreeSet::new();
@@ -311,15 +393,13 @@ fn previewed() -> BTreeSet<String> {
         .into_iter()
         .filter(|page| page.extension().is_some_and(|extension| extension == "md"))
     {
-        let markdown = fs::read_to_string(&page).unwrap();
-        for (event, range) in Parser::new(&markdown).into_offset_iter() {
-            let source = markdown[range].trim();
-            if let Event::Start(Tag::Paragraph) = event
-                && let Some(specifier) = source
-                    .strip_prefix("::include[")
-                    .and_then(|rest| rest.split_once(']'))
-                && specifier.1.contains("preview=")
-                && let Some((_, region)) = specifier.0.rsplit_once('#')
+        for line in fs::read_to_string(&page).unwrap().lines() {
+            if let Some((specifier, attributes)) = line
+                .trim_start()
+                .strip_prefix("::include[")
+                .and_then(|rest| rest.split_once(']'))
+                && attributes.contains("preview=")
+                && let Some((_, region)) = specifier.rsplit_once('#')
             {
                 found.insert(region.to_owned());
             }
@@ -376,10 +456,13 @@ fn test(region: &str, scene: Scene) -> Result<(), String> {
         Scene::Built(parts) => parts,
         Scene::Page(request) => request(&frozen)?,
     };
+    if writes() {
+        return write(&path, frozen, &parts);
+    }
     compare(region, &frozen, &parts)
 }
 
-/// Compares each region's sample with its frozen scene as a test of its own, and checks
+/// Compares each region's sample with its frozen scene, or writes it, as a test of its own, and checks
 /// that `scenes` maps every region of `owns` that a page previews and that has a frozen
 /// scene, and no other; returns the exit code that the target's `main` returns.
 pub fn run(

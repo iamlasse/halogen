@@ -2,7 +2,6 @@ package accountflows
 
 import (
 	"testing"
-	"time"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/auth/social"
@@ -26,13 +25,26 @@ func TestConfirmationReturnsToThePanelAndReopensOnlyTheListsOwnAction(t *testing
 	}
 }
 
+func TestAConfirmationReturnsToThePagesOfAPanelAtARoot(t *testing.T) {
+	for from, want := range map[string]string{
+		"https://example.test/orders?sort=name": "/orders?sort=name",
+		"https://example.test/":                 "/",
+		"https://example.test//evil.test/page":  "/",
+		"":                                      "/",
+	} {
+		if got := returnTo("/", from, "", "", ""); got != want {
+			t.Errorf("return from %q = %q, want %q", from, got, want)
+		}
+	}
+}
+
 func TestProblemsCollectInvalidSettingsBeforeMountingRoutes(t *testing.T) {
 	type member struct{ auth.Authenticatable }
 	flows := New(users.Of[member]())
 	flows.GuestAccess = true
 	flows.Impersonation = true
 	flows.EmailChangeVerification = true
-	flows.ConfirmationTimeout = -time.Second
+	flows.ConfirmationTimeout = 0
 	flows.SocialProviders = []*accounts.Provider{accounts.NewProvider(social.GitHub), accounts.NewProvider(social.GitHub), accounts.NewProvider("not a provider"), nil}
 	if problems := flows.Problems(true, "email"); len(problems) != 7 {
 		t.Errorf("expected seven configuration errors, got %v", problems)

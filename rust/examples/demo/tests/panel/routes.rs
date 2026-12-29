@@ -1,6 +1,8 @@
 //! The panel's routes: the login redirect, the branding, the embedded bundle and its version, and the
 //! shared and once props.
 
+use std::collections::BTreeSet;
+
 use app::admin::resources::{CategoryResource, StaffResource};
 use app::models::{Role, User};
 use halogen::testing::prelude::*;
@@ -46,7 +48,7 @@ async fn the_panel_shows_the_magazines_branding(app: Application) {
         .equals("panel.darkModeBrandLogo", "/logo-dark.svg")
         .equals("panel.brandLogoHeight", "2rem");
     // The staff's panel keeps Halogen's own accent.
-    assert!(!login.text().contains(":root{--primary:"), "{}", login.text());
+    assert!(!login.text().contains(":root{--primary-"), "{}", login.text());
 }
 
 #[laravel::test]
@@ -56,14 +58,14 @@ async fn the_portals_accent_overrides_the_tokens_of_its_stylesheet(app: Applicat
     let (stylesheet, favicon, colors) = (
         html.find("/build/halogen/theme.css").unwrap(),
         html.find(r#"<link rel="icon" href="/favicon.ico">"#).unwrap(),
-        html.find(":root{--primary:#").unwrap(),
+        html.find(":root{--primary-").unwrap(),
     );
     assert!(stylesheet < favicon && favicon < colors, "{html}");
     assert!(
         html[..colors].ends_with(r#"">"#) && html[..colors].rfind("<style nonce=\"") > Some(favicon),
         "{html}"
     );
-    assert!(html[colors..].contains(".dark{--primary:#"), "{html}");
+    assert!(html[colors..].contains(".dark{--primary-"), "{html}");
 }
 
 #[laravel::test]
@@ -129,7 +131,8 @@ async fn the_panel_and_its_stylesheet_are_compressed(app: Application) {
         .assert_header_missing("content-encoding");
     app.get("/vendor/halogen-react/assets/missing.js")
         .await
-        .assert_not_found();
+        .assert_not_found()
+        .assert_header("cache-control", "no-store");
     app.get("/vendor/halogen-react/assets/..%2F..%2FCargo.toml")
         .await
         .assert_not_found();
@@ -242,18 +245,32 @@ async fn each_asset_module_loads_at_its_content_hash(app: Application) -> larave
     let html = page.text();
     assert!(html.contains(&format!(r#"<link rel="modulepreload" href="{extensions}""#)));
     // The demo's chunks are named by their content hashes, so the import map maps none of them, and the Redirects
-    // plugin's hand-written module, which has no manifest, imports its notice at the notice's own URL.
+    // plugin's hand-written module, which has no manifest, imports its notice at the notice's own URL. The Maps
+    // and the Media library plugins' modules have a manifest and names without a hash, so the map gives each its hash.
     let start = html.find(r#"<script type="importmap""#).expect("an import map");
     let map = &html[start + html[start..].find('>').expect("the map's tag") + 1..];
     let map: Value = serde_json::from_str(&map[..map.find("</script>").expect("the map's end")]).expect("the map");
-    let mapped: Vec<&String> = map["imports"].as_object().expect("the imports").keys().collect();
-    assert!(
-        mapped
-            .iter()
-            .all(|specifier| !specifier.starts_with('/') && !specifier.starts_with("http")),
-        "{mapped:?}"
-    );
-    // The Calendar's chunk, which the module loads with `import()`, at the name that the manifest gives it.
+    let imports = map["imports"].as_object().expect("the imports");
+    let mapped: BTreeSet<&str> = imports
+        .keys()
+        .map(String::as_str)
+        .filter(|specifier| specifier.starts_with('/') || specifier.starts_with("http"))
+        .collect();
+    let modules = [
+        "maps-panel/maps-entry",
+        "maps-panel/maps-picker",
+        "maps-panel/place-map",
+        "media-library-panel/crop-editor",
+        "media-library-panel/existing-files",
+        "media-library-panel/media-upload",
+    ]
+    .map(|name| format!("http://localhost/vendor/{name}.js"));
+    assert_eq!(mapped, modules.iter().map(String::as_str).collect());
+    for url in &modules {
+        let hashed = imports[url].as_str().expect("a URL");
+        assert!(hashed.starts_with(&format!("{url}?id=")), "{hashed}");
+    }
+    // The next meetup's chunk, which the module loads with `import()`, at the name that the manifest gives it.
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -262,11 +279,11 @@ async fn each_asset_module_loads_at_its_content_hash(app: Application) -> larave
         .expect("the module's manifest"),
     )
     .expect("a Vite manifest");
-    let calendar = manifest["resources/js/halogen/pages/calendar.tsx"]["file"]
+    let next_meetup = manifest["react/components/next-meetup.tsx"]["file"]
         .as_str()
-        .expect("the Calendar's chunk");
-    assert_ne!(calendar, "calendar.js", "the chunk's name holds its hash");
-    app.get(format!("/build/halogen-extensions/{calendar}"))
+        .expect("the next meetup's chunk");
+    assert_ne!(next_meetup, "next-meetup.js", "the chunk's name holds its hash");
+    app.get(format!("/build/halogen-extensions/{next_meetup}"))
         .header("accept-encoding", "br")
         .await
         .assert_ok()

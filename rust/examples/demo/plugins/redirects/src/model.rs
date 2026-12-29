@@ -1,4 +1,5 @@
 use laravel::auth::Access;
+use laravel::lang;
 use laravel::model::{Faker, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -40,9 +41,9 @@ pub struct Redirect {
     pub id: i64,
     /// The key of the post whose old link it is, when a rename made it.
     pub post_id: Option<i64>,
-    /// The old path, such as `/posts/rust-in-2026`.
+    /// The old path, such as `/read/forge/rust-in-2026`.
     pub from_path: String,
-    /// Where it leads, such as `/posts/rust-in-2027`.
+    /// Where it leads, such as `/read/forge/rust-in-2027`.
     pub to_path: String,
     #[default]
     pub status: RedirectStatus,
@@ -60,7 +61,7 @@ impl RedirectPolicy {
         if user.can_read_links() {
             Access::allow()
         } else {
-            Access::deny("The editors keep the website's links.")
+            Access::deny(lang::get!("The editors keep the website's links"))
         }
     }
 
@@ -81,7 +82,7 @@ fn keeps_links<U: RedirectsUser>(user: &U) -> Access {
     if user.can_keep_links() {
         Access::allow()
     } else {
-        Access::deny("The editors keep the website's links.")
+        Access::deny(lang::get!("The editors keep the website's links"))
     }
 }
 

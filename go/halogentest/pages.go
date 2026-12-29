@@ -74,7 +74,7 @@ func AssertNotified(t testing.TB, response *webtest.Response, status schema.Stat
 // whole: its title, body, status, color and actions.
 func AssertNotification(t testing.TB, response *webtest.Response, notification *halogen.Notification) {
 	t.Helper()
-	want := notification.Toast()
+	want := notification.Toast(t.Context())
 	toasts := readToasts(t, response)
 	if !slices.ContainsFunc(toasts, func(toast schema.Notification) bool { return reflect.DeepEqual(toast, want) }) {
 		t.Fatalf("expected the toast %s, but the page shows %s", describeToast(want), describeToasts(toasts))
@@ -186,19 +186,12 @@ func headerActions(t testing.TB, response *webtest.Response) []string {
 	t.Helper()
 	p := readCheckedPage(t, response)
 	var shown []string
-	states, stated := p.Props["actionStates"]
-	if stated {
-		var named map[string]jsontext.Value
-		if err := json.Unmarshal(states, &named); err != nil {
-			t.Fatalf("the page's actionStates don't read: %v", err)
-		}
-		shown = slices.DeleteFunc(actionNames(t, p.Props["headerActions"]), func(name string) bool {
-			_, ok := named[name]
-			return !ok
-		})
+	header, headed := p.Props["headerActions"]
+	if headed {
+		shown = actionNames(t, header)
 	}
 	table, listed := tableOf(t, p)
-	if !listed && !stated {
+	if !listed && !headed {
 		t.Fatalf("expected a resource's page, but the page is %s", p.Component)
 	}
 	if listed {

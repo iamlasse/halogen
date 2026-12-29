@@ -7,6 +7,7 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/names"
@@ -34,7 +35,7 @@ type Wizard struct {
 //	form.NewWizard().Step(form.NewStep("Draft").Schema(...)).Step(form.NewStep("Publish").Schema(...))
 func NewWizard() *Wizard {
 	w := &Wizard{}
-	w.self = w
+	w.self, w.site = w, callsite.Here()
 
 	return w
 }
@@ -71,7 +72,7 @@ func (w *Wizard) StartOnStep(position int) *Wizard {
 }
 
 // SubmitLabel writes label on the button that submits the form on the last
-// step, rather than the page's own: words, or a catalog's label.
+// step, rather than the page's own.
 func (w *Wizard) SubmitLabel[T i18n.Words](label T) *Wizard {
 	var key *i18n.Label
 	w.submitLabel, key = messages.WordsOf(label)
@@ -96,7 +97,7 @@ func (w *Wizard) bindWithin(probe *bind.Probe, outer visibility) (schema.Compone
 	for _, step := range w.steps {
 		child, bound, err := step.bindStep(probe, shown)
 		if err != nil {
-			problems = append(problems, err)
+			problems = append(problems, step.site.At(err))
 			continue
 		}
 		gate(&child, step, shown)
@@ -138,14 +139,13 @@ type Step struct {
 	afterValidation func(ctx context.Context, state *State) error
 }
 
-// NewStep returns a step named label, words or a catalog's label, which
-// reads in the request's locale, and whose key in the step query string is
-// the slug of its words in en.
+// NewStep returns a step named label, and whose key in the step query string
+// is the slug of its words in en.
 func NewStep[T i18n.Words](label T) *Step {
 	words, key := messages.WordsOf(label)
 	s := &Step{label: words}
 	s.texts.set("label", key)
-	s.self = s
+	s.self, s.site = s, callsite.Here()
 
 	return s
 }
@@ -157,8 +157,7 @@ func (s *Step) Schema(components ...Component) *Step {
 	return s
 }
 
-// Description sets the text under the step's name: words, or a catalog's
-// label.
+// Description sets the text under the step's name.
 func (s *Step) Description[T i18n.Words](description T) *Step {
 	var key *i18n.Label
 	s.description, key = messages.WordsOf(description)
@@ -199,7 +198,7 @@ func (s *Step) ResponsiveColumns(columns schema.Responsive[int]) *Step {
 // step:
 //
 //	form.NewStep("Venue").
-//		Schema(form.NewSelect(&m.VenueID).Relationship(&m.Venue, "name").Required()).
+//		Schema(form.NewSelect(&m.VenueID).Relationship(&m.Venue, &m.Venue.Name).Required()).
 //		AfterValidation(func(ctx context.Context, state *form.State) error {
 //			if venue, ok := state.Get(&m.VenueID); ok {
 //				state.Set(&m.Capacity, capacityOf(ctx, venue))
@@ -226,7 +225,7 @@ func (s *Step) key() string {
 func (s *Step) bindStep(probe *bind.Probe, outer visibility) (schema.Component, []bind.Input, error) {
 	what := fmt.Sprintf("the %q step", s.label)
 	shown, err := s.visibility(probe, outer, what)
-	children, inputs, childErr := bindChildren(probe, shown, what, s.components)
+	children, inputs, childErr := bindChildren(probe, shown, s.components)
 	if s.afterValidation != nil {
 		if !probe.AllowsStepHooks() {
 			childErr = errors.Join(childErr, fmt.Errorf("%s can't run its AfterValidation: only the forms of a resource, of a relation manager and of a schema page that submits, and an action's modal, run it", what))

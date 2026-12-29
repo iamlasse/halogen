@@ -1,9 +1,9 @@
-//! The magazine's side of the Media library plugin (`halogen-media-library`, from a repository of its own): the
+//! The magazine's side of the Media library plugin (`halogen-media-library`): the
 //! meetups' photos, Spatie's media of the collection `photos`, which the community team adds to a meetup and the
 //! editors keep on the Photos page of the Events desk, across both titles, since the titles share the meetups.
 
 use halogen_media_library::spatie_medialibrary::{Collection, Conversion, MediaLibrary};
-use halogen_media_library::{MediaCollection, MediaLibraryPlugin, MediaUser, Thumbnails};
+use halogen_media_library::{MediaCollection, MediaLibraryPlugin, MediaUser};
 use laravel::container::Registrar;
 use laravel::model::Model;
 
@@ -29,18 +29,14 @@ pub fn photos() -> Collection {
 }
 
 /// The photos as a meetup's form, its page and its list read them: a dozen at most, in the organiser's order, each
-/// cropped as the announcement needs.
+/// cropped as the announcement needs. A photo of another meetup's night may be one of them, copied.
 pub fn meetup_photos() -> MediaCollection<Meetup> {
     MediaCollection::new(photos())
         .preview("thumb")
         .max_files(12)
         .reorderable()
         .image_editor()
-}
-
-/// The first three photos of each meetup of a page of the list, read with one query.
-pub fn thumbnails() -> Thumbnails<Meetup> {
-    Thumbnails::new(meetup_photos()).limit(3)
+        .existing_media()
 }
 
 /// Hands Spatie's library the collection, for the page's Regenerate conversions and `media-library:regenerate`.

@@ -1,32 +1,35 @@
-import { holdUnsavedForm } from '@halogenhq/core';
+import { holdUnsavedForm, isLeavingForUpdate, isVisitingConfirmation, mayLeave } from '@halogenhq/core';
 import { router } from '@inertiajs/react';
 import { useEffect } from 'react';
-import { useTranslator } from '@/lib/i18n';
-import { usePanel } from '@/lib/panel-context';
+import { useLocale, usePanel } from '@/lib/panel-context';
 
-// A visit to another page asks with the browser's confirmation, and closing or reloading the tab with its prompt. A
+// A visit to another page asks in the panel's dialog, and closing or reloading the tab with the browser's. A
 // write, such as the form's own save, a prefetch, and a reload of some of the page's props, such as the sidebar's
 // badges, stay on the form. With or without the prompts, a session that ends leaves the page where it is.
 export function useUnsavedChanges(isDirty: boolean) {
-    const alerts = usePanel().unsavedChangesAlerts ?? false;
-    const t = useTranslator();
-    const message = t('resources.form.unsaved_changes');
+    const alerts = !usePanel().withoutUnsavedChangesAlerts;
+    const locale = useLocale();
 
     useEffect(() => (isDirty ? holdUnsavedForm() : undefined), [isDirty]);
 
     useEffect(() => {
         if (!alerts || !isDirty) return;
-        const unload = (event: BeforeUnloadEvent) => event.preventDefault();
+        // Its code comes ahead of the question, which may be about a page that the network no longer loads.
+        void import('@/components/actions/discard-dialog');
+        const unload = (event: BeforeUnloadEvent) => {
+            if (!isLeavingForUpdate()) event.preventDefault();
+        };
         window.addEventListener('beforeunload', unload);
         const stop = router.on('before', ({ detail: { visit } }) => {
             const leaves =
-                visit.method === 'get' && !visit.prefetch && visit.only.length === 0 && visit.except.length === 0;
-            if (leaves && !window.confirm(message)) return false;
+                isVisitingConfirmation() ||
+                (visit.method === 'get' && !visit.prefetch && visit.only.length === 0 && visit.except.length === 0);
+            if (leaves && !mayLeave(visit, locale)) return false;
         });
 
         return () => {
             window.removeEventListener('beforeunload', unload);
             stop();
         };
-    }, [alerts, isDirty, message]);
+    }, [alerts, isDirty, locale]);
 }

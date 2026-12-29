@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/model"
 	"go.laravel.com/pagination"
@@ -19,6 +18,7 @@ import (
 
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/internal/optional"
 )
 
@@ -30,17 +30,19 @@ func New[U auth.Authenticatable](table string) *Log[U] { return &Log[U]{table: t
 
 // Keys are text whatever the model's key type, and the origin is null for the panel's own pages.
 type row struct {
-	ID        string
-	UserID    *string
-	Panel     string
-	Resource  *string
-	RecordKey *string
-	Event     string
-	Batch     *string
-	Tenant    *string
-	Origin    *db.JSON[halogen.Origin]
-	Changes   db.JSON[[]halogen.FieldChange]
-	CreatedAt time.Time
+	ID           string
+	UserID       *string
+	Panel        string
+	Resource     *string
+	RecordKey    *string
+	RecordTitle  *string
+	Event        string
+	Batch        *string
+	Tenant       *string
+	Origin       *db.JSON[halogen.Origin]
+	Changes      db.JSON[[]halogen.FieldChange]
+	RestoredFrom *string
+	CreatedAt    time.Time
 }
 
 // Record writes activity in the transaction on ctx, if one is open. An
@@ -58,9 +60,9 @@ func (l *Log[U]) Record(ctx context.Context, activity halogen.Activity) error {
 
 	return db.Table(l.table).Insert(ctx, db.Values{
 		"id": str.ULID(), "user_id": optional.Of(activity.Actor), "panel": activity.Panel, "resource": optional.Of(activity.Resource),
-		"record_key": optional.Of(activity.RecordKey), "event": activity.Event, "tenant": optional.Of(activity.Tenant), "origin": origin,
-		"batch": optional.Of(activity.Batch), "changes": db.NewJSON(activity.Changes),
-		"created_at": date.Now(ctx).UTC().Truncate(db.From(ctx).TimePrecision()),
+		"record_key": optional.Of(activity.RecordKey), "record_title": activity.RecordTitle, "event": activity.Event, "tenant": optional.Of(activity.Tenant), "origin": origin,
+		"batch": optional.Of(activity.Batch), "changes": db.NewJSON(activity.Changes), "restored_from": optional.Of(activity.RestoredFrom),
+		"created_at": dialect.Now(ctx),
 	})
 }
 
@@ -91,14 +93,28 @@ func (l *Log[U]) List(ctx context.Context, query halogen.ActivityQuery) ([]halog
 	default:
 		q = q.WhereIn("resource", query.Resources)
 	}
+	if query.Tenant != "" {
+		q = q.WhereGroup(func(q *db.Query) *db.Query {
+			return q.WhereEq("tenant", query.Tenant).OrWhereGroup(func(q *db.Query) *db.Query { return q.WhereNull("tenant") }).
+				OrWhereGroup(func(q *db.Query) *db.Query { return q.WhereIn("resource", query.SharedResources) })
+		})
+	}
 	if len(query.Actors) > 0 {
 		q = q.WhereIn("user_id", query.Actors)
 	}
 	if len(query.Events) > 0 {
 		q = q.WhereIn("event", query.Events)
 	}
+	if len(query.WithoutEvents) > 0 {
+		q = q.WhereNotIn("event", query.WithoutEvents)
+	}
 	if query.RecordKey != "" {
 		q = q.WhereEq("record_key", query.RecordKey)
+	}
+	if query.Search != "" {
+		q = q.WhereGroup(func(q *db.Query) *db.Query {
+			return q.WhereEq("record_key", query.Search).OrWhereGroup(func(q *db.Query) *db.Query { return q.WhereContains("record_title", query.Search) })
+		})
 	}
 	if !query.From.IsZero() {
 		q = q.WhereGe("created_at", query.From)
@@ -113,16 +129,22 @@ func (l *Log[U]) List(ctx context.Context, query halogen.ActivityQuery) ([]halog
 	if err != nil {
 		return nil, err
 	}
-	stored, err := l.stored(ctx, rows)
+
+	return l.storedAll(ctx, rows)
+}
+
+// Find returns the entries of the panel at panel whose IDs ids hold, as a
+// timeline reads the entries that its restores put back.
+func (l *Log[U]) Find(ctx context.Context, panel string, ids []string) ([]halogen.StoredActivity[U], error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := db.Table(l.table).WhereEq("panel", panel).WhereIn("id", ids).Get[row](ctx)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]halogen.StoredActivity[U], len(rows))
-	for i, entry := range rows {
-		entries[i] = stored(entry)
-	}
 
-	return entries, nil
+	return l.storedAll(ctx, rows)
 }
 
 // Actors returns the users who have an entry in the log of the panel at
@@ -140,6 +162,11 @@ func (l *Log[U]) Prune(ctx context.Context, panel string, before time.Time) (int
 // HasTable reports whether the application migrated the log's table.
 func (l *Log[U]) HasTable(ctx context.Context) (bool, error) {
 	return db.From(ctx).Schema().HasTable(ctx, l.table)
+}
+
+// HasRecordTitle reports whether the log's table has the record_title column.
+func (l *Log[U]) HasRecordTitle(ctx context.Context) (bool, error) {
+	return db.From(ctx).Schema().HasColumn(ctx, l.table, "record_title")
 }
 
 // One query for the users of rows and one for the sizes of their batches, which count the entries that rows don't hold too.
@@ -171,14 +198,28 @@ func (l *Log[U]) stored(ctx context.Context, rows []row) (func(row) halogen.Stor
 	return func(entry row) halogen.StoredActivity[U] {
 		activity := halogen.Activity{
 			Actor: optional.Value(entry.UserID), Panel: entry.Panel, Resource: optional.Value(entry.Resource), RecordKey: optional.Value(entry.RecordKey),
-			Event: entry.Event, Batch: optional.Value(entry.Batch), Tenant: optional.Value(entry.Tenant), Changes: entry.Changes.V,
+			RecordTitle: optional.Value(entry.RecordTitle), Event: entry.Event, Batch: optional.Value(entry.Batch), Tenant: optional.Value(entry.Tenant), Changes: entry.Changes.V,
+			RestoredFrom: optional.Value(entry.RestoredFrom),
 		}
 		if entry.Origin != nil {
 			activity.Origin = entry.Origin.V
 		}
 
-		return halogen.StoredActivity[U]{Activity: activity, ID: entry.ID, User: users[activity.Actor], BatchSize: sizes[activity.Batch], CreatedAt: entry.CreatedAt}
+		return halogen.StoredActivity[U]{Activity: activity, ID: entry.ID, User: users[activity.Actor], BatchSize: sizes[activity.Batch], CreatedAt: entry.CreatedAt, Titled: entry.RecordTitle != nil}
 	}, nil
+}
+
+func (l *Log[U]) storedAll(ctx context.Context, rows []row) ([]halogen.StoredActivity[U], error) {
+	stored, err := l.stored(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]halogen.StoredActivity[U], len(rows))
+	for i, entry := range rows {
+		entries[i] = stored(entry)
+	}
+
+	return entries, nil
 }
 
 func (l *Log[U]) users(ctx context.Context, keys any) ([]U, error) {

@@ -2,7 +2,7 @@
 // as &p.Name in form.NewTextInput(&p.Name), to the model's columns. A
 // resource hands its form and table functions a probe, a zero value of its
 // model, and at boot each pointer into the probe is matched against the
-// columns that db.Fields reads from the model's type, as Laravel for Go's own
+// columns that db.Fields reads from the model's type, as Laravel Go's own
 // validation resolves rule.Field's pointers by address.
 package bind
 
@@ -73,6 +73,12 @@ type Probe struct {
 	stepHooksAllowed bool
 	childrenAllowed  bool
 	relatedAllowed   bool
+	buttonsAllowed   bool
+	// The probe of the form around the items that p is of, its field that holds them, and the columns that the items
+	// read of p.
+	outer       *Probe
+	list        string
+	readByItems []string
 }
 
 // StepHook is a wizard step's AfterValidation: the step's label, the
@@ -110,6 +116,18 @@ func (p *Probe) AllowsChildren() bool {
 	return p.childrenAllowed
 }
 
+// AllowSaveButtons lets the form that binds over the probe have save
+// buttons, as one that saves a record does.
+func (p *Probe) AllowSaveButtons() {
+	p.buttonsAllowed = true
+}
+
+// AllowsSaveButtons reports whether the form that binds over the probe may
+// have save buttons.
+func (p *Probe) AllowsSaveButtons() bool {
+	return p.buttonsAllowed
+}
+
 // AllowRelated lets a layout that binds over the probe edit one of the
 // model's related records, as a resource's create and edit form does.
 func (p *Probe) AllowRelated() {
@@ -138,11 +156,12 @@ func (p *Probe) TakeStepHooks() []StepHook {
 }
 
 // NewProbe returns a probe of the model M and the pointer to it that a
-// resource hands its form and table functions.
+// resource hands its form and table functions. Each relationship to one
+// record holds a zero record, whose fields' addresses name its columns.
 func NewProbe[M any]() (*Probe, *M) {
 	model := new(M)
 
-	return ProbeOf(model), model
+	return ProbeOfNew(model), model
 }
 
 // ProbeOf returns a probe whose fields are those of record, a pointer to a
@@ -193,6 +212,18 @@ func (p *Probe) Model() string {
 // Type returns the probe's model type.
 func (p *Probe) Type() reflect.Type {
 	return p.model
+}
+
+// Column returns the probe's field that holds column, as a pointer to it
+// resolves: a model's column, or an item's JSON name.
+func (p *Probe) Column(column string) (Field, bool) {
+	for _, field := range p.fields {
+		if field.Column == column {
+			return Field{Column: field.Column, Index: field.Index, Type: p.model.FieldByIndex(field.Index).Type}, true
+		}
+	}
+
+	return Field{}, false
 }
 
 // Resolve returns the column that ptr, a pointer to a field of the probe,
@@ -256,6 +287,16 @@ func (p *Probe) resolve(ptr any, writeOnly bool) (Field, error) {
 		return Field{}, err
 	}
 	if !found {
+		if relation, column, err := p.Related(ptr); relation != nil {
+			if err != nil {
+				return Field{}, err
+			}
+			named, err := p.Relation(relation)
+			if err != nil {
+				return Field{}, err
+			}
+			return Field{}, fmt.Errorf("it takes a column of %s itself, not the %s column of its %s relationship's record", p.Model(), column, named.Name)
+		}
 		return Field{}, fmt.Errorf("a field of type %s isn't a column of %s: pass a pointer to one of its columns' fields, such as &p.Name", target.Type().Elem(), p.Model())
 	}
 

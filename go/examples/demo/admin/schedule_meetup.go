@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/action"
@@ -30,15 +31,15 @@ type ScheduleMeetup struct {
 
 // Definition asks in two steps: what the night is, then when it runs.
 func (ScheduleMeetup) Definition(d *action.Definition[models.Venue, ScheduleMeetupInput]) *action.Definition[models.Venue, ScheduleMeetupInput] {
-	return d.Label("Schedule a meetup").
+	return d.Label("Schedule a meetup").PastLabel("Scheduled a meetup").
 		Schema(func(in *ScheduleMeetupInput) []form.Component {
 			return []form.Component{form.NewWizard().
 				Step(form.NewStep("Event").Schema(
 					form.NewTextInput(&in.Title).Required().MaxLength(255),
 					form.NewToggleButtons(&in.Kind).
 						EnumOptions(models.MeetupKinds...).
-						Colors(byValue(models.MeetupKinds, models.MeetupKind.Color)).
-						Icons(byValue(models.MeetupKinds, models.MeetupKind.Icon)).
+						EnumColors(models.MeetupKinds...).
+						EnumIcons(models.MeetupKinds...).
 						Default(models.MeetupKindTalk).
 						Required().
 						Grouped(),
@@ -49,7 +50,7 @@ func (ScheduleMeetup) Definition(d *action.Definition[models.Venue, ScheduleMeet
 				)),
 			}
 		}).
-		ModalSubmitActionLabel("Schedule")
+		ModalSubmitActionLabel("Schedule meetup")
 }
 
 // Authorize admits the staff who organise meetups.
@@ -75,5 +76,5 @@ func (s ScheduleMeetup) Handle(ctx context.Context, venue *models.Venue, _ *mode
 		return nil, err
 	}
 
-	return action.Success("Meetup scheduled.").Redirect(edit), nil
+	return action.Success(lang.Get(ctx, "Meetup scheduled")).Redirect(edit), nil
 }

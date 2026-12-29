@@ -1,0 +1,20 @@
+<?php
+
+namespace {{ namespace }};
+
+{{ imports }}
+
+{{ home }}class {{ class }} extends Dashboard
+{
+    public function ability(): string
+    {
+        return '{{ ability }}';
+    }
+
+    public function widgets(): array
+    {
+        return [
+            {{ widgets }}
+        ];
+    }
+}

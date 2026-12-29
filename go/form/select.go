@@ -9,12 +9,16 @@ import (
 	"strconv"
 	"time"
 
+	"go.laravel.com/db"
 	"go.laravel.com/model"
+	"go.laravel.com/pagination"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
+	"halogenhq.dev/halogen/internal/codes"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
@@ -27,19 +31,17 @@ import (
 type SelectOption struct {
 	// Value is the text that the option writes.
 	Value string
-	// Label is what the option shows: words, or a catalog's label, which
-	// reads in the request's locale.
+	// Label is what the option shows.
 	Label i18n.Label
 }
 
-// Option returns the option that writes value and shows label, words or a
-// catalog's label, which reads in the request's locale.
+// Option returns the option that writes value and shows label.
 func Option[T i18n.Words](value string, label T) SelectOption {
 	return SelectOption{Value: value, Label: i18n.LabelOf(label)}
 }
 
-// shownOptions returns options as they read at boot, and keeps a catalog's
-// labels in keys for each request to read in its locale.
+// shownOptions returns options as they read at boot, and keeps
+// their labels in keys for each request to read in its language.
 func shownOptions(options []SelectOption, keys *messages.Labels) []schema.SelectOption {
 	shown := make([]schema.SelectOption, len(options))
 	for i, option := range options {
@@ -57,10 +59,9 @@ type OptionGroup struct {
 	keys    messages.Labels
 }
 
-// NewOptionGroup returns options under label, words or a catalog's label,
-// which reads in the request's locale:
+// NewOptionGroup returns options under label:
 //
-//	form.NewOptionGroup(catalog.Label("levels.hands_on")).EnumOptions(models.LevelBeginner, models.LevelIntermediate)
+//	form.NewOptionGroup("Hands-on").EnumOptions(models.LevelBeginner, models.LevelIntermediate)
 func NewOptionGroup[T i18n.Words](label T, options ...SelectOption) *OptionGroup {
 	g := &OptionGroup{label: i18n.LabelOf(label)}
 	g.options = shownOptions(options, &g.keys)
@@ -70,27 +71,12 @@ func NewOptionGroup[T i18n.Words](label T, options ...SelectOption) *OptionGroup
 
 // EnumOptions adds values, such as constants of an enum type, labelled by
 // their Label method, as [Select.EnumOptions] does.
-func (g *OptionGroup) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *OptionGroup {
+func (g *OptionGroup) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *OptionGroup {
 	for _, value := range values {
 		g.options = append(g.options, enumOption(value, &g.keys))
 	}
 
 	return g
-}
-
-// Labeled is a value with a label, such as a constant of an enum type,
-// which a select offers with [Select.EnumOptions]: the option writes the
-// value and shows its label, words or a catalog's label, which reads in the
-// request's locale. An enum's constants may be its catalog's keys:
-//
-//	var kinds = i18n.NewCatalog("kinds", KindImage, KindVideo)
-//
-//	func (k Kind) Label() i18n.Label {
-//		return kinds.Label(k)
-//	}
-type Labeled[T i18n.Words] interface {
-	comparable
-	Label() T
 }
 
 // Select is a field that chooses its column's value from options: fixed
@@ -108,16 +94,18 @@ type Select struct {
 	// options, which a query may leave empty.
 	fixed              bool
 	disabledOptions    []string
-	disabledFunc       func(value string) bool
+	disabledFunc       func(ctx context.Context, value string) bool
 	boolean            bool
 	multiple           bool
 	searchable         bool
 	preload            bool
 	ignoreRecord       bool
-	minItems           int
-	maxItems           int
+	minItems           *int
+	maxItems           *int
 	relationship       func(probe *bind.Probe, column bind.Field) (selectSource, error)
 	link               func(probe *bind.Probe) (linked, error)
+	pivot              db.Values
+	pivotProblem       error
 	titleColumn        string
 	optionsFrom        []any
 	optionsFunc        func(ctx context.Context, parents []string) ([]schema.SelectOption, error)
@@ -126,12 +114,11 @@ type Select struct {
 	descriptions       optionTexts
 	icons              map[string]schema.Icon
 	decorators         []decorator
-	narrow             *narrowing
-	searchColumns      []string
+	narrowed           bind.Narrowed
+	searched           bind.RelatedColumns
 	optionLabel        *decorator
 	optionsLimit       int
 	reorderable        bool
-	withoutWrapping    bool
 	withoutPlaceholder bool
 	// The records of the model that another field of the form names.
 	morph                  *bind.Morph
@@ -141,13 +128,16 @@ type Select struct {
 	suffix                 string
 	suffixIcon             schema.Icon
 	searchDebounce         time.Duration
-	messages               map[string]string
+	emptyMessage           string
 	processing             int
 	createOptionForm       bool
 	createForm             *ownForm
 	editOptionForm         bool
 	tableSelect            bool
 	distinctSiblingOptions bool
+	codes                  *codes.Options
+	// The setter of a select of codes that a select of others called.
+	codeless string
 }
 
 // A form over a related model of its own, which a select's create option
@@ -162,16 +152,12 @@ type decorator struct {
 	decorate func(ctx context.Context, record any, option *schema.SelectOption)
 }
 
-type narrowing struct {
-	related, user reflect.Type
-	narrow        func(ctx context.Context, query rows.Rows) rows.Rows
-}
-
 type selectSource struct {
 	relationship *schema.Relationship
 	related      reflect.Type
 	exists       validation.Rule
 	options      func(ctx context.Context, query bind.OptionsQuery) ([]schema.SelectOption, error)
+	page         func(ctx context.Context, query bind.OptionsQuery, page pagination.Page) (*pagination.Paginator[schema.SelectOption], error)
 	labels       func(ctx context.Context, base rows.Rows, values []string) ([]schema.SelectOption, error)
 	holds        func(ctx context.Context, base rows.Rows, keys []any) (bool, error)
 	records      *bind.Records
@@ -189,6 +175,73 @@ func NewSelect[V any](field *V) *Select {
 	return s
 }
 
+// NewTimeZoneSelect returns a field that chooses a time zone of the IANA
+// database, such as Asia/Ho_Chi_Minh, which it shows with its offset from
+// UTC. It writes the zone's name, and also takes a name that the database
+// keeps for another, such as the Asia/Saigon that a browser may report.
+func NewTimeZoneSelect[V any](field *V) *Select {
+	return newCodeSelect(field, schema.CodeKindTimeZone)
+}
+
+// NewCountrySelect returns a field that chooses a country, writes its
+// two-letter code of ISO 3166-1, such as VN, and shows its name in the
+// viewer's language:
+//
+//	form.NewCountrySelect(&v.CountryCode).Preferred("VN", "SG").Required()
+func NewCountrySelect[V any](field *V) *Select {
+	return newCodeSelect(field, schema.CodeKindCountry)
+}
+
+// NewCurrencySelect returns a field that chooses a currency, writes its
+// three-letter code of ISO 4217, such as VND, and shows its name in the
+// viewer's language. It leaves out the codes of funds, metals and tests.
+func NewCurrencySelect[V any](field *V) *Select {
+	return newCodeSelect(field, schema.CodeKindCurrency)
+}
+
+// NewLanguageSelect returns a field that chooses a language, writes its BCP
+// 47 tag and shows its name in the viewer's language. It offers the languages
+// of two letters, such as vi, and Only any tag, such as pt-BR.
+func NewLanguageSelect[V any](field *V) *Select {
+	return newCodeSelect(field, schema.CodeKindLanguage)
+}
+
+func newCodeSelect[V any](field *V, kind schema.CodeKind) *Select {
+	s := NewSelect(field)
+	s.codes = &codes.Options{Kind: kind}
+
+	return s
+}
+
+// Only makes a select of time zones, countries, currencies or languages
+// offer these codes alone, as in Only("VN", "SG", "TH"), which a write must
+// be among. The list is then short enough to need no search, which
+// Searchable adds back. The panel fails to boot when the standard has no such
+// code, or when one is named twice.
+func (s *Select) Only(code string, others ...string) *Select {
+	if s.codes == nil {
+		s.codeless = "Only"
+		return s
+	}
+	s.codes.Only = append([]string{code}, others...)
+
+	return s
+}
+
+// Preferred makes a select of time zones, countries, currencies or languages
+// show these codes first, in this order, before the others in the order of
+// their names. The panel fails to boot when the select doesn't offer one, or
+// when one is named twice.
+func (s *Select) Preferred(code string, others ...string) *Select {
+	if s.codes == nil {
+		s.codeless = "Preferred"
+		return s
+	}
+	s.codes.Preferred = append([]string{code}, others...)
+
+	return s
+}
+
 // Options adds options after those that the select offers, in the order
 // the select shows them.
 func (s *Select) Options(options ...SelectOption) *Select {
@@ -200,7 +253,7 @@ func (s *Select) Options(options ...SelectOption) *Select {
 
 // EnumOptions adds an option for each of values, such as each constant of
 // an enum type, labelled by their Label method.
-func (s *Select) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *Select {
+func (s *Select) EnumOptions[E i18n.Labeled[T], T i18n.Words](values ...E) *Select {
 	for _, value := range values {
 		s.options = append(s.options, enumOption(value, &s.optionKeys))
 	}
@@ -211,8 +264,7 @@ func (s *Select) EnumOptions[E Labeled[T], T i18n.Words](values ...E) *Select {
 
 // OptionGroups adds options in groups under their headings, as
 // NewOptionGroup("Engineering", form.Option("go", "Go")) gives them, after
-// the groups that the select has. A catalog's heading and enum options read
-// in the request's locale.
+// the groups that the select has.
 func (s *Select) OptionGroups(groups ...*OptionGroup) *Select {
 	for _, group := range groups {
 		label := s.groupKeys.Add(strconv.Itoa(len(s.groups)), group.label)
@@ -235,8 +287,9 @@ func (s *Select) DisabledOptions(values ...string) *Select {
 }
 
 // DisabledOptionsFunc disables each fixed option whose value disabled
-// reports, when the panel registers.
-func (s *Select) DisabledOptionsFunc(disabled func(value string) bool) *Select {
+// reports, beside those of DisabledOptions. The panel asks it on each
+// request, with the request's ctx, which carries its user and locale.
+func (s *Select) DisabledOptionsFunc(disabled func(ctx context.Context, value string) bool) *Select {
 	s.disabledFunc = disabled
 
 	return s
@@ -249,7 +302,9 @@ func (s *Select) Boolean() *Select {
 	return s
 }
 
-// Multiple chooses several options, which a list column holds.
+// Multiple lets the user choose several options. The column must be a list,
+// such as a db.JSON[[]string], which a select on such a column always
+// writes, so this states it where the form is read.
 func (s *Select) Multiple() *Select {
 	s.multiple = true
 
@@ -274,14 +329,14 @@ func (s *Select) Preload() *Select {
 
 // MinItems requires a multiple select to choose at least count options.
 func (s *Select) MinItems(count int) *Select {
-	s.minItems = count
+	s.minItems = new(count)
 
 	return s
 }
 
 // MaxItems lets a multiple select choose at most count options.
 func (s *Select) MaxItems(count int) *Select {
-	s.maxItems = count
+	s.maxItems = new(count)
 
 	return s
 }
@@ -291,14 +346,6 @@ func (s *Select) MaxItems(count int) *Select {
 // select that chooses several.
 func (s *Select) MaxItemsForProcessing(count int) *Select {
 	s.processing = count
-
-	return s
-}
-
-// WithoutMaxItemsForProcessing reads a request however many options it
-// chooses.
-func (s *Select) WithoutMaxItemsForProcessing() *Select {
-	s.processing = 0
 
 	return s
 }
@@ -319,7 +366,7 @@ func (s *Select) CreateOptionForm() *Select {
 // CreateOptionForm does, through the form that build returns over p, a probe
 // of the related model, in place of its resource's:
 //
-//	form.NewSelect(&m.VenueID).Relationship(&m.Venue, "name").
+//	form.NewSelect(&m.VenueID).Relationship(&m.Venue, &m.Venue.Name).
 //		CreateOptionFormWith(func(v *models.Venue) *form.Form {
 //			return form.New(form.NewTextInput(&v.Name).Required())
 //		})
@@ -332,7 +379,7 @@ func (s *Select) CreateOptionFormWith[R any](build func(p *R) *Form) *Select {
 	s.createOptionForm = true
 	s.createForm = &ownForm{model: reflect.TypeFor[R](), bind: func() (bind.Form, error) {
 		probe, p := bind.NewProbe[R]()
-		return build(p).BindForm(probe)
+		return bind.Declared(func() (bind.Form, error) { return build(p).BindForm(probe) })
 	}}
 
 	return s
@@ -360,18 +407,22 @@ func (s *Select) TableSelect() *Select {
 }
 
 // Relationship chooses a record of the model that relation, a pointer to
-// the probe's field of a belongs-to relationship, points to, shown by its
-// titleColumn, and writes its key to the field's column, the relationship's
-// foreign key:
+// the probe's field of a belongs-to relationship, points to, shown by
+// title, a pointer to a column of it, and writes its key to the field's
+// column, the relationship's foreign key:
 //
-//	form.NewSelect(&p.CategoryID).Relationship(&p.Category, "name").Searchable()
+//	form.NewSelect(&p.CategoryID).Relationship(&p.Category, &p.Category.Name).Searchable()
 //
 // The options come from the field-options endpoint, which searches the
 // title column as the user types, within the scope of the related model's
 // resource in the panel, and a write chooses one of them, or keeps the
 // record's value.
-func (s *Select) Relationship[R any](relation **R, titleColumn string) *Select {
+func (s *Select) Relationship[R, V any](relation **R, title *V) *Select {
+	titleColumn, problem := bind.ColumnIn(*relation, title)
 	s.relationship = func(probe *bind.Probe, column bind.Field) (selectSource, error) {
+		if problem != nil {
+			return selectSource{}, problem
+		}
 		found, err := probe.Relation(relation)
 		if err != nil {
 			return selectSource{}, err
@@ -396,6 +447,7 @@ func (s *Select) Relationship[R any](relation **R, titleColumn string) *Select {
 			related:      reflect.TypeFor[R](),
 			exists:       model.Exists[R](),
 			options:      records.Options,
+			page:         records.Page,
 			labels:       records.Labels,
 			holds:        records.Holds,
 			records:      &records,
@@ -416,21 +468,26 @@ func (s *Select) IgnoreRecord() *Select {
 
 // NewBelongsToManySelect returns a multiple select of the records that the
 // belongs-to-many relationship of relation links, a pointer to the probe's
-// field of it, shown by their titleColumn, whose join rows a write syncs:
+// field of it, shown by their column that title returns, whose join rows a
+// write syncs:
 //
-//	form.NewBelongsToManySelect(&p.Tags, "name").Searchable()
+//	form.NewBelongsToManySelect(&p.Tags, func(t *models.Tag) *string { return &t.Name }).Searchable()
 //
 // The options come from the field-options endpoint, within the scope of the
 // related model's resource in the panel, and a write chooses among them.
-func NewBelongsToManySelect[R any](relation *[]R, titleColumn string) *Select {
+func NewBelongsToManySelect[R, V any](relation *[]R, title func(record *R) *V) *Select {
+	titleColumn, problem := bind.ColumnBy(title)
 	s := &Select{multiple: true, titleColumn: titleColumn, processing: maxItemsForProcessing}
 	s.field = newField(s, relation)
 	s.link = func(probe *bind.Probe) (linked, error) {
+		if problem != nil {
+			return linked{}, problem
+		}
 		choices, err := s.choices(probe, rows.ModelOf[R](), titleColumn)
 		if err != nil {
 			return linked{}, err
 		}
-		link, err := linkTo(relation, titleColumn)(probe)
+		link, err := linkTo(relation, titleColumn, nil)(probe)
 		if err != nil {
 			return linked{}, err
 		}
@@ -445,8 +502,32 @@ func NewBelongsToManySelect[R any](relation *[]R, titleColumn string) *Select {
 	return s
 }
 
+// PivotData writes the columns of row, a struct of the join table's columns
+// such as a relation manager's JoinRowForm lays out, into the join row of
+// each record that a NewBelongsToManySelect links, as model.SyncWith writes
+// them: on the rows that a save adds and on those that it keeps:
+//
+//	form.NewBelongsToManySelect(&p.Tags, tagName).PivotData(models.PostTag{Pinned: false})
+//
+// The panel fails to boot when row isn't a struct with a column, or the
+// select links no records.
+func (s *Select) PivotData[J any](row J) *Select {
+	t := reflect.TypeFor[J]()
+	if t.Kind() != reflect.Struct || len(db.Fields(t)) == 0 {
+		s.pivotProblem = fmt.Errorf("its PivotData takes a %s: take a struct with a field for each column of the join table that it writes", t)
+		return s
+	}
+	value := reflect.ValueOf(row)
+	s.pivot = db.Values{}
+	for _, field := range db.Fields(t) {
+		s.pivot[field.Column] = value.FieldByIndex(field.Index).Interface()
+	}
+
+	return s
+}
+
 // Descriptions shows a line under the labels of the fixed options of their
-// values: words, or a catalog's label, which reads in the request's locale.
+// values.
 func (s *Select) Descriptions[T i18n.Words](given map[string]T) *Select {
 	s.descriptions = optionTextsOf("descriptions", given)
 
@@ -459,6 +540,12 @@ func (s *Select) Icons(icons map[string]schema.Icon) *Select {
 	s.icons = icons
 
 	return s
+}
+
+// EnumIcons shows an icon before the label of each of values, such as each
+// constant of an enum type, from their Icon method.
+func (s *Select) EnumIcons[E schema.Iconed](values ...E) *Select {
+	return s.Icons(byOption(values, E.Icon))
 }
 
 // OptionDescriptionFunc shows a line under each relationship option's label,
@@ -486,29 +573,46 @@ func (s *Select) OptionImageFunc[R any](image func(record *R) string) *Select {
 	return s
 }
 
-// QueryFunc narrows the records that a relationship select offers, and that
-// a write may choose, to those of the query that narrow returns from the
-// related model's query, within its resource's scope in the panel, for the
-// user, such as the staff who verified their email:
+// Scope keeps the records that a relationship select offers, and that a
+// write may choose, to those that scope keeps of the related model's, within
+// its resource's scope in the panel, such as the staff who verified their
+// email:
 //
-//	s.QueryFunc(func(ctx context.Context, query *model.Builder[models.User], user *models.User) *model.Builder[models.User] {
+//	s.Scope(func(query *model.Builder[models.User]) *model.Builder[models.User] {
 //		return query.WhereNotNull("email_verified_at")
 //	})
 //
-// The options keep their order by title after any order that narrow gives.
-// The panel checks R against the relationship's model and U against its user
-// type when it boots.
-func (s *Select) QueryFunc[R any, U any](narrow func(ctx context.Context, query *model.Builder[R], user *U) *model.Builder[R]) *Select {
-	s.narrow = &narrowing{related: reflect.TypeFor[R](), user: reflect.TypeFor[U](), narrow: bind.ChoicesNarrowedFor(narrow)}
+// The options keep their order by title after any order that scope gives.
+// The panel checks R against the relationship's model when it boots.
+func (s *Select) Scope[R any](scope func(query *model.Builder[R]) *model.Builder[R]) *Select {
+	s.narrowed.Scope = bind.ScopeOf(scope)
 
 	return s
 }
 
-// SearchableColumns searches the related model's columns as the user types,
-// in place of a relationship select's title column, such as a person's name
-// and email.
-func (s *Select) SearchableColumns(columns ...string) *Select {
-	s.searchColumns = append(s.searchColumns, columns...)
+// QueryFunc narrows the records as Scope does, for the request on ctx and
+// its user:
+//
+//	s.QueryFunc(func(ctx context.Context, query *model.Builder[models.Post], user *models.User) (*model.Builder[models.Post], error) {
+//		return query.WhereEq("author_id", user.ID), nil
+//	})
+//
+// A guest is offered none, nor reads the label of the record that is chosen.
+// The panel checks R against the relationship's model and U against its user
+// type when it boots.
+func (s *Select) QueryFunc[R any, U any](narrow func(ctx context.Context, query *model.Builder[R], user *U) (*model.Builder[R], error)) *Select {
+	s.narrowed.Query = bind.QueryOf(narrow)
+
+	return s
+}
+
+// SearchableColumns searches the related model's columns that columns
+// returns pointers to as the user types, in place of a relationship select's
+// title column:
+//
+//	s.SearchableColumns(func(u *models.User) []any { return []any{&u.Name, &u.Email} })
+func (s *Select) SearchableColumns[R any](columns func(record *R) []any) *Select {
+	s.searched = bind.RelatedAllBy(columns)
 
 	return s
 }
@@ -542,52 +646,12 @@ func (s *Select) Reorderable() *Select {
 	return s
 }
 
-// SearchPrompt sets the text that a searchable select shows before the user
-// types.
-func (s *Select) SearchPrompt[T i18n.Words](text T) *Select {
+// EmptyMessage sets the text shown when there is no option to choose, or a
+// search finds none.
+func (s *Select) EmptyMessage[T i18n.Words](text T) *Select {
 	words, key := messages.WordsOf(text)
-	s.set("searchPrompt", key)
-
-	return s.message("searchPrompt", words)
-}
-
-// NoSearchResultsMessage sets the text shown when a search finds nothing.
-func (s *Select) NoSearchResultsMessage[T i18n.Words](text T) *Select {
-	words, key := messages.WordsOf(text)
-	s.set("noSearchResultsMessage", key)
-
-	return s.message("noSearchResults", words)
-}
-
-// NoOptionsMessage sets the text shown when the select has no options.
-func (s *Select) NoOptionsMessage[T i18n.Words](text T) *Select {
-	words, key := messages.WordsOf(text)
-	s.set("noOptionsMessage", key)
-
-	return s.message("noOptions", words)
-}
-
-// LoadingMessage sets the text shown while the options load.
-func (s *Select) LoadingMessage[T i18n.Words](text T) *Select {
-	words, key := messages.WordsOf(text)
-	s.set("loadingMessage", key)
-
-	return s.message("loading", words)
-}
-
-// SearchingMessage sets the text shown while a search runs.
-func (s *Select) SearchingMessage[T i18n.Words](text T) *Select {
-	words, key := messages.WordsOf(text)
-	s.set("searchingMessage", key)
-
-	return s.message("searching", words)
-}
-
-func (s *Select) message(key, text string) *Select {
-	if s.messages == nil {
-		s.messages = map[string]string{}
-	}
-	s.messages[key] = text
+	s.emptyMessage = words
+	s.set("emptyMessage", key)
 
 	return s
 }
@@ -596,13 +660,6 @@ func (s *Select) message(key, text string) *Select {
 // schema.SelectPositionTop, or below it, rather than where it fits.
 func (s *Select) Position(position schema.SelectPosition) *Select {
 	s.position = position
-
-	return s
-}
-
-// WithoutOptionLabelWrapping keeps each option's label on one line.
-func (s *Select) WithoutOptionLabelWrapping() *Select {
-	s.withoutWrapping = true
 
 	return s
 }
@@ -664,6 +721,9 @@ func (s *Select) SearchDebounce(wait time.Duration) *Select {
 //	form.NewSelect(&p.City).OptionsFunc(func(ctx context.Context, parents []string) ([]schema.SelectOption, error) {
 //		return citiesOf(ctx, parents[0])
 //	}, &p.Country)
+//
+// In the items of a repeater, a builder or a related record's layout, fields
+// may name fields of the form around them too.
 func (s *Select) OptionsFunc(options func(ctx context.Context, parents []string) ([]schema.SelectOption, error), fields ...any) *Select {
 	s.optionsFunc = options
 	s.optionsFrom = fields
@@ -721,15 +781,16 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 	}
 	var problems []error
 	kind := valueType(column.Type).Kind()
-	list := bind.IsList(column.Type)
-	if s.multiple && !list {
+	// A select on a list column always writes a list.
+	multiple := bind.IsList(column.Type) || s.link != nil
+	if s.multiple && !multiple {
 		problems = append(problems, fmt.Errorf("the %s select chooses several options, which its column, of type %s, can't hold: use a list column", column.Column, column.Type))
 	}
 	if s.boolean && kind != reflect.Bool {
 		problems = append(problems, fmt.Errorf("the %s select chooses Yes or No, which its column, of type %s, can't hold: use a bool column", column.Column, column.Type))
 	}
-	if (s.minItems > 0 || s.maxItems > 0) && !s.multiple {
-		problems = append(problems, fmt.Errorf("the %s select bounds how many options it chooses: call Multiple", column.Column))
+	if (s.minItems != nil || s.maxItems != nil) && !multiple {
+		problems = append(problems, fmt.Errorf("the %s select bounds how many options it chooses, which needs a list column", column.Column))
 	}
 
 	var source selectSource
@@ -784,11 +845,22 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 			problems = append(problems, err)
 		}
 	}
-	if (len(s.decorators) > 0 || s.narrow != nil || len(s.searchColumns) > 0 || s.optionLabel != nil || s.optionsLimit != 0 || s.ignoreRecord) && s.relationship == nil && s.link == nil {
+	if s.pivotProblem != nil {
+		problems = append(problems, fmt.Errorf("the %s select: %w", column.Column, s.pivotProblem))
+	}
+	if s.pivot != nil && s.link == nil {
+		problems = append(problems, fmt.Errorf("the %s select writes join-row columns with PivotData, which only a NewBelongsToManySelect links: remove PivotData", column.Column))
+	}
+	if (len(s.decorators) > 0 || s.narrowed.IsSet() || s.searched.Model != nil || s.optionLabel != nil || s.optionsLimit != 0 || s.ignoreRecord) && s.relationship == nil && s.link == nil {
 		problems = append(problems, fmt.Errorf("the %s select narrows, searches, labels, describes or leaves a record out of its relationship's options, but it has no relationship: call Relationship", column.Column))
 	}
+	if s.codes != nil {
+		problems = append(problems, s.codeProblems(column)...)
+	} else if s.codeless != "" {
+		problems = append(problems, fmt.Errorf("the %s select calls %s, which names codes of NewTimeZoneSelect, NewCountrySelect, NewCurrencySelect or NewLanguageSelect: drop it", column.Column, s.codeless))
+	}
 	sources := 0
-	for _, set := range []bool{s.fixed, s.boolean, s.relationship != nil || s.link != nil, s.optionsFunc != nil, s.searchResults != nil, s.morph != nil} {
+	for _, set := range []bool{s.codes != nil, s.fixed, s.boolean, s.relationship != nil || s.link != nil, s.optionsFunc != nil, s.searchResults != nil, s.morph != nil} {
 		if set {
 			sources++
 		}
@@ -812,14 +884,6 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 	}
 	described := choices{options: fixed}
 	problems = append(problems, described.check(column.Column, column.Type, map[string]map[string]bool{"description": keysOf(s.descriptions.words), "icon": keysOf(s.icons)})...)
-	disabled := slices.Clone(s.disabledOptions)
-	if s.disabledFunc != nil {
-		for _, option := range fixed {
-			if s.disabledFunc(option.Value) && !slices.Contains(disabled, option.Value) {
-				disabled = append(disabled, option.Value)
-			}
-		}
-	}
 
 	if (s.createOptionForm || s.editOptionForm) && s.relationship == nil && s.link == nil {
 		problems = append(problems, fmt.Errorf("the %s select has an option form, which creates or edits a related record: call Relationship", column.Column))
@@ -831,7 +895,7 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 	if s.createForm != nil {
 		bound, err := s.createForm.bind()
 		if err != nil {
-			problems = append(problems, fmt.Errorf("the %s select's CreateOptionFormWith: %w", column.Column, err))
+			problems = append(problems, callsite.Within("the "+column.Column+" select's CreateOptionFormWith", err))
 		}
 		createForm = &bound
 		chosen := source.related
@@ -842,38 +906,47 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 			problems = append(problems, fmt.Errorf("the %s select's CreateOptionFormWith builds a form of %s, but the select chooses records of %s: take a *%s", column.Column, s.createForm.model, chosen, chosen.Name()))
 		}
 	}
-	if s.editOptionForm && s.multiple {
+	if s.editOptionForm && multiple {
 		problems = append(problems, fmt.Errorf("the %s select chooses several records, whose EditOptionForm can't tell which to edit: keep CreateOptionForm", column.Column))
 	}
 
 	var own []validation.Rule
 	switch {
-	case s.multiple:
-		if s.processing > 0 {
-			own = append(own, itemsCap{max: s.processing})
+	case multiple:
+		own = append(own, itemsCap{max: s.processing}, rule.List)
+		if s.minItems != nil {
+			own = append(own, rule.Min(*s.minItems))
 		}
-		own = append(own, rule.List)
-		if s.minItems > 0 {
-			own = append(own, rule.Min(s.minItems))
-		}
-		if s.maxItems > 0 {
-			own = append(own, rule.Max(s.maxItems))
+		if s.maxItems != nil {
+			own = append(own, rule.Max(*s.maxItems))
 		}
 	case s.boolean:
 		own = append(own, sentBoolean)
 	}
-	if s.fixed {
-		var allowed []string
-		for _, option := range fixed {
-			if !slices.Contains(disabled, option.Value) {
-				allowed = append(allowed, option.Value)
-			}
-		}
+	offered := s.offered()
+	allowed := slices.DeleteFunc(slices.Clone(offered), func(value string) bool { return slices.Contains(s.disabledOptions, value) })
+	switch disabling := s.disabling(); {
+	case disabling.disabled != nil && (s.fixed || s.boolean):
+		own = append(own, disabling)
+	case s.fixed || s.boolean && len(allowed) < len(offered):
 		own = append(own, in(allowed...))
 	}
+	if s.codes != nil {
+		own = append(own, in(s.codes.Accepted()...))
+	}
+	s.needsChoice = needsChoice(column.Type, described.values()...)
 	resolved, err := s.resolve(probe, own...)
 	if err != nil {
 		problems = append(problems, err)
+	}
+	if resolved.base.Default, err = bind.OptionValue(resolved.base.Default); err != nil {
+		problems = append(problems, err)
+	}
+	if s.fixed {
+		problems = append(problems, defaultProblem(column.Column, resolved.base.Default, allowed))
+	}
+	if s.codes != nil {
+		problems = append(problems, defaultProblem(column.Column, resolved.base.Default, s.codes.Accepted()))
 	}
 	if err := errors.Join(problems...); err != nil {
 		return schema.Component{}, nil, err
@@ -885,9 +958,12 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 		PrefixIcon:      s.prefixIcon,
 		SuffixIcon:      s.suffixIcon,
 		OptionGroups:    s.groups,
-		DisabledOptions: disabled,
+		DisabledOptions: s.disabledOptions,
 		Relationship:    source.relationship,
 		OptionsFrom:     optionsFrom,
+	}
+	if s.codes != nil {
+		sel.OptionsSource = s.codes.Source()
 	}
 	if s.link != nil {
 		sel.Relationship = relationshipOf(s.titleColumn)
@@ -898,36 +974,27 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 	if s.ignoreRecord {
 		sel.Relationship.IgnoreRecord = new(true)
 	}
-	if s.multiple {
+	if multiple {
 		if sel.Default == nil {
 			sel.Default = []byte("[]")
 		}
-		if s.minItems > 0 {
-			sel.MinItems = new(s.minItems)
-		}
-		if s.maxItems > 0 {
-			sel.MaxItems = new(s.maxItems)
-		}
+		sel.MinItems = s.minItems
+		sel.MaxItems = s.maxItems
 	}
 	setFlags(map[**bool]bool{
 		&sel.Boolean:                      s.boolean,
-		&sel.Multiple:                     s.multiple,
-		&sel.Searchable:                   s.searchable,
+		&sel.Multiple:                     multiple,
+		&sel.Searchable:                   s.searchable || s.codes != nil && s.codes.Only == nil,
 		&sel.SearchResults:                s.searchResults != nil || s.morph != nil,
 		&sel.Nullable:                     isNullable(column.Type) && s.link == nil,
 		&sel.Reorderable:                  s.reorderable,
 		&sel.DistinctSiblingOptions:       s.distinctSiblingOptions,
-		&sel.WithoutOptionLabelWrapping:   s.withoutWrapping,
 		&sel.WithoutSelectablePlaceholder: s.withoutPlaceholder,
 	})
 	for value, text := range map[**string]string{
-		&sel.SearchPrompt:           s.messages["searchPrompt"],
-		&sel.NoSearchResultsMessage: s.messages["noSearchResults"],
-		&sel.NoOptionsMessage:       s.messages["noOptions"],
-		&sel.LoadingMessage:         s.messages["loading"],
-		&sel.SearchingMessage:       s.messages["searching"],
-		&sel.Prefix:                 s.prefix,
-		&sel.Suffix:                 s.suffix,
+		&sel.EmptyMessage: s.emptyMessage,
+		&sel.Prefix:       s.prefix,
+		&sel.Suffix:       s.suffix,
 	} {
 		if text != "" {
 			*value = new(text)
@@ -937,14 +1004,14 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 		sel.SearchDebounce = new(s.searchDebounce.Milliseconds())
 	}
 	input := resolved.input
-	if s.narrow != nil {
-		input.NarrowsFor = s.narrow.user
-	}
+	input.Choice = true
+	input.NarrowsFor = s.narrowed.User()
 	input.Modals = bind.SelectModals{CreateOptionForm: s.createOptionForm, EditOptionForm: s.editOptionForm, TableSelect: s.tableSelect}
 	input.CreateForm = createForm
 	input.IgnoresRecord = s.ignoreRecord
 	if s.link != nil {
 		input = link.input(input)
+		input.Link.Pivot = s.pivot
 		input.Holds = link.records.Holds
 		if s.tableSelect {
 			input.Records = &link.records
@@ -953,12 +1020,14 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 		return component, []bind.Input{input}, err
 	}
 	input.Wire, input.Dehydrate = unwrapped(column.Type)
+	withoutEmptyChoice(&input, column.Type, described.values())
 	input.Related = source.related
 	input.Exists = source.exists
-	input.Options = source.options
+	input.Options, input.OptionsPage = source.options, source.page
 	input.OptionLabels = source.labels
 	input.SearchResults = s.searchResults != nil
 	input.Holds = source.holds
+	input.Codes = s.codes
 	if s.tableSelect {
 		input.Records = source.records
 	}
@@ -971,13 +1040,28 @@ func (s *Select) bind(probe *bind.Probe) (schema.Component, []bind.Input, error)
 	return component, []bind.Input{input}, err
 }
 
+func (s *Select) codeProblems(column bind.Field) []error {
+	var problems []error
+	if !bind.IsCode(column.Type) {
+		problems = append(problems, fmt.Errorf("the %s select writes a code, which its column, of type %s, can't hold: use a text column or a list of text", column.Column, column.Type))
+	}
+	if err := s.codes.Check(); err != nil {
+		problems = append(problems, fmt.Errorf("the %s select %w", column.Column, err))
+	}
+	if len(s.disabledOptions) > 0 || s.disabledFunc != nil {
+		problems = append(problems, fmt.Errorf("the %s select disables options, which are the codes of a standard: name those that it offers with Only", column.Column))
+	}
+
+	return problems
+}
+
 func (s *Select) parents(probe *bind.Probe) ([]string, error) {
 	if len(s.optionsFrom) == 0 {
 		return nil, errors.New("OptionsFunc names no field that the options depend on")
 	}
 	var parents []string
 	for _, ptr := range s.optionsFrom {
-		column, err := probe.Resolve(ptr)
+		column, err := probe.ResolveRead(ptr)
 		if err != nil {
 			return nil, err
 		}
@@ -991,7 +1075,10 @@ func (s *Select) choices(probe *bind.Probe, related rows.Model, titleColumn stri
 	if s.ignoreRecord && related.Type() != probe.Type() {
 		return bind.Choices{}, fmt.Errorf("the select leaves out the record being edited, which isn't among its options of another model, %s: drop IgnoreRecord", related.Type())
 	}
-	choices := bind.Choices{Model: related, Title: titleColumn, Search: s.searchColumns, Limit: max(s.optionsLimit, 0), IgnoreRecord: s.ignoreRecord}
+	if err := s.searched.Check(related.Type()); err != nil {
+		return bind.Choices{}, fmt.Errorf("the select's SearchableColumns: %w", err)
+	}
+	choices := bind.Choices{Model: related, Title: titleColumn, Search: s.searched.Names, Limit: max(s.optionsLimit, 0), IgnoreRecord: s.ignoreRecord}
 	for _, decorator := range s.decorators {
 		if err := decorator.check(related); err != nil {
 			return bind.Choices{}, err
@@ -1008,11 +1095,11 @@ func (s *Select) choices(probe *bind.Probe, related rows.Model, titleColumn stri
 			return option.Label
 		}
 	}
-	if narrow := s.narrow; narrow != nil {
-		if narrow.related != related.Type() {
-			return bind.Choices{}, fmt.Errorf("the select's QueryFunc narrows a query of %s, but the relationship's records are %s", narrow.related, related.Type())
-		}
-		choices.Narrow = narrow.narrow
+	if err := s.narrowed.CheckRelated("the select's", "the relationship's", related.Type()); err != nil {
+		return bind.Choices{}, err
+	}
+	if s.narrowed.IsSet() {
+		choices.Narrow = s.narrowed.Apply
 	}
 
 	return choices, nil
@@ -1042,9 +1129,44 @@ func (s *Select) optionDescriptions() messages.Labels {
 	return s.descriptions.keys
 }
 
-// The groups' headings and options in a request's locale, where a catalog
-// gives some.
 func (s *Select) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
+	return s.disabling().props(s.groupProps())
+}
+
+// offered returns the values of the options that the select has without a
+// request, those of its groups too.
+func (s *Select) offered() []string {
+	if s.boolean {
+		return []string{"true", "false"}
+	}
+	var values []string
+	for _, option := range s.options {
+		values = append(values, option.Value)
+	}
+	for _, group := range s.groups {
+		for _, option := range group.Options {
+			values = append(values, option.Value)
+		}
+	}
+
+	return values
+}
+
+// disabling returns the options that DisabledOptionsFunc disables, with
+// those that DisabledOptions disables for every request.
+func (s *Select) disabling() disabling {
+	if s.disabledFunc == nil {
+		return disabling{}
+	}
+	always, disabled := s.disabledOptions, s.disabledFunc
+
+	return disabling{s.offered(), func(ctx context.Context, value string) bool {
+		return slices.Contains(always, value) || disabled(ctx, value)
+	}}
+}
+
+// The groups' headings and options in a request's language.
+func (s *Select) groupProps() func(ctx context.Context) (map[string]any, error) {
 	if len(s.groups) == 0 || len(s.groupKeys) == 0 && len(s.optionKeys) == 0 {
 		return nil
 	}

@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"reflect"
@@ -14,7 +15,8 @@ import (
 )
 
 // IconColumn shows a column's value as an icon: a check or a cross for a
-// bool column, or an icon by value.
+// bool column, the icon that Icons gives the value, or without Icons the icon
+// that the value names, as an icon picker stores it.
 type IconColumn struct {
 	column[*IconColumn]
 
@@ -29,6 +31,7 @@ type IconColumn struct {
 	labelKeys  messages.Labels
 	iconOnly   bool
 	size       schema.IconSize
+	summaries  []summary
 	wrap       bool
 	newTab     bool
 	cells      cells
@@ -121,6 +124,12 @@ func (c *IconColumn) Icons(icons ...schema.ValueIcon) *IconColumn {
 	return c
 }
 
+// EnumIcons shows the icon of each of values, such as each constant of an
+// enum type, from their Icon method.
+func (c *IconColumn) EnumIcons[E schema.Iconed](values ...E) *IconColumn {
+	return c.Icons(bind.EnumIcons(values)...)
+}
+
 // Colors colors the icons by value, as table.ValueColor("published",
 // schema.ColorSuccess) gives it. A later color of a value replaces the
 // earlier one.
@@ -130,15 +139,26 @@ func (c *IconColumn) Colors(colors ...schema.ValueColor) *IconColumn {
 	return c
 }
 
+// EnumColors colors the icon of each of values, such as each constant of an enum
+// type, by their Color method.
+func (c *IconColumn) EnumColors[E schema.Colored](values ...E) *IconColumn {
+	return c.Colors(bind.EnumColors(values)...)
+}
+
 // Labels sets the words of the values, as table.ValueLabel(true, "Live")
 // gives them, which show beside their icons, or with IconOnly, on hover and
-// focus of them, and name the icons to assistive technology. A catalog's
-// label reads in the request's locale. A later label of a value replaces
-// the earlier one.
+// focus of them, and name the icons to assistive technology. A later label
+// of a value replaces the earlier one.
 func (c *IconColumn) Labels(labels ...i18n.ValueLabel) *IconColumn {
 	c.labels = bind.AddLabels(c.labels, &c.labelKeys, labels)
 
 	return c
+}
+
+// EnumLabels shows the label of each of values in place of it, such as each
+// constant of an enum type, from their Label method.
+func (c *IconColumn) EnumLabels[E i18n.Labeled[T], T i18n.Words](values ...E) *IconColumn {
+	return c.Labels(bind.EnumLabels(values)...)
 }
 
 // IconOnly shows each icon alone, with its value's label on hover and
@@ -194,10 +214,11 @@ func (c *IconColumn) IconFunc[M any](icon func(record *M) schema.Icon) *IconColu
 
 // URLFunc links each record's icon to the URL that url returns for it, in
 // place of the row's link, or to none for "" or a URL that isn't safe to
-// follow. The list runs it on the server, for each row.
-func (c *IconColumn) URLFunc[M any](url func(record *M) string) *IconColumn {
+// follow. The list runs it on the server, for each row, and an error
+// fails the list.
+func (c *IconColumn) URLFunc[M any](url func(ctx context.Context, record *M) (string, error)) *IconColumn {
 	c.cells.over(reflect.TypeFor[M](), "URLFunc")
-	c.cells.url = func(record any) string { return url(rows.As[M](record)) }
+	c.cells.url = urlOver(url)
 
 	return c
 }
@@ -223,8 +244,8 @@ func (c *IconColumn) bind(probe *bind.Probe) (bound, error) {
 	if c.boolean && len(c.icons) > 0 {
 		problems = append(problems, fmt.Errorf("the %s column shows yes or no and icons by value: keep one", field.Column))
 	}
-	if !c.boolean && len(c.icons) == 0 {
-		problems = append(problems, fmt.Errorf("the %s column shows no icon: call Boolean or Icons", field.Column))
+	if !c.boolean && len(c.icons) == 0 && c.cells.icon == nil && !namesIcon(field.Type) {
+		problems = append(problems, fmt.Errorf("the %s column, whose type is %s, shows no icon: call Boolean or Icons, or show a text column that holds an icon's name", field.Column, field.Type))
 	}
 	for _, icon := range c.icons {
 		problems = append(problems, checkValues(field.Column, icon.Value))
@@ -262,6 +283,26 @@ func (c *IconColumn) bind(probe *bind.Probe) (bound, error) {
 	}
 	cell, err := c.cells.state(probe, field.Column)
 	problems = append(problems, err)
+	counted := []jsontext.Value{jsontext.Value("true"), jsontext.Value("false")}
+	if !c.boolean {
+		counted = counted[:0]
+		for _, value := range c.icons {
+			counted = append(counted, value.Value)
+		}
+	}
+	summarizers, summaries, err := c.bindSummaries(field, counted)
+	problems = append(problems, err)
+	icon.Summarizers = summarizers
 
-	return bound{base: &icon.ColumnBase, label: c.shownLabel(), source: shown, builtin: schema.BuiltinColumn{IconColumn: icon}, cell: cell, cellIcon: c.cells.icon != nil, labels: c.labelKeys}, errors.Join(problems...)
+	return bound{base: &icon.ColumnBase, label: c.shownLabel(), source: shown, builtin: schema.BuiltinColumn{IconColumn: icon}, cell: cell, cellIcon: c.cells.icon != nil, labels: c.labelKeys, summaries: summaries}, errors.Join(problems...)
+}
+
+// Whether a column of type t holds an icon's name, or a list of them.
+func namesIcon(t reflect.Type) bool {
+	t = bind.ValueType(t)
+	if t.Kind() == reflect.Slice {
+		t = t.Elem()
+	}
+
+	return t.Kind() == reflect.String
 }

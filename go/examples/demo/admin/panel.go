@@ -1,9 +1,7 @@
 // Package admin is The Forge's admin panel, where the magazine's staff run
 // its titles: the newsroom's posts, sections and tags, the meetups and their
-// venues, the newsletter's readers and issues, and the staff, as far as
-// Halogen's Go edition declares them. The coverage map of both editions, in
-// rust/examples/demo/README.md, names what this panel doesn't have yet, with
-// the task that brings it.
+// venues, the newsletter's readers and issues, and the staff. The coverage
+// map, examples/forge/coverage-map.md, says where each feature is and why.
 package admin
 
 import (
@@ -11,10 +9,12 @@ import (
 	"net/http"
 	"time"
 
+	"go.laravel.com/lang"
 	"go.laravel.com/middleware"
 	"go.laravel.com/web"
 	"golang.org/x/text/language"
 
+	maps "github.com/halogenhq/halogen-maps/go"
 	settings "github.com/halogenhq/halogen-settings/go"
 	translatable "github.com/halogenhq/halogen-translatable/go"
 
@@ -24,14 +24,13 @@ import (
 	"halogenhq.dev/halogen/assistant"
 	"halogenhq.dev/halogen/imports/xlsx"
 	"halogenhq.dev/halogen/mcp"
-	"halogenhq.dev/halogen/react"
 	"halogenhq.dev/halogen/schema"
 	halogenwidgets "halogenhq.dev/halogen/widgets"
 
-	"demo/admin/newsroom"
 	"demo/admin/widgets"
 	"demo/models"
 	"demo/policies"
+	"demo/renderers"
 	"demo/resources"
 	"demo/themes/forge"
 	"redirects"
@@ -59,8 +58,7 @@ type (
 // seconds. The publication's settings are a page of the Administration
 // desk, and each staff member's profile leads the user menu. Staff reset a
 // forgotten password from the login page, by a link mailed to them, and
-// confirm their address before they enter. The Calendar shows the month's
-// posts and meetups at the Events desk. The publication menu leads the admins
+// confirm their address before they enter. The publication menu leads the admins
 // to launch a title and to edit the current one's profile. A post's writer
 // and editors talk it over in its review thread and write its article
 // together, and the editors plan each newsletter issue in its own thread.
@@ -71,15 +69,28 @@ func Panel() *halogen.Panel[models.User] {
 	posts := Posts(comments, tags).NavigationIcon(schema.IconNewspaper).NavigationGroup(deskNewsroom).NavigationSort(1).
 		HeaderWidgets(halogenwidgets.New(widgets.PostsPerWeek{}).On(halogenwidgets.PageIndex))
 	meetups := Meetups().NavigationIcon(schema.IconCalendarDays).NavigationGroup(deskEvents).NavigationSort(1)
+	subscribers := Subscribers().NavigationIcon(schema.IconMail).NavigationGroup(deskAudience).NavigationSort(1)
+	subscribers.HeaderWidgets(
+		halogenwidgets.New(widgets.AudienceGrowth{}).On(halogenwidgets.PageIndex),
+		halogenwidgets.New(widgets.SubscribersByStatus{Subscribers: subscribers, Statuses: subscriberStatuses}).On(halogenwidgets.PageIndex),
+	)
 	agenda := AgendaItems(meetups).HeaderWidgets(halogenwidgets.New(widgets.AgendaOverview{}).On(halogenwidgets.PageIndex))
 	// A meetup's pages: its details, its logistics, and its programme, whose
 	// slots are records of their own under the meetup.
 	meetups.RecordSubNavigation(panels.NewSubNavigation[models.Meetup]().View().Edit().Resource(agenda))
+	// The programme under the meetup's details on its View page, as the
+	// Agenda page lists it, with that page's columns, actions and policy.
+	// The edit form writes the slots itself, so the edit page leaves it out.
+	// Beside it, the newsletter's issues that announce the meetup.
+	meetups.RelationManagers(halogen.NewResourceRelationManager(agenda).HiddenOn(schema.OperationEdit), MeetupIssues())
 
-	renderer := react.New()
+	renderer := renderers.Chosen()
 
 	panel := halogen.NewPanel("admin", policies.ViewPanel).
-		Renderer(renderer).
+		Renderer(renderer.Renderer).
+		// The sections' swatches, as the theme's chart colors draw their series,
+		// and the logo's color, which draws the meetups on their calendar.
+		Colors(halogen.NewColors().Register("teal", "#1d9999").Register("orange", "#d27908").Register("chlorine", "#c9f31d")).
 		BrandLogo("/logo.svg").
 		DarkModeBrandLogo("/logo-dark.svg").
 		BrandLogoHeight("2rem").
@@ -92,6 +103,8 @@ func Panel() *halogen.Panel[models.User] {
 		TouchIcon("/apple-touch-icon.png").
 		Manifest().
 		ThemeColor(halogen.NewThemeColor("#fafaf9").Dark("#10110f")).
+		// Staff tell a laptop's newsroom from the public one, which wears no badge.
+		EnvironmentIndicator().
 		// The way home in the sidebar wears the anvil of the magazine's
 		// logo, in the line of the panel's other icons.
 		Icons(map[schema.IconAlias]schema.Icon{schema.IconAliasDashboardNavigationItem: schema.IconAnvil}).
@@ -108,7 +121,7 @@ func Panel() *halogen.Panel[models.User] {
 		EmailChangeVerification().Impersonation().SocialLogin(accounts.NewProvider("github")).
 		FormDefaults(halogen.NewFormDefaults().WithoutSeconds()).
 		UserNameFunc(func(ctx context.Context, u *models.User) string {
-			return u.Name + " (" + u.Role.Label().Message(ctx) + ")"
+			return u.Name + " (" + lang.Get(ctx, u.Role.Label()) + ")"
 		}).
 		UserAvatarFunc(avatar).
 		Tenant[models.Publication]().
@@ -135,23 +148,20 @@ func Panel() *halogen.Panel[models.User] {
 		// The meetups' organisers keep their sign-ups in Excel, and send the
 		// workbook that it saves.
 		WorkbookImports(xlsx.Reader{}).
-		// The deploy sends traffic to a release once its tables and its
-		// queue pass the checks of halogen:doctor.
+		// The deploy sends traffic to a release once its tables are
+		// migrated and its disk takes a write.
 		ReadinessRoute().
 		// An editor opens the posts from a link many times a day, so a
 		// deploy that sets INERTIA_SSR sends the rows with the page.
-		SSR().
+		SSR(renderer.SSR).
 		// A tenant is a publication, in English as in Vietnamese.
-		Translations("en", resources.English).
-		Translations("vi", resources.Vietnamese).
-		Catalog(newsroom.Words).
-		Catalog(models.Records).
+		Translations("en", resources.OverridesEn).
+		Translations("vi", resources.OverridesVi).
 		// The newsletter goes out in English and in Vietnamese, each
 		// reader's in the language they took.
-		ContentLocale("en", models.Records.Label("meetups.languages.en")).
-		ContentLocale("vi", models.Records.Label("meetups.languages.vi")).
+		ContentLocale("en", "English").
+		ContentLocale("vi", "Vietnamese").
 		LocaleFunc(locale).
-		UnsavedChangesAlerts().
 		NavigationGroups(desks()...).
 		NavigationItems(sidebarItems(posts)...).
 		// A record's pages and the Website's sit in a row above the page,
@@ -164,11 +174,9 @@ func Panel() *halogen.Panel[models.User] {
 		UserMenuItems(userMenuActions()...).
 		// Writers attach photos straight from their cameras, which a save
 		// over the server's 16 MB refuses.
-		ErrorNotification(http.StatusRequestEntityTooLarge, "Too large to save", "Images must be under 16 MB: export a smaller one and try again.").
+		ErrorNotification(http.StatusRequestEntityTooLarge, "Too large to save", "Images must be under 16 MB: export a smaller one and try again").
 		// The newsroom's log shows what the strict policy refused, as when a
-		// plugin's update injects a style. The venues' maps draw
-		// OpenStreetMap's tiles.
-		ContentSecurityPolicy(halogen.DirectiveImgSrc, "https://tile.openstreetmap.org").
+		// plugin's update injects a style.
 		ContentSecurityPolicyReportToPanel().
 		DatabaseNotifications(Notifications).
 		// A mention notifies only those who may read the post or the issue,
@@ -180,6 +188,7 @@ func Panel() *halogen.Panel[models.User] {
 		// A draft that nobody touched for a month goes with halogen:prune.
 		CollaborationDrafts(Drafts).
 		SavedViews(SavedViews).
+		DashboardLayouts(DashboardLayouts).
 		AccessTokens(AccessTokens).
 		// Staff connect Claude and ChatGPT to the newsroom's MCP server, which
 		// acts as them within what they allow on the consent page, and revoke
@@ -204,24 +213,25 @@ func Panel() *halogen.Panel[models.User] {
 				return NewLive(provider, script.For(user)), nil
 			}
 			return script.For(user), nil
-		}).SuggestionsFunc(script.QuestionsFor).ShareScreensFor(policies.ShareScreens).DailyTokenBudget(50_000).
+		}).Instructions("A post goes from a writer's draft to review, where an editor takes it on, then to ready, and only an editor publishes it.").
+			SuggestionsFunc(script.QuestionsFor).ShareScreensFor(policies.ShareScreens).DailyTokenBudget(50_000).
 			Widgets(halogenwidgets.New(widgets.PostsPerWeek{}), halogenwidgets.New(widgets.WriterFees{}).VisibleFor(policies.ViewFee))).
 		ActivityLog(Activity).ActivityLogPage(policies.ViewActivity).ActivityLogRetention(365*24*time.Hour).
 		Broadcasting().
-		Resources(newsroomResources(posts, comments, tags, meetups, agenda)...).
-		Dashboards(dashboards(comments, meetups)...).
+		Resources(newsroomResources(posts, comments, tags, meetups, agenda, subscribers)...).
+		Dashboards(dashboards(posts, comments, subscribers, meetups)...).
 		Pages(SettingsPage()).
 		Profile(ProfilePage()).
-		CustomPages(Calendar(posts, meetups)).
-		// The asset module that the Rust edition's Vite config builds from
-		// resources/js/halogen, and the theme that Tailwind compiles from its
-		// components' utilities, which the repository keeps built. The module
-		// lists what it registers, and the boot fails on a component that it
-		// leaves out.
-		AssetModules(halogen.NewAssetModule(renderer, "/build/halogen-extensions/extensions.js").
-			Components("MapPicker", "LocationColumn", "LocationEntry", "NextMeetup").
-			Pages("Calendar")).
-		Theme("/build/halogen/theme.css").
+		// The profile's section says why staff don't delete their own
+		// accounts.
+		AccountDeletionFor(policies.DeleteOwnAccount).
+		// The asset module that Vite builds from examples/forge/frontend, and
+		// the theme that Tailwind compiles from its components' utilities,
+		// which the repository keeps built. The module lists what it
+		// registers, and the boot fails on a component that it leaves out.
+		AssetModules(halogen.NewAssetModule(renderer.Renderer, renderer.Extensions).
+			Components("NextMeetup")).
+		Theme(renderer.Theme).
 		ThemePreset(forge.Theme()).
 		// The plugin keeps the old links of the posts, which it lists with
 		// its Check a link page in the Website cluster, beside the
@@ -233,7 +243,8 @@ func Panel() *halogen.Panel[models.User] {
 		// and the queued work is the Operations cluster's. The meetups'
 		// topics in English and Vietnamese are the editors' to keep on a page
 		// of the Events desk, and so are the photos that the community team
-		// adds to the meetups. The editor-in-chief narrows what each persona
+		// adds to the meetups. The venues are on OpenStreetMap, where the
+		// organisers pin them. The editor-in-chief narrows what each persona
 		// may do on the Roles page, beside the staff.
 		Plugins(
 			redirects.New[models.User](posts, postLinks{}).Cluster(Website),
@@ -242,19 +253,35 @@ func Panel() *halogen.Panel[models.User] {
 			queuedWork(),
 			topicsPlugin(),
 			photosPlugin(),
+			maps.New[models.User](),
 			settings.New[models.User](),
 			// The issues' preheaders go through Spatie's laravel-translatable-go,
 			// as the rest of the newsroom's code reads them.
 			translatable.New[models.User](),
 			staffRoles(),
-		)
+		).
+		// The editor-in-chief's assistant and AI clients say who may do what.
+		// Every other plugin's records stay closed to AI.
+		ResourcesFunc(func(resource halogen.PanelResource[models.User], additions *halogen.ResourceAdditions[models.User]) *halogen.ResourceAdditions[models.User] {
+			if resource.Labels().Slug == "roles" {
+				return additions.OpenToAI()
+			}
+			return additions
+		})
 
 	// The visitors of a public deployment share its account, where one
-	// visitor's second factor would lock the others out.
-	if _, _, shared := models.SharedAccount(); !shared {
-		panel.MultiFactorAuthentication(accounts.NewMultiFactorAuthentication().
-			App(accounts.NewAppAuthentication().Recoverable()).Email(accounts.NewEmailAuthentication()).Passkeys(accounts.NewPasskeyAuthentication()).
-			RequiredFor(policies.RequiresMultiFactorAuthentication))
+	// visitor's second factor would lock the others out, and whose profiles
+	// would list each other's devices. The staff's own laptops log them out after
+	// half an hour without work, since readers' addresses and drafts under embargo
+	// are a tab away. A passkey also signs its staff member in without a password.
+	if _, _, shared := models.SharedAccount(); shared {
+		panel.WithoutDevices()
+	} else {
+		panel.IdleTimeout(30 * time.Minute).
+			MultiFactorAuthentication(accounts.NewMultiFactorAuthentication().
+				App(accounts.NewAppAuthentication().Recoverable()).Email(accounts.NewEmailAuthentication()).Passkeys(accounts.NewPasskeyAuthentication()).
+				RequiredFor(policies.RequiresMultiFactorAuthentication)).
+			PasskeyLogin()
 	}
 
 	return panel
@@ -269,24 +296,24 @@ func avatar(u *models.User) *string {
 }
 
 // In the sidebar's order.
-func newsroomResources(posts *Resource[models.Post], comments *Resource[models.Comment], tags *Resource[models.Tag], meetups *Resource[models.Meetup], agenda *Resource[models.AgendaItem]) []halogen.PanelResource[models.User] {
+func newsroomResources(posts *Resource[models.Post], comments *Resource[models.Comment], tags *Resource[models.Tag], meetups *Resource[models.Meetup], agenda *Resource[models.AgendaItem], subscribers *Resource[models.Subscriber]) []halogen.PanelResource[models.User] {
 	return []halogen.PanelResource[models.User]{
 		posts,
 		comments,
 		Media(),
 		archivedPosts(posts),
-		Categories().NavigationIcon(schema.IconFolder).NavigationGroup(deskNewsroom).NavigationSort(3).NavigationParentItem(posts),
+		withSectionComments(Categories(), comments).NavigationIcon(schema.IconFolder).NavigationGroup(deskNewsroom).NavigationSort(3).NavigationParentItem(posts),
 		tags,
 		meetups,
 		agenda,
 		Venues(meetups).NavigationIcon(schema.IconMapPin).NavigationGroup(deskEvents).NavigationSort(2).
 			FooterWidgets(halogenwidgets.New(widgets.VenueActivity{Meetups: meetups}).On(halogenwidgets.PageView)),
-		Subscribers().NavigationIcon(schema.IconMail).NavigationGroup(deskAudience).NavigationSort(1).
-			HeaderWidgets(
-				halogenwidgets.New(widgets.AudienceGrowth{}).On(halogenwidgets.PageIndex),
-				halogenwidgets.New(widgets.SubscribersByStatus{Statuses: subscriberStatuses}).On(halogenwidgets.PageIndex),
-			),
-		Issues().NavigationIcon(schema.IconSend).NavigationGroup(deskAudience).NavigationSort(2),
+		subscribers,
+		Issues().NavigationIcon(schema.IconSend).NavigationGroup(deskAudience).NavigationSort(2).
+			// The editor follows the send on the issue's page, where they
+			// started it.
+			HeaderWidgets(halogenwidgets.New(widgets.IssueReach{}).On(halogenwidgets.PageView).Eager().Live[models.Issue]()),
+		Deliveries(),
 		Staff(posts).NavigationIcon(schema.IconUsers).NavigationGroup(deskAdministration),
 	}
 }

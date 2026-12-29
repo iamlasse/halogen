@@ -1,9 +1,8 @@
-// Package admin holds the panel of the Go edition's page "Add pages under a
-// record" (docs/go/resources/record-pages.md), which puts each record's
-// sub-navigation above its content.
+// Package admin holds the panel of the page "Record Pages"
+// (docs/resources/record-pages.md), which puts each record's sub-navigation
+// above its content.
 package admin
 
-//#region resources/record-pages/5
 import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/react"
@@ -17,7 +16,7 @@ import (
 func Panel() *halogen.Panel[models.User] {
 	return halogen.NewPanel("admin", policies.ViewPanel).
 		Renderer(react.New()).
+		//#region resources/record-pages/5
 		SubNavigationPosition(schema.SubNavigationPositionTop)
+	//#endregion resources/record-pages/5
 }
-
-//#endregion resources/record-pages/5

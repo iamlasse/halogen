@@ -2,8 +2,8 @@ package admin
 
 import (
 	"context"
-	"fmt"
 
+	"go.laravel.com/lang"
 	"go.laravel.com/mail"
 
 	"halogenhq.dev/halogen/action"
@@ -24,7 +24,7 @@ type EmailSubscribersInput struct {
 
 // Definition collects the message once.
 func (EmailSelectedSubscribers) Definition(d *action.Definition[models.Subscriber, EmailSubscribersInput]) *action.Definition[models.Subscriber, EmailSubscribersInput] {
-	return d.Label("Email the selected subscribers").Schema(func(in *EmailSubscribersInput) []form.Component {
+	return d.Label("Email").PastLabel("Emailed").Schema(func(in *EmailSubscribersInput) []form.Component {
 		return []form.Component{form.NewTextInput(&in.Subject).Required().MaxLength(150), form.NewTextarea(&in.Message).Required().Rows(6)}
 	}).ModalSubmitActionLabel("Send").Queued()
 }
@@ -43,8 +43,5 @@ func (EmailSelectedSubscribers) Handle(ctx context.Context, records []*models.Su
 	if err := mail.To(u).BCC(readers...).Queue(ctx, mail.Message{Subject: input.Subject, Text: input.Message}); err != nil {
 		return nil, err
 	}
-	if len(records) == 1 {
-		return action.Success("Emailed 1 reader."), nil
-	}
-	return action.Success(fmt.Sprintf("Emailed %d readers.", len(records))), nil
+	return action.Success(lang.Choice(ctx, len(records), "Emailed 1 reader", "Emailed :count readers")), nil
 }

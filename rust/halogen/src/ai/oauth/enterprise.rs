@@ -21,7 +21,7 @@
 //! - its header's `typ` is `oauth-id-jag+jwt`;
 //! - its signature verifies against the issuer's JWK set with one of the issuer's allowed algorithms,
 //!   RS256 and ES256 unless set, never `none` nor a shared secret: the hardened client of
-//!   [`client_metadata`] fetches the set, and the cache keeps it;
+//!   `client_metadata` fetches the set, and the cache keeps it;
 //! - `iss` is the trusted issuer, with its `tenant` for a multi-tenant one;
 //! - `aud` is this panel's authorization server's issuer identifier, alone;
 //! - `client_id` is the client that authenticated at the token endpoint;
@@ -48,6 +48,7 @@ use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use super::client_metadata::{self, FetchError};
+use super::store::EnterpriseIdentityStore;
 use crate::ai::{Grant, ResourceScope, Scope};
 use crate::events::{self, AiClientAuthorized, AiGrantRefused};
 use crate::hash::sha256_hex;
@@ -60,7 +61,7 @@ pub const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 /// The ID-JAG's grant profile, which the server's metadata lists in
 /// `authorization_grant_profiles_supported` while the grant is on (the extension's section 6).
-pub const ID_JAG_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:id-jag";
+pub(crate) const ID_JAG_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:id-jag";
 
 const ID_JAG_TYPE: &str = "oauth-id-jag+jwt";
 
@@ -87,6 +88,7 @@ const MAX_LOGGED_ISSUER: usize = 255;
 /// HALOGEN_MCP_IDP_ALGORITHMS=RS256,ES256
 /// ```
 #[derive(Debug, Clone, Section)]
+#[non_exhaustive]
 pub struct EnterpriseAuthorization {
     /// The identity provider's issuer identifier (RFC 8414), which an ID-JAG's `iss` must be. The
     /// grant is off without it.
@@ -171,20 +173,37 @@ struct TrustedIssuer {
 
 /// A token request with the grant type [`JWT_BEARER`], as the token endpoint read it.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct AssertionRequest<'a> {
     /// The request's `assertion`: the ID-JAG.
     pub assertion: &'a str,
     /// The ID of the client that authenticated at the token endpoint, as registered or the URL of
     /// its Client ID Metadata Document.
     pub client_id: &'a str,
+    /// The name that the client gives itself, which the grant's event holds.
+    pub client_name: &'a str,
     /// The issuer identifier of the panel's authorization server, which the ID-JAG's `aud` must be.
     pub issuer: &'a str,
     /// The panel's MCP URL, the one resource that the ID-JAG may name.
     pub resource: &'a str,
 }
 
+impl<'a> AssertionRequest<'a> {
+    /// The request of the client `client_id`, which gives itself no other name.
+    pub const fn new(assertion: &'a str, client_id: &'a str, issuer: &'a str, resource: &'a str) -> Self {
+        Self {
+            assertion,
+            client_id,
+            client_name: client_id,
+            issuer,
+            resource,
+        }
+    }
+}
+
 /// An ID-JAG that [`validate`] accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IdentityAssertion {
     /// The identity provider's issuer identifier.
     pub issuer: String,
@@ -216,6 +235,7 @@ impl IdentityAssertion {
 /// A user at the identity provider: unique by its issuer, its tenant for a multi-tenant issuer, and
 /// its subject (the draft's section 6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnterpriseIdentity {
     /// The identity provider's issuer identifier.
     pub issuer: String,
@@ -225,11 +245,23 @@ pub struct EnterpriseIdentity {
     pub subject: String,
 }
 
+impl EnterpriseIdentity {
+    /// The user `subject` of the identity provider `issuer`, one of a single tenant.
+    pub fn new(issuer: impl Into<String>, subject: impl Into<String>) -> Self {
+        Self {
+            issuer: issuer.into(),
+            tenant: None,
+            subject: subject.into(),
+        }
+    }
+}
+
 /// What [`exchange`] grants: the user the client acts as, and what it may do. The token endpoint
 /// issues an access token for it that is short-lived, audience-restricted to `resource` (the
 /// extension's section 5.1), and has no refresh token (the draft's section 4.4.4), and its response
 /// names the grant as its `scope`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct EnterpriseGrant<U> {
     /// The user the client acts as.
     pub user: U,
@@ -245,6 +277,7 @@ pub struct EnterpriseGrant<U> {
 
 /// The OAuth error of a refused grant (RFC 6749, section 5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefusalError {
     /// Enterprise-managed authorization is off.
     UnsupportedGrantType,
@@ -284,6 +317,7 @@ impl RefusalError {
 /// Why the token endpoint refused an ID-JAG, which its error response and
 /// [`AiGrantRefused`] carry, never the assertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Refusal {
     /// The OAuth error.
     pub error: RefusalError,
@@ -308,19 +342,6 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.error.as_str(), self.reason)
     }
-}
-
-/// The links between the identity provider's users and the panel's, which T54.5's host-generated
-/// OAuth store keeps in the host's table.
-pub trait EnterpriseIdentityStore<U>: Send + Sync + 'static {
-    /// The user whom `identity` is linked to.
-    fn find(identity: &EnterpriseIdentity) -> impl Future<Output = laravel::Result<Option<U>>> + Send;
-
-    /// The user whose email address is `email` and verified, the first time an identity signs in.
-    fn find_verified(email: &str) -> impl Future<Output = laravel::Result<Option<U>>> + Send;
-
-    /// Links `identity` to `user`, so that its later assertions find the user whatever their email.
-    fn link(identity: &EnterpriseIdentity, user: &U) -> impl Future<Output = laravel::Result<()>> + Send;
 }
 
 trait UserIdentities<U>: Send + Sync {
@@ -441,6 +462,8 @@ where
                 client: granted.client_id.clone(),
                 grant: granted.grant.clone(),
                 issuer: Some(granted.issuer.clone()),
+                name: request.client_name.to_owned(),
+                ip: Some(ip.to_owned()),
             })
             .await;
         }
@@ -542,10 +565,13 @@ async fn jwks(trusted: &TrustedIssuer, refresh: bool) -> laravel::Result<Result<
             cache::put(&key, &fetched.body, fetched.fresh_seconds().seconds()).await?;
             Ok(Ok(fetched.body))
         }
-        Err(FetchError::Unavailable(reason)) => Ok(Err(Refusal::new(
-            RefusalError::TemporarilyUnavailable,
-            format!("the identity provider's keys can't be fetched: {reason}"),
-        ))),
+        Err(FetchError::Unavailable { reason, error }) => {
+            laravel::report(error);
+            Ok(Err(Refusal::new(
+                RefusalError::TemporarilyUnavailable,
+                format!("the identity provider's keys can't be fetched: {reason}"),
+            )))
+        }
         Err(FetchError::Refused(reason)) => Err(laravel::Error::msg(format!(
             "HALOGEN_MCP_IDP_JWKS_URI doesn't serve a JWK set: {reason}"
         ))),
@@ -846,6 +872,7 @@ mod tests {
         AssertionRequest {
             assertion,
             client_id: CLIENT,
+            client_name: "Claude",
             issuer: AUTHORIZATION_SERVER,
             resource: MCP,
         }

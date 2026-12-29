@@ -1,4 +1,5 @@
 use std::any::TypeId;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use laravel::inertia::{self, Props};
@@ -9,9 +10,9 @@ use serde_json::{Map, Value};
 use super::resources::respond;
 use super::{form_action_runs, verification};
 use crate::PanelId;
-use crate::auth::confirmation;
+use crate::accounts::{confirmation, devices};
 use crate::events::PageSaved;
-use crate::form::options::{FieldOptions, OptionsQuery, form_option_labels, form_options, related_models};
+use crate::form::options::{FieldOptions, OptionsQuery, form_option_labels, form_options, has_option_labels};
 use crate::form::{Operation, StoredFiles};
 use crate::http::precognition::{self, Precognition};
 use crate::icon_nodes;
@@ -21,6 +22,8 @@ use crate::page::{
     transaction,
 };
 use crate::panel::AnyPanel;
+use crate::render_hook;
+use crate::resource::{Write, WriteKind, starting_values};
 use crate::schema::{self, PageComponent, Status};
 use crate::tenancy::Segments;
 use crate::widgets::{Location, props};
@@ -33,7 +36,6 @@ pub(crate) async fn show<P: Page, I: PanelId>(
 ) -> laravel::Result<inertia::Page> {
     let page = panel.find_page::<P>()?;
     page::authorize::<P>(&user).await?.authorize()?;
-    let query_string = request.uri().query().unwrap_or_default().to_owned();
     let (form, access) = page.form().schema_for(&user).await?;
     let submit_denial = if P::HAS_SUBMIT {
         denial(page::authorize_submit::<P>(&user).await?)
@@ -77,11 +79,14 @@ pub(crate) async fn show<P: Page, I: PanelId>(
         }
         None => (None, MountedRecord::default()),
     };
-    let option_labels = match &record {
-        Some(record) if !related_models(page.form()).is_empty() => {
-            Some(form_option_labels(Some(&panel), &user, page.form(), record).await?)
-        }
-        _ => None,
+    let option_labels = if has_option_labels(page.form()) {
+        let start = match &record {
+            Some(record) => Cow::Borrowed(record),
+            None => Cow::Owned(starting_values(page.form().fields(), operation, &access)),
+        };
+        Some(form_option_labels(Some(&panel), &user, page.form(), &start, operation).await?)
+    } else {
+        None
     };
     let filters = Arc::new(());
     let (header, header_data) = props(
@@ -90,7 +95,7 @@ pub(crate) async fn show<P: Page, I: PanelId>(
         page.header_widgets(),
         Arc::clone(&filters),
         (Location::Dashboard, None),
-        &query_string,
+        &request,
     )
     .await?;
     let (footer, footer_data) = props(
@@ -99,7 +104,7 @@ pub(crate) async fn show<P: Page, I: PanelId>(
         page.footer_widgets(),
         filters,
         (Location::Dashboard, None),
-        &query_string,
+        &request,
     )
     .await?;
     let mut props = header_data
@@ -116,12 +121,30 @@ pub(crate) async fn show<P: Page, I: PanelId>(
         .with("isProfile", panel.is_profile(TypeId::of::<P>()))
         .with("headerWidgets", header)
         .with("footerWidgets", footer);
+    if let Some(details) = urls.file_details {
+        props.insert("fileDetails", details);
+    }
+    if !panel.auth.password_login && panel.is_profile(TypeId::of::<P>()) {
+        props.insert("withoutPasswordLogin", true);
+    }
     if let Some(mfa) = &panel.auth.multi_factor_authentication
         && panel.is_profile(TypeId::of::<P>())
     {
         let state = mfa.state(&user, panel.root_url(confirmation::PATH)).await?;
         nodes.extend(icon_nodes::of(&state));
         props.insert("multiFactorAuthentication", state);
+    }
+    if panel.is_profile(TypeId::of::<P>())
+        && let Some(state) = devices::state(&panel, &user, &request).await?
+    {
+        props.insert("devices", state);
+    }
+    if let Some(deletion) = &panel.auth.account_deletion
+        && panel.is_profile(TypeId::of::<P>())
+    {
+        let url = panel.url(&format!("/{}", page.slug()));
+        let state = deletion.state(&panel, &user, request.session()?, url).await?;
+        props.insert("accountDeletion", state);
     }
     if places_ai_access {
         props.insert("aiAccess", crate::ai::account::own_prop(panel.shared(), &user));
@@ -142,6 +165,7 @@ pub(crate) async fn show<P: Page, I: PanelId>(
     };
     if shows_table {
         let (panel, user, path) = (Arc::clone(panel.shared()), user.clone(), page.slug().to_owned());
+        let query_string = request.uri().query().unwrap_or_default().to_owned();
         props.insert(
             TABLE,
             inertia::lazy(async move || match P::table() {
@@ -150,6 +174,7 @@ pub(crate) async fn show<P: Page, I: PanelId>(
             }),
         );
     }
+    render_hook::enter(PageComponent::PagesShow);
     Ok(inertia::render(PageComponent::PagesShow, props))
 }
 
@@ -226,7 +251,8 @@ async fn submit<P: Page>(
         (Some(data), None) => Some(object(serde_json::to_value(&data)?)?),
         (None, _) => None,
     };
-    let (data, files) = page.validate(panel, user, input, mounted.clone()).await?;
+    let write = Write::sent(WriteKind::Form, input, Precognition::current());
+    let (data, files) = page.validate(panel, user, write, mounted.clone()).await?;
     *stored = files;
     let changes = match serde_json::to_value(&data)? {
         Value::Object(submitted) => changes(page.form(), mounted.as_ref(), &submitted),
@@ -258,8 +284,8 @@ pub(crate) async fn options<P: Page, I: PanelId>(
     page::authorize::<P>(&user).await?.authorize()?;
     page::authorize_submit::<P>(&user).await?.authorize()?;
     let access = page.form().access(&user).await?;
+    let operation = Registered::<P>::operation(P::mount(&user).await?.is_some(), true);
     let query = OptionsQuery::of(&request);
-    Ok(Json(
-        form_options(&panel, &user, page.form(), &access, &field, query).await?,
-    ))
+    let found = form_options(&panel, &user, page.form(), (&access, operation), &field, query).await?;
+    Ok(Json(found))
 }

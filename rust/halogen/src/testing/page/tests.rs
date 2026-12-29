@@ -3,6 +3,7 @@ use serde_json::json;
 use super::form::{FormState, field_paths, find_field, number_value};
 use super::*;
 use crate::action::InputField;
+use crate::form::OUTER;
 use crate::schema::{Color, Status};
 use crate::testing::EntryName;
 
@@ -393,6 +394,25 @@ fn a_field_of_a_lists_items_is_hidden_and_disabled_over_its_items_values() {
 }
 
 #[test]
+fn a_field_of_a_lists_items_reads_the_forms_around_it() {
+    let components = json!([
+        { "component": "Toggle", "name": "online" },
+        { "component": "Repeater", "name": "rooms", "children": [
+            { "component": "TextInput", "name": "floor", "hiddenWhen": { "op": "isTrue", "field": "../online" } },
+            { "component": "Repeater", "name": "seats", "children": [
+                { "component": "TextInput", "name": "row", "disabledWhen": { "op": "isTrue", "field": "../../online" } },
+            ] },
+        ] },
+    ]);
+    for online in [true, false] {
+        let record = json!({ "online": online, "rooms": [{ "seats": [{}] }] });
+        let form = FormState::new(&components, Operation::Edit, record.as_object());
+        assert_eq!(form.is_hidden("rooms.floor"), online);
+        assert_eq!(form.is_disabled("rooms.seats.row"), online);
+    }
+}
+
+#[test]
 fn a_list_that_the_page_hides_or_disables_does_so_to_its_items_fields() {
     let item = json!([{ "component": "TextInput", "name": "name" }]);
     let components = json!([
@@ -480,7 +500,9 @@ fn expressions_settle_as_the_shared_cases_do() {
     .unwrap();
     for case in fixture.cases {
         let components = Value::Array(case.fields);
-        let form = FormState::new(&components, Operation::Create, Some(&case.values));
+        let around = case.values.iter().filter(|(name, _)| name.starts_with(OUTER));
+        let around = around.map(|(name, value)| (name.clone(), value.clone())).collect();
+        let form = FormState::of_item(&components, Operation::Create, Some(&case.values), around);
         let names = |filter: &dyn Fn(&str) -> bool| -> Vec<String> {
             form.fields
                 .iter()
@@ -651,9 +673,9 @@ fn a_toast_is_asserted_by_its_status_and_title_among_the_others_or_its_absence()
     let body = |flash: Value| json!({ "component": "Halogen/Resources/Index", "props": {}, "url": "/admin/posts", "version": "1", "flash": flash });
     let page =
         |flash| AssertableHalogenPage::unchecked(AssertablePage::from_body(&body(flash).to_string()), StatusCode::OK);
-    page(json!({ "toasts": [{ "title": "Sent.", "status": "info" }, { "title": "Saved.", "status": "success" }] }))
+    page(json!({ "toasts": [{ "title": "Sent.", "status": "info" }, { "title": "Saved", "status": "success" }] }))
         .assert_notified(Status::Info, "Sent.")
-        .assert_notified(Status::Success, "Saved.");
+        .assert_notified(Status::Success, "Saved");
     page(json!({ "toasts": [{ "title": "Gone.", "status": "danger" }] })).assert_action_halted();
     page(json!({})).assert_not_notified();
 }
@@ -663,7 +685,7 @@ fn a_toast_is_asserted_by_its_status_and_title_among_the_others_or_its_absence()
 fn a_success_is_not_a_halt() {
     let body = json!({
         "component": "Halogen/Resources/Index", "props": {}, "url": "/admin/posts", "version": "1",
-        "flash": { "toasts": [{ "title": "Saved.", "status": "success" }] },
+        "flash": { "toasts": [{ "title": "Saved", "status": "success" }] },
     });
     AssertableHalogenPage::unchecked(AssertablePage::from_body(&body.to_string()), StatusCode::OK)
         .assert_action_halted();
@@ -701,10 +723,10 @@ fn actions_are_found_in_groups_with_their_label_and_color() {
 }
 
 #[test]
-fn header_and_page_actions_are_shown_by_their_states() {
+fn header_and_page_actions_are_those_that_the_page_sends() {
     page_of(
         "Halogen/Resources/Edit",
-        json!({ "headerActions": [{ "name": "publish" }, { "name": "archive" }], "actionStates": { "publish": {} } }),
+        json!({ "headerActions": [{ "name": "publish" }], "actionStates": { "publish": {} } }),
     )
     .assert_header_action_visible::<Publish>()
     .assert_header_action_hidden::<Archive>();
@@ -814,14 +836,12 @@ fn the_submitted_values_are_what_the_edit_form_sends_with_the_records_version() 
     );
 }
 
-#[cfg(feature = "contract-checks")]
 fn visit(component: &str, props: Value, is_partial: bool) -> AssertableHalogenPage {
     let body = json!({ "component": component, "props": props, "url": "/admin", "version": "1" });
     AssertableHalogenPage::new(AssertablePage::from_body(&body.to_string()), StatusCode::OK, is_partial)
 }
 
 #[test]
-#[cfg(feature = "contract-checks")]
 #[should_panic(
     expected = "the props of the page `Halogen/Dashboard` (a full visit: read a partial reload's response with"
 )]
@@ -830,7 +850,6 @@ fn a_full_visit_without_the_shared_props_fails_the_contract() {
 }
 
 #[test]
-#[cfg(feature = "contract-checks")]
 fn a_partial_reload_carries_the_props_it_asked_for() {
     visit("Halogen/Dashboard", json!({ "filterErrors": {} }), true);
 }

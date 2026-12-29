@@ -2,7 +2,7 @@ use laravel::auth::RedirectIfAuthenticated;
 use laravel::http::middleware::{Throttle, ValidateSignature};
 use laravel::prelude::*;
 
-use crate::http::handlers::{auth, comments, posts, style_guide, subscriptions, verification, welcome};
+use crate::http::handlers::{auth, comments, posts, style_guide, subscriptions, welcome};
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
@@ -11,9 +11,6 @@ pub fn routes(route: &mut Router) {
         route.get("/login", auth::show_login);
         route.post("/login", auth::login);
     });
-    route
-        .get("/verify-email/{id}/{hash}", verification::verify)
-        .middleware(Throttle::per_minute(6));
     route
         .get("/subscriptions/{subscriber}/confirm", subscriptions::confirm)
         .middleware(ValidateSignature);
@@ -25,5 +22,5 @@ pub fn routes(route: &mut Router) {
         .middleware(Throttle::per_minute(6));
     route.get("/read/{publication}/{slug}", posts::show);
 
-    route.fallback(async || laravel::abort(404));
+    route.fallback(posts::missing);
 }

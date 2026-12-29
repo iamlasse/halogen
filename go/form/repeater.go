@@ -13,6 +13,7 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/optional"
@@ -40,16 +41,16 @@ func newItemForm[I any](build func(item *I) []Component) itemForm {
 	}
 }
 
-func (f itemForm) probe() *bind.Probe {
+func (f itemForm) probe(outer *bind.Probe, list string) *bind.Probe {
 	if !f.ofModel {
-		return bind.ItemProbeOf(f.item)
+		return bind.ItemProbeOf(f.item).Within(outer, list)
 	}
-	probe := bind.ProbeOf(reflect.New(f.item).Interface())
+	probe := bind.ProbeOfNew(reflect.New(f.item).Interface())
 	if f.nests {
 		probe.AllowChildren()
 	}
 
-	return probe
+	return probe.Within(outer, list)
 }
 
 type boundItems struct {
@@ -65,13 +66,16 @@ func (b boundItems) shown(ctx context.Context) ([]schema.Component, error) {
 	return form.Components, err
 }
 
-func (f itemForm) bind(what string) (boundItems, error) {
-	probe := f.probe()
+func (f itemForm) bind(outer *bind.Probe, list, what string) (boundItems, error) {
+	probe := f.probe(outer, list)
 	adjusting := &adjusting{}
-	components, inputs, err := bindChildren(probe, visibility{adjusting: adjusting}, what, f.components(probe))
+	components, inputs, err := bindChildren(probe, visibility{adjusting: adjusting}, f.components(probe))
 	adjustments, components, placeErr := adjusting.placed(components)
 	problems := append([]error{err, placeErr}, namesProblems(inputs, what)...)
-	problems = append(problems, bind.ModalProblems(inputs, what)...)
+	problems = append(problems, bind.TableSelectProblems(inputs, what)...)
+	if err := probe.UnreadableByItems(inputs); err != nil {
+		problems = append(problems, fmt.Errorf("%s: %w", what, err))
+	}
 	if slices.ContainsFunc(adjustments, func(adjustment bind.Adjustment) bool { return adjustment.VisibleFor != nil }) {
 		problems = append(problems, fmt.Errorf("%s can't hold a layout with a VisibleFor, which only a form's own components take", what))
 	}
@@ -86,8 +90,8 @@ func (f itemForm) bind(what string) (boundItems, error) {
 			problems = append(problems, fmt.Errorf("the %s field of %s can't fill on create, which only a form's own fields do", input.Field.Column, what))
 		case input.Link != nil:
 			problems = append(problems, fmt.Errorf("the %s field of %s can't write a belongs-to-many relationship, which only a form's own fields do", input.Field.Column, what))
-		case input.Morph != nil:
-			problems = append(problems, fmt.Errorf("the %s field of %s can't be a MorphToSelect's, which only a form's own fields are", input.Field.Column, what))
+		case input.Morph != nil && f.one:
+			problems = append(problems, fmt.Errorf("the %s field of %s can't be a MorphToSelect's, which only a form's own fields and a list's items are", input.Field.Column, what))
 		}
 	}
 
@@ -95,20 +99,19 @@ func (f itemForm) bind(what string) (boundItems, error) {
 }
 
 type listCounts struct {
-	minItems   int
-	maxItems   int
+	minItems   *int
+	maxItems   *int
 	processing int
 }
 
 type list struct {
 	listCounts
 	addActionLabel             string
-	addActionAlignment         schema.Alignment
 	addBetween                 bool
 	withoutAdding              bool
 	withoutDeleting            bool
 	withoutReordering          bool
-	reorderableWithButtons     bool
+	withoutReorderingButtons   bool
 	requiresDeleteConfirmation bool
 	cloneable                  bool
 	collapsible                bool
@@ -116,16 +119,12 @@ type list struct {
 }
 
 func (l list) listRules() []validation.Rule {
-	var own []validation.Rule
-	if l.processing > 0 {
-		own = append(own, itemsCap{max: l.processing})
+	own := []validation.Rule{itemsCap{max: l.processing}, rule.List}
+	if l.minItems != nil {
+		own = append(own, rule.Min(*l.minItems))
 	}
-	own = append(own, rule.List)
-	if l.minItems > 0 {
-		own = append(own, rule.Min(l.minItems))
-	}
-	if l.maxItems > 0 {
-		own = append(own, rule.Max(l.maxItems))
+	if l.maxItems != nil {
+		own = append(own, rule.Max(*l.maxItems))
 	}
 
 	return own
@@ -148,14 +147,14 @@ type Repeater struct {
 	itemProps func(ctx context.Context) (map[string]any, error)
 
 	items         *itemForm
+	joinRows      *joinRows
 	simple        bool
 	table         []*TableColumn
 	compact       bool
 	grid          *schema.Responsive[int]
-	defaultItems  int
+	defaultItems  *int
 	itemLabel     func(probe *bind.Probe) (bind.Field, error)
 	itemNumbers   bool
-	withoutTrunc  bool
 	extraActions  func(probe *bind.Probe) []Action
 	problems      []error
 	columnsSet    bool
@@ -180,6 +179,10 @@ func NewRepeater[V any](field *V) *Repeater {
 // item, whose fields the item form's fields point to, and lays them out in
 // one column unless Columns says otherwise.
 func (r *Repeater) Schema[I any](build func(item *I) []Component) *Repeater {
+	if r.joinRows != nil {
+		r.items = new(r.joinRows.items(reflect.TypeFor[I](), func(row any) []Component { return build(row.(*I)) }))
+		return r
+	}
 	r.items = new(newItemForm(build))
 
 	return r
@@ -231,7 +234,7 @@ func (r *Repeater) Grid(columns int) *Repeater {
 // MinItems requires at least count items. A form without a value starts
 // with count items.
 func (r *Repeater) MinItems(count int) *Repeater {
-	r.minItems = count
+	r.minItems = new(count)
 
 	return r
 }
@@ -240,7 +243,7 @@ func (r *Repeater) MinItems(count int) *Repeater {
 // count items of the item form's defaults, or MinItems when that is more.
 // An edit page shows the record's items, however few.
 func (r *Repeater) DefaultItems(count int) *Repeater {
-	r.defaultItems = count
+	r.defaultItems = new(count)
 
 	return r
 }
@@ -248,7 +251,7 @@ func (r *Repeater) DefaultItems(count int) *Repeater {
 // MaxItems allows at most count items. The renderer stops offering to add
 // one once there are count.
 func (r *Repeater) MaxItems(count int) *Repeater {
-	r.maxItems = count
+	r.maxItems = new(count)
 
 	return r
 }
@@ -257,13 +260,6 @@ func (r *Repeater) MaxItems(count int) *Repeater {
 // with more fails with a 413 before any item is read.
 func (r *Repeater) MaxItemsForProcessing(count int) *Repeater {
 	r.processing = count
-
-	return r
-}
-
-// WithoutMaxItemsForProcessing reads every item that a save sends.
-func (r *Repeater) WithoutMaxItemsForProcessing() *Repeater {
-	r.processing = 0
 
 	return r
 }
@@ -287,27 +283,11 @@ func (r *Repeater) ItemNumbers() *Repeater {
 	return r
 }
 
-// WithoutItemLabelTruncation lets a long heading of an item wrap rather than
-// cut it to one line.
-func (r *Repeater) WithoutItemLabelTruncation() *Repeater {
-	r.withoutTrunc = true
-
-	return r
-}
-
 // AddActionLabel sets the label of the button that adds an item.
 func (r *Repeater) AddActionLabel[T i18n.Words](label T) *Repeater {
 	var key *i18n.Label
 	r.addActionLabel, key = messages.WordsOf(label)
 	r.set("addActionLabel", key)
-
-	return r
-}
-
-// AddActionAlignment sets where the button that adds an item sits under the
-// list.
-func (r *Repeater) AddActionAlignment(alignment schema.Alignment) *Repeater {
-	r.addActionAlignment = alignment
 
 	return r
 }
@@ -340,10 +320,11 @@ func (r *Repeater) WithoutReordering() *Repeater {
 	return r
 }
 
-// ReorderableWithButtons gives each item buttons that move it up and down
-// too.
-func (r *Repeater) ReorderableWithButtons() *Repeater {
-	r.reorderableWithButtons = true
+// WithoutReorderingButtons leaves out the buttons that move each item up and
+// down, so that its handle
+// alone moves it.
+func (r *Repeater) WithoutReorderingButtons() *Repeater {
+	r.withoutReorderingButtons = true
 
 	return r
 }
@@ -400,10 +381,15 @@ func (r *Repeater) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 	}
 	problems := append(slices.Clone(r.problems), r.relationshipProblems(probe, column.Column)...)
 	item, isList := r.related, true
+	if r.joinRows != nil && r.items != nil {
+		item = r.items.item
+	}
 	if item == nil {
 		item, isList = listItem(column.Type)
 	}
 	switch {
+	case r.items == nil && r.joinRows != nil:
+		problems = append(problems, fmt.Errorf("the %s repeater edits join rows, whose columns its Schema lays out over a probe of the join row: give it one, or choose the records with NewBelongsToManySelect", column.Column))
 	case r.items == nil:
 		problems = append(problems, fmt.Errorf("the %s repeater has no item form: give it one with Schema or Simple", column.Column))
 	case !isList:
@@ -420,7 +406,7 @@ func (r *Repeater) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 		items.columns = r.columnsOfItem
 	}
 	what := "the " + column.Column + " repeater's items"
-	form, err := items.bind(what)
+	form, err := items.bind(probe, column.Column, what)
 	if err != nil {
 		problems = append(problems, err)
 	}
@@ -433,7 +419,7 @@ func (r *Repeater) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 	if err != nil {
 		problems = append(problems, err)
 	}
-	itemProbe := items.probe()
+	itemProbe := items.probe(probe, column.Column)
 	var itemLabel *string
 	if r.itemLabel != nil {
 		field, err := r.itemLabel(itemProbe)
@@ -450,10 +436,10 @@ func (r *Repeater) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 		actions = r.extraActions(itemProbe)
 	}
 	for _, action := range actions {
-		bound, err := action.BindFormAction(itemProbe)
+		bound, err := action.BindFormAction(itemProbe, runState)
 		switch {
 		case err != nil:
-			problems = append(problems, fmt.Errorf("the %s repeater's item action: %w", column.Column, err))
+			problems = append(problems, callsite.Within("the "+column.Column+" repeater's item action", err))
 		case bound.IsServer():
 			problems = append(problems, fmt.Errorf("the %s repeater's item action %s runs on the server: an item's actions run in the browser", column.Column, bound.Schema.Name))
 		default:
@@ -465,30 +451,22 @@ func (r *Repeater) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 		return schema.Component{}, nil, err
 	}
 	repeater := &schema.Repeater{
-		FieldBase:          resolved.base,
-		Children:           form.components,
-		Columns:            items.columns,
-		Grid:               r.grid,
-		ItemLabel:          itemLabel,
-		AddActionLabel:     optional.Of(r.addActionLabel),
-		AddActionAlignment: r.addActionAlignment,
-		ExtraItemActions:   extra,
+		FieldBase:        resolved.base,
+		Children:         form.components,
+		Columns:          items.columns,
+		Grid:             r.grid,
+		ItemLabel:        itemLabel,
+		AddActionLabel:   optional.Of(r.addActionLabel),
+		ExtraItemActions: extra,
 	}
 	r.flags(&listFlags{
 		addBetween: &repeater.AddBetween, withoutAdding: &repeater.WithoutAdding, withoutDeleting: &repeater.WithoutDeleting,
-		withoutReordering: &repeater.WithoutReordering, reorderableWithButtons: &repeater.ReorderableWithButtons,
+		withoutReordering: &repeater.WithoutReordering, withoutReorderingButtons: &repeater.WithoutReorderingButtons,
 		requiresDeleteConfirmation: &repeater.RequiresDeleteConfirmation, cloneable: &repeater.Cloneable,
 		collapsible: &repeater.Collapsible, collapsed: &repeater.Collapsed,
 	})
 	setFlags(map[**bool]bool{&repeater.ItemNumbers: r.itemNumbers, &repeater.Compact: r.compact, &repeater.Simple: r.simple})
-	if r.withoutTrunc {
-		repeater.WithoutItemLabelTruncation = new(true)
-	}
-	for value, count := range map[**int]int{&repeater.MinItems: r.minItems, &repeater.MaxItems: r.maxItems, &repeater.DefaultItems: r.defaultItems} {
-		if count > 0 {
-			*value = new(count)
-		}
-	}
+	repeater.MinItems, repeater.MaxItems, repeater.DefaultItems = r.minItems, r.maxItems, r.defaultItems
 	for _, c := range r.table {
 		repeater.Table = append(repeater.Table, c.column)
 	}
@@ -513,12 +491,19 @@ func (r *Repeater) bind(probe *bind.Probe) (schema.Component, []bind.Input, erro
 		return props, nil
 	}
 	input := resolved.input
-	input.Items = &bind.Items{Kinds: []bind.ItemKind{{Inputs: form.inputs}}, MaxItemsForProcessing: r.processing}
+	input.Items = &bind.Items{Kinds: []bind.ItemKind{{Inputs: form.inputs}}, MaxItemsForProcessing: new(r.processing)}
 	input.Wire = reflect.TypeFor[[]any]()
-	if r.related == nil {
+	switch {
+	case r.joinRows != nil:
+		found, err := r.joinRows.relation(probe)
+		if err != nil {
+			return schema.Component{}, nil, err
+		}
+		input.JoinRows = &bind.JoinRows{Relation: found, Key: r.joinRows.column, Item: item}
+	case r.related == nil:
 		input.Dehydrate = dehydrateItems(column.Type, item, nil)
 		input.EditableFor = itemsEditableFor(input.EditableFor, form.inputs)
-	} else {
+	default:
 		input.Dehydrate = dehydrateRecords
 		input.Children, err = r.children(probe, itemProbe, form)
 		if err != nil {
@@ -537,21 +522,22 @@ func (r *Repeater) requestOwnProps() func(ctx context.Context) (map[string]any, 
 }
 
 func (r *Repeater) checkCounts(name string) error {
-	if r.maxItems > 0 && max(r.minItems, r.defaultItems) > r.maxItems {
-		return fmt.Errorf("the %s repeater starts with %d items, but holds at most %d", name, max(r.minItems, r.defaultItems), r.maxItems)
+	starts := max(optional.Value(r.minItems), optional.Value(r.defaultItems))
+	if r.maxItems != nil && starts > *r.maxItems {
+		return fmt.Errorf("the %s repeater starts with %d items, but holds at most %d", name, starts, *r.maxItems)
 	}
 
 	return nil
 }
 
 type listFlags struct {
-	addBetween, withoutAdding, withoutDeleting, withoutReordering, reorderableWithButtons **bool
-	requiresDeleteConfirmation, cloneable, collapsible, collapsed                         **bool
+	addBetween, withoutAdding, withoutDeleting, withoutReordering, withoutReorderingButtons **bool
+	requiresDeleteConfirmation, cloneable, collapsible, collapsed                           **bool
 }
 
 func (l list) flags(into *listFlags) {
 	setFlags(map[**bool]bool{
-		into.addBetween: l.addBetween, into.reorderableWithButtons: l.reorderableWithButtons,
+		into.addBetween: l.addBetween, into.withoutReorderingButtons: l.withoutReorderingButtons,
 		into.requiresDeleteConfirmation: l.requiresDeleteConfirmation, into.cloneable: l.cloneable,
 		into.collapsible: l.collapsible, into.collapsed: l.collapsed,
 		into.withoutAdding: l.withoutAdding, into.withoutDeleting: l.withoutDeleting,
@@ -643,8 +629,7 @@ type TableColumn struct {
 	labelKey *i18n.Label
 }
 
-// NewTableColumn returns a column headed label: words, or a catalog's label,
-// which reads in the request's locale.
+// NewTableColumn returns a column headed label.
 func NewTableColumn[T i18n.Words](label T) *TableColumn {
 	words, key := messages.WordsOf(label)
 

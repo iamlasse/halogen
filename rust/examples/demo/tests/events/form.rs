@@ -369,12 +369,9 @@ async fn the_stream_key_never_reaches_the_browser(app: Application) -> laravel::
         Some("live_rotated")
     );
     assert_write_event::<RecordUpdated>(&events, |event| {
-        event.changes.contains(&FieldChange {
-            field: "stream_key".into(),
-            label: None,
-            old: json!(MASKED),
-            new: json!(MASKED),
-        })
+        event
+            .changes
+            .contains(&FieldChange::new("stream_key", json!(MASKED), json!(MASKED)))
     });
     Ok(())
 }
@@ -421,7 +418,7 @@ async fn the_community_team_organises_meetups_and_everyone_reads_them(app: Appli
             .with_cookies_from(&refused)
             .await
             .assert_halogen()
-            .assert_notified(Status::Danger, "The community team organises meetups.");
+            .assert_notified(Status::Danger, "The community team organises meetups");
     }
     assert_eq!(Meetup::find_or_fail(saved.id).await?.title, "Rust Hanoi");
     Ok(())

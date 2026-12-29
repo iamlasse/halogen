@@ -80,13 +80,20 @@ func (m *makeThemeCommand) Run(ctx context.Context, c *console.Console) error {
 	if err != nil {
 		return err
 	}
-	build := "npx @tailwindcss/cli -i " + themeEntry + " -o " + themeOutput + " --minify"
-	theme := renderStub(stub, map[string]string{"stylesheet": renderer.Bundle().Stylesheet, "build": build})
+	theme := renderStub(stub, map[string]string{"stylesheet": renderer.Bundle().Stylesheet, "build": "npm run build:halogen-theme"})
 	if err := create(filepath.Join(base, themeEntry), []byte(theme)); err != nil {
 		return err
 	}
 	c.Successf("Theme created at `%s`.", themeEntry)
-	c.Infof("Install Tailwind beside the renderer's package, then compile the theme into the public directory: `npm install --save-dev tailwindcss @tailwindcss/cli %s && %s`.", renderer.Bundle().Package, build)
+	build := "tailwindcss -i " + themeEntry + " -o " + themeOutput
+	scripts := packageScripts{
+		scripts:  [][2]string{{"build:halogen-theme", build + " --minify"}, {"watch:halogen-theme", build + " --watch"}},
+		build:    "build:halogen-theme",
+		packages: []string{"tailwindcss", "@tailwindcss/cli", renderer.Bundle().Package},
+	}
+	if err := scripts.write(c, base); err != nil {
+		return err
+	}
 	c.Infof("Load it with `.Theme(%q)` on the panel.", themeURL)
 
 	return nil
@@ -159,16 +166,21 @@ func (m *makeThemeCommand) makeModule(c *console.Console, base, name string, ren
 		"repository_json": "\n    \"repository\": \"" + m.repository + "\",",
 		"stylesheet":      renderer.Bundle().Stylesheet,
 		"renderers":       "",
+		"repository_url":  "https://" + repositoryPath,
+		"advisory_check":  "",
 		"mode":            "\n      mode: theme",
 	}
 	addRequirement(values)
 	if err := addParts(base, values, map[string][]string{
-		"frontend":               {"plugin/readme.theme.md.stub"},
-		"copies":                 {"plugin/theme.package.copy.json.stub"},
-		"compatibility_editions": {"plugin.module.compatibility.yml.stub"},
-		"dependabot_editions":    uiDependabot,
-		"release_checks":         {"plugin.module.release.check.yml.stub", "plugin/theme.release.check.yml.stub"},
-		"release_jobs":           {"plugin.module.release.yml.stub", "plugin/theme.release.yml.stub"},
+		"frontend":                   {"plugin/contributing.theme.md.stub"},
+		"contributing_tests":         {"plugin.module.contributing.md.stub"},
+		"contributing_release":       {"plugin.module.contributing.release.md.stub", "plugin/theme.contributing.release.md.stub"},
+		"contributing_first_release": {"plugin.module.contributing.first-release.md.stub", "plugin/theme.contributing.first-release.md.stub"},
+		"copies":                     {"plugin/theme.package.copy.json.stub"},
+		"compatibility_languages":    {"plugin.module.compatibility.yml.stub"},
+		"dependabot_languages":       uiDependabot,
+		"release_checks":             {"plugin.module.release.check.yml.stub", "plugin/theme.release.check.yml.stub"},
+		"release_jobs":               {"plugin.module.release.yml.stub", "plugin/theme.release.yml.stub"},
 	}); err != nil {
 		return err
 	}
@@ -177,7 +189,7 @@ func (m *makeThemeCommand) makeModule(c *console.Console, base, name string, ren
 	}
 	c.Infof("Resolve the module's dependencies: `cd %s/go && go mod tidy`.", root)
 	c.Infof("Use it in the application with `go get %s`, or while you develop it, `go mod edit -replace %s=./%s/go` and `go mod tidy`.", modulePath, modulePath, root)
-	c.Warnf("Publish %s from %s, where its workflows run. A tag vX.Y.Z there releases every edition, the Go module by a tag go/vX.Y.Z of its own, and the npm package, whose first version goes out by hand.", root, m.repository)
+	c.Warnf("Publish %s from %s, where its workflows run. A tag vX.Y.Z there releases every language's package, the Go module by a tag go/vX.Y.Z of its own, and the npm package, whose first version goes out by hand.", root, m.repository)
 
 	return nil
 }

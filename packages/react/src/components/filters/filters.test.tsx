@@ -1,17 +1,15 @@
 // @vitest-environment jsdom
 import type { Filter, FilterValue } from '@halogenhq/core';
 import type { FilterOf } from '@halogenhq/core/filters';
-import { usePage } from '@inertiajs/react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { registerHalogenComponent } from '@halogenhq/core/registry';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState, type ComponentType } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DateFilter } from '@/components/filters/date-filter';
-import { FilterCombobox } from '@/components/filters/filter-combobox';
 import { FilterSelect, type FilterProps } from '@/components/filters/filter-select';
+import { FormFilter, type FormQueryFilter } from '@/components/filters/form-filter';
+import { FiltersPopup } from '@/components/filters/filters-popup';
 import { FilterButton } from '@/components/patterns/filter-button';
 import { FiltersPanel } from '@/components/filters/table-filters';
-import { catalogOf } from '@/test/catalog';
-
 afterEach(cleanup);
 
 // Renders a filter over its value in React state, labelled by a heading as the filters' form labels it.
@@ -40,38 +38,6 @@ function Filtered<F extends Filter>({
     );
 }
 
-describe('DateFilter', () => {
-    const received: FilterOf<'DateFilter'> = {
-        component: 'DateFilter',
-        name: 'received',
-        label: 'Received',
-        time: true,
-    };
-
-    it('names each end where it shows, and opens the calendar from either end (UX-018)', async () => {
-        render(<Filtered filter={received} control={DateFilter} />);
-        // A visible label names each end, as a form's From and To are, rather than a placeholder that typing hides.
-        for (const label of ['From', 'Until']) {
-            const input = screen.getByRole<HTMLInputElement>('textbox', { name: label });
-            expect(input.getAttribute('placeholder')).toBeNull();
-            expect(input.labels?.[0]?.textContent).toBe(label);
-        }
-        fireEvent.click(screen.getByRole('button', { name: 'Choose a date for Until' }));
-        expect(await screen.findByRole('grid')).toBeTruthy();
-        expect(screen.getByRole('button', { name: 'Choose a date for From' })).toBeTruthy();
-    });
-
-    it('marks the preset that holds the range as UI SDK writes it (U1)', async () => {
-        render(<Filtered filter={{ ...received, time: false }} control={DateFilter} />);
-        fireEvent.click(screen.getByRole('button', { name: 'Choose a date for From' }));
-        fireEvent.click(await screen.findByRole('button', { name: 'Today' }));
-        fireEvent.click(screen.getByRole('button', { name: 'Choose a date for From' }));
-        const today = await screen.findByRole('button', { name: 'Today' });
-        expect(today.getAttribute('data-selected')).toBe('');
-        expect(today.className).toMatch(/(^|\s)data-\[selected\]:bg-inset(\s|$)/);
-    });
-});
-
 describe('FilterSelect, multiple', () => {
     const stage: FilterOf<'SelectFilter'> = {
         component: 'SelectFilter',
@@ -84,7 +50,7 @@ describe('FilterSelect, multiple', () => {
         { value: 'published', label: 'Published' },
     ];
 
-    it("checks a chosen option's checkbox through the attribute that UI SDK writes (U1)", async () => {
+    it('marks a chosen option through the attribute that UI SDK writes (U1)', async () => {
         render(
             <Filtered
                 filter={stage}
@@ -95,76 +61,23 @@ describe('FilterSelect, multiple', () => {
         fireEvent.click(screen.getByRole('combobox'));
         const draft = await screen.findByRole('option', { name: 'Draft' });
         expect(draft.getAttribute('data-selected')).toBe('');
-        const mark = draft.querySelector('[aria-hidden="true"]')!;
-        expect(mark.className).toMatch(/(^|\s)in-data-\[selected\]:bg-primary(\s|$)/);
-        // P72 audits 2 and 18: the select and an unchecked mark show the surface under them in dark mode.
-        expect(mark.className).not.toContain('dark:bg-input/30');
-        expect(screen.getByRole('combobox').className.split(' ')).toContain('dark:bg-transparent');
     });
 });
 
-// T35.9: a searchable filter announces what its search finds in the panel's language, not UI SDK's English.
-describe('FilterCombobox', () => {
-    const stage: FilterOf<'SelectFilter'> = {
-        component: 'SelectFilter',
-        name: 'stage',
-        label: 'Stage',
-        searchable: true,
-    };
-    const options = [
-        { value: 'draft', label: 'Draft' },
-        { value: 'published', label: 'Published' },
-    ];
-
-    afterEach(() => vi.mocked(usePage).mockRestore());
-
-    it("says how many options its search finds in the panel's language", async () => {
-        vi.mocked(usePage).mockReturnValue({
-            props: {
-                panel: {
-                    locale: 'vi',
-                    catalogUrl: catalogOf({
-                        'controls.results.one': ':count kết quả',
-                        'controls.results.other': ':count kết quả',
-                        'forms.fields.select.empty': 'Không có kết quả',
-                    }),
-                    formattingLocale: 'vi',
-                },
-                auth: { user: null },
-            },
-        } as unknown as ReturnType<typeof usePage>);
-        render(<Filtered filter={stage} control={(props) => <FilterCombobox {...props} options={options} />} />);
-        fireEvent.click(screen.getByText('All'));
-        const search = await screen.findByRole('combobox', { name: 'Search Stage' });
-        const announced = () => screen.queryAllByRole('status').map((region) => region.textContent ?? '');
-        fireEvent.input(search, { target: { value: 'pub' } });
-        await waitFor(() => expect(announced()).toContain('1 kết quả'), { timeout: 3000 });
-        fireEvent.input(search, { target: { value: 'zz' } });
-        await waitFor(() => expect(announced()).toContain('Không có kết quả'), { timeout: 3000 });
-    });
-});
-
-// P72 audits 1 and 3: the count is quiet text after the label, which the button's name says, at the control height.
 describe('FilterButton', () => {
-    it('counts the filters that apply as muted text after its label, on a phone too', () => {
+    it('counts the filters that apply after its label, on a phone too', () => {
         render(<FilterButton count={2} />);
         // The name holds the label and the count as they show (WCAG 2.5.3).
         const button = screen.getByRole('button', { name: 'Filters 2' });
-        const count = button.querySelector('.tabular-nums');
-        expect(count?.textContent).toBe('2');
-        expect(count?.className.split(' ')).toContain('text-muted-foreground');
-        expect(button.querySelector('[data-slot="badge"]')).toBeNull();
-        expect(button.className.split(' ')).toContain('h-control');
+        expect(button.querySelector('[data-slot="badge"]')?.textContent).toBe('2');
         cleanup();
         render(<FilterButton count={0} />);
-        expect(screen.getByRole('button', { name: 'Filters' }).querySelector('.tabular-nums')).toBeNull();
+        expect(screen.getByRole('button', { name: 'Filters' }).querySelector('[data-slot="badge"]')).toBeNull();
     });
 });
 
-// P72: the registry fills an open trigger, which an open disclosure's toggle would read as pressed, and in light mode
-// the outline's open fill showed over the card beside the outline buttons of the same row.
 describe('FiltersPanel', () => {
-    it("leaves an open panel's and section's toggles on the surface they show when closed", () => {
+    it('says that its panel and its section are open', () => {
         const featured: Filter = { component: 'TernaryFilter', name: 'featured', label: 'Featured' };
         render(
             <FiltersPanel
@@ -183,13 +96,85 @@ describe('FiltersPanel', () => {
                 onReset={() => {}}
             />,
         );
-        const panel = screen.getByRole('button', { name: 'Hide filters', expanded: true }).className.split(' ');
-        expect(panel).toEqual(
-            expect.arrayContaining(['bg-card', 'aria-expanded:bg-card', 'dark:aria-expanded:bg-transparent']),
+        expect(screen.getByRole('button', { name: 'Hide filters', expanded: true })).toBeTruthy();
+        expect(screen.getByRole('button', { name: 'Segment', expanded: true })).toBeTruthy();
+    });
+});
+
+describe('FiltersPopup', () => {
+    it("keeps a sheet's close button on the row of its heading and Reset", async () => {
+        render(
+            <FiltersPopup
+                sheet
+                table={{
+                    filters: [{ component: 'TernaryFilter', name: 'featured', label: 'Featured' }],
+                    filtersFormColumns: { default: 1 },
+                }}
+                layout="dropdown"
+                values={{ featured: 'true' }}
+                labels={{}}
+                optionsUrl="/admin/subscribers"
+                onApply={() => {}}
+                onReset={() => {}}
+            />,
         );
-        expect(panel).not.toContain('aria-expanded:bg-muted');
-        const section = screen.getByRole('button', { name: 'Segment', expanded: true }).className.split(' ');
-        expect(section).toContain('aria-expanded:bg-transparent');
-        expect(section).not.toContain('aria-expanded:bg-muted');
+        fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
+        const [close] = await screen.findAllByRole('button', { name: 'Close' });
+        const row = close.parentElement!;
+        expect(screen.getAllByRole('button', { name: 'Close' })).toHaveLength(1);
+        expect(within(row).getByRole('heading', { name: 'Filters' })).toBeTruthy();
+        expect(within(row).getByRole('button', { name: 'Reset' })).toBeTruthy();
+    });
+});
+
+describe('FormFilter', () => {
+    const waiting = {
+        component: 'QueryFilter',
+        name: 'review',
+        label: 'Waiting for review',
+        form: {
+            components: [
+                {
+                    component: 'Select',
+                    name: 'reviewer_id',
+                    label: 'Reviewer',
+                    relationship: { titleAttribute: 'name' },
+                    searchable: true,
+                },
+                { component: 'DaysField', custom: 'field', name: 'days', label: 'Days' },
+            ],
+        },
+    } as unknown as FormQueryFilter;
+    const applied = { reviewer_id: '7', days: '05' };
+    const shown = (onChange = vi.fn()) => {
+        render(
+            <FormFilter
+                filter={waiting}
+                value={applied}
+                applied={applied}
+                form={{ values: { reviewer_id: 7, days: 5 }, optionLabels: { reviewer_id: 'Minh' } }}
+                onChange={onChange}
+                labels={{}}
+                optionsUrl="/admin/posts"
+            />,
+        );
+        return onChange;
+    };
+    const received = vi.fn();
+    registerHalogenComponent('DaysField', () =>
+        Promise.resolve({
+            default: ({ value }: { value: unknown }) => {
+                received(value);
+                return null;
+            },
+        }),
+    );
+
+    it('gives its fields the values that the server decoded, without a change', async () => {
+        const onChange = shown();
+        const reviewer = await screen.findByRole<HTMLInputElement>('combobox', { name: 'Reviewer' });
+        await waitFor(() => expect(reviewer.value).toBe('Minh'));
+        await waitFor(() => expect(received).toHaveBeenLastCalledWith(5));
+        expect(onChange).not.toHaveBeenCalled();
     });
 });

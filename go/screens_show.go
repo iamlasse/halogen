@@ -4,8 +4,10 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,7 +15,9 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/assistant"
+	"halogenhq.dev/halogen/internal/assistantstream"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/contract"
 	"halogenhq.dev/halogen/internal/pages"
 	"halogenhq.dev/halogen/internal/testhook"
 	"halogenhq.dev/halogen/schema"
@@ -21,55 +25,74 @@ import (
 
 const showScreen = "show-screen"
 
-// The screen as show-screen takes it, with the parts' members side by side, which the server checks by each part's type.
-var screenParameters = jsontext.Value(`{"type":"object","additionalProperties":false,"required":["title","parts"],"properties":{` +
-	`"title":{"type":"string","minLength":1,"maxLength":120},` +
-	`"description":{"type":"string","maxLength":500},` +
-	`"parts":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","required":["type"],"properties":{` +
-	`"type":{"enum":["table","stats","chart","record","widget","text"]},` +
-	`"width":{"enum":["full","half","third"]},` +
-	`"heading":{"type":"string","maxLength":120},` +
-	`"resource":{"type":"string","description":"A resource's slug, from describe-resources."},` +
-	`"parent":{"type":"string","description":"For a nested resource, the key of the parent record."},` +
-	`"read":{"type":"string","description":"One of the list's tabs or lenses, by name."},` +
-	`"search":{"type":"string","maxLength":1000},` +
-	`"filters":{"type":"object","description":"Values by filter name, as list-records takes them."},` +
-	`"sort":{"type":"string","description":"A table's columns apart by commas, each after a - for a descending order."},` +
-	`"group":{"type":"string"},` +
-	`"columns":{"type":"array","items":{"type":"string"},"minItems":1,"description":"A table's columns, the list's own unless set."},` +
-	`"per_page":{"type":"integer","minimum":1,"maximum":50},` +
-	`"stats":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","required":["label","resource","aggregate"],"properties":{` +
-	`"label":{"type":"string","minLength":1,"maxLength":120},"resource":{"type":"string"},"parent":{"type":"string"},"read":{"type":"string"},` +
-	`"search":{"type":"string","maxLength":1000},"filters":{"type":"object"},"aggregate":{"enum":["count","sum","avg","min","max"]},` +
-	`"column":{"type":"string"},"date":{"type":"string"},"days":{"type":"integer","minimum":1,"maximum":366}}}},` +
-	`"chart":{"enum":["line","bar","area","pie"]},` +
-	`"aggregate":{"enum":["count","sum","avg","min","max"]},` +
-	`"column":{"type":"string","description":"The number column that sum, avg, min and max compute over. count takes none."},` +
-	`"date":{"type":"string","description":"A chart's date column, bucketed by interval over the last buckets."},` +
-	`"interval":{"enum":["day","week","month","year"]},` +
-	`"last":{"type":"integer","minimum":1,"maximum":366},` +
-	`"by":{"type":"string","description":"A chart's column whose values name a group each, in place of date."},` +
-	`"key":{"type":"string","description":"A record's key."},` +
-	`"widget":{"type":"string","description":"A widget that the panel offers, by name, with its filters' values in filters."},` +
-	`"text":{"type":"string","minLength":1,"maxLength":5000,"description":"A text's Markdown."}}}}}}`)
+// screenTool is show-screen, which every run lists, with the widgets that the panel offers. Its parts' members lie side by
+// side, in few of the model's tokens, and the server checks each part by its type.
+func screenTool(offered []bind.Widget) (assistant.ToolDefinition, error) {
+	parameters, err := json.Marshal(screenInput(offered), json.Deterministic(true))
 
-// screenTool is show-screen, which every run lists, with the widgets that the panel offers.
-func screenTool(offered []bind.Widget) assistant.ToolDefinition {
-	description := "Shows the user a screen of up to 12 parts, each a table, a row of stats, a chart, a record, a widget or a text, over the resources that describe-resources lists. " +
-		"A part carries a query, never data: a resource with its read, search and filters as list-records takes them, an aggregate (count, sum, avg, min or max) and its number column, " +
-		"and for a chart either a date column with an interval and how many buckets, or a column to group `by`. The answer gives each part's figures as the user sees them: quote those."
-	if len(offered) > 0 {
-		names := make([]string, len(offered))
-		for i, widget := range offered {
-			names[i] = "`" + widget.Name + "`"
-		}
-		description += " The widgets that a widget part shows: " + strings.Join(names, ", ") + "."
-	}
-
-	return assistant.ToolDefinition{
-		Name: showScreen, Parameters: screenParameters, Description: description,
-	}
+	return assistant.ToolDefinition{Name: showScreen, Parameters: parameters, Description: showScreenDescription}, err
 }
+
+type toolSchema = map[string]any
+
+func screenInput(offered []bind.Widget) toolSchema {
+	object := func(required []string, properties toolSchema) toolSchema {
+		return toolSchema{"type": "object", "required": required, "additionalProperties": false, "properties": properties}
+	}
+	words := func(least, most int) toolSchema {
+		described := toolSchema{"type": "string", "maxLength": most}
+		if least > 0 {
+			described["minLength"] = least
+		}
+
+		return described
+	}
+	text, key := toolSchema{"type": "string"}, toolSchema{"type": []string{"string", "integer"}}
+	days := toolSchema{"type": "integer", "minimum": 1, "maximum": 366}
+	aggregate := toolSchema{"enum": []schema.ScreenAggregate{schema.ScreenAggregateCount, schema.ScreenAggregateSum, schema.ScreenAggregateAvg, schema.ScreenAggregateMin, schema.ScreenAggregateMax}}
+	query := toolSchema{"resource": text, "parent": key, "tab": text, "lens": text, "search": words(0, 1000), "filters": toolSchema{"type": "object"}}
+	stat := toolSchema{"label": words(1, 120), "aggregate": aggregate, "column": text, "date": text, "days": days}
+	maps.Copy(stat, query)
+	kinds := []schema.ScreenPartKind{schema.ScreenPartKindTable, schema.ScreenPartKindStats, schema.ScreenPartKindChart, schema.ScreenPartKindRecord, schema.ScreenPartKindText}
+	part := toolSchema{
+		"width":     toolSchema{"enum": []schema.ScreenPartWidth{schema.ScreenPartWidthFull, schema.ScreenPartWidthHalf, schema.ScreenPartWidthThird}},
+		"heading":   words(0, 120),
+		"sort":      text,
+		"group":     text,
+		"columns":   toolSchema{"type": "array", "minItems": 1, "items": text},
+		"per_page":  toolSchema{"type": "integer", "minimum": 1, "maximum": maxExposedPage},
+		"stats":     toolSchema{"type": "array", "minItems": 1, "maxItems": 6, "items": object([]string{"label", "resource", "aggregate"}, stat)},
+		"chart":     toolSchema{"enum": []schema.ScreenChartType{schema.ScreenChartTypeLine, schema.ScreenChartTypeBar, schema.ScreenChartTypeArea, schema.ScreenChartTypePie}},
+		"aggregate": aggregate,
+		"column":    text,
+		"date":      text,
+		"interval":  toolSchema{"enum": []schema.ScreenInterval{schema.ScreenIntervalDay, schema.ScreenIntervalWeek, schema.ScreenIntervalMonth, schema.ScreenIntervalYear}},
+		"last":      days,
+		"by":        text,
+		"key":       key,
+		"text":      words(1, 5000),
+	}
+	maps.Copy(part, query)
+	if len(offered) > 0 {
+		kinds = append(kinds, schema.ScreenPartKindWidget)
+		part["widget"] = toolSchema{"enum": namesOf(offered, func(widget bind.Widget) string { return widget.Name })}
+	}
+	part["type"] = toolSchema{"enum": kinds}
+
+	return object([]string{"title", "parts"}, toolSchema{
+		"title": words(1, 120), "description": words(0, 500),
+		"parts": toolSchema{"type": "array", "minItems": 1, "maxItems": 12, "items": object([]string{"type"}, part)},
+	})
+}
+
+const showScreenDescription = "Shows the user a screen of tables, figures, charts, records, texts and the panel's widgets. " +
+	"A part carries a query, never data: a `resource` with what its list takes, as describe-resources gives it. " +
+	"The panel reads each part as the user and answers with the figures that the screen shows, which you quote as they are. " +
+	"`column` is what every `aggregate` but `count` computes over. " +
+	"A stat with a `date` column covers its last `days`. " +
+	"A chart takes either a `date` column, with an `interval` and how many of them in `last`, or a column to group `by`. " +
+	"A record takes its `key`, and a text its Markdown in `text`. " +
+	"A fault names its path, such as `parts[1].date`: correct that part and show the screen again."
 
 // screenFault is a fault of a screen, which the model corrects by its path.
 type screenFault struct {
@@ -172,17 +195,16 @@ func (x *run) showScreen(call assistant.ToolCall) assistant.ContentPart {
 			answer.Parts[i], err = shown(answer.Parts[i].Path, part.view.Type, data)
 		}
 		if err != nil {
-			refusal, ok := toolErrorOf(x.r, err)
-			if !ok {
-				refusal = newToolError("failed", "The tool failed.")
-			}
-			return x.refused(call, refusal)
+			return x.refused(call, x.refusal(err))
 		}
 	}
 	output, _ := json.Marshal(schema.ToolOutput{Screen: &schema.ScreenOutput{Screen: view}})
-	// The row holds the call before the browser reads its output, which asks for the screen's parts from any server.
+	// The row holds the call's output before the browser reads it, since the screen's parts, which the browser asks for
+	// from any server, answer only a call that showed its screen.
+	event := assistantstream.Event{Event: "output", ToolCallID: call.ID, Output: output}
+	x.keep(event)
 	x.write(x.r)
-	x.emit(runEvent{Event: "output", ToolCallID: call.ID, Output: output})
+	x.live.publish(event, false)
 	value, _ := json.Marshal(answer)
 
 	return assistant.ToolResult{ID: call.ID, Name: call.Name, Output: string(value)}
@@ -204,8 +226,8 @@ func (p *panel) callScreen(r *web.Request) (schema.Screen, string, error) {
 	return screen, conversation.ID, err
 }
 
-// calledScreen is the screen that the call called of the conversation conversation composed, which the caller found
-// as the user's, or a 404.
+// calledScreen is the screen that the call called of the conversation conversation showed the user, which the caller
+// found as the user's, or a 404: a call that was refused, or that its run never got to, showed none.
 func (p *panel) calledScreen(r *web.Request, conversation, called string) (schema.Screen, error) {
 	messages, err := p.ai.conversations.Messages(r, conversation, shownMessages)
 	if err != nil {
@@ -214,6 +236,9 @@ func (p *panel) calledScreen(r *web.Request, conversation, called string) (schem
 	for _, message := range messages {
 		var steps runSteps
 		if len(message.Steps) == 0 || json.Unmarshal(message.Steps, &steps) != nil {
+			continue
+		}
+		if !slices.ContainsFunc(steps.Events, func(event assistantstream.Event) bool { return event.Event == "output" && event.ToolCallID == called }) {
 			continue
 		}
 		for _, step := range steps.Messages {
@@ -227,6 +252,17 @@ func (p *panel) calledScreen(r *web.Request, conversation, called string) (schem
 	}
 
 	return schema.Screen{}, web.Errorf(http.StatusNotFound, "Not Found")
+}
+
+// askedPart is the part of screen that the route's index names, which only a screen within its contract has, as its
+// whole page reads it.
+func askedPart(r *web.Request, screen schema.Screen) (schema.ScreenPart, bool) {
+	index, err := strconv.Atoi(r.PathValue("part"))
+	if err != nil || index < 0 || index >= len(screen.Parts) || len(contractFaults(r, contract.DefinitionScreen, screen, "screen")) > 0 {
+		return schema.ScreenPart{}, false
+	}
+
+	return screen.Parts[index], true
 }
 
 // showCallScreen answers a call's screen as a page, as the user sees it now.
@@ -261,12 +297,12 @@ func (p *panel) showCallScreenPart(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	index, err := strconv.Atoi(r.PathValue("part"))
-	if err != nil || index < 0 || index >= len(screen.Parts) {
+	asked, ok := askedPart(r, screen)
+	if !ok {
 		return web.Abort(http.StatusNotFound)
 	}
 	toolbox := p.screenToolbox(r, "assistant:"+conversation)
-	part := toolbox.resolvePart(r, screen.Parts[index])
+	part := toolbox.resolvePart(r, asked)
 	if len(part.faults) > 0 || part.data == nil {
 		return web.Abort(http.StatusNotFound)
 	}

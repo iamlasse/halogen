@@ -1,20 +1,23 @@
 use std::any::type_name;
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use laravel::model::{JoinRow, JoinValues};
 use laravel::validation::InvalidInput;
 use schemars::Schema;
 use serde_json::{Value, json};
 
 use super::checkbox_list::CheckboxList;
 use super::select::{Select, SelectSpec, as_text};
+use crate::ModelResource;
 use crate::form::Wording;
+use crate::form::field::PivotData;
 use crate::form::json_schema::{array_of, schema};
 use crate::form::with_attribute;
-use crate::form::{Field, Form, FormSpec, FormValue, List};
+use crate::form::{Form, FormSpec, FormValue, List};
 use crate::model_column::{ChoosesOne, HasKey, HasQuery, HasRelation, KeyOf, ModelColumn, Searchable};
 use crate::resource::RecordOptions;
 use crate::schema::SelectOption;
-use crate::{ModelResource, Resource};
 
 /// How many records a relationship select's search returns at most.
 pub const OPTIONS_LIMIT: u64 = 50;
@@ -83,12 +86,43 @@ impl<M> Select<M, RelatedKeys> {
     }
 }
 
+impl<M, R> Select<M, RelatedKeys, R> {
+    /// Writes `values` into the join row of each record that the select links, as the relation's
+    /// `sync` writes them: on the rows that a save adds and on those that it keeps. `values` are
+    /// those of the relation's `#[join_row]`, from `joined!` or the join row's `values()`:
+    ///
+    /// ```ignore
+    /// Select::belongs_to_many(Post::tags, Tag::name).pivot_data(joined!(PostTag { pinned: false }))
+    /// ```
+    ///
+    /// The panel fails to boot when the relation's join row isn't `J`.
+    pub fn pivot_data<J: JoinRow>(mut self, values: impl Into<JoinValues<J>>) -> Self {
+        self.spec.field.set_pivot_data(PivotData {
+            row: type_name::<J>(),
+            values: Arc::new(values.into()),
+        });
+        self
+    }
+}
+
 impl<M, V, R: HasQuery> Select<M, V, R> {
-    /// Narrows the records that the select offers, and that a write may choose, with `modify`, which
-    /// takes the query of the related model's records, in its resource's `query` scope, and the
-    /// panel's user, as in
-    /// `modify_query(|query, user: &User| query.filter(User::team_id.eq(user.team_id)))`. The
-    /// options keep their order by title after any order that `modify` gives.
+    /// Narrows the records that the select offers, and that a write may choose, with `scope`, which
+    /// takes the query of the related model's records, in its resource's `query` scope, as in
+    /// `scope(|query| query.filter(Category::archived.eq(false)))`. The options keep their order by
+    /// title after any order that `scope` gives.
+    /// Beside [`query_with`](Self::query_with), both apply, in the order of the calls.
+    pub fn scope<F>(mut self, scope: F) -> Self
+    where
+        F: Fn(R::Query) -> R::Query + Send + Sync + 'static,
+    {
+        self.spec.options_mut().set_scope(scope);
+        self
+    }
+
+    /// Narrows the records for the panel's user, as [`scope`](Self::scope) does for everyone, as in
+    /// `query_with(|query, user: &User| query.filter(User::team_id.eq(user.team_id)))`.
+    /// A guest is offered none, nor reads the label of the record that is chosen.
+    /// Beside [`scope`](Self::scope), both apply, in the order of the calls.
     pub fn query_with<U, F>(mut self, modify: F) -> Self
     where
         U: Send + Sync + 'static,
@@ -143,8 +177,9 @@ impl<M, V, R: HasQuery> Select<M, V, R> {
     /// Lets the user create a record of the related model in a modal, through the form of its
     /// resource in the panel, and chooses it. The select offers it to a user whom that resource's
     /// policy allows to `create`; the record is saved through the resource's write path, with its
-    /// validation, hooks and events, and labelled as the select labels its options. Only a resource's
-    /// form opens it: anywhere else, a relation manager's form included, it fails the boot.
+    /// validation, hooks and events, and labelled as the select labels its options. A resource's form,
+    /// a relation manager's and the modals of both's actions open it, from the items of a list too:
+    /// anywhere else, as on a page, it fails the boot.
     pub fn create_option_form(mut self) -> Self {
         self.spec.options_mut().set_create_option_form();
         self
@@ -153,7 +188,7 @@ impl<M, V, R: HasQuery> Select<M, V, R> {
     /// Lets the user create a record of the related model in a modal, as
     /// [`create_option_form`](Self::create_option_form) does, through the form that `form` builds
     /// in place of its resource's, as in
-    /// `create_option_form_with(|form: Form<Venue>| form.components((TextInput::new(Venue::name).required(),)))`.
+    /// `create_option_form_with(|form: Form<Venue>| form.components([TextInput::new(Venue::name).required()]))`.
     /// The record is saved through the related resource's write path, under its policy, with its
     /// hooks and events. The panel fails to boot when the form has a field that the resource's own
     /// form hasn't, or leaves out a column that a create needs.
@@ -163,9 +198,8 @@ impl<M, V, R: HasQuery> Select<M, V, R> {
     }
 
     /// Lets the user edit the chosen record of the related model in a modal, through the form of its
-    /// resource in the panel, under that resource's policy's `update`, and relabels it. Only a
-    /// resource's form opens it, as with [`create_option_form`](Self::create_option_form). A select
-    /// of several records, as [`belongs_to_many`](Select::belongs_to_many) gives, has no one record
+    /// resource in the panel, under that resource's policy's `update`, and relabels it. The forms that
+    /// open [`create_option_form`](Self::create_option_form) open it. A select of several records, as [`belongs_to_many`](Select::belongs_to_many) gives, has no one record
     /// to edit, so it doesn't compile there.
     pub fn edit_option_form(mut self) -> Self
     where
@@ -223,52 +257,6 @@ impl<M> CheckboxList<M, RelatedKeys> {
         T::Value: Searchable,
     {
         Self::for_relation(relation_name::<R>(), RecordOptions::new(title.name(), OPTIONS_LIMIT))
-    }
-}
-
-impl FormSpec {
-    /// The options of the relationship field `field` for `search`: the first page of the records of
-    /// `related`, its related model's resource, that the field offers, without the record whose
-    /// route key is `record` when the field ignores the record being edited. None when `field`
-    /// isn't a relationship field.
-    pub async fn relationship_options<U: Sync>(
-        &self,
-        user: &U,
-        field: &str,
-        related: &dyn Resource<U>,
-        search: Option<&str>,
-        record: Option<&str>,
-    ) -> laravel::Result<Vec<SelectOption>> {
-        let Some(options) = self.relationship(field) else {
-            return Ok(Vec::new());
-        };
-        let mut options = options.clone();
-        options.set_search(search);
-        options.set_except(record);
-        Ok(related.reads().record_options(user, &options).await?.into_items())
-    }
-
-    /// The options of the records of `related` whose keys are `values`, among those that the
-    /// relationship field `field` offers, which one `in (..)` query reads: for each value, in order,
-    /// its record's option, or none when there is no such record. Each is none when `field` isn't a
-    /// relationship field.
-    pub async fn relationship_options_for<U: Sync>(
-        &self,
-        user: &U,
-        field: &str,
-        related: &dyn Resource<U>,
-        values: &[Value],
-    ) -> laravel::Result<Vec<Option<SelectOption>>> {
-        match self.relationship(field) {
-            Some(options) => related.reads().record_options_for(user, options, values).await,
-            None => Ok(vec![None; values.len()]),
-        }
-    }
-
-    pub(crate) fn relationship(&self, field: &str) -> Option<&RecordOptions> {
-        self.fields()
-            .filter(|candidate| candidate.name() == field)
-            .find_map(Field::relationship)
     }
 }
 
@@ -368,7 +356,7 @@ mod tests {
 
     use super::*;
     use crate::ErasedRecord;
-    use crate::form::{FieldAccess, FormComponent, FormComponentSpec, Operation, SelectModals, TextInput};
+    use crate::form::{Field, FieldAccess, FormComponent, FormComponentSpec, Operation, SelectModals, TextInput};
     use crate::model_column::fixtures::{Post, Tag, User};
 
     fn schema<V: 'static, R: 'static>(select: &Select<Post, V, R>) -> Value {
@@ -397,6 +385,24 @@ mod tests {
         let ann = json!({ "id": 7, "name": "Ann" });
         let user = ErasedRecord::new("users", &User);
         assert_eq!(options.option(&user, &ann, "id").label, "Ann (ann@example.com)");
+
+        let scoped = Select::<Post, _, _>::relationship(Post::ID, User::NAME).scope(|mut query| {
+            query.push("authors".to_owned());
+            query
+        });
+        let scoped = scoped.spec.field.relationship().unwrap();
+        assert_eq!(scoped.modified(&1).unwrap(), ["authors"]);
+        let both = Select::<Post, _, _>::relationship(Post::ID, User::NAME)
+            .query_with(|mut query, user: &String| {
+                query.push(format!("team of {user}"));
+                query
+            })
+            .scope(|mut query| {
+                query.push("authors".to_owned());
+                query
+            });
+        let both = both.spec.field.relationship().unwrap();
+        assert_eq!(both.modified(&"ann".to_owned()).unwrap(), ["team of ann", "authors"]);
 
         let plain = Select::relationship(Post::ID, User::NAME);
         let plain = plain.spec.field.relationship().unwrap();
@@ -560,8 +566,8 @@ mod tests {
         let form = Form::<Post>::new().components((capped,));
         let three = Map::from_iter([("tags".to_owned(), json!(["1", "2", "3"]))]);
         assert!(form.spec.dehydrate(Operation::Edit, three.clone(), None).is_err());
-        let uncapped = Select::belongs_to_many(Post::tags, Tag::NAME).without_max_items_for_processing();
-        let form = Form::<Post>::new().components((uncapped,));
+        let raised = Select::belongs_to_many(Post::tags, Tag::NAME).max_items_for_processing(3);
+        let form = Form::<Post>::new().components((raised,));
         assert!(form.spec.dehydrate(Operation::Edit, three, None).is_ok());
     }
 }

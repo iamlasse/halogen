@@ -1,14 +1,10 @@
 import {
-    changeField,
     chosenOptionLabel,
-    descriptionId,
     errorId,
     fieldOptions,
-    hintId,
     isBuiltin,
-    isDisabled,
     isPresented,
-    leaveField,
+    optionParent,
     siblingChoices,
     unreachable,
     type Component,
@@ -16,40 +12,37 @@ import {
     type CustomField,
     type CustomFieldProps,
     type DateRangePicker,
-    type FieldBase,
+    type DateTimePicker,
     type FieldComponent,
     type FieldSnapshot,
     type FieldState,
-    type FileUrls,
     type FormField,
     type FormStore,
     type Operation,
     type OptionLabel,
     type OptionLabels,
     type SelectOption,
-    type UploadTarget,
 } from '@halogenhq/core';
+import { controlProps, isControlDisabled, onPage, showsReadOnly, hasRoomForLabel } from '@halogenhq/core/form-control';
 import type { PerSize } from '@halogenhq/core/grid';
-import { fieldUpload } from '@halogenhq/core/upload';
-import type { FormDataConvertible } from '@inertiajs/core';
-import { useMemo, type ReactNode } from 'react';
+import { fieldUpload, type FormFiles } from '@halogenhq/core/upload';
+import { useMemo, type CSSProperties, type ReactNode } from 'react';
 import { BrowserSuspense, Suspense } from '@/components/suspense';
 import * as checkbox from '@/components/fields/checkbox';
-import { FieldHeading, FieldHelperText, hasHelperText, hasHint } from '@/components/fields/field-label';
+import * as checkboxList from '@/components/fields/checkbox-list';
+import { FieldFrame } from '@/components/fields/field-frame';
+import { FieldHeading, FieldHelperText, useLabelInside } from '@/components/fields/field-label';
+import * as radio from '@/components/fields/radio';
 import * as textInput from '@/components/fields/text-input';
+import * as textarea from '@/components/fields/textarea';
 import * as toggle from '@/components/fields/toggle';
-import { chunks, valueChunk } from '@/components/form/form-chunks';
-import { ControlPlaceholder, RangeFieldPlaceholder } from '@/components/form/field-placeholder';
+import { chunks } from '@/components/form/form-chunks';
+import { ControlPlaceholder, FramedPlaceholder, RangeFieldPlaceholder } from '@/components/form/field-placeholder';
 import { HostComponent } from '@/components/host-component';
 import { Field, FieldError } from '@/components/ui/field';
 import { useFormField, useFormSelector } from '@/hooks/use-form-store';
-import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
 import { lazyExport } from '@/lib/lazy';
-
-// `target` is what the file fields upload for: a resource's form or a schema page's, or an action's modal. `urls` show
-// the record's files and `downloadUrls` download them, by field path.
-export type FormFiles = { target: UploadTarget; urls?: FileUrls; downloadUrls?: FileUrls };
 
 // The same object for as long as the form draws the same things, so that only what follows a value draws again with it.
 export type FormContext = {
@@ -65,7 +58,7 @@ export type FormContext = {
     // By the entry's name.
     entryUrls: Record<string, string>;
     columns: PerSize<number>;
-    // A relationship select that ignores the record being edited leaves it out.
+    // The record that the form edits, which every request of a field names.
     recordKey?: string;
     files?: FormFiles;
     // Starts the ids of the controls: a repeater item's path, such as `members.0.`.
@@ -80,22 +73,23 @@ export type FormContext = {
     nested?: boolean;
     // Each label of fields fused into one control is for screen readers alone.
     fused?: boolean;
+    labelLinks?: Record<string, ReactNode>;
     // In a grid of their own `columns`, one column each.
     renderItems: (components: Component[], columns: PerSize<number>, context: FormContext) => ReactNode;
 };
 
-const TextareaField = lazyExport(chunks.Textarea, 'TextareaField');
 const SelectField = lazyExport(chunks.Select, 'SelectField');
 const TreeSelectField = lazyExport(chunks.TreeSelect, 'TreeSelectField');
 const DateTimePickerField = lazyExport(chunks.DateTimePicker, 'DateTimePickerField');
+const SharedZoneField = lazyExport(chunks.DateTimePicker, 'SharedZoneField');
 const DateRangePickerField = lazyExport(chunks.DateRangePicker, 'DateRangePickerField');
 const TimePickerField = lazyExport(chunks.TimePicker, 'TimePickerField');
-const CheckboxListField = lazyExport(chunks.CheckboxList, 'CheckboxListField');
-const RadioField = lazyExport(chunks.Radio, 'RadioField');
 const ToggleButtonsField = lazyExport(chunks.ToggleButtons, 'ToggleButtonsField');
 const TagsInputField = lazyExport(chunks.TagsInput, 'TagsInputField');
 const KeyValueField = lazyExport(chunks.KeyValue, 'KeyValueField');
 const ColorPickerField = lazyExport(chunks.ColorPicker, 'ColorPickerField');
+const IconPickerField = lazyExport(chunks.IconPicker, 'IconPickerField');
+const PhoneInputField = lazyExport(chunks.PhoneInput, 'PhoneInputField');
 const OneTimeCodeInputField = lazyExport(chunks.OneTimeCodeInput, 'OneTimeCodeInputField');
 const SliderField = lazyExport(chunks.Slider, 'SliderField');
 const FileUploadField = lazyExport(chunks.FileUpload, 'FileUploadField');
@@ -104,7 +98,7 @@ const BuilderField = lazyExport(chunks.Builder, 'BuilderField');
 const RichEditorField = lazyExport(chunks.RichEditor, 'RichEditorField');
 const MarkdownEditorField = lazyExport(chunks.MarkdownEditor, 'MarkdownEditorField');
 const CodeEditorField = lazyExport(chunks.CodeEditor, 'CodeEditorField');
-const FieldValue = lazyExport(valueChunk, 'FieldValue');
+const FieldValue = lazyExport(chunks.value, 'FieldValue');
 
 // Each end is a field of the store, which writes its own column and shows its own error.
 export function RangeField({ component, context }: { component: DateRangePicker; context: FormContext }) {
@@ -117,6 +111,31 @@ export function RangeField({ component, context }: { component: DateRangePicker;
         <Suspense fallback={<RangeFieldPlaceholder component={component} />}>
             <DateRangePickerField component={component} start={startEnd} end={endEnd} />
         </Suspense>
+    );
+}
+
+// The one zone of several date and time inputs, which hides once all of them do.
+export function ZoneItem({
+    id,
+    inputs,
+    context: { store },
+    className,
+    style,
+}: {
+    id: string;
+    inputs: DateTimePicker[];
+    context: FormContext;
+    className?: string;
+    style?: CSSProperties;
+}) {
+    const values = useFormSelector(store, (form) => inputs.map(({ name }) => form.values[name]));
+    const hidden = useFormSelector(store, (_, shown) => inputs.every(({ name }) => shown.getField(name).state.hidden));
+    return (
+        <div hidden={hidden} className={className} style={style}>
+            <Suspense fallback={null}>
+                <SharedZoneField id={id} inputs={inputs} values={values} />
+            </Suspense>
+        </div>
     );
 }
 
@@ -141,29 +160,60 @@ type BuiltinFieldProps = {
     context: FormContext;
 };
 
-// Holds its place with its label while its control's chunk loads.
+// These come with the form, frame and all.
+const STATIC = new Set<FieldComponent['component']>([
+    'TextInput',
+    'Textarea',
+    'Checkbox',
+    'CheckboxList',
+    'Radio',
+    'Toggle',
+]);
+const GROUPS = new Set<FieldComponent['component']>(['ToggleButtons', 'KeyValue']);
+const EDITORS = new Set<FieldComponent['component']>(['RichEditor', 'MarkdownEditor', 'CodeEditor']);
+
+// The field draws its words around the control, whose placeholder holds its place while its chunk loads.
 export function BuiltinField(props: BuiltinFieldProps) {
-    const { component, context } = props;
+    const { component, field, context } = props;
+    const labelInside = useControlLabelInside(component);
     const id = (context.idPrefix ?? '') + component.name;
-    const editor =
-        context.operation !== 'view' &&
-        (component.component === 'RichEditor' ||
-            component.component === 'MarkdownEditor' ||
-            component.component === 'CodeEditor');
-    const Boundary = editor ? BrowserSuspense : Suspense;
+    const disabled = isControlDisabled(component, field.state, context.operation, !showsReadOnly(component));
+    const control = <Control {...props} />;
+    // An entry draws its own label, and a slider's stands in one row with its value.
+    if ((context.operation === 'view' && isPresented(component)) || component.component === 'Slider')
+        return <Suspense fallback={<FieldPlaceholder component={component} id={id} />}>{control}</Suspense>;
+    if (STATIC.has(component.component)) return control;
+    const Boundary = EDITORS.has(component.component) ? BrowserSuspense : Suspense;
     return (
-        <Boundary
-            fallback={
-                editor ? (
-                    <EditorPlaceholder component={component} id={id} />
-                ) : (
-                    <FieldPlaceholder component={component} id={id} />
-                )
-            }
+        <FieldFrame
+            component={component}
+            id={id}
+            value={field.value}
+            error={field.error}
+            disabled={disabled}
+            labelInside={labelInside}
+            group={GROUPS.has(component.component)}
         >
-            <Control {...props} />
-        </Boundary>
+            <Boundary
+                fallback={
+                    <FramedPlaceholder
+                        component={component}
+                        value={field.value}
+                        disabled={disabled}
+                        labelInside={labelInside}
+                    />
+                }
+            >
+                {control}
+            </Boundary>
+        </FieldFrame>
     );
+}
+
+function useControlLabelInside(component: BuiltinFieldProps['component']): boolean {
+    const inside = useLabelInside(component);
+    if (component.component === 'Select') return inside && hasRoomForLabel(component);
+    return inside && component.component === 'DateTimePicker' && !component.native;
 }
 
 // Each item follows its own values, so the list draws again only as its items come, go or move.
@@ -195,10 +245,22 @@ function Control({ component, field, context }: BuiltinFieldProps) {
     const { store, operation, resourceUrl, optionsUrl, optionLabels, recordKey, files } = context;
     const { name } = component;
     const path = (context.fieldPath ?? '') + name;
-    const optionLabel = chosenOptionLabel(optionLabels[path], field.value, context.fieldPath !== undefined);
+    // The type of a polymorphic relation that the item holds, which names its record among the items' labels.
+    const from =
+        component.component === 'Select' && typeof component.optionsFrom === 'string' ? component.optionsFrom : null;
+    const parent = useFormSelector(store, (form) => (from === null ? undefined : form.values[from]));
+    const optionLabel = chosenOptionLabel(optionLabels[path], field.value, context.fieldPath !== undefined, parent);
     // A View page without an infolist shows each field's value as an entry would, with no control.
     if (operation === 'view' && isPresented(component)) {
-        return <FieldValue component={component} value={field.value} optionLabel={optionLabel} />;
+        return (
+            <FieldValue
+                component={component}
+                value={field.value}
+                optionLabel={optionLabel}
+                resourceUrl={resourceUrl}
+                recordKey={recordKey}
+            />
+        );
     }
     // A control with a read-only state shows the value as it is, and any other control disabled.
     const props = controlProps(component, field, context, !showsReadOnly(component));
@@ -206,7 +268,7 @@ function Control({ component, field, context }: BuiltinFieldProps) {
         case 'TextInput':
             return <textInput.TextInputField component={component} {...props} />;
         case 'Textarea':
-            return <TextareaField component={component} {...props} />;
+            return <textarea.TextareaField component={component} {...props} />;
         case 'Select':
             return (
                 <SelectControl
@@ -235,17 +297,44 @@ function Control({ component, field, context }: BuiltinFieldProps) {
         case 'Checkbox':
             return <checkbox.CheckboxField component={component} {...props} />;
         case 'CheckboxList':
-            return <CheckboxListField component={component} {...props} optionsUrl={optionsUrl} recordKey={recordKey} />;
+            return (
+                <checkboxList.CheckboxListField
+                    component={component}
+                    {...props}
+                    optionsUrl={optionsUrl}
+                    recordKey={recordKey}
+                />
+            );
         case 'Radio':
-            return <RadioField component={component} {...props} />;
+            return <radio.RadioField component={component} {...props} />;
         case 'ToggleButtons':
             return <ToggleButtonsField component={component} {...props} />;
         case 'TagsInput':
-            return <TagsInputField component={component} {...props} />;
+            return (
+                <TagsInputField
+                    component={component}
+                    {...props}
+                    optionsUrl={optionsUrl}
+                    path={path}
+                    recordKey={recordKey}
+                />
+            );
         case 'KeyValue':
             return <KeyValueField component={component} {...props} />;
         case 'ColorPicker':
             return <ColorPickerField component={component} {...props} />;
+        case 'IconPicker':
+            return (
+                <IconPickerField
+                    component={component}
+                    {...props}
+                    optionsUrl={optionsUrl}
+                    path={path}
+                    recordKey={recordKey}
+                />
+            );
+        case 'PhoneInput':
+            return <PhoneInputField component={component} {...props} />;
         case 'OneTimeCodeInput':
             return <OneTimeCodeInputField component={component} {...props} />;
         case 'TimePicker':
@@ -266,6 +355,7 @@ function Control({ component, field, context }: BuiltinFieldProps) {
                     urls={files?.urls?.[path]}
                     trackUpload={store.trackUpload}
                     resourceUrl={resourceUrl}
+                    recordKey={recordKey}
                 />
             );
         case 'MarkdownEditor':
@@ -305,11 +395,13 @@ function SelectControl({
     const { store, optionsUrl, recordKey } = context;
     const { name, optionsFrom, distinctSiblingOptions } = component;
     const parents = useFormSelector(store, (form) =>
-        (typeof optionsFrom === 'string' ? [optionsFrom] : (optionsFrom ?? [])).map((parent) => form.values[parent]),
+        (typeof optionsFrom === 'string' ? [optionsFrom] : (optionsFrom ?? [])).map(
+            (parent) => optionParent(form, parent).value,
+        ),
     );
     const first = typeof optionsFrom === 'string' ? optionsFrom : optionsFrom?.[0];
     const parentLabel = useFormSelector(store, (form) =>
-        first === undefined ? undefined : form.fields.find((field) => field.name === first)?.label,
+        first === undefined ? undefined : optionParent(form, first).label,
     );
     const taken = useFormSelector(store, (form) =>
         distinctSiblingOptions
@@ -330,6 +422,7 @@ function SelectControl({
                           optionGroups: [],
                           relationship: undefined,
                           optionsFrom: undefined,
+                          optionsSource: undefined,
                           disabledOptions,
                       }
                     : { ...component, disabledOptions }
@@ -367,7 +460,9 @@ function FileUploadControl({
             path={path}
             urls={files?.urls?.[path]}
             downloadUrls={files?.downloadUrls?.[path]}
+            details={files?.details?.[path]}
             names={names}
+            person={files?.person}
             trackUpload={store.trackUpload}
         />
     );
@@ -385,58 +480,34 @@ export function HostField({
 }) {
     const panel = usePanel();
     const path = (context.fieldPath ?? '') + component.name;
-    const options = useMemo(() => fieldOptions(context.optionsUrl, path), [context.optionsUrl, path]);
+    const { optionsUrl, recordKey } = context;
+    const options = useMemo(() => fieldOptions(optionsUrl, path, recordKey), [optionsUrl, path, recordKey]);
     const target = context.files?.target;
     const track = context.store.trackUpload;
     const upload = useMemo(
         () => fieldUpload({ panelPath: panel.path, target, field: path, track }),
         [panel.path, target, path, track],
     );
-    const props: CustomFieldProps = { component, ...controlProps(component, field, context, true), options, upload };
+    const { id, ariaDescribedBy, ...control } = controlProps(component, field, context, true);
     return (
-        <Field data-invalid={!!props.error}>
-            <FieldHeading component={component} id={props.id} />
-            <HostComponent name={component.component} props={props} fallback={<ControlPlaceholder />} />
-            <FieldHelperText component={component} id={props.id} value={props.value} />
-            <FieldError id={errorId(props.id)}>{props.error}</FieldError>
+        <Field data-invalid={!!control.error}>
+            <FieldHeading component={component} id={id} />
+            <HostComponent<CustomFieldProps>
+                name={component.component}
+                props={{
+                    component,
+                    props: component.props,
+                    ...control,
+                    controlId: id,
+                    describedBy: ariaDescribedBy,
+                    options,
+                    upload,
+                }}
+                fallback={<ControlPlaceholder />}
+            />
+            <FieldHelperText component={component} id={id} value={control.value} />
+            <FieldError id={errorId(id)}>{control.error}</FieldError>
         </Field>
-    );
-}
-
-function controlProps(
-    component: FormField,
-    { value, state, error }: FieldSnapshot,
-    { store, operation, idPrefix = '' }: FormContext,
-    disablesReadOnly: boolean,
-) {
-    const id = idPrefix + component.name;
-    return {
-        value,
-        onChange: (next: FormDataConvertible) => changeField(store, component, next),
-        onBlur: () => leaveField(store, component, operation),
-        id,
-        ariaDescribedBy:
-            [hasHelperText(component) && descriptionId(id), hasHint(component) && hintId(id), error && errorId(id)]
-                .filter(Boolean)
-                .join(' ') || undefined,
-        error,
-        disabled: isControlDisabled(component, state, operation, disablesReadOnly),
-    };
-}
-
-// The View page shows the form read-only, and a read-only field is disabled too when its control `disablesReadOnly`.
-function isControlDisabled(
-    component: FormField,
-    state: FieldState,
-    operation: Operation,
-    disablesReadOnly: boolean,
-): boolean {
-    return (
-        operation === 'view' ||
-        state.hidden ||
-        state.disabled ||
-        isDisabled(component, operation) ||
-        (!!component.readOnly && disablesReadOnly)
     );
 }
 
@@ -445,73 +516,11 @@ export function inlineLabel(component: FormField, context: FormContext) {
     return component.inlineLabel || context.inlineLabel ? 'inline-label' : undefined;
 }
 
-// `required` when `requiredOn` names the page or `requiredWhen` holds.
-export function onPage<C extends FormField>(component: C, operation: Operation, requiredWhen: boolean): C {
-    const required = component.required || (component.requiredOn ?? []).includes(operation) || requiredWhen;
-    return required === component.required ? component : { ...component, required };
-}
-
-// Whether the field's control shows a read-only value itself, as a text input does.
-function showsReadOnly(component: FieldComponent) {
-    switch (component.component) {
-        case 'TextInput':
-        case 'Textarea':
-        case 'Select':
-        case 'DateTimePicker':
-        case 'TimePicker':
-        case 'ColorPicker':
-        case 'OneTimeCodeInput':
-        case 'TagsInput':
-        case 'KeyValue':
-        case 'FileUpload':
-        case 'RichEditor':
-        case 'MarkdownEditor':
-        case 'CodeEditor':
-        case 'Slider':
-            return true;
-        default:
-            return false;
-    }
-}
-
 function FieldPlaceholder({ component, id }: { component: FieldComponent; id: string }) {
     return (
         <Field>
             <FieldHeading component={component} id={id} />
-            {component.component === 'Textarea' ? (
-                <TextareaPlaceholder rows={component.rows ?? 4} />
-            ) : (
-                <ControlPlaceholder />
-            )}
-        </Field>
-    );
-}
-
-// As tall as the textarea's rows, which size the field until its content does.
-function TextareaPlaceholder({ rows }: { rows: number }) {
-    return (
-        <div
-            aria-hidden="true"
-            className="animate-pulse rounded-lg border border-input bg-muted/40 text-base motion-reduce:animate-none md:text-sm"
-            style={{ height: `calc(${rows}lh + 1rem + 2px)` }}
-        />
-    );
-}
-
-// As tall as the editor starts, with its toolbar's row.
-function EditorPlaceholder({ component, id }: { component: FieldBase; id: string }) {
-    const t = useTranslator();
-    return (
-        <Field>
-            <FieldHeading component={component} id={id} />
-            <div
-                role="status"
-                className="flex animate-pulse flex-col overflow-hidden rounded-lg border border-input bg-muted/40"
-            >
-                <div className="h-9 border-b border-input" />
-                <div className="min-h-40" />
-                <span className="sr-only">{t('forms.fields.editor.loading', { label: component.label })}</span>
-            </div>
+            <ControlPlaceholder />
         </Field>
     );
 }

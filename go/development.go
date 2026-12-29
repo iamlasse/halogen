@@ -11,8 +11,6 @@ import (
 
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/development"
-	"halogenhq.dev/halogen/internal/localize"
-	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/schema"
 )
@@ -51,8 +49,12 @@ func (p *panel) developmentOrigin() origin {
 	}
 }
 
+// What developing marks: the panel as its code declares it, which no user looks at.
+type declaredKey struct{}
+
 func (p *panel) developing(ctx context.Context) context.Context {
-	ctx = messages.With(localize.WithTranslations(p.developmentOrigin().enter(ctx), p.languages.translated), p.languages.translator)
+	ctx = p.languages.carry(p.developmentOrigin().enter(ctx))
+	ctx = context.WithValue(ctx, declaredKey{}, true)
 
 	return context.WithValue(p.forms(ctx, ""), panelKey{}, p)
 }
@@ -73,7 +75,7 @@ func (p *panel) developmentSummary(ctx context.Context) development.Summary {
 		summary.Plugins = append(summary.Plugins, development.Plugin{ID: plugin.ID, Name: plugin.Name, Version: plugin.Version})
 	}
 	for _, resource := range p.resources {
-		summary.Resources = append(summary.Resources, resource.development(ctx))
+		summary.Resources = append(summary.Resources, resource.development(ctx, p))
 	}
 
 	return summary
@@ -97,7 +99,7 @@ func (p *panel) describeResource(ctx context.Context, slug string) (development.
 	}
 	described := development.Description{
 		Panel:     p.id,
-		Resource:  resource.development(ctx),
+		Resource:  resource.development(ctx, p),
 		Widgets:   []development.Widget{},
 		Abilities: resource.componentAbilities(),
 	}
@@ -105,6 +107,9 @@ func (p *panel) describeResource(ctx context.Context, slug string) (development.
 		return development.Description{}, err
 	}
 	pg := &resourcePages{panel: p, resource: resource}
+	if described.JSONSchemas, err = pg.developmentInputs(ctx, described.Schema); err != nil {
+		return development.Description{}, err
+	}
 	for place, into := range map[actionPlace]*[]schema.ActionItem{
 		placeIndexHeader:  &described.HeaderActions.Index,
 		placeCreateHeader: &described.HeaderActions.Create,
@@ -204,14 +209,14 @@ func (p *panel) pageSchema(ctx context.Context, slug, page, key string) (develop
 // A key that the column can't hold is no user's, where PostgreSQL fails on it.
 func (p *panel) userOfKey(ctx context.Context, key string) (auth.Authenticatable, error) {
 	of, err := keyFieldType(p.users.Type())
-	if err != nil || len(parsedKeys(of, []string{key})) == 0 {
+	if err != nil || len(bind.ParsedKeys([]string{key}, of)) == 0 {
 		return nil, err
 	}
 
 	return p.users.Find(ctx, key)
 }
 
-func (r *resource) development(ctx context.Context) development.Resource {
+func (r *resource) development(ctx context.Context, p *panel) development.Resource {
 	summary := development.Resource{
 		Slug:             r.labels.Slug,
 		Model:            bind.TypeName(r.model.Type()),
@@ -227,8 +232,8 @@ func (r *resource) development(ctx context.Context) development.Resource {
 		tab := entry.manager.tab(ctx)
 		summary.RelationManagers = append(summary.RelationManagers, development.RelationManager{Name: entry.manager.name(), Label: tab.Label})
 	}
-	summary.AIAccess = developedAccess(r.exposures[bind.InterfaceAI])
-	summary.APIAccess = developedAccess(r.exposures[bind.InterfaceAPI])
+	summary.AIAccess = developedAccess(r.exposure(p, bind.InterfaceAI))
+	summary.APIAccess = developedAccess(r.resolved.exposures[bind.InterfaceAPI])
 
 	return summary
 }
@@ -269,14 +274,17 @@ func actionNames(refs []bind.ActionRef) []string {
 }
 
 func (r *resource) developmentPages() []string {
+	if !r.hasPages() {
+		return []string{}
+	}
 	pages := []string{"index"}
-	if !r.simple && !r.withoutCreate {
+	if !r.simple && !r.pages.withoutCreate {
 		pages = append(pages, "create")
 	}
-	if !r.simple && !r.withoutEdit {
+	if !r.simple && !r.pages.withoutEdit {
 		pages = append(pages, "edit")
 	}
-	if !r.withoutView {
+	if !r.pages.withoutView {
 		pages = append(pages, "view")
 	}
 
@@ -292,7 +300,11 @@ func (r *resource) developmentSchema(ctx context.Context) (schema.Resource, erro
 		ModelLabel: labels.ModelLabel, PluralModelLabel: labels.PluralModelLabel, NavigationLabel: labels.NavigationLabel,
 	}
 	var err error
-	if answer.Table, err = bind.ResolveTable(ctx, d.tableAdjustments); err != nil {
+	adjustments := slices.Clone(d.tableAdjustments)
+	for i := range adjustments {
+		adjustments[i].Form, adjustments[i].Fields = forEveryone(adjustments[i].Form), nil
+	}
+	if answer.Table, err = bind.ResolveTable(ctx, adjustments); err != nil {
 		return schema.Resource{}, err
 	}
 	if answer.Added, err = r.additions(ctx); err != nil {
@@ -304,17 +316,26 @@ func (r *resource) developmentSchema(ctx context.Context) (schema.Resource, erro
 	if answer.ToolbarActions, err = answerActions(ctx, d.toolbarActions); err != nil {
 		return schema.Resource{}, err
 	}
+	answer.Exports, answer.Imports = d.export != nil, d.imports != nil
 	if err := answer.transfers(ctx, d); err != nil {
 		return schema.Resource{}, err
 	}
 	if answer.Form.Adjusted, err = bind.ResolveAdjustments(ctx, forEveryone(d.adjustments)); err != nil {
 		return schema.Resource{}, err
 	}
+	for _, button := range d.saveButtons {
+		button.VisibleFor = nil
+		shown, err := bind.ResolveSaveButtons(ctx, []bind.SaveButton{button})
+		if err != nil {
+			return schema.Resource{}, err
+		}
+		answer.Form.SaveButtons = append(answer.Form.SaveButtons, shown...)
+	}
 	declared, err := d.build(&answer)
 	if err != nil {
 		return schema.Resource{}, err
 	}
-	if infolist := r.entries.infolist; infolist != nil {
+	if infolist := r.resolved.entries.infolist; infolist != nil {
 		adjusted, err := bind.Adjust(ctx, forEveryone(infolist.Adjustments), schema.Form{Columns: infolist.Schema.Columns, Components: infolist.Schema.Components})
 		if err != nil {
 			return schema.Resource{}, err
@@ -323,6 +344,44 @@ func (r *resource) developmentSchema(ctx context.Context) (schema.Resource, erro
 	}
 
 	return declared, nil
+}
+
+// developmentInputs are the JSON Schemas of what the resource takes, as declared shows its form and filters.
+func (pg *resourcePages) developmentInputs(ctx context.Context, declared schema.Resource) (development.JSONSchemas, error) {
+	res := pg.resource
+	everyone := func([]bind.Input) (bind.Access, error) { return bind.Access{}, nil }
+	schemas := development.JSONSchemas{Actions: map[string]map[string]any{}, BulkActions: map[string]map[string]any{}}
+	if res.hasPages() {
+		props := fieldProps(declared.Form.Components)
+		create, _ := writeSchemaOf(res.resolved.inputs, props, bind.Access{}, nil, schema.OperationCreate)
+		update, _ := writeSchemaOf(res.resolved.inputs, props, bind.Access{}, nil, schema.OperationEdit)
+		schemas.Create, schemas.Update = create.document(), update.document()
+	} else {
+		schemas.Create, schemas.Update = res.inputWriteSchema().document(), res.inputWriteSchema().document()
+	}
+	var err error
+	if schemas.Filters, err = (exposed{panel: pg.panel, resource: res}).filterSchemas(res.listIn(ctx), declared.Table.Filters, everyone); err != nil {
+		return schemas, err
+	}
+	for _, place := range []actionPlace{placeRecord, placeIndexHeader, placeCreateHeader, placeEditHeader, placeViewHeader, placeToolbar} {
+		for _, action := range bind.Actions(pg.placed(place)) {
+			modal, err := bind.Adjust(ctx, forEveryone(action.Adjustments), schema.Form{Components: action.Schema.Schema})
+			if err != nil {
+				return schemas, err
+			}
+			input, _ := writeSchemaOf(action.Inputs, fieldProps(modal.Components), bind.Access{}, nil, schema.OperationCreate)
+			if len(input.properties) == 0 {
+				continue
+			}
+			into := schemas.Actions
+			if action.Kind == bind.ActionBulk {
+				into = schemas.BulkActions
+			}
+			into[action.Schema.Name] = input.document()
+		}
+	}
+
+	return schemas, nil
 }
 
 func forEveryone(adjustments []bind.Adjustment) []bind.Adjustment {
@@ -335,15 +394,15 @@ func forEveryone(adjustments []bind.Adjustment) []bind.Adjustment {
 }
 
 func (r *resource) componentAbilities() []development.ComponentAbility {
-	abilities := inputAbilities("", r.inputs)
-	for _, column := range r.declared.Table.Columns {
+	abilities := inputAbilities("", r.resolved.inputs)
+	for _, column := range r.resolved.declared.Table.Columns {
 		var name string
 		if json.Unmarshal(column.Props["name"], &name) == nil {
-			abilities = append(abilities, abilitiesOf("column", name, "visible", r.list.VisibleFor[name])...)
+			abilities = append(abilities, abilitiesOf("column", name, "visible", r.resolved.list.VisibleFor[name])...)
 		}
 	}
-	if r.entries.infolist != nil {
-		for _, entry := range r.entries.infolist.Entries {
+	if r.resolved.entries.infolist != nil {
+		for _, entry := range r.resolved.entries.infolist.Entries {
 			abilities = append(abilities, abilitiesOf("entry", entry.Name, "visible", entry.VisibleFor)...)
 		}
 	}

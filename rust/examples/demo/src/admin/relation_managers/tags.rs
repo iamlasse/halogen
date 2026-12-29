@@ -5,7 +5,6 @@ use halogen::relation_manager::HeaderActions;
 use halogen::table::{Table, TextColumn};
 use laravel::model::create;
 
-use crate::admin::newsroom::Newsroom;
 use crate::models::{Post, Publication, Tag, User};
 
 /// A post's tags, which its edit page attaches, picked by handle or name, creates and detaches, one by
@@ -14,7 +13,7 @@ use crate::models::{Post, Publication, Tag, User};
 /// taken.
 #[halogen::relation_manager(
     relationship = Post::tags,
-    title = Newsroom::PostTags,
+    title = "Tags",
     record_title_attribute = Tag::name,
     icon = Icon::Tags
 )]
@@ -22,7 +21,10 @@ impl halogen::RelationManagerHooks for TagsRelationManager {
     fn form(form: Form<Tag>) -> Form<Tag> {
         form.components((
             TextInput::new(Tag::name).required().max_length(255),
-            TextInput::new(Tag::handle).required().alpha_num(),
+            TextInput::new(Tag::handle)
+                .strip_characters([" ", "-"])
+                .required()
+                .alpha_num(),
         ))
     }
 
@@ -52,7 +54,7 @@ impl halogen::RelationManagerHooks for TagsRelationManager {
 impl TagsRelationManager {
     /// An editor retagging a post types the tag they mean: one that the post's title has by that handle, or
     /// else by that name, is the tag they get, rather than a second one.
-    async fn reuse_tag(data: FormData<Tag>, _user: &User) -> laravel::Result<Tag> {
+    async fn reuse_tag(data: FormData<Tag>, _input: &(), _user: &User) -> laravel::Result<Tag> {
         let publication = halogen::tenancy::key::<Publication>()?;
         let name = data.get(Tag::name).unwrap_or_default();
         let handle = data.get(Tag::handle).unwrap_or_default().to_lowercase();

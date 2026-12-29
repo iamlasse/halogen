@@ -1,5 +1,4 @@
 import {
-    afterWrites,
     colorClass,
     pageAddress,
     type MenuItem,
@@ -8,30 +7,27 @@ import {
     initials,
 } from '@halogenhq/core';
 import { filterTenants, isOtherOrigin, isTenantSearchable } from '@halogenhq/core/tenant-menu';
-import { Link, router, usePage } from '@inertiajs/react';
+import { Link } from '@inertiajs/react';
 import { CheckIcon, ChevronsUpDownIcon, CreditCardIcon, PlusIcon, SettingsIcon, type LucideIcon } from 'lucide-react';
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
-import { useActionRunner } from '@/components/actions/action-runner';
+import { type ReactNode, useId, useRef, useState } from 'react';
 import { Icon } from '@/components/icon';
 import { RenderHook } from '@/components/render-hook';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/patterns/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/components/ui/popover';
 import { Separator } from '@/components/ui/separator';
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useShellSidebar } from '@/hooks/use-shell-sidebar';
+import { useTenantMenu, useTenants } from '@/hooks/use-tenant-menu';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
-import { fieldSurface } from '@/components/fields/control-state';
 
-const ENTRY =
-    'flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-start text-sm outline-hidden select-none hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground [&_svg]:size-4 [&_svg]:shrink-0';
+const ENTRY = cn(buttonVariants({ variant: 'ghost', size: 'sm' }), 'w-full justify-start gap-2 font-normal');
 
-// The list of tenants is the optional prop `tenants`, asked for once the menu opens, so that a visit never reads the
-// user's memberships. A search field can't sit in a menu, whose items take the focus from it, so this is a popover.
+// A search field can't sit in a menu, whose items take the focus from it, so this is a popover.
 export function TenantMenu({ placement }: { placement: 'sidebar' | 'topbar' }) {
     const { tenant } = usePanel();
     if (!tenant?.menu) return null;
@@ -56,7 +52,7 @@ function TenantPopover({
     const t = useTranslator();
     const [open, setOpen] = useState(false);
     const trigger = useRef<HTMLButtonElement>(null);
-    const runner = useActionRunner({ slug: 'tenant-menu', resourceUrl: `${tenant.url}/tenant-menu` });
+    const { modal, run } = useTenantMenu(tenant);
     const close = () => setOpen(false);
 
     const entry = (item: MenuItem, fallback?: LucideIcon) => {
@@ -69,7 +65,6 @@ function TenantPopover({
         );
         if (item.action) {
             const action = item.action;
-            const url = `${tenant.url}/tenant-menu/actions/${encodeURIComponent(action.name)}`;
             return (
                 <li key={action.name}>
                     <button
@@ -78,7 +73,7 @@ function TenantPopover({
                         onClick={() => {
                             close();
                             // The modal outlives the menu, so the focus returns to the menu's trigger.
-                            runner.run(action, url, trigger.current, { onSuccess: () => router.flushAll() });
+                            run(action, trigger.current);
                         }}
                     >
                         {content}
@@ -119,7 +114,7 @@ function TenantPopover({
                                 render={<SidebarMenuButton size="lg" className="data-open:bg-sidebar-accent" />}
                             >
                                 <RailInitials name={tenant.name} />
-                                <TenantTrigger tenant={tenant} muted="text-sidebar-muted" />
+                                <TenantTrigger tenant={tenant} muted="text-sidebar-foreground/70" />
                             </PopoverTrigger>
                         </SidebarMenuItem>
                     </SidebarMenu>
@@ -148,7 +143,7 @@ function TenantPopover({
                     )}
                 </PopoverContent>
             </Popover>
-            {runner.modal}
+            {modal}
         </>
     );
 }
@@ -168,34 +163,20 @@ function TenantTrigger({ tenant, muted }: { tenant: PanelTenant; muted: string }
     );
 }
 
-// Drawn on the rail alone, so the trigger's text is the tenant's name wherever the name shows. On the card, with the
-// avatar's hairline, since the sidebar's accent marks the current item.
+// Drawn on the rail alone, so the trigger's text is the tenant's name wherever the name shows.
 function RailInitials({ name }: { name: string }) {
     const { collapsed } = useShellSidebar();
-    return collapsed && <TenantAvatar name={name} className="size-8" fallbackClassName="bg-card" />;
+    return collapsed && <TenantAvatar name={name} className="size-8" />;
 }
 
 // The current tenant leads, checked, and the others follow under "Switch to".
 function TenantSwitcher({ current, open, onVisit }: { current: PanelTenant; open: boolean; onVisit: () => void }) {
     const t = useTranslator();
-    const page = usePage();
-    const tenants = page.props.tenants;
-    // The server leaves `rescuedProps` out when it rescued none.
-    const loaded = tenants !== undefined || new Set(page.rescuedProps).has('tenants');
+    const all = useTenants(open);
     const [search, setSearch] = useState('');
-    const fetching = useRef(false);
     const heading = useId();
 
-    useEffect(() => {
-        if (!open || loaded || fetching.current) return;
-        fetching.current = true;
-        // The page that a save in flight lands on would replace what loads before it.
-        void afterWrites().then(() =>
-            router.reload({ only: ['tenants'], preserveErrors: true, onFinish: () => (fetching.current = false) }),
-        );
-    }, [open, loaded]);
-
-    if (!loaded) {
+    if (!all) {
         return (
             <div className="flex flex-col gap-1 p-1" aria-busy="true" aria-label={t('controls.pending')}>
                 <Skeleton className="h-6 w-full" />
@@ -203,7 +184,6 @@ function TenantSwitcher({ current, open, onVisit }: { current: PanelTenant; open
             </div>
         );
     }
-    const all = tenants ?? [];
     if (all.length === 0) return null;
     const searchable = isTenantSearchable(all);
     const shown = searchable ? filterTenants(all, search) : all;
@@ -221,7 +201,6 @@ function TenantSwitcher({ current, open, onVisit }: { current: PanelTenant; open
                     onChange={(event) => setSearch(event.target.value)}
                     aria-label={t('tenancy.menu.search.label')}
                     placeholder={t('tenancy.menu.search.placeholder')}
-                    className={fieldSurface}
                 />
             )}
             <p className="px-1.5 py-1 text-xs text-muted-foreground" id={heading}>
@@ -273,22 +252,12 @@ function TenantLink({
     );
 }
 
-function TenantAvatar({
-    name,
-    avatarUrl,
-    className,
-    fallbackClassName,
-}: {
-    name: string;
-    avatarUrl?: string;
-    className: string;
-    fallbackClassName?: string;
-}) {
+function TenantAvatar({ name, avatarUrl, className }: { name: string; avatarUrl?: string; className: string }) {
     return (
         <Avatar aria-hidden="true" className={cn('rounded-lg after:rounded-lg', className)}>
             {avatarUrl && <AvatarImage src={avatarUrl} alt="" className="rounded-lg" />}
             {/* Decorative, as the image is: the tenant's name follows it. */}
-            <AvatarFallback aria-hidden="true" className={cn('rounded-lg text-foreground', fallbackClassName)}>
+            <AvatarFallback aria-hidden="true" className="rounded-lg">
                 {initials(name)}
             </AvatarFallback>
         </Avatar>

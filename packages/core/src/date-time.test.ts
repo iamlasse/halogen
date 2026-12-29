@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DateTimePicker } from './contract.gen';
-import { nativeText, partsOf, steppedTimes, toWire, wireOf, withSeconds, zoneNote } from './date-time';
+import { nativeText, partsOf, steppedTimes, timeRuns, toWire, wireOf, withSeconds, zoneNote } from './date-time';
 
 const date = { withoutTime: true } as DateTimePicker;
 const wallTime = { withoutTimezone: true } as DateTimePicker;
@@ -60,14 +60,8 @@ describe('a date and time picker', () => {
     });
 
     it('lists the stepped times within the bounds', () => {
-        expect(steppedTimes(6, 30, '06:00:00', '18:00:00')).toEqual([
-            '06:00:00',
-            '06:30:00',
-            '12:00:00',
-            '12:30:00',
-            '18:00:00',
-        ]);
-        expect(steppedTimes(12, 60)).toEqual(['00:00:00', '12:00:00']);
+        expect(steppedTimes(30, '06:00:00', '07:30:00')).toEqual(['06:00:00', '06:30:00', '07:00:00', '07:30:00']);
+        expect(steppedTimes(15)).toHaveLength(96);
         expect(withSeconds('17:05')).toBe('17:05:00');
         expect(withSeconds('17:05:09.250')).toBe('17:05:09');
     });
@@ -79,5 +73,26 @@ describe('a date and time picker', () => {
         expect(toWire('2026-12-02T17:00', false, 'Asia/Ho_Chi_Minh')).toBe('2026-12-02T10:00:00.000Z');
         expect(toWire('2026-12-02T17:00', true, 'Asia/Ho_Chi_Minh')).toBe('2026-12-02T17:00');
         expect(toWire('', false, 'UTC')).toBe('');
+    });
+
+    it('keeps the digits of a time in one run, apart from its day period', () => {
+        const segments = (...items: [string, string][]) =>
+            items.map(([type, text], index) => ({ key: `${index}`, type, text }));
+        const runs = (...items: [string, string][]) =>
+            timeRuns(segments(...items)).map((run) => [run.dir, run.segments.map(({ text }) => text).join('')]);
+        const digits: [string, string][] = [
+            ['hour', '09'],
+            ['literal', ':'],
+            ['minute', '30'],
+        ];
+        expect(runs(...digits)).toEqual([['ltr', '09:30']]);
+        expect(runs(...digits, ['literal', ' '], ['dayPeriod', 'م'])).toEqual([
+            ['ltr', '09:30'],
+            [undefined, ' م'],
+        ]);
+        expect(runs(['dayPeriod', '오전'], ['literal', ' '], ...digits)).toEqual([
+            [undefined, '오전 '],
+            ['ltr', '09:30'],
+        ]);
     });
 });

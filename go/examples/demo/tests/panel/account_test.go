@@ -4,8 +4,11 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/db"
+	"go.laravel.com/eventtest"
 	"go.laravel.com/hash"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/mailtest"
@@ -73,7 +76,7 @@ func TestTheProfileLeadsTheUserMenuAndSavesTheStaffMembersOwnDetails(t *testing.
 	saved := author.WithHeader("Referer", "/admin/forge/profile").PatchJSON("/admin/forge/profile", map[string]any{
 		"name": "An Pham Thi", "email": "someone@example.com", "current_password": "password", "avatar": nil, "bio": "Writes about Rust.", "locale": "vi",
 	}).AssertOK()
-	halogentest.AssertNotified(t, saved, schema.StatusSuccess, "Profile saved.")
+	halogentest.AssertNotified(t, saved, schema.StatusSuccess, "Profile saved")
 	user, err := model.Query[models.User]().WhereEq("email", "author@example.com").First(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +101,7 @@ func TestAPasswordUpdateKeepsThisSessionAndEndsTheOthers(t *testing.T) {
 	updated := this.WithHeader("Referer", "/admin/forge/profile").PutJSON("/admin/forge/password", map[string]any{
 		"current_password": "password", "password": "new-password", "password_confirmation": "new-password",
 	}).AssertOK()
-	halogentest.AssertNotified(t, updated, schema.StatusSuccess, "Password updated.")
+	halogentest.AssertNotified(t, updated, schema.StatusSuccess, "Password updated")
 	this.Get("/admin/forge").AssertOK()
 	other.WithoutRedirects().Get("/admin/forge").AssertRedirect("/admin/login")
 
@@ -184,7 +187,7 @@ func TestAnInviteeVerifiesTheirAddressAndGoesBackToThePageTheyAskedFor(t *testin
 		t.Errorf("the prompt names %s", email)
 	}
 	browser.WithHeader("Referer", "/admin/verify-email").PostJSON("/admin/verify-email", map[string]any{}).AssertRedirect("/admin/verify-email")
-	halogentest.AssertNotified(t, browser.Get("/admin/verify-email").AssertOK(), schema.StatusSuccess, "We've emailed you a new verification link.")
+	halogentest.AssertNotified(t, browser.Get("/admin/verify-email").AssertOK(), schema.StatusSuccess, "New link sent")
 
 	links := mail.Queued[auth.VerificationEmail]()
 	if len(links) != 1 || !links[0].HasTo(uma.Email) {
@@ -194,13 +197,79 @@ func TestAnInviteeVerifiesTheirAddressAndGoesBackToThePageTheyAskedFor(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	browser.Get(link.Path + "?" + link.RawQuery).AssertRedirect("/admin/verify-email")
-	browser.Get("/admin/verify-email").AssertRedirectContains("/admin/forge/posts?page=2")
+	browser.Get(link.Path + "?" + link.RawQuery).AssertRedirectContains("/admin/forge/posts?page=2")
 	verified := client.Find[models.User](uma.ID)
 	if verified.EmailVerifiedAt == nil {
 		t.Error("the link left the address unverified")
 	}
 	browser.Get("/admin/forge/posts").AssertOK()
+}
+
+func TestAVerificationLinkWorksForItsUserAddressAndPanelAlone(t *testing.T) {
+	client := tests.New(t)
+	emails := mailtest.New(client)
+	events := eventtest.New(client)
+	uma := invitee(t, client)
+	bob := tests.Hire(t, client.Context(), models.RoleAuthor, "bob@example.test")
+	bob.EmailVerifiedAt = nil
+	if err := model.Save(client.Context(), bob); err != nil {
+		t.Fatal(err)
+	}
+	as := conformance.ActAsFirst[models.User](t, client.Context(), "email")
+	open := func(email, link string) *webtest.Response {
+		return as(client.Client.NewBrowser(), email).WithoutRedirects().Get(link)
+	}
+	send := func() string {
+		as(client.Client.NewBrowser(), uma.Email).WithoutRedirects().PostJSON("/admin/verify-email", map[string]any{})
+		return halogentest.VerificationLink(t, emails, uma.Email)
+	}
+	link := send()
+	if strings.Contains(link, "uma") {
+		t.Errorf("the link names the user: %s", link)
+	}
+
+	client.Client.NewBrowser().WithoutRedirects().Get(link).AssertRedirect("/admin/login")
+	open(bob.Email, link).AssertRedirect("/admin/verify-email")
+	open(uma.Email, link+"0").AssertRedirect("/admin/verify-email")
+	open(uma.Email, "/admin/verify-email/verify").AssertRedirect("/admin/verify-email")
+	open(uma.Email, strings.Replace(link, "/admin/", "/write/", 1)).AssertRedirect("/write/verify-email")
+
+	move := func(email string) {
+		if _, err := model.Query[models.User]().Where("id", "=", uma.ID).Update(client.Context(), db.Values{"email": email}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move("uma@example.org")
+	open("uma@example.org", link).AssertRedirect("/admin/verify-email")
+	move(uma.Email)
+	client.Travel(61 * time.Minute)
+	open(uma.Email, link).AssertRedirect("/admin/verify-email")
+	for _, id := range []int64{uma.ID, bob.ID} {
+		if client.Find[models.User](id).EmailVerifiedAt != nil {
+			t.Fatalf("a link that doesn't work verified the user %d", id)
+		}
+	}
+
+	// Again once the address is verified, which changes nothing.
+	link = send()
+	open(uma.Email, link).AssertRedirect("/admin")
+	client.Travel(time.Minute)
+	open(uma.Email, link).AssertRedirect("/admin")
+	if client.Find[models.User](uma.ID).EmailVerifiedAt == nil {
+		t.Error("the link left the address unverified")
+	}
+	events.AssertDispatchedTimes[auth.EmailVerified[models.User]](1)
+}
+
+func TestTheVerificationLinkOpensSixTimesAMinute(t *testing.T) {
+	client := tests.New(t)
+	uma := invitee(t, client)
+	browser := conformance.ActAsFirst[models.User](t, client.Context(), "email")(client.Client.NewBrowser(), uma.Email).WithoutRedirects()
+
+	for range 6 {
+		browser.Get("/admin/verify-email/verify").AssertRedirect("/admin/verify-email")
+	}
+	browser.Get("/admin/verify-email/verify").AssertStatus(429)
 }
 
 func TestTheVerificationPromptSendsTwoLinksAMinute(t *testing.T) {

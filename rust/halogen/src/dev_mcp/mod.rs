@@ -1,6 +1,7 @@
 //! The development server, `halogen:mcp` (P57): what a coding agent reads of Halogen's docs and of the application's
 //! panels, over the standard input and output of a process on the developer's machine. Its tools are those of
-//! `conformance/dev-mcp/server.json`, the same in each edition, and none of them writes or answers with a record.
+//! `conformance/dev-mcp/server.json`, the same in every implementation, and none of them writes or answers with a
+//! record.
 
 mod declaration;
 mod panel;
@@ -13,5 +14,4 @@ pub use self::declaration::{
 };
 pub(crate) use self::panel::DevelopmentPanel;
 pub(crate) use self::server::DevServer;
-#[cfg(feature = "contract-checks")]
 pub(crate) use self::tools::find;

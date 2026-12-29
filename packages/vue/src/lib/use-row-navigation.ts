@@ -1,13 +1,31 @@
-import { computed, onBeforeUnmount, onMounted, ref, type ComputedRef } from 'vue';
+import {
+    computed,
+    onBeforeUnmount,
+    onMounted,
+    reactive,
+    toValue,
+    watch,
+    type ComputedRef,
+    type MaybeRefOrGetter,
+} from 'vue';
 
-// The tables on the page whose rows the keyboard moves along, which the shortcut sheet lists the keys of.
-const mounted = ref(0);
+type Kind = 'rows' | 'branches' | 'cards';
 
-export function useHasRowNavigation(): ComputedRef<boolean> {
-    return computed(() => mounted.value > 0);
+// The tables, those of them with branches, and the boards on the page that the keyboard moves along, which the shortcut
+// sheet lists the keys of.
+const mounted = reactive<Record<Kind, number>>({ rows: 0, branches: 0, cards: 0 });
+
+export function useHasNavigation(kind: Kind): ComputedRef<boolean> {
+    return computed(() => mounted[kind] > 0);
 }
 
-export function useRowNavigation() {
-    onMounted(() => mounted.value++);
-    onBeforeUnmount(() => mounted.value--);
+export function useNavigation(kind: Kind, isShown: MaybeRefOrGetter<boolean> = true) {
+    let counted = false;
+    const count = (shown: boolean) => {
+        if (shown === counted) return;
+        counted = shown;
+        mounted[kind] += shown ? 1 : -1;
+    };
+    onMounted(() => watch(() => toValue(isShown), count, { immediate: true }));
+    onBeforeUnmount(() => count(false));
 }

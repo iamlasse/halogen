@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen"
@@ -13,7 +14,6 @@ import (
 	"halogenhq.dev/halogen/tenancy"
 	halogenwidgets "halogenhq.dev/halogen/widgets"
 
-	"demo/admin/newsroom"
 	"demo/admin/widgets"
 	"demo/models"
 	"demo/policies"
@@ -21,22 +21,22 @@ import (
 
 func days(f *widgets.DashboardFilters) *form.DateRangePicker {
 	return form.NewDateRangePicker(&f.From, &f.To).
-		Label(newsroom.Words.Label("dashboard.days")).
-		StartLabel(newsroom.Words.Label("dashboard.from")).
-		EndLabel(newsroom.Words.Label("dashboard.to"))
+		Label("Days").
+		StartLabel("From").
+		EndLabel("To")
 }
 
 // The widgets follow the moderators' work, and poll where no Reverb server reaches the panel.
-func dashboards(comments *Resource[models.Comment], meetups *Resource[models.Meetup]) []halogen.DashboardPage[models.User] {
+func dashboards(posts *Resource[models.Post], comments *Resource[models.Comment], subscribers *Resource[models.Subscriber], meetups *Resource[models.Meetup]) []halogen.DashboardPage[models.User] {
 	home := panels.NewDashboard[widgets.DashboardFilters]("").
 		PersistFilters().
 		Filters(func(f *widgets.DashboardFilters) *form.Form {
 			return form.New(
 				days(f),
 				form.NewSelect(&f.CategoryID).
-					Relationship(&f.Category, "name").
-					Label(newsroom.Words.Label("dashboard.section")).
-					Placeholder(newsroom.Words.Label("dashboard.every_section")).
+					Relationship(&f.Category, &f.Category.Name).
+					Label("Section").
+					Placeholder("Every section").
 					VisibleFor(policies.ViewAnyCategories),
 			).Columns(2)
 		}).
@@ -45,19 +45,19 @@ func dashboards(comments *Resource[models.Comment], meetups *Resource[models.Mee
 				return halogenwidgets.NewListURL(comments).Tab("pending").URL(ctx)
 			}}).Eager().ColumnSpanFull().Live[models.Comment](),
 			halogenwidgets.New(widgets.WriterFees{}).VisibleFor(policies.ViewFee),
-			halogenwidgets.New(widgets.NewSubscribers{}).VisibleFor(policies.ManageSubscribers).Cache(10*time.Minute, time.Hour),
-			halogenwidgets.New(widgets.PostsByCategory{}),
+			halogenwidgets.New(widgets.NewSubscribers{Subscribers: subscribers}).VisibleFor(policies.ManageSubscribers).Cache(10*time.Minute, time.Hour),
+			halogenwidgets.New(widgets.PostsByCategory{Posts: posts}),
 			halogenwidgets.New(widgets.PendingComments{}).Poll(30*time.Second).PlaceholderHeight(320),
-			halogenwidgets.New(widgets.NextMeetup{Calendar: func(ctx context.Context) (string, error) {
-				return halogen.PageURL(ctx, CalendarPage{})
-			}}),
+			halogenwidgets.New(widgets.NextMeetup{Meetups: meetups.IndexURL}),
+			// The posts list shows it already, so whoever wants it in the morning too adds it.
+			halogenwidgets.New(widgets.PostsPerWeek{}).HiddenByDefault(),
 		).
 		// The home page is the editor-in-chief's morning. The sidebar's
 		// Health item tells the admins what fails.
 		WithoutPanelWidgets("health-summary")
 	audience := panels.NewDashboard[widgets.DashboardFilters]("audience").
 		Title(deskAudience).
-		NavigationLabel(newsroom.Words.Label("desks.overview")).
+		NavigationLabel("Overview").
 		NavigationIcon(schema.IconChartLine).
 		NavigationGroup(deskAudience).
 		NavigationSort(0).
@@ -65,7 +65,7 @@ func dashboards(comments *Resource[models.Comment], meetups *Resource[models.Mee
 		VisibleFor(policies.ManageSubscribers).
 		Filters(func(f *widgets.DashboardFilters) *form.Form { return form.New(days(f)) }).
 		Widgets(
-			halogenwidgets.New(widgets.NewSubscribers{}).Cache(10*time.Minute, time.Hour).VisibleFrom(schema.ContainerSizeLG),
+			halogenwidgets.New(widgets.NewSubscribers{Subscribers: subscribers}).Cache(10*time.Minute, time.Hour).VisibleFrom(schema.ContainerSizeLG),
 			halogenwidgets.New(widgets.PendingComments{}).Poll(30*time.Second).PlaceholderHeight(320),
 		).
 		HeaderActions(action.NewPageAction(RemoveBouncedReaders{}))
@@ -79,9 +79,9 @@ type RemoveBouncedReaders struct{}
 
 // Definition asks for a confirmation, since the readers leave for good.
 func (RemoveBouncedReaders) Definition(d *action.Definition[struct{}, struct{}]) *action.Definition[struct{}, struct{}] {
-	return d.Label(newsroom.Words.Label("dashboard.remove_bounced")).
+	return d.Label("Remove bounced readers").PastLabel("Removed bounced readers").
 		RequiresConfirmation().
-		ModalDescription(newsroom.Words.Label("dashboard.remove_bounced_description"))
+		ModalDescription("Readers with bounced addresses are removed for good")
 }
 
 // Authorize admits the staff who manage subscribers.
@@ -99,5 +99,5 @@ func (RemoveBouncedReaders) Handle(ctx context.Context, _ *models.User, _ struct
 	if err != nil {
 		return nil, err
 	}
-	return action.Success(newsroom.Words.MessageCount(ctx, "dashboard.bounced_removed", int(removed), nil)), nil
+	return action.Success(lang.Choice(ctx, int(removed), "One bounced reader was removed", ":count bounced readers were removed")), nil
 }

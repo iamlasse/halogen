@@ -33,7 +33,7 @@ impl SearchEngine {
 
 /// The most related records whose keys a search of a relationship's column reads before it filters
 /// the list by them. Past it, the list filters through a subquery instead.
-pub const MAX_RELATED_MATCHES: u64 = 1000;
+pub(crate) const MAX_RELATED_MATCHES: u64 = 1000;
 
 // InnoDB's full-text indexes leave these out by default (`INFORMATION_SCHEMA.INNODB_FT_DEFAULT_STOPWORD`), so a search
 // can't require them.
@@ -279,6 +279,20 @@ impl TableSpec {
         }
     }
 
+    // How a search of the same records from elsewhere, such as a relationship's options, matches the column `name`:
+    // through its trigram index, where the table's own search reads one.
+    pub(crate) fn column_search_mode(&self, name: &str) -> SearchMode {
+        let is_indexed = self.search_mode == SearchMode::Trigram
+            && self.is_search_folded(name)
+            && !self.is_translatable(name)
+            && self.searchable_columns().contains(&name);
+        if is_indexed {
+            SearchMode::Trigram
+        } else {
+            SearchMode::Contains
+        }
+    }
+
     // An engine matches a word in every text field of its index, so what it finds would tell the value of a withheld
     // column, or of one that only a withheld computed column searches.
     fn withholds_engine_field(&self) -> bool {
@@ -353,17 +367,29 @@ impl TableSpec {
 }
 
 // Postgres, MySQL and MariaDB escape with `\` unless told otherwise.
-pub(crate) fn contains_pattern(term: &str) -> String {
+pub(crate) fn text_pattern(term: &str, place: Place) -> String {
     let mut pattern = String::with_capacity(term.len() + 2);
-    pattern.push('%');
+    if place == Place::Within {
+        pattern.push('%');
+    }
     for character in term.chars() {
         if matches!(character, '\\' | '%' | '_') {
             pattern.push('\\');
         }
         pattern.push(character);
     }
-    pattern.push('%');
+    if place != Place::Entirely {
+        pattern.push('%');
+    }
     pattern
+}
+
+// Where a text holds the term that it matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Within,
+    AtStart,
+    Entirely,
 }
 
 pub(crate) fn quote_identifier(column: &str, mark: char) -> String {
@@ -513,10 +539,11 @@ mod tests {
 
     #[test]
     fn a_pattern_contains_the_term_with_its_wildcards_escaped() {
-        assert_eq!(contains_pattern("phở"), "%phở%");
-        assert_eq!(contains_pattern("100%_off"), r"%100\%\_off%");
-        assert_eq!(contains_pattern(r"C:\docs"), r"%C:\\docs%");
-        assert_eq!(contains_pattern(""), "%%");
+        assert_eq!(text_pattern("phở", Place::Within), "%phở%");
+        assert_eq!(text_pattern("100%_off", Place::Within), r"%100\%\_off%");
+        assert_eq!(text_pattern(r"C:\docs", Place::AtStart), r"C:\\docs%");
+        assert_eq!(text_pattern("50%", Place::Entirely), r"50\%");
+        assert_eq!(text_pattern("", Place::Within), "%%");
     }
 
     #[test]
@@ -611,6 +638,19 @@ mod tests {
     }
 
     #[test]
+    fn a_search_from_elsewhere_reads_the_columns_that_the_table_searches_by_trigram() {
+        let table = || Table::<Post>::new().columns((TextColumn::new(Post::TITLE).searchable(),));
+        assert_eq!(table().spec.column_search_mode("title"), SearchMode::Contains);
+        let by_trigram = table().search_mode(SearchMode::Trigram).spec;
+        assert_eq!(by_trigram.column_search_mode("title"), SearchMode::Trigram);
+        assert_eq!(by_trigram.column_search_mode("id"), SearchMode::Contains);
+        let exact = Table::<Post>::new()
+            .columns((TextColumn::new(Post::TITLE).searchable().without_search_folding(),))
+            .search_mode(SearchMode::Trigram);
+        assert_eq!(exact.spec.column_search_mode("title"), SearchMode::Contains);
+    }
+
+    #[test]
     fn a_search_vector_needs_a_full_text_search() {
         let table = || Table::<Post>::new().search_vector();
         assert!(
@@ -688,13 +728,5 @@ mod tests {
                  with `search_engine(Post::search)`, the query of the model's `#[model(searchable)]`"
             ]
         );
-    }
-
-    #[test]
-    fn the_schema_names_a_search_mode_other_than_contains() {
-        let schema = serde_json::to_value(Table::<Post>::new().to_schema()).unwrap();
-        assert!(schema.get("searchMode").is_none());
-        let schema = serde_json::to_value(Table::<Post>::new().search_mode(SearchMode::FullText).to_schema()).unwrap();
-        assert_eq!(schema["searchMode"], "fullText");
     }
 }

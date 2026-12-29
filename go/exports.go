@@ -30,7 +30,6 @@ import (
 	"go.laravel.com/str"
 	"go.laravel.com/task"
 	"go.laravel.com/urls"
-	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/i18n"
@@ -65,6 +64,8 @@ const ExportRangeRows = 10_000
 // exportPlanTimeout is how long the plan of a queued export may read the
 // list's keys for.
 const exportPlanTimeout = 30 * time.Minute
+
+const exportRangeTimeout = 5 * time.Minute
 
 const exportChunk = 500
 
@@ -152,10 +153,10 @@ func (r *resource) storeExport(p *panel, req *web.Request) *web.Response {
 	if err := r.authorizeExport(req); err != nil {
 		return web.Fail(err)
 	}
-	if r.export == nil {
+	if r.resolved.export == nil {
 		return web.Abort(http.StatusNotFound)
 	}
-	if asked := p.optionsAsked(req, r.export.Options); asked != nil {
+	if asked := p.optionsAsked(req, r.resolved.export.Options); asked != nil {
 		return asked
 	}
 	sent, err := req.Bind[exportBody]()
@@ -163,7 +164,7 @@ func (r *resource) storeExport(p *panel, req *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	body := exportRequest{Query: sent.Query, Columns: sent.Columns, Format: sent.Format, Keys: sent.Keys, Except: sent.Except}
-	if most := r.list.Schema.MaxSelectableRecords; int64(len(body.Keys)) > most || int64(len(body.Except)) > most {
+	if most := r.resolved.list.Schema.MaxSelectableRecords; int64(len(body.Keys)) > most || int64(len(body.Except)) > most {
 		return web.Abort(http.StatusUnprocessableEntity)
 	}
 	at, listQuery := r.listOrigin(req, p), body.Query
@@ -177,18 +178,21 @@ func (r *resource) storeExport(p *panel, req *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	if body.Options, err = chosenOptions(req, r.export.Options, values[dialogoptions.Member]); err != nil {
+	if body.Options, err = chosenOptions(req, r.resolved.export.Options, values[dialogoptions.Member]); err != nil {
 		return web.Fail(err)
 	}
 	sheet, format, err := r.chooseExport(req, p, body)
 	if err != nil {
 		return web.Fail(err)
 	}
-	keys, err := r.exportKeys(req, body, r.export.MaxRows+1)
+	keys, err := r.exportKeys(req, body, r.resolved.export.MaxRows+1)
 	if err != nil {
 		return web.Fail(err)
 	}
-	if !r.export.Queued && format.IsStreamed() && len(keys) <= r.export.MaxRows {
+	// A run of the queue tells its user where the file is by a notification, which only the first type of users that
+	// share a store has.
+	mayQueue := p.notifications.isOn()
+	if (!r.resolved.export.Queued && format.IsStreamed() || !mayQueue) && len(keys) <= r.resolved.export.MaxRows {
 		token := str.Random(40)
 		pending := pendingStream{Origin: at, Request: body}
 		if err := cache.Put(req, exportStreamKey(token), pending, exportStreamLifetime); err != nil {
@@ -200,9 +204,7 @@ func (r *resource) storeExport(p *panel, req *web.Request) *web.Response {
 		}
 		return inertia.Location(location)
 	}
-	// An export that may queue whatever its size needs the notifications to boot, so only a list above the row cap gets
-	// here without them.
-	if p.notifications.store == nil {
+	if !mayQueue {
 		return r.refuseLongExport(p, req, at, body, listQuery)
 	}
 	lock := cache.Lock(exportStartKey(at, body), exportStartLock)
@@ -212,17 +214,25 @@ func (r *resource) storeExport(p *panel, req *web.Request) *web.Response {
 	}
 	if first {
 		run := queuedExport{ID: str.ULID(), Origin: at, Request: body, Columns: sheet.Names(), Extension: format.Extension()}
-		if _, err := queue.Dispatch(req, p.jobs.exportPlan(run, p.users.Current(req))); err != nil {
+		if err := r.startExport(req, p, run); err != nil {
 			_, released := lock.Release(req)
 			return web.Fail(errors.Join(err, released))
 		}
 	}
-	NewNotification(p.trans(req, "exports.queued.title", nil)).
-		Body(p.trans(req, "exports.queued.body", nil)).
-		Status(schema.StatusInfo).
-		send(req)
 
 	return r.backFromExport(req, at, listQuery)
+}
+
+func (r *resource) startExport(req *web.Request, p *panel, run queuedExport) error {
+	label := p.trans(req, "exports.dialog.heading", map[string]string{"label": r.labels.In(req).NavigationLabel})
+	if err := p.followRun(req, run.Origin, followedRun{ID: run.ID, Kind: followedExport, Label: label}); err != nil {
+		return err
+	}
+	if _, err := queue.Dispatch(req, p.jobs.exportPlan(run, p.users.Current(req))); err != nil {
+		return errors.Join(err, p.unfollowRun(req, run.Origin, run.ID))
+	}
+
+	return nil
 }
 
 func (r *resource) refuseLongExport(p *panel, req *web.Request, at origin, body exportRequest, listQuery string) *web.Response {
@@ -230,12 +240,14 @@ func (r *resource) refuseLongExport(p *panel, req *web.Request, at origin, body 
 	if err != nil {
 		return web.Fail(err)
 	}
-	rows, err := listing.Matching().Count(req)
+	counting, span := newTrace(r, "export").span(req, "query")
+	rows, err := listing.Matching().Count(counting)
+	span.End()
 	if err != nil {
 		return web.Fail(err)
 	}
 	NewNotification(p.trans(req, "exports.too_many_rows.title", nil)).
-		Body(p.trans(req, "exports.too_many_rows.body", map[string]string{"rows": strconv.Itoa(rows), "max": strconv.Itoa(r.export.MaxRows)})).
+		Body(p.trans(req, "exports.too_many_rows.body", map[string]string{"rows": strconv.Itoa(rows), "max": strconv.Itoa(r.resolved.export.MaxRows)})).
 		Status(schema.StatusDanger).
 		send(req)
 
@@ -271,9 +283,9 @@ func exportStartKey(at origin, body exportRequest) string {
 }
 
 func (r *resource) chooseExport(ctx context.Context, p *panel, body exportRequest) (bind.Sheet, bind.ExportFormat, error) {
-	format, ok := r.export.Format(body.Format)
+	format, ok := r.resolved.export.Format(body.Format)
 	if !ok {
-		return nil, nil, exportInvalid("format", p.trans(ctx, "exports.format.unknown", nil))
+		return nil, nil, refusedInput("format", p.trans(ctx, "exports.format.unknown", nil))
 	}
 	sheet, err := r.userSheet(ctx, body.Options)
 	if err != nil {
@@ -282,19 +294,12 @@ func (r *resource) chooseExport(ctx context.Context, p *panel, body exportReques
 	chosen, unknown, ok := sheet.Select(body.Columns)
 	switch {
 	case unknown != "":
-		return nil, nil, exportInvalid("columns", p.trans(ctx, "exports.columns.unknown", map[string]string{"column": unknown}))
+		return nil, nil, refusedInput("columns", p.trans(ctx, "exports.columns.unknown", map[string]string{"column": unknown}))
 	case !ok:
-		return nil, nil, exportInvalid("columns", p.trans(ctx, "exports.columns.required", nil))
+		return nil, nil, refusedInput("columns", p.trans(ctx, "exports.columns.required", nil))
 	}
 
 	return chosen, format, nil
-}
-
-func exportInvalid(field, message string) error {
-	var invalid validation.Errors
-	invalid.Add(field, message)
-
-	return &web.InputError{Fields: invalid}
 }
 
 func (r *resource) userSheet(ctx context.Context, options jsontext.Value) (bind.Sheet, error) {
@@ -302,12 +307,12 @@ func (r *resource) userSheet(ctx context.Context, options jsontext.Value) (bind.
 	if err != nil {
 		return nil, err
 	}
-	table, err := bind.AdjustTable(ctx, r.list.Adjustments, r.declared.Table)
+	table, err := bind.AdjustTable(ctx, r.resolved.list.Adjustments, r.resolved.declared.Table)
 	if err != nil {
 		return nil, err
 	}
 
-	export, err := exportWith(r.export, options)
+	export, err := exportWith(r.resolved.export, options)
 	if err != nil {
 		return nil, err
 	}
@@ -322,6 +327,8 @@ func (r *resource) exportKeys(ctx context.Context, body exportRequest, limit int
 	if err != nil {
 		return nil, err
 	}
+	ctx, span := newTrace(r, "export").span(ctx, "query")
+	defer span.End()
 
 	return listing.Keys(ctx, limit)
 }
@@ -333,15 +340,18 @@ func (r *resource) exportListing(ctx context.Context, body exportRequest) (bind.
 	}
 	list := table.list
 	query := table.sorted(bind.ParseQuery(body.Query, list))
-	scoped := r.listScope(ctx, query)
+	scoped, err := r.onLayout(ctx, r.listScope(ctx, query), list, query)
+	if err != nil {
+		return bind.Listing{}, err
+	}
 	if body.Keys != nil {
-		scoped = scoped.WhereIn(r.routeKey, body.Keys)
+		scoped = scoped.WhereIn(r.resolved.routeKey, body.Keys)
 	}
 	if len(body.Except) > 0 {
-		scoped = scoped.WhereNotIn(r.routeKey, body.Except)
+		scoped = scoped.WhereNotIn(r.resolved.routeKey, body.Except)
 	}
 
-	return bind.List(ctx, scoped, list, query, r.keyColumn, r.aggregateQueries(ctx, list.Aggregates))
+	return bind.List(ctx, scoped, list, query, r.resolved.keyColumn, r.totals(ctx, list.Aggregates))
 }
 
 // A record that left the list since its key was read, as one deleted or out of the export's filters, is left out.
@@ -358,11 +368,11 @@ func (r *resource) exportRows(ctx context.Context, sheet bind.Sheet, body export
 			return
 		}
 		list := table.list
-		aggregates := slices.Concat(list.Aggregates, r.export.Aggregates)
-		filtered := r.aggregateQueries(ctx, aggregates)
-		matching := bind.WithAggregates(listing.Matching(), r.export.Aggregates, filtered)
-		loaded := list.Relations()
-		for _, relation := range r.export.Relations {
+		aggregates := slices.Concat(list.Aggregates, r.resolved.export.Aggregates)
+		totals := r.totals(ctx, aggregates)
+		matching := bind.WithAggregates(listing.Matching(), r.resolved.export.Aggregates, totals)
+		loaded := list.Relations(table.sorted(bind.ParseQuery(body.Query, list)))
+		for _, relation := range r.resolved.export.Relations {
 			if !slices.Contains(loaded, relation) {
 				loaded = append(loaded, relation)
 				matching = matching.With(relation)
@@ -370,18 +380,24 @@ func (r *resource) exportRows(ctx context.Context, sheet bind.Sheet, body export
 		}
 		reader := sheet.Reader(ctx, list, aggregates, i18n.Timezone(ctx))
 		for chunk := range slices.Chunk(keys, exportChunk) {
-			records, err := matching.WhereIn(r.keyColumn, chunk).Get(ctx)
+			reading, span := newTrace(r, "export").span(ctx, "query")
+			records, err := matching.WhereIn(r.resolved.keyColumn, chunk).Get(reading)
+			span.End()
 			if err != nil {
 				yield(nil, err)
 				return
 			}
-			if err := r.loadAggregates(ctx, records, aggregates, filtered); err != nil {
+			if err := r.loadAggregates(ctx, records, aggregates, totals.Values); err != nil {
+				yield(nil, err)
+				return
+			}
+			if err := r.keepShown(ctx, records, loaded); err != nil {
 				yield(nil, err)
 				return
 			}
 			rows := make(map[string][]bind.ExportCell, len(records))
 			for _, record := range records {
-				key, err := reader.Key(record, r.keyColumn)
+				key, err := reader.Key(record, r.resolved.keyColumn)
 				if err == nil {
 					rows[key], err = reader.Cells(ctx, record)
 				}
@@ -413,7 +429,7 @@ func (r *resource) streamExport(p *panel, req *web.Request) *web.Response {
 	if !req.HasValidSignature() {
 		return web.Abort(http.StatusForbidden)
 	}
-	if r.export == nil {
+	if r.resolved.export == nil {
 		return web.Abort(http.StatusNotFound)
 	}
 	key := exportStreamKey(req.PathValue("token"))
@@ -434,27 +450,27 @@ func (r *resource) streamExport(p *panel, req *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	keys, err := r.exportKeys(req, pending.Request, r.export.MaxRows)
+	keys, err := r.exportKeys(req, pending.Request, r.resolved.export.MaxRows)
 	if err != nil {
 		return web.Fail(err)
 	}
 	headers, protected := sheet.Headers()
-	dispatch(req, ExportDownloaded{Panel: p.path, Resource: r.listPath(), Actor: auth.ID(req)})
+	dispatch(r.logged(req), ExportDownloaded{Panel: p.path, Resource: r.listPath(), Actor: auth.ID(req)})
 
 	return web.StreamDownload(pending.Origin.fileName()+"."+format.Extension(), func(w io.Writer) error {
-		ctx, cancel := context.WithTimeout(req, r.export.Timeout)
+		ctx, cancel := context.WithTimeout(req, r.resolved.export.Timeout)
 		defer cancel()
 		return format.Write(w, headers, protected, r.exportRows(ctx, sheet, pending.Request, keys))
 	}).WithHeader("Content-Type", format.ContentType())
 }
 
 func (r *resource) downloadExport(p *panel, req *web.Request) *web.Response {
-	if r.export == nil {
+	if r.resolved.export == nil {
 		return web.Abort(http.StatusNotFound)
 	}
 	name := req.PathValue("file")
 	id, extension, ok := strings.Cut(name, ".")
-	format := slices.IndexFunc(r.export.Formats, func(format bind.ExportFormat) bool { return format.Extension() == extension })
+	format := slices.IndexFunc(r.resolved.export.Formats, func(format bind.ExportFormat) bool { return format.Extension() == extension })
 	if !ok || len(id) != 26 || !isAlphanumeric(id) || format < 0 {
 		return web.Abort(http.StatusNotFound)
 	}
@@ -473,9 +489,9 @@ func (r *resource) downloadExport(p *panel, req *web.Request) *web.Response {
 	if !exists {
 		return web.Abort(http.StatusNotFound)
 	}
-	dispatch(req, ExportDownloaded{Panel: p.path, Resource: r.listPath(), Actor: auth.ID(req), File: name})
+	dispatch(r.logged(req), ExportDownloaded{Panel: p.path, Resource: r.listPath(), Actor: auth.ID(req), File: name})
 
-	return web.DiskDownload(disk, path, at.fileName()+"."+extension).WithHeader("Content-Type", r.export.Formats[format].ContentType())
+	return web.DiskDownload(disk, path, at.fileName()+"."+extension).WithHeader("Content-Type", r.resolved.export.Formats[format].ContentType())
 }
 
 // ExportsRetention keeps the files of queued exports and imports, the
@@ -636,8 +652,8 @@ func isAlphanumeric(text string) bool {
 }
 
 func (r *resource) exportFiles(p *panel) files.Storage {
-	if r.export != nil && r.export.Disk != "" {
-		return files.Storage{Disk: r.export.Disk}
+	if r.resolved.export != nil && r.resolved.export.Disk != "" {
+		return files.Storage{Disk: r.resolved.export.Disk}
 	}
 
 	return p.files()
@@ -753,7 +769,6 @@ func (r *resource) frozenSheet(ctx context.Context, export *queuedExport) (bind.
 	return chosen, nil
 }
 
-// The parts go last, so a retry after the notification only deletes them.
 func (r *resource) finishExport(ctx context.Context, p *panel, export *queuedExport) error {
 	if err := r.authorizeExport(ctx); err != nil {
 		return err
@@ -762,23 +777,27 @@ func (r *resource) finishExport(ctx context.Context, p *panel, export *queuedExp
 	if err != nil {
 		return err
 	}
-	at := slices.IndexFunc(r.export.Formats, func(format bind.ExportFormat) bool { return format.Extension() == export.Extension })
+	at := slices.IndexFunc(r.resolved.export.Formats, func(format bind.ExportFormat) bool { return format.Extension() == export.Extension })
 	if at < 0 {
 		return web.Errorf(http.StatusNotFound, "the export no longer offers its format, %s", export.Extension)
 	}
-	format := r.export.Formats[at]
+	format := r.resolved.export.Formats[at]
 	disk := r.exportFiles(p).Use(ctx)
-	notified := export.work() + "/notified"
-	done, err := disk.Exists(ctx, notified)
-	switch {
-	case err != nil:
-		return err
-	case done:
-		return disk.DeleteDirectory(ctx, export.work())
-	}
 	headers, protected := sheet.Headers()
+	// The plan's keys count the records that a range no longer found too.
+	written := 0
 	err = writeStored(ctx, disk, export.file(), func(w io.Writer) error {
-		return format.Write(w, headers, protected, export.rows(ctx, disk))
+		return format.Write(w, headers, protected, func(yield func([]bind.ExportCell, error) bool) {
+			written = 0
+			for cells, err := range export.rows(ctx, disk) {
+				if err == nil {
+					written++
+				}
+				if !yield(cells, err) {
+					return
+				}
+			}
+		})
 	})
 	if err != nil {
 		return err
@@ -788,47 +807,44 @@ func (r *resource) finishExport(ctx context.Context, p *panel, export *queuedExp
 		return err
 	}
 	notification := NewNotification(p.trans(ctx, "exports.completed.title", nil)).
-		Body(p.transChoice(ctx, "exports.completed.body", export.Rows)).
+		Body(p.transChoice(ctx, "exports.completed.body", written)).
 		Status(schema.StatusSuccess).
 		Actions(NewNotificationAction(p.trans(ctx, "exports.completed.download", nil)).URL(link).OpenURLInNewTab().MarkAsRead())
-	if err := p.notifyQueued(ctx, notification); err != nil {
+	if err := p.tellRun(ctx, export.Origin, export.ID, notification); err != nil {
 		return err
 	}
-	if err := disk.Put(ctx, notified, nil); err != nil {
-		return err
+	// The user has their file, and the panel's prune deletes what stays of its parts.
+	if err := disk.DeleteDirectory(ctx, export.work()); err != nil {
+		laravel.Report(ctx, err)
 	}
 
-	return disk.DeleteDirectory(ctx, export.work())
+	return nil
 }
 
 func failExport(ctx context.Context, p *panel, resource *resource, export *queuedExport) error {
-	disk := resource.exportFiles(p).Use(ctx)
-	if err := disk.DeleteDirectory(ctx, export.work()); err != nil {
-		return err
-	}
-	if err := disk.Delete(ctx, export.file()); err != nil {
-		return err
-	}
 	notification := NewNotification(p.trans(ctx, "exports.failed.title", nil)).
 		Body(p.trans(ctx, "exports.failed.body", nil)).
 		Status(schema.StatusDanger)
-
-	return p.notifyQueued(ctx, notification)
-}
-
-func (p *panel) notifyQueued(ctx context.Context, notification *Notification) error {
-	user := p.users.Current(ctx)
-	if user == nil {
-		return auth.DenyAsNotFound()
+	if err := p.tellRun(ctx, export.Origin, export.ID, notification); err != nil {
+		return err
+	}
+	// Last, since the disk may be what failed.
+	disk := resource.exportFiles(p).Use(ctx)
+	if err := errors.Join(disk.DeleteDirectory(ctx, export.work()), disk.Delete(ctx, export.file())); err != nil {
+		laravel.Report(ctx, err)
 	}
 
-	return notification.SendToDatabase(ctx, p.users.Value(user))
+	return nil
 }
 
 func (e *queuedExport) plan(ctx context.Context, user auth.Authenticatable) error {
-	p, resource, ctx, err := resume(ctx, e.Origin, user)
+	p, resource, ctx, err := resume(ctx, e.Origin, user, bind.BuiltinExport)
 	if err != nil {
 		return jobError(err)
+	}
+	// An earlier try queued the ranges.
+	if isPlanned, err := p.hasBatch(ctx, e.Origin, e.ID); err != nil || isPlanned {
+		return err
 	}
 	if err := resource.planExport(ctx, p, e); err != nil {
 		return jobError(err)
@@ -838,13 +854,17 @@ func (e *queuedExport) plan(ctx context.Context, user auth.Authenticatable) erro
 		ranges[i] = p.jobs.exportRange(*e, i, user)
 	}
 	done := p.jobs.exportDone(*e, user)
-	_, err = queue.NewBatch(ranges...).Name(e.Origin.batchName("export")).Then(done).Catch(done).Dispatch(ctx)
+	batch, err := queue.NewBatch(ranges...).Name(e.Origin.batchName("export")).Then(done).Catch(done).Dispatch(ctx)
+	if err != nil {
+		return err
+	}
+	p.followBatch(ctx, e.Origin, e.ID, batch)
 
-	return err
+	return nil
 }
 
 func (e *queuedExport) writeRange(ctx context.Context, user auth.Authenticatable, index int) error {
-	p, resource, ctx, err := resume(ctx, e.Origin, user)
+	p, resource, ctx, err := resume(ctx, e.Origin, user, bind.BuiltinExport)
 	if err != nil {
 		return jobError(err)
 	}
@@ -853,7 +873,10 @@ func (e *queuedExport) writeRange(ctx context.Context, user auth.Authenticatable
 }
 
 func (e *queuedExport) finish(ctx context.Context, user auth.Authenticatable) error {
-	p, resource, ctx, err := resume(ctx, e.Origin, user)
+	if isTold, err := isToldRun(ctx, e.ID); err != nil || isTold {
+		return err
+	}
+	p, resource, ctx, err := resume(ctx, e.Origin, user, bind.BuiltinExport)
 	if err != nil {
 		return jobError(err)
 	}
@@ -861,8 +884,11 @@ func (e *queuedExport) finish(ctx context.Context, user auth.Authenticatable) er
 	return jobError(resource.finishExport(ctx, p, e))
 }
 
-// A failed export's ranges go and its user hears of it, whether the panel still admits them or not.
+// The user hears of it whether the panel still admits them or not.
 func (e *queuedExport) abandon(ctx context.Context, user auth.Authenticatable) error {
+	if isTold, err := isToldRun(ctx, e.ID); err != nil || isTold {
+		return err
+	}
 	p, resource, req, err := restore(ctx, e.Origin, user)
 	if err != nil {
 		return err

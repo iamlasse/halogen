@@ -1,14 +1,13 @@
 import { readJson, slug, writeJson, type EntryAction, type FormAction, type Section } from '@halogenhq/core';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { controlSurface } from '@/components/fields/control-state';
 import { ActionsRow } from '@/components/fields/form-actions';
 import { Icon } from '@/components/icon';
+import { StatusBadge } from '@/components/patterns/status-badge';
 import { Section as SectionPattern } from '@/components/patterns/section';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { useBrowserState } from '@/hooks/use-hydrated';
 import { useRememberedKey } from '@/hooks/use-query-key';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
 // The anchor of a section, which the form's table of contents links to.
@@ -28,6 +27,8 @@ type Props = {
     nested?: boolean;
     // Renders a record action of an infolist section's header on the record, which only a record's View page runs.
     renderRecordAction?: (action: EntryAction) => ReactNode;
+    // Of what the section lists, beside its heading.
+    count?: number;
     children: ReactNode;
 };
 
@@ -40,6 +41,7 @@ export function SectionLayout({
     saving = false,
     nested,
     renderRecordAction,
+    count,
     children,
 }: Props) {
     const t = useTranslator();
@@ -89,7 +91,15 @@ export function SectionLayout({
         <SectionPattern
             ref={root}
             id={sectionId(heading)}
-            title={heading}
+            title={
+                count === undefined ? (
+                    heading
+                ) : (
+                    <>
+                        {heading} <StatusBadge>{count}</StatusBadge>
+                    </>
+                )
+            }
             icon={component.icon && <Icon name={component.icon} aria-hidden="true" className="size-4 shrink-0" />}
             headingLevel={nested ? 3 : 2}
             description={description}
@@ -113,13 +123,7 @@ export function SectionLayout({
                 (saves || formActions.length > 0) && (
                     <>
                         {saves && (
-                            <Button
-                                type="button"
-                                variant="outline"
-                                className={cn('h-control', controlSurface)}
-                                disabled={saving}
-                                onClick={onSave}
-                            >
+                            <Button type="button" variant="outline" disabled={saving} onClick={onSave}>
                                 {t('forms.layouts.section.save')}
                             </Button>
                         )}

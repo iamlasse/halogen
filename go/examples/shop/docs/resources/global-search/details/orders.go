@@ -1,6 +1,5 @@
 package admin
 
-//#region resources/global-search/4
 import (
 	"context"
 
@@ -28,11 +27,12 @@ func Orders() *Resource[models.Order] {
 		GloballySearchableAttributes(func(o *models.Order) []any {
 			return []any{
 				&o.Number,
-				halogen.GlobalSearchRelationship(&o.Customer, func(c *models.Customer) *string { return &c.Name }),
+				&o.Customer.Name,
 			}
 		}).
-		ModifyGlobalSearchQueryFunc(func(query *model.Builder[models.Order], _ string) *model.Builder[models.Order] {
-			return query.With("customer")
+		//#region resources/global-search/4
+		ModifyGlobalSearchQueryFunc(func(_ context.Context, query *model.Builder[models.Order], _ string) (*model.Builder[models.Order], error) {
+			return query.With("customer"), nil
 		}).
 		GlobalSearchResultDetailsFunc(func(_ context.Context, o *models.Order) []halogen.GlobalSearchDetail {
 			return []halogen.GlobalSearchDetail{
@@ -40,6 +40,7 @@ func Orders() *Resource[models.Order] {
 				{Label: "Total", Value: "$" + o.Total.String()},
 			}
 		}).
+		//#endregion resources/global-search/4
 		Form(func(o *models.Order) *form.Form {
 			return form.New(form.NewTextInput(&o.Number).Required().MaxLength(20))
 		}).
@@ -47,5 +48,3 @@ func Orders() *Resource[models.Order] {
 			return table.New(table.NewTextColumn(&o.Number).Searchable())
 		})
 }
-
-//#endregion resources/global-search/4

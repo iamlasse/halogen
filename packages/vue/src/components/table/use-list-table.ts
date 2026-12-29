@@ -1,4 +1,5 @@
 import {
+    isReturning,
     MAX_COLUMN_WIDTH,
     MIN_COLUMN_WIDTH,
     type RecordGroup,
@@ -9,107 +10,113 @@ import {
     type TableQuery,
 } from '@halogenhq/core';
 import {
+    ACTIONS,
+    EXPAND,
     groupId,
     groupRows,
     groupTitle,
-    type GroupedRows,
     joinGroups,
     MAX_SORT_LEVELS,
+    SELECT,
+    SELECT_WIDTH,
     shownRecords,
     sortParam,
+    type RowRules,
 } from '@halogenhq/core/table';
-import { createColumnHelper, functionalUpdate, useTable, type Row, type SortingState } from '@tanstack/vue-table';
-import { computed, h, ref, toValue, watch, type ComputedRef, type MaybeRefOrGetter, type Ref } from 'vue';
-import ActionsCell from '@/components/table/actions-cell.vue';
-import DataCell from '@/components/table/data-cell.vue';
-import ExpandCell from '@/components/table/expand-cell.vue';
-import SelectPageCheckbox from '@/components/table/select-page-checkbox.vue';
-import SelectRowCheckbox from '@/components/table/select-row-checkbox.vue';
-import type { RowRules } from '@/components/table/use-row-target';
+import { createColumnHelper, functionalUpdate, useTable, type SortingState } from '@tanstack/vue-table';
+import { computed, h, onBeforeUnmount, onMounted, ref, shallowRef, type ComputedRef, type ShallowRef } from 'vue';
+import {
+    ActionsCell,
+    DataCell,
+    ExpandCell,
+    SelectPageCheckbox,
+    SelectRowCheckbox,
+} from '@/components/table/data-table-cells';
+import type { ListProps } from '@/components/table/data-table-props';
+import type { LayoutUpdate } from '@/components/table/use-table-layout';
 import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
 import { listFeatures, type ClientTable, type ListFeatures } from '@/lib/table-features';
 
-export const helper = createColumnHelper<ListFeatures, ResourceRecord>();
+const helper = createColumnHelper<ListFeatures, ResourceRecord>();
 
-const NO_CLIENT = { options: {}, state: {} };
-
-// The rest of a long page follows in a frame of its own, after the first paint.
+// The rest of a long page follows in a render of its own.
 const EAGER_ROWS = 20;
 
-export type ListTable = ReturnType<typeof useListTable>['table'];
-
-export type Runs = GroupedRows<Row<ListFeatures, ResourceRecord>>[];
+export type ListTableInstance = ReturnType<typeof useListTable>['table'];
 
 type Options = {
-    resource: Resource;
-    records: MaybeRefOrGetter<Records>;
-    query: MaybeRefOrGetter<TableQuery>;
-    groups?: MaybeRefOrGetter<RecordGroup[] | null>;
+    resource: ComputedRef<Resource>;
+    // The one that the headers show: the query's, or that of the visit on its way.
+    sort: () => TableQuery['sort'];
     client?: ClientTable;
-    infinite: boolean;
+    records: ComputedRef<Records>;
+    infinite: ComputedRef<boolean>;
     rules: ComputedRef<RowRules>;
-    expands: MaybeRefOrGetter<boolean>;
-    layout: Ref<TableLayout>;
-    setLayout: (next: TableLayout) => void;
+    expands: ComputedRef<boolean>;
+    layout: ShallowRef<TableLayout>;
+    setLayout: (next: LayoutUpdate) => void;
     columnPinning: ComputedRef<{ start: string[]; end: string[] }>;
     // The rows set their selection, expansion and actions aside while they move.
-    reordering: MaybeRefOrGetter<boolean>;
+    reordering: ComputedRef<boolean>;
+    // The rows of a tree that no closed branch holds.
+    open: ComputedRef<ReadonlySet<string> | undefined>;
     // The actions' column stays out while no row of the page has anything to put in it.
-    showsActions: MaybeRefOrGetter<boolean>;
+    showsActions: ComputedRef<boolean>;
     sortBy: (sort: string | undefined) => void;
 };
 
 // A list's TanStack table over the server's records, whose server sorts, searches and pages them, and its rows as the
 // page shows them: under their groups, a collapsed group's hidden.
-export function useListTable({
-    resource,
-    records,
-    query,
-    groups,
-    client,
-    infinite,
-    rules,
-    expands,
-    layout,
-    setLayout,
-    columnPinning,
-    reordering,
-    showsActions,
-    sortBy,
-}: Options) {
+export function useListTable(
+    props: Pick<ListProps, 'query' | 'groups'>,
+    {
+        resource,
+        sort,
+        client,
+        records,
+        infinite,
+        rules,
+        expands,
+        layout,
+        setLayout,
+        columnPinning,
+        reordering,
+        open,
+        showsActions,
+        sortBy,
+    }: Options,
+) {
     const t = useTranslator();
     const panel = usePanel();
     const selectable = computed(() => rules.value.selectable);
-
     // The column definitions change with the schema alone: what a cell needs of its record besides its value, its link
-    // and actions, it reads from the row's context, so a visit renders the rows it changed without rebuilding the
-    // columns. Drawn afresh wherever a column draws, as a node must be.
+    // and actions, it reads from `ROW`, so a visit draws the rows it changed without rebuilding the columns.
     const columns = computed(() =>
         helper.columns([
             ...(selectable.value
                 ? [
                       helper.display({
-                          id: 'select',
-                          size: 40,
+                          id: SELECT,
+                          size: SELECT_WIDTH,
                           enableHiding: false,
                           header: () => h(SelectPageCheckbox),
                           cell: () => h(SelectRowCheckbox),
                       }),
                   ]
                 : []),
-            ...(toValue(expands)
+            ...(expands.value
                 ? [
                       helper.display({
-                          id: 'expand',
-                          size: 40,
+                          id: EXPAND,
+                          size: SELECT_WIDTH,
                           enableHiding: false,
                           header: () => h('span', { class: 'sr-only' }, t('table.expand.label')),
                           cell: () => h(ExpandCell),
                       }),
                   ]
                 : []),
-            ...resource.table.columns.map((column) =>
+            ...resource.value.table.columns.map((column) =>
                 helper.accessor((row) => row[column.name], {
                     id: column.name,
                     header: column.label,
@@ -121,7 +128,7 @@ export function useListTable({
                 }),
             ),
             helper.display({
-                id: 'actions',
+                id: ACTIONS,
                 header: () => h('span', { class: 'sr-only' }, t('table.actions.label')),
                 enableHiding: false,
                 cell: () => h(ActionsCell),
@@ -129,111 +136,100 @@ export function useListTable({
         ]),
     );
 
-    // TanStack compares a slice of its state by identity.
-    const sorting = computed<SortingState>(() =>
-        toValue(query).sort.map((level) => ({ id: level.name, desc: level.descending })),
-    );
+    const sorting = computed<SortingState>(() => sort().map((level) => ({ id: level.name, desc: level.descending })));
     const columnVisibility = computed(() => ({
         ...layout.value.columnVisibility,
-        ...(toValue(reordering) && { select: false, expand: false }),
-        ...((toValue(reordering) || !toValue(showsActions)) && { actions: false }),
+        ...(reordering.value && { [SELECT]: false, [EXPAND]: false }),
+        ...(!reordering.value && !showsActions.value && { [ACTIONS]: false }),
     }));
-    // A client-side table's options and state of the features that only it loads, which every list's types leave out.
-    const clientOnly = computed(() => client?.table(resource.table.columns, toValue(query)) ?? NO_CLIENT);
-
-    const table = useTable<ListFeatures, ResourceRecord>({
-        ...clientOnly.value.options,
+    const state = computed(() => ({
+        sorting: sorting.value,
+        columnVisibility: columnVisibility.value,
+        columnOrder: layout.value.columnOrder,
+        columnPinning: columnPinning.value,
+        columnSizing: layout.value.columnSizing,
+        ...client?.state(props.query),
+    }));
+    const table = useTable({
+        // The options and the state of the features that only a client-side table loads, which every list's types leave
+        // out.
+        ...client?.options(() => resource.value.table.columns),
         features: client?.features ?? listFeatures,
-        columns: live(columns),
-        data: live(computed(() => toValue(records).data)),
-        getRowId: (row) => rules.value.key(row),
-        manualSorting: !client,
+        columns,
+        data: computed(() => records.value.data),
+        getRowId: (record: ResourceRecord) => rules.value.key(record),
+        // A tree comes in its own order.
+        get manualSorting() {
+            return !client || !!open.value;
+        },
         // A shift-click on a header adds its column to the sort, as the next level.
         enableMultiSort: true,
         maxMultiSortColCount: MAX_SORT_LEVELS,
         // With a default sort, a list the user stops sorting is sorted by default again, so the toggle only flips the
         // direction.
-        enableSortingRemoval: !resource.table.defaultSort,
-        state: live(
-            computed(() => ({
-                sorting: sorting.value,
-                columnVisibility: columnVisibility.value,
-                columnOrder: layout.value.columnOrder,
-                columnPinning: columnPinning.value,
-                columnSizing: layout.value.columnSizing,
-                ...clientOnly.value.state,
-            })),
-        ),
+        get enableSortingRemoval() {
+            return !resource.value.table.defaultSort;
+        },
+        state,
         onSortingChange: (updater) => {
             const next = functionalUpdate(updater, sorting.value);
             sortBy(sortParam(next.map((level) => ({ name: level.id, descending: level.desc }))));
         },
         onColumnVisibilityChange: (updater) =>
-            setLayout({
-                ...layout.value,
-                columnVisibility: functionalUpdate(updater, layout.value.columnVisibility),
-            }),
+            setLayout((current) => ({
+                ...current,
+                columnVisibility: functionalUpdate(updater, current.columnVisibility),
+            })),
         onColumnSizingChange: (updater) =>
-            setLayout({ ...layout.value, columnSizing: functionalUpdate(updater, layout.value.columnSizing) }),
+            setLayout((current) => ({ ...current, columnSizing: functionalUpdate(updater, current.columnSizing) })),
     });
 
     const rows = computed(() => table.getRowModel().rows);
-    // A long page shows its first rows at once, and the rest in a frame of their own that doesn't hold the first paint.
-    const eager = ref(false);
-    watch(
-        rows,
-        () => {
-            if (rows.value.length <= EAGER_ROWS) return;
-            eager.value = true;
-            requestAnimationFrame(() => (eager.value = false));
-        },
-        { immediate: true },
-    );
+    // A long page shows its first rows at once, and the rest in a render of their own that doesn't hold the first paint.
+    // One that the user came back to shows them all, since its scroll needs every row's height.
+    const settled = ref(rows.value.length <= EAGER_ROWS || isReturning());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    onMounted(() => (timer = setTimeout(() => (settled.value = true))));
+    onBeforeUnmount(() => clearTimeout(timer));
     // A client-side table's pages count the records that its search in the browser leaves, which its rows are.
     const paged = computed(() =>
         client
             ? shownRecords(
-                  toValue(records),
+                  records.value,
                   rows.value.map((row) => row.original),
               )
-            : toValue(records),
+            : records.value,
     );
-    const collapsed = ref<Record<string, boolean>>({});
-    const runs = computed<Runs>(() =>
-        groupRows(
-            eager.value ? rows.value.slice(0, EAGER_ROWS) : rows.value,
-            toValue(query).group ? (infinite ? joinGroups(toValue(groups)) : toValue(groups)) : null,
-        ),
-    );
-    const isCollapsed = (group: RecordGroup | null) => !!group && !!collapsed.value[groupId(group)];
-    const shownRows = computed(() =>
-        runs.value.flatMap((run) => (run.group && collapsed.value[groupId(run.group)] ? [] : run.rows)),
-    );
-    const rowIndexes = computed(() => new Map(shownRows.value.map((row, index) => [row.id, index])));
-    const groupSpec = computed(() =>
-        (resource.table.groups ?? []).find((group) => group.name === toValue(query).group?.name),
-    );
-    const groupProps = (group: RecordGroup) => ({
-        title: groupTitle(group, groupSpec.value, t, panel.value.formattingLocale),
-        collapsible: !!groupSpec.value?.collapsible,
-        collapsed: isCollapsed(group),
-        onToggle: () => (collapsed.value = { ...collapsed.value, [groupId(group)]: !collapsed.value[groupId(group)] }),
+    const toggled = shallowRef<Record<string, boolean>>({});
+    const runs = computed(() => {
+        const drawn = open.value ? rows.value.filter((row) => open.value?.has(row.id)) : rows.value;
+        return groupRows(
+            settled.value ? drawn : drawn.slice(0, EAGER_ROWS),
+            props.query.group ? (infinite.value ? joinGroups(props.groups) : props.groups) : null,
+        );
     });
-
+    const groupSpec = computed(() =>
+        (resource.value.table.groups ?? []).find((group) => group.name === props.query.group?.name),
+    );
+    const isCollapsed = (group: RecordGroup | null) =>
+        !!group && (toggled.value[groupId(group)] ?? !!groupSpec.value?.collapsed);
+    const shownRows = computed(() => runs.value.flatMap((run) => (isCollapsed(run.group) ? [] : run.rows)));
     return {
         table,
-        sorting,
         rows,
         paged,
         runs,
+        sorting,
         shownRows,
-        rowIndexes,
+        rowIndexes: computed(() => new Map(shownRows.value.map((row, index) => [row.id, index]))),
         isCollapsed,
-        groupProps,
+        groupProps: (group: RecordGroup) => ({
+            title: groupTitle(group, groupSpec.value, t, panel.value.formattingLocale),
+            collapsible: !!groupSpec.value?.collapsible,
+            collapsed: isCollapsed(group),
+            onToggle: () => (toggled.value = { ...toggled.value, [groupId(group)]: !isCollapsed(group) }),
+        }),
     };
 }
 
-// The adapter's option types name writable refs, and it unwraps a computed the same way: this says so to the checker.
-function live<T>(source: ComputedRef<T>): Ref<T> {
-    return source as unknown as Ref<T>;
-}
+export type GroupProps = ReturnType<ReturnType<typeof useListTable>['groupProps']>;

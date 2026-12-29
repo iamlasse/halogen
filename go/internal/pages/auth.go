@@ -11,14 +11,7 @@ import (
 // AuthConfirmPassword is the props of the confirm page,
 // Halogen/Auth/ConfirmPassword.
 type AuthConfirmPassword struct {
-	CancelURL      string                                `json:"cancelUrl"`
-	HasPassword    bool                                  `json:"hasPassword"`
-	HasRecovery    bool                                  `json:"hasRecovery"`
-	PasskeyOptions jsontext.Value                        `json:"passkeyOptions,omitzero"`
-	Provider       schema.Nullable[string]               `json:"provider,omitzero"`
-	Providers      []schema.MultiFactorChallengeProvider `json:"providers"`
-	ResendURL      schema.Nullable[string]               `json:"resendUrl,omitzero"`
-	URL            string                                `json:"url"`
+	schema.PasswordConfirmation
 }
 
 // Component returns the page's Inertia component.
@@ -39,12 +32,14 @@ func (AuthEmailVerificationPrompt) Component() string {
 
 // AuthLogin is the props of the login page, Halogen/Auth/Login.
 type AuthLogin struct {
-	Form                    schema.Form                  `json:"form"`
+	Form                    *schema.Form                 `json:"form,omitzero"`
 	IconNodes               *inertia.Prop                `json:"iconNodes,omitzero"`
+	IdleTimeout             *int64                       `json:"idleTimeout,omitzero"`
+	PasskeyLoginURL         schema.Nullable[string]      `json:"passkeyLoginUrl,omitzero"`
 	RegistrationURL         schema.Nullable[string]      `json:"registrationUrl,omitzero"`
 	RequestPasswordResetURL schema.Nullable[string]      `json:"requestPasswordResetUrl,omitzero"`
 	SocialProviders         []schema.SocialLoginProvider `json:"socialProviders,omitzero"`
-	URL                     string                       `json:"url"`
+	URL                     *string                      `json:"url,omitzero"`
 }
 
 // Component returns the page's Inertia component.

@@ -107,22 +107,27 @@ func (m *makeIconSetCommand) Run(ctx context.Context, c *console.Console) error 
 		c.Successf("Created `%s`.", file[0])
 	}
 	values := map[string]string{
-		"name":      module,
-		"kind":      "icon set",
-		"module":    modulePath,
-		"package":   pkg,
-		"id":        id,
-		"title":     title,
-		"renderers": "",
-		"mode":      "\n      mode: icon-set",
+		"name":           module,
+		"kind":           "icon set",
+		"module":         modulePath,
+		"package":        pkg,
+		"id":             id,
+		"title":          title,
+		"renderers":      "",
+		"repository_url": "https://" + repositoryPath,
+		"advisory_check": "",
+		"mode":           "\n      mode: icon-set",
 	}
 	addRequirement(values)
 	if err := addParts(base, values, map[string][]string{
-		"frontend":               {"plugin/readme.icon-set.md.stub"},
-		"compatibility_editions": {"plugin.module.compatibility.yml.stub"},
-		"dependabot_editions":    {"plugin.module.dependabot.yml.stub"},
-		"release_checks":         {"plugin.module.release.check.yml.stub"},
-		"release_jobs":           {"plugin.module.release.yml.stub"},
+		"frontend":                   {"plugin/contributing.icon-set.md.stub"},
+		"contributing_tests":         {"plugin.module.contributing.md.stub"},
+		"contributing_release":       {"plugin.module.contributing.release.md.stub"},
+		"contributing_first_release": {"plugin.module.contributing.first-release.md.stub"},
+		"compatibility_languages":    {"plugin.module.compatibility.yml.stub"},
+		"dependabot_languages":       {"plugin.module.dependabot.yml.stub"},
+		"release_checks":             {"plugin.module.release.check.yml.stub"},
+		"release_jobs":               {"plugin.module.release.yml.stub"},
 	}); err != nil {
 		return err
 	}
@@ -132,7 +137,7 @@ func (m *makeIconSetCommand) Run(ctx context.Context, c *console.Console) error 
 	c.Infof("Resolve the module's dependencies: `cd %s/go && go mod tidy`.", root)
 	c.Infof("Use it in the application with `go get %s`, or while you develop it, `go mod edit -replace %s=./%s/go` and `go mod tidy`.", modulePath, modulePath, root)
 	c.Infof("Add it with `.IconSet(%s.New())` on the panel.", pkg)
-	c.Warnf("Draw each icon of %s/go/icons.json, a square until you do. Publish %s from %s, where its workflows run. A tag vX.Y.Z there releases every edition, the Go module by a tag go/vX.Y.Z of its own.", root, root, m.repository)
+	c.Warnf("Draw each icon of %s/go/icons.json, a square until you do. Publish %s from %s, where its workflows run. A tag vX.Y.Z there releases every language's package, the Go module by a tag go/vX.Y.Z of its own.", root, root, m.repository)
 
 	return nil
 }

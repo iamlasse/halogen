@@ -1,0 +1,12 @@
+{
+  "title": "Actions",
+  "index": "Introduction",
+  "pages": [
+    "index",
+    "built-in-actions",
+    "modals",
+    "results-and-undo",
+    "bulk-actions",
+    "queued-actions"
+  ]
+}

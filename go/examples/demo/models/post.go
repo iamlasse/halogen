@@ -8,9 +8,9 @@ import (
 	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 
-	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -30,13 +30,26 @@ const (
 
 // Label returns the stage's name, as the panel shows it, in the reader's
 // language.
-func (s Stage) Label() i18n.Label {
-	return Records.Label("posts.stages." + string(s))
+func (s Stage) Label() string {
+	switch s {
+	case StagePitch:
+		return "Pitch"
+	case StageDraft:
+		return "Draft"
+	case StageInReview:
+		return "In review"
+	case StageReady:
+		return "Ready"
+	}
+
+	return string(s)
 }
 
 // Color returns the color of the stage's button on the form.
 func (s Stage) Color() schema.Color {
 	switch s {
+	case StageDraft:
+		return schema.ColorInfo
 	case StageInReview:
 		return schema.ColorWarning
 	case StageReady:
@@ -76,13 +89,53 @@ const (
 
 // Label returns the visibility's name, as the panel shows it, in the
 // reader's language.
-func (v Visibility) Label() i18n.Label {
-	return Records.Label("posts.visibilities." + string(v))
+func (v Visibility) Label() string {
+	switch v {
+	case VisibilityPublic:
+		return "Public"
+	case VisibilityMembers:
+		return "Members"
+	case VisibilityPrivate:
+		return "Private"
+	}
+
+	return string(v)
+}
+
+// Color returns the color of the visibility's icon.
+func (v Visibility) Color() schema.Color {
+	switch v {
+	case VisibilityPublic:
+		return schema.ColorSuccess
+	case VisibilityMembers:
+		return schema.ColorInfo
+	}
+
+	return schema.ColorGray
+}
+
+// Icon returns the visibility's icon.
+func (v Visibility) Icon() schema.Icon {
+	switch v {
+	case VisibilityPublic:
+		return schema.IconGlobe
+	case VisibilityMembers:
+		return schema.IconUsers
+	}
+
+	return schema.IconLock
 }
 
 // Description returns who reads a post of the visibility, under its label.
-func (v Visibility) Description() i18n.Label {
-	return Records.Label("posts.visibilities." + string(v) + "_description")
+func (v Visibility) Description() string {
+	switch v {
+	case VisibilityMembers:
+		return "Logged-in readers"
+	case VisibilityPrivate:
+		return "Only the staff"
+	}
+
+	return ""
 }
 
 // Post is an article of the magazine, from pitch to publication. The slug is
@@ -160,6 +213,9 @@ type Post struct {
 	// CommentsCount is how many comments the post has, which the posts list
 	// loads.
 	CommentsCount *int64 `json:"comments_count,omitzero" model:"count"`
+	// CommentsMaxCreatedAt is when its last comment was written, which the
+	// View page loads.
+	CommentsMaxCreatedAt *time.Time `json:"comments_max_created_at,omitzero" model:"max=comments.created_at"`
 }
 
 // Creating keeps the new post's slug to its title, dates the review that it
@@ -199,7 +255,7 @@ func assignsReviewer(ctx context.Context) error {
 		return nil
 	}
 	if !auth.User[User](ctx).Role.CanEdit() {
-		return auth.Deny(Records.Message(ctx, "refusals.editor_chooses_reviewer"))
+		return auth.Deny(lang.Get(ctx, "An editor chooses the reviewer"))
 	}
 
 	return nil

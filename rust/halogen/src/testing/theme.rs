@@ -284,7 +284,7 @@ mod tests {
 
     impl Theme for Soft {
         const ID: &'static str = "soft-theme";
-        const CONTRACT: u32 = 1;
+        const CONTRACT: u32 = 3;
         const ASSETS: Embedded = laravel::embed!("tests/support/themes/soft");
     }
 
@@ -292,7 +292,7 @@ mod tests {
 
     impl Theme for Faded {
         const ID: &'static str = "faded-theme";
-        const CONTRACT: u32 = 1;
+        const CONTRACT: u32 = 3;
         const ASSETS: Embedded = laravel::embed!("tests/support/themes/faded");
     }
 
@@ -334,7 +334,7 @@ mod tests {
             "a token that refers to the theme's"
         );
         assert_eq!(light["--radius"], "0.75rem");
-        assert_eq!(light["--row-h"], "3rem");
+        assert_eq!(light["--spacing"], "0.25rem");
         let dark = tokens(&sheets, &preset.colors, Mode::Dark, Density::Compact);
         assert_eq!(dark["--primary"], "#7c3aed");
         assert_eq!(
@@ -342,7 +342,7 @@ mod tests {
             "a token that the theme leaves as it is"
         );
         assert_eq!(
-            dark["--row-h"], "2.25rem",
+            dark["--spacing"], "0.2rem",
             "the density of the stylesheet that it imports"
         );
 
@@ -359,7 +359,7 @@ mod tests {
         let problems = problems(&Preset::of::<Faded>(), &base());
         assert!(
             problems.contains(
-                &"`theme.css` sets `--glow`, which isn't a token of version 1 of the theme contract: set only its \
+                &"`theme.css` sets `--glow`, which isn't a token of version 3 of the theme contract: set only its \
                  tokens"
                     .to_owned()
             ),
@@ -386,12 +386,12 @@ mod tests {
             "[data-halogen-card][data-halogen-state='open']:hover, .dark { --radius: 0; }\n\
              [data-halogen-card] h2, [data-slot='card'], .card { margin: 0; }",
         );
-        let problems = contract_problems(1, &contracts["1"], &[sheet]);
+        let problems = contract_problems(3, &contracts["3"], &[sheet]);
         for what in ["the element `h2`", "the attribute `data-slot`", "the class `.card`"] {
             assert!(
                 problems.contains(&format!(
                     "`theme.css` selects {what}, the renderer's own markup: style the root, `.dark` and the hooks of \
-                     version 1 of the theme contract alone"
+                     version 3 of the theme contract alone"
                 )),
                 "{problems:#?}"
             );

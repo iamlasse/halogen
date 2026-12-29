@@ -14,11 +14,13 @@ func createActivityLogTable(ctx context.Context) error {
 		table.String("panel")
 		table.String("resource").Nullable()
 		table.String("record_key").Nullable()
+		table.Text("record_title").Nullable()
 		table.String("event")
 		table.String("batch").Nullable()
 		table.String("tenant").Nullable()
 		table.JSON("origin").Nullable()
 		table.JSON("changes")
+		table.ULID("restored_from").Nullable()
 		table.Timestamp("created_at")
 
 		table.Index("panel", "resource", "record_key", "created_at")
@@ -54,6 +56,19 @@ func createSavedViewsTable(ctx context.Context) error {
 
 		table.Index("user_id")
 		table.Index("panel", "resource", "user_id")
+	})
+}
+
+func createDashboardLayoutsTable(ctx context.Context) error {
+	return schema.Create(ctx, "dashboard_layouts", func(table *schema.Blueprint) {
+		table.ULID("id").Primary()
+		table.ForeignID("user_id").Constrained().CascadeOnDelete()
+		table.String("panel")
+		table.String("dashboard")
+		table.JSON("widgets")
+		table.Timestamps()
+
+		table.Unique("user_id", "panel", "dashboard")
 	})
 }
 
@@ -108,6 +123,10 @@ func createDiscussionMessagesTable(ctx context.Context) error {
 		table.ForeignID("user_id").Nullable().Constrained().NullOnDelete()
 		table.Text("body")
 		table.JSON("mentions")
+		// Of the assistant's answers alone.
+		table.ULID("answers_id").Nullable()
+		table.String("answer_status").Length(16).Nullable()
+		table.JSON("answer_read").Nullable()
 		table.Timestamp("edited_at").Nullable()
 		table.Timestamp("deleted_at").Nullable()
 		table.Timestamp("created_at")
@@ -121,6 +140,7 @@ func createAccessTokensTable(ctx context.Context) error {
 	return schema.Create(ctx, "halogen_access_tokens", func(table *schema.Blueprint) {
 		table.ULID("id").Primary()
 		table.ForeignID("user_id").Constrained().CascadeOnDelete()
+		table.String("panel")
 		table.String("name")
 		table.String("token_hash").Length(64)
 		table.JSON("scopes")
@@ -207,8 +227,7 @@ func createOAuthTables(ctx context.Context) error {
 func createConversationsTables(ctx context.Context) error {
 	if err := schema.Create(ctx, "halogen_conversations", func(table *schema.Blueprint) {
 		table.ULID("id").Primary()
-		// MySQL and MariaDB index a key of 3072 bytes at most.
-		table.String("panel").Length(64)
+		table.String("panel")
 		table.ForeignID("user_id").Constrained().CascadeOnDelete()
 		table.Text("title")
 		table.ULID("running_message_id").Nullable()
@@ -251,10 +270,9 @@ func createConversationsTables(ctx context.Context) error {
 func createScreensTable(ctx context.Context) error {
 	return schema.Create(ctx, "halogen_screens", func(table *schema.Blueprint) {
 		table.ULID("id").Primary()
-		// MySQL and MariaDB index a key of 3072 bytes at most.
-		table.String("panel").Length(64)
+		table.String("panel")
 		table.ForeignID("user_id").Constrained().CascadeOnDelete()
-		table.String("title").Length(120)
+		table.Text("title")
 		table.LongText("screen")
 		table.Boolean("shared").Default(false)
 		table.Boolean("pinned").Default(false)

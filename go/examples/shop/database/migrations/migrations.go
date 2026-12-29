@@ -4,7 +4,7 @@
 // store's settings, the workflows' runs and the imported rows, which its
 // imports run on, and the tokens and the AI clients that act as the team,
 // under the names and in the order of Rust Shop's migrations of those tables,
-// and the queue's under the name that Laravel for Go gives them. On
+// and the queue's under the name that Laravel Go gives them. On
 // PostgreSQL, it installs unaccent, which the panel's search folds accents
 // with.
 package migrations
@@ -57,7 +57,7 @@ var All = []db.Migration{
 	secondFactors,
 	{Name: "2026_12_10_015000_create_saved_views_table", Run: createSavedViewsTable},
 	indexTheOrderLookups,
-	workflowTables,
+	{Name: "2026_12_10_019001_create_workflow_tables", Run: workflow.CreateTables},
 	{Name: "2026_12_10_019002_create_imported_rows_table", Run: createImportedRowsTable},
 	{Name: "2026_12_10_020000_create_halogen_oauth_tables", Run: createOAuthTables},
 	{Name: "2026_12_10_020001_create_halogen_access_tokens_table", Run: createAccessTokensTable},
@@ -65,38 +65,13 @@ var All = []db.Migration{
 	stockAlertReorderPoints,
 	{Name: "2026_12_17_150000_create_halogen_conversations_tables", Run: createConversationsTables},
 	{Name: "2026_12_17_150001_create_halogen_screens_table", Run: createScreensTable},
+	{Name: "2026_12_20_090000_add_curated_to_product_tag_table", Run: addCuratedToProductTagTable},
+	{Name: "2026_12_20_151000_add_support_hours_to_settings_table", Run: addSupportHoursToSettingsTable},
+	{Name: "2026_12_22_090000_add_key_fob_serial_to_users_table", Run: addKeyFobSerialToUsersTable},
+	{Name: "2026_12_22_090000_add_icon_to_categories_table", Run: addIconToCategoriesTable},
 }
 
-//#region deployment/workers/3
-
-// The imports run in workflows.
-var workflowTables = db.Migration{Name: "2026_12_10_019001_create_workflow_tables", Run: workflow.CreateTables}
-
-//#endregion deployment/workers/3
-
-//#region reference/databases/1
-
-//#region tutorial/products/4
-
-//#region tables/search/4
-
-// PostgreSQL uses unaccent to fold accents in substring searches.
-func createUnaccentExtension(ctx context.Context) error {
-	if db.From(ctx).Dialect() != db.Postgres {
-		return nil
-	}
-	_, err := db.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS unaccent")
-
-	return err
-}
-
-//#endregion tables/search/4
-
-//#endregion tutorial/products/4
-
-//#endregion reference/databases/1
-
-//#region tutorial/set-up/5
+//#region getting-started/tutorial/set-up-5
 
 func createUsersTable(ctx context.Context) error {
 	return schema.Create(ctx, "users", func(table *schema.Blueprint) {
@@ -111,28 +86,9 @@ func createUsersTable(ctx context.Context) error {
 	})
 }
 
-//#endregion tutorial/set-up/5
+//#endregion getting-started/tutorial/set-up-5
 
-//#region tutorial/customers/1
-
-func createCustomersTable(ctx context.Context) error {
-	return schema.Create(ctx, "customers", func(table *schema.Blueprint) {
-		table.ID()
-		table.String("name")
-		table.String("email").Unique()
-		table.String("phone").Length(32).Nullable()
-		table.String("country").Length(100)
-		table.Timestamps()
-
-		// The list's sort by name, and the dashboard's new customers.
-		table.Index("name")
-		table.Index("created_at")
-	})
-}
-
-//#endregion tutorial/customers/1
-
-//#region tutorial/products/2
+//#region getting-started/tutorial/products-2
 
 func createCategoriesTable(ctx context.Context) error {
 	return schema.Create(ctx, "categories", func(table *schema.Blueprint) {
@@ -145,9 +101,9 @@ func createCategoriesTable(ctx context.Context) error {
 	})
 }
 
-//#endregion tutorial/products/2
+//#endregion getting-started/tutorial/products-2
 
-//#region tutorial/products/3
+//#region getting-started/tutorial/products-3
 
 func createProductsTable(ctx context.Context) error {
 	return schema.Create(ctx, "products", func(table *schema.Blueprint) {
@@ -167,11 +123,11 @@ func createProductsTable(ctx context.Context) error {
 	})
 }
 
-//#endregion tutorial/products/3
+//#endregion getting-started/tutorial/products-3
 
-//#region tutorial/orders/1
+//#region getting-started/tutorial-orders/1
 
-//#region tables/large-tables/1
+//#region test-and-deploy/performance/large-tables-1
 
 func createOrdersTable(ctx context.Context) error {
 	return schema.Create(ctx, "orders", func(table *schema.Blueprint) {
@@ -192,11 +148,11 @@ func createOrdersTable(ctx context.Context) error {
 	})
 }
 
-//#endregion tables/large-tables/1
+//#endregion test-and-deploy/performance/large-tables-1
 
-//#endregion tutorial/orders/1
+//#endregion getting-started/tutorial-orders/1
 
-//#region tutorial/orders/2
+//#region getting-started/tutorial-orders/2
 
 func createOrderItemsTable(ctx context.Context) error {
 	return schema.Create(ctx, "order_items", func(table *schema.Blueprint) {
@@ -209,9 +165,9 @@ func createOrderItemsTable(ctx context.Context) error {
 	})
 }
 
-//#endregion tutorial/orders/2
+//#endregion getting-started/tutorial-orders/2
 
-//#region tutorial/ship/3
+//#region getting-started/tutorial-ship/3
 
 // What halogen:doctor asks of the panel: the key of each relation, and each column that a list sorts by.
 func indexTheListsAndRelations(ctx context.Context) error {
@@ -238,7 +194,7 @@ func indexTheListsAndRelations(ctx context.Context) error {
 	return nil
 }
 
-//#endregion tutorial/ship/3
+//#endregion getting-started/tutorial-ship/3
 
 //#region resources/soft-deletes/1
 
@@ -252,7 +208,7 @@ func addDeletedAtToCustomersTable(ctx context.Context) error {
 
 //#endregion resources/soft-deletes/1
 
-//#region resources/stale-saves/1
+//#region resources/lifecycle-hooks/stale-saves-1
 
 func addLockVersionToOrdersTable(ctx context.Context) error {
 	return schema.Alter(ctx, "orders", func(table *schema.Blueprint) {
@@ -262,7 +218,7 @@ func addLockVersionToOrdersTable(ctx context.Context) error {
 	})
 }
 
-//#endregion resources/stale-saves/1
+//#endregion resources/lifecycle-hooks/stale-saves-1
 
 func addRegionToCustomersTable(ctx context.Context) error {
 	return schema.Alter(ctx, "customers", func(table *schema.Blueprint) {
@@ -357,6 +313,12 @@ func addPositionToCategoriesTable(ctx context.Context) error {
 	})
 }
 
+func addIconToCategoriesTable(ctx context.Context) error {
+	return schema.Alter(ctx, "categories", func(table *schema.Blueprint) {
+		table.String("icon").Nullable()
+	})
+}
+
 func addDeletedAtToProductsTable(ctx context.Context) error {
 	return schema.Alter(ctx, "products", func(table *schema.Blueprint) {
 		table.Timestamp("deleted_at").Nullable()
@@ -388,7 +350,21 @@ func addSummaryToProductsTable(ctx context.Context) error {
 	})
 }
 
-//#region notifications/database/2
+// When the support team answers, day by day, in the order of the week.
+func addSupportHoursToSettingsTable(ctx context.Context) error {
+	return schema.Alter(ctx, "settings", func(table *schema.Blueprint) {
+		table.JSON("support_hours").Default("[]")
+	})
+}
+
+// Whether the team chose a product's tag on its form, which the store lists first.
+func addCuratedToProductTagTable(ctx context.Context) error {
+	return schema.Alter(ctx, "product_tag", func(table *schema.Blueprint) {
+		table.Boolean("curated").Default(false)
+	})
+}
+
+//#region panels/notifications/database-2
 
 func createNotificationsTable(ctx context.Context) error {
 	return schema.Create(ctx, "notifications", func(table *schema.Blueprint) {
@@ -404,7 +380,7 @@ func createNotificationsTable(ctx context.Context) error {
 	})
 }
 
-//#endregion notifications/database/2
+//#endregion panels/notifications/database-2
 
 func createSettingsTable(ctx context.Context) error {
 	return schema.Create(ctx, "settings", func(table *schema.Blueprint) {
@@ -443,7 +419,7 @@ func createSavedViewsTable(ctx context.Context) error {
 
 //#endregion tables/saved-views/2
 
-//#region deployment/workers/4
+//#region test-and-deploy/workers/4
 
 // Each write records its row in its own transaction, so a chunk of the import that runs again skips them.
 func createImportedRowsTable(ctx context.Context) error {
@@ -455,4 +431,4 @@ func createImportedRowsTable(ctx context.Context) error {
 	})
 }
 
-//#endregion deployment/workers/4
+//#endregion test-and-deploy/workers/4

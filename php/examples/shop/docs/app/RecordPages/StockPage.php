@@ -1,0 +1,57 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Docs\RecordPages;
+
+// #region resources/record-pages/1
+use App\Models\Product;
+use Halogen\Attributes\Navigation;
+use Halogen\Eloquent\Columns;
+use Halogen\Form\Form;
+use Halogen\Form\TextInput;
+use Halogen\Notification;
+use Halogen\RecordFormPage;
+use Halogen\Schema\Icon;
+use Halogen\Schema\Status;
+
+/** @extends RecordFormPage<Product, StockLevel> */
+#[Navigation(icon: Icon::Warehouse)]
+final class StockPage extends RecordFormPage
+{
+    protected string $data = StockLevel::class;
+
+    public function ability(): string
+    {
+        return 'restock';
+    }
+
+    public function submitAbility(): string
+    {
+        return 'restock';
+    }
+
+    public function form(Columns $level): Form
+    {
+        return Form::make([
+            TextInput::make($level->stock)
+                ->required()
+                ->minValue(0)
+                ->suffix('units')
+                ->helperText('Count the shelf, then save.'),
+        ]);
+    }
+
+    public function mount(Product $product): StockLevel
+    {
+        return new StockLevel($product->stock);
+    }
+
+    public function submit(Product $product, StockLevel $level): Notification
+    {
+        $product->forceFill(['stock' => $level->stock])->save();
+
+        return Notification::make("{$product->name} restocked.")->status(Status::Success);
+    }
+}
+// #endregion resources/record-pages/1

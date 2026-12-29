@@ -217,8 +217,8 @@ enum Path {
 }
 
 /// A request of a [`TestApi`], with its bearer token: await it for the response, after the headers
-/// that it needs, such as `If-Match`. With `contract-checks`, a page of records, a search, an action's
-/// answer and a run are validated against Halogen's contract.
+/// that it needs, such as `If-Match`. A page of records, a search, an action's answer and a run are
+/// validated against Halogen's contract.
 #[must_use = "a request is sent only when awaited"]
 pub struct ApiRequest<'r, 'a, U, T> {
     api: &'r TestApi<'a, U, T>,
@@ -313,8 +313,8 @@ impl<'r, 'a: 'r, U: PanelUser, T: 'r> IntoFuture for ApiRequest<'r, 'a, U, T> {
 }
 
 /// Assertions on the answers of the panel's HTTP API, whose errors are RFC 9457's problem details.
-/// Each validates the problem against Halogen's contract with `contract-checks`.
-pub trait AssertsApi {
+/// Each validates the problem against Halogen's contract.
+pub trait AssertsApi: super::sealed::Sealed {
     /// Asserts that the answer is a problem of `status`, `application/problem+json`, whose
     /// `errors` name the input at `pointer`, such as `/title` or an action's `/input/note`.
     fn assert_problem(&self, status: u16, pointer: &str) -> &Self;

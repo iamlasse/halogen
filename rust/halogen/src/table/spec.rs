@@ -6,22 +6,27 @@ use schemars::Schema;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::board::BoardSpec;
+use super::calendar::CalendarSpec;
 use super::callback::QueryClosure;
 use super::filters::custom::FilterInput;
+use super::layout::ColumnGroupSpec;
 use super::pagination::Pagination;
 use super::search::SearchEngine;
 use super::sort::DefaultLevel;
 use super::tab::TabSpec;
 use super::{
-    Column, ColumnManagerLayout, Constraint, Filter, FilterValue, FiltersForm, FiltersLayout, GroupSpec,
-    RecordActionsPosition, RecordClick, RelationKey, Responsive, SearchMode, SortDirection, Summary, TableDensity,
+    Column, Constraint, Filter, FilterValue, FiltersForm, FiltersLayout, GroupSpec, RecordActionsPosition, RecordClick,
+    RelationKey, Responsive, SearchMode, SortDirection, Summary, TableDensity,
 };
 use crate::broadcast::LiveEvent;
 use crate::entries::{InfolistAccess, InfolistSpec};
+use crate::form::FieldAccess;
 use crate::i18n::Label;
 use crate::resource::engine::viewer::ErasedUser;
 use crate::resource::{BoxFuture, DeclarationId, ErasedRecord, Labels, RecordFn, RecordOptions};
 use crate::schema::{self, Color, ColumnLayout, Icon};
+use crate::sparkline::RelatedTrend;
 
 /// What the panel reads of a column of a table.
 pub trait ColumnSpec: Send + Sync + 'static {
@@ -45,9 +50,25 @@ pub trait ColumnSpec: Send + Sync + 'static {
         None
     }
 
+    /// The currency of `record`'s own amount, for a text column with `money_with`.
+    fn currency_of(&self, _record: &ErasedRecord<'_>) -> Option<String> {
+        None
+    }
+
+    /// The value that fills the bar of `record`'s cell, for a column whose maximum is the record's own,
+    /// unless `is_withheld` keeps the column that holds it from the user.
+    fn max_value(&self, _record: &ErasedRecord<'_>, _is_withheld: &dyn Fn(&str) -> bool) -> Option<Value> {
+        None
+    }
+
     /// Whether a closure of the column, such as `icon_with`, gives its cells an icon, whose drawing the
     /// list then sends beside its records.
     fn has_cell_icons(&self) -> bool {
+        false
+    }
+
+    /// Whether the column's value names the icon that its cells show, as an icon picker stores it.
+    fn names_icon(&self) -> bool {
         false
     }
 
@@ -58,6 +79,12 @@ pub trait ColumnSpec: Send + Sync + 'static {
     /// The summaries of the column's values that the table's footer and group rows show.
     fn summaries(&self) -> &[Summary] {
         &[]
+    }
+
+    /// The values that a count of the column's icons counts the records of, in the order that it
+    /// shows them.
+    fn icon_values(&self) -> Vec<Value> {
+        Vec::new()
     }
 
     /// Whether the list computes the column's value apart from its rows, once the table shows.
@@ -75,6 +102,12 @@ pub trait ColumnSpec: Send + Sync + 'static {
     fn load(&self, _records: &[ErasedRecord<'_>]) -> Option<BoxFuture<'static, Vec<Value>>> {
         None
     }
+
+    /// The trend of related records that a sparkline column draws, which the list reads for all of its
+    /// rows at once; none for any other column.
+    fn trend(&self) -> Option<&RelatedTrend> {
+        None
+    }
 }
 
 /// What the panel reads of a filter of a table.
@@ -89,9 +122,21 @@ pub trait FilterSpec: Send + Sync + 'static {
     /// doesn't understand.
     fn constraint(&self, value: &FilterValue) -> Option<Constraint>;
 
+    /// Whether the filter reads the whole of `value`, rather than ignoring it or a part of it. A write on every
+    /// record that a list matches refuses one that it doesn't.
+    fn reads(&self, value: &FilterValue) -> bool {
+        self.constraint(value).is_some() && self.input().is_none_or(|input| input.names_all(value))
+    }
+
     /// What reads the filter's value as its typed input, and validates it before the list reads it: a
     /// custom filter's. None by default.
     fn input(&self) -> Option<&FilterInput> {
+        None
+    }
+
+    /// The filter for a user who may do `access` with the fields of its form, or `None` for a filter
+    /// without one.
+    fn for_fields(&self, _access: &FieldAccess) -> Option<Arc<dyn FilterSpec>> {
         None
     }
 
@@ -190,6 +235,10 @@ pub struct TableSpec {
     pub(super) default_sort: Vec<DefaultLevel>,
     pub(super) reorder: Option<&'static str>,
     pub(super) reorder_direction: Option<SortDirection>,
+    pub(super) tree: Option<&'static str>,
+    pub(super) max_depth: Option<u64>,
+    pub(crate) board: Option<Arc<BoardSpec>>,
+    pub(crate) calendar: Option<CalendarSpec>,
     pub(super) groups: Vec<GroupSpec>,
     pub(super) default_group: Option<&'static str>,
     pub(super) record_url: RowLink,
@@ -204,12 +253,10 @@ pub struct TableSpec {
     pub(super) lazy_loaded: bool,
     pub(crate) without_saved_views: bool,
     pub(super) density: Option<TableDensity>,
-    pub(super) column_manager_layout: Option<ColumnManagerLayout>,
-    pub(super) column_manager_columns: Option<u8>,
     pub(super) record_actions_position: Option<RecordActionsPosition>,
     pub(super) layout: Vec<ColumnLayout>,
     pub(super) content_grid: Option<Responsive<u8>>,
-    pub(super) column_groups: Vec<schema::ColumnGroup>,
+    pub(super) column_groups: Vec<ColumnGroupSpec>,
     pub(super) heading: Option<Label>,
     pub(super) description: Option<Label>,
     pub(super) striped: bool,
@@ -217,7 +264,6 @@ pub struct TableSpec {
     pub(super) without_stacked_on_mobile: bool,
     pub(super) read_only: ReadOnly,
     pub(super) record_click: Option<RecordClick>,
-    pub(super) open_record_url_in_new_tab: bool,
     pub(super) record_color: Option<RecordFn<Option<Color>>>,
     pub(super) expansion: Option<Arc<InfolistSpec>>,
     pub(super) expansion_access: Option<InfolistAccess>,
@@ -259,6 +305,10 @@ impl Default for TableSpec {
             default_sort: Vec::new(),
             reorder: None,
             reorder_direction: None,
+            tree: None,
+            max_depth: None,
+            board: None,
+            calendar: None,
             groups: Vec::new(),
             default_group: None,
             record_url: RowLink::Page,
@@ -273,8 +323,6 @@ impl Default for TableSpec {
             lazy_loaded: false,
             without_saved_views: false,
             density: None,
-            column_manager_layout: None,
-            column_manager_columns: None,
             record_actions_position: None,
             layout: Vec::new(),
             content_grid: None,
@@ -286,7 +334,6 @@ impl Default for TableSpec {
             without_stacked_on_mobile: false,
             read_only: ReadOnly::Never,
             record_click: None,
-            open_record_url_in_new_tab: false,
             record_color: None,
             expansion: None,
             expansion_access: None,
@@ -331,6 +378,10 @@ impl Clone for TableSpec {
             default_sort: self.default_sort.clone(),
             reorder: self.reorder,
             reorder_direction: self.reorder_direction,
+            tree: self.tree,
+            max_depth: self.max_depth,
+            board: self.board.clone(),
+            calendar: self.calendar,
             groups: self.groups.clone(),
             default_group: self.default_group,
             record_url: self.record_url.clone(),
@@ -345,8 +396,6 @@ impl Clone for TableSpec {
             lazy_loaded: self.lazy_loaded,
             without_saved_views: self.without_saved_views,
             density: self.density,
-            column_manager_layout: self.column_manager_layout,
-            column_manager_columns: self.column_manager_columns,
             record_actions_position: self.record_actions_position,
             layout: self.layout.clone(),
             content_grid: self.content_grid,
@@ -358,7 +407,6 @@ impl Clone for TableSpec {
             without_stacked_on_mobile: self.without_stacked_on_mobile,
             read_only: self.read_only.clone(),
             record_click: self.record_click,
-            open_record_url_in_new_tab: self.open_record_url_in_new_tab,
             record_color: self.record_color.clone(),
             expansion: self.expansion.clone(),
             expansion_access: self.expansion_access.clone(),
@@ -392,7 +440,6 @@ impl std::fmt::Debug for TableSpec {
             .field("striped", &self.striped)
             .field("column_borders", &self.column_borders)
             .field("without_stacked_on_mobile", &self.without_stacked_on_mobile)
-            .field("open_record_url_in_new_tab", &self.open_record_url_in_new_tab)
             .field("expand_single", &self.expand_single)
             .finish_non_exhaustive()
     }
@@ -402,10 +449,6 @@ impl TableSpec {
     /// `labels` with the words that the table gives its records, for a relation manager's tab.
     pub fn relation_labels(&self, mut labels: Labels) -> Labels {
         if let Some(label) = &self.model_label {
-            assert!(
-                label.words().is_some() || self.plural_model_label.is_some(),
-                "give `plural_model_label` too for a translated model label"
-            );
             labels = labels.model_label(label.clone());
         }
         if let Some(label) = &self.plural_model_label {
@@ -438,6 +481,9 @@ pub struct TableAccess {
     // The positions of the columns that the user may not see.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) hidden: Vec<usize>,
+    // What the user may do with the fields of the filters' forms that keep them from some, by the filter's position.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) filters: Vec<(usize, FieldAccess)>,
     pub(super) read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) expansion: Option<InfolistAccess>,
@@ -452,6 +498,7 @@ impl TableAccess {
 
 /// Where a row of the list leads, as `TableSpec::record_url_of` tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RecordUrl {
     /// The record's edit page, or its View page when the user may view but not update it.
     Page,

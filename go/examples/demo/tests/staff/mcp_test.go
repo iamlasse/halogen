@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"go.laravel.com/db"
@@ -29,7 +30,7 @@ import (
 func clientOf(t *testing.T, client *laraveltest.Client, user *models.User) *halogentest.MCP {
 	t.Helper()
 
-	return halogentest.NewMCP(t, client, "admin", "/admin/mcp", user)
+	return halogentest.NewMCP(t, client, "admin", "/admin/forge/mcp", user)
 }
 
 func hired(t *testing.T, ctx context.Context, role models.Role, name string) *models.User {
@@ -168,11 +169,16 @@ func TestAFilterOrASortThatTheListDoesntOfferIsNamedBack(t *testing.T) {
 		t.Errorf("the staff's tools are %v, not %v", staff.Tools, want)
 	}
 
-	mcp.Tool("list-records", map[string]any{"resource": "staff", "filters": map[string]any{"bio": "rust"}, "sort": "-bio"}).
-		AssertToolError("invalid").AssertStructured(map[string]any{"fields": map[string]any{
-		"filters.bio": []any{"`bio` isn't a filter of these records."},
-		"sort":        []any{"These records can't be sorted by `bio`."},
-	}})
+	refused := mcp.Tool("list-records", map[string]any{"resource": "staff", "filters": map[string]any{"bio": "rust"}, "sort": "-bio"}).
+		AssertToolError("invalid").Structured[struct {
+		Fields map[string][]string `json:"fields"`
+	}]().Fields
+	if want := "These records can't be sorted by `bio`. The sorts are `" + strings.Join(staff.Sorts, "`, `") + "`."; !slices.Equal(refused["sort"], []string{want}) {
+		t.Errorf("the sort's errors are %q, not %q", refused["sort"], want)
+	}
+	if filter := strings.Join(refused["filters.bio"], " "); !strings.HasPrefix(filter, "`bio` isn't a filter of these records. The filters are `") || !strings.Contains(filter, "`verified`") {
+		t.Errorf("the filter's error is %q", filter)
+	}
 	mcp.Tool("list-records", map[string]any{"resource": "staff", "filters": map[string]any{"verified": true}}).AssertOK()
 }
 
@@ -204,6 +210,16 @@ func TestAClientReadsOnlyWhatItsResourceOpens(t *testing.T) {
 	admin := tests.Staff(t, client.Context(), models.RoleAdmin)
 	mcp := clientOf(t, client, admin).Scopes(ai.Scopes()...)
 
-	mcp.Tools().AssertNotListed("create-record", "update-record", "delete-record")
+	staff := mcp.Tool("describe-resources", map[string]any{"resource": "staff"}).AssertOK().Structured[struct {
+		Resources []struct {
+			Tools []string `json:"tools"`
+		} `json:"resources"`
+	}]()
+	writes := func(tool string) bool {
+		return tool == "create-record" || tool == "update-record" || tool == "delete-record"
+	}
+	if len(staff.Resources) != 1 || slices.ContainsFunc(staff.Resources[0].Tools, writes) {
+		t.Errorf("the staff take %+v", staff.Resources)
+	}
 	mcp.Tool("update-record", map[string]any{"resource": "staff", "key": admin.ID, "version": 1, "values": map[string]any{"bio": "Hi"}}).AssertToolError("not_found")
 }

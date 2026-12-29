@@ -1,19 +1,15 @@
-//! Venues: the form, whose map picker is a host field with typed props and a typed `Location`, which
-//! "Locate on map" fills from the address through OpenStreetMap; the list's and the View page's location, host components
-//! too, whose props are what their `.schema.json` describes; the View page's logistics, its meetups and the footer widget that counts them; "Schedule a
-//! meetup", the View page's wizard; and the Meetups manager.
-
-use std::collections::BTreeMap;
+//! Venues: the form, whose map takes a place in two columns, which "Locate on map" fills from the address through
+//! OpenStreetMap; the place in the list and on the View page; the View page's logistics, its meetups and the footer
+//! widget that counts them; "Schedule a meetup", the View page's wizard; and the Meetups manager.
 
 use app::admin::actions::{
     CancelMeetup, CancelMeetupInput, LocateOnMap, NOMINATIM, ScheduleMeetup, ScheduleMeetupInput,
 };
 use app::admin::relation_managers::MeetupsRelationManager;
 use app::admin::resources::{MeetupResource, VenueResource};
-use app::models::{Amenity, Location, Meetup, MeetupKind, Role, User, Venue};
+use app::models::{Amenity, Meetup, MeetupKind, Role, User, Venue};
 use halogen::Status;
 use halogen::action::EditAction;
-use halogen::testing::assert_custom_props;
 use halogen::testing::prelude::*;
 use laravel::db::Json;
 use laravel::http::client;
@@ -24,8 +20,7 @@ use laravel::time::{Dates, Timestamp, ToSpan};
 use laravel::url;
 use serde_json::{Value, json};
 
-use crate::error_names;
-use crate::support::{Queries, forge, staff};
+use crate::support::{Queries, error_names, forge, staff};
 
 /// A save's input of a venue in Hanoi called `name`, with `fields` besides.
 fn venue_input(name: &str, fields: Value) -> Value {
@@ -42,27 +37,17 @@ fn venue_input(name: &str, fields: Value) -> Value {
     input
 }
 
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
 async fn saved(name: &str) -> laravel::Result<Venue> {
     Ok(Venue::first_where(Venue::name.eq(name))
         .await?
         .expect("the venue is saved"))
-}
-
-#[test]
-fn the_venues_host_components_receive_what_their_schemas_describe() {
-    let panel = app::admin::panel();
-    assert_custom_props(
-        &panel,
-        "MapPicker",
-        include_str!("../../resources/js/halogen/map-picker.schema.json"),
-    );
-    for component in ["LocationColumn", "LocationEntry"] {
-        assert_custom_props(
-            &panel,
-            component,
-            include_str!("../../resources/js/halogen/location.schema.json"),
-        );
-    }
 }
 
 /// The address of a venue in Hanoi, as the form holds it.
@@ -102,13 +87,8 @@ async fn locate_on_map_pins_the_address_that_openstreetmap_finds(app: Applicatio
         .call_form_action::<VenueResource, LocateOnMap>(address())
         .acting_as_past_challenge(&moderator)
         .await
-        .assert_set(
-            Venue::location,
-            Location {
-                lat: 21.0245,
-                lng: 105.8532,
-            },
-        );
+        .assert_set(Venue::latitude, 21.0245)
+        .assert_set(Venue::longitude, 105.8532);
     http.assert_sent(|request| {
         let url = request.url();
         url.starts_with(NOMINATIM)
@@ -128,8 +108,7 @@ async fn locate_on_map_pins_the_address_that_openstreetmap_finds(app: Applicatio
 async fn locate_on_map_leaves_the_pin_when_openstreetmap_finds_nothing(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let moderator = staff(Role::Moderator).await?;
-    let pinned = Location { lat: 21.0, lng: 105.8 };
-    let venue = create!(Venue::factory() { location: pinned }).await?;
+    let venue = create!(Venue::factory() { latitude: 21.0, longitude: 105.8 }).await?;
 
     let http = client::fake().with("nominatim.openstreetmap.org/*", json!([]));
     app.halogen()
@@ -138,7 +117,8 @@ async fn locate_on_map_leaves_the_pin_when_openstreetmap_finds_nothing(app: Appl
         .record(venue.id)
         .acting_as_past_challenge(&moderator)
         .await
-        .assert_not_set(Venue::location)
+        .assert_not_set(Venue::latitude)
+        .assert_not_set(Venue::longitude)
         .assert_json_path("notification.status", "warning");
 
     app.halogen()
@@ -160,14 +140,9 @@ async fn locate_on_map_leaves_the_pin_when_openstreetmap_finds_nothing(app: Appl
 }
 
 #[laravel::test]
-async fn a_host_field_round_trips_its_value(app: Application) -> laravel::Result<()> {
+async fn a_venues_place_round_trips(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let moderator = staff(Role::Moderator).await?;
-    let location = Location {
-        lat: 10.7731,
-        lng: 106.7009,
-    };
-
     app.halogen()
         .tenant(&forge)
         .store::<VenueResource>(
@@ -177,63 +152,34 @@ async fn a_host_field_round_trips_its_value(app: Application) -> laravel::Result
                 .set(Venue::city, "Ho Chi Minh City")
                 .set(Venue::country_code, "VN")
                 .set(Venue::capacity, 150)
-                .set(Venue::location, location),
+                .set(Venue::latitude, 10.7731)
+                .set(Venue::longitude, 106.7009),
         )
         .acting_as_past_challenge(&moderator)
         .await
         .assert_redirect_contains("/edit");
     let hall = saved("Saigon Assembly Hall").await?;
-    assert_eq!(hall.location, Some(location));
+    assert_eq!((hall.latitude, hall.longitude), (Some(10.7731), Some(106.7009)));
 
     app.halogen()
         .tenant(&forge)
-        .edit::<VenueResource>(hall.id)
+        .show::<VenueResource>(hall.id)
         .acting_as_past_challenge(&moderator)
         .await
         .assert_halogen()
-        .equals("record.location", json!({ "lat": 10.7731, "lng": 106.7009 }));
+        .equals("record.place", json!({ "lat": 10.7731, "lng": 106.7009 }));
 
-    // Clearing the picker stores no location.
     app.halogen()
         .tenant(&forge)
         .update_raw::<VenueResource>(
             hall.id,
-            venue_input("Saigon Assembly Hall", json!({ "location": null })),
+            venue_input("Saigon Assembly Hall", json!({ "latitude": null, "longitude": null })),
         )
         .acting_as_past_challenge(&moderator)
         .await
         .assert_redirect_to(format!("/admin/forge/venues/{}/edit", hall.id));
-    assert_eq!(Venue::find_or_fail(hall.id).await?.location, None);
-    Ok(())
-}
-
-#[laravel::test]
-async fn a_host_field_refuses_a_point_without_both_coordinates(app: Application) -> laravel::Result<()> {
-    let forge = forge().await?;
-    let moderator = staff(Role::Moderator).await?;
-    let pinned = Location {
-        lat: 21.0245,
-        lng: 105.8532,
-    };
-    let loft = create!(Venue::factory() { name: "The Forge Loft", location: pinned }).await?;
-    let edit = app.halogen().tenant(&forge).edit_url::<VenueResource>(loft.id);
-
-    // The picker's text inputs hold one coordinate while the organiser types the other.
-    for point in [
-        json!({ "lat": null, "lng": 105.8532 }),
-        json!({ "lat": 21.0245 }),
-        json!({ "lat": "north", "lng": 105.8532 }),
-        json!([21.0245, 105.8532]),
-    ] {
-        app.halogen()
-            .tenant(&forge)
-            .update_raw::<VenueResource>(loft.id, venue_input("The Forge Loft", json!({ "location": point })))
-            .acting_as_past_challenge(&moderator)
-            .submitted_from(&edit)
-            .await
-            .assert_redirect_back_with_errors(&["location"]);
-    }
-    assert_eq!(Venue::find_or_fail(loft.id).await?.location, Some(pinned));
+    let hall = Venue::find_or_fail(hall.id).await?;
+    assert_eq!((hall.latitude, hall.longitude), (None, None));
     Ok(())
 }
 
@@ -250,7 +196,7 @@ async fn the_venue_form_writes_its_logistics(app: Application) -> laravel::Resul
                 "phone": "+84 24 3826 0100",
                 "website": "https://loft.theforge.example",
                 "amenities": ["wifi", "projector"],
-                "details": { "Wi-Fi": "Forge-Guest", "Door code": "2468#" },
+                "details": [["Wi-Fi", "Forge-Guest"], ["Door code", "2468#"]],
             }),
         ))
         .acting_as_past_challenge(&moderator)
@@ -258,25 +204,53 @@ async fn the_venue_form_writes_its_logistics(app: Application) -> laravel::Resul
         .assert_redirect_contains("/edit");
     let loft = saved("The Forge Loft").await?;
     assert_eq!(loft.postal_code.as_deref(), Some("100000"));
+    assert_eq!(loft.phone.as_deref(), Some("+842438260100"));
     assert_eq!(loft.amenities.0, [Amenity::Wifi, Amenity::Projector]);
     assert_eq!(
         loft.details.0,
-        BTreeMap::from([
-            ("Door code".to_owned(), "2468#".to_owned()),
-            ("Wi-Fi".to_owned(), "Forge-Guest".to_owned())
-        ])
+        pairs(&[("Wi-Fi", "Forge-Guest"), ("Door code", "2468#")])
     );
 
+    // The team moves the door code first, as the organiser opens the door before they need the Wi-Fi.
     let edit = app.halogen().tenant(&forge).edit_url::<VenueResource>(loft.id);
+    app.halogen()
+        .tenant(&forge)
+        .update_raw::<VenueResource>(
+            loft.id,
+            venue_input(
+                "The Forge Loft",
+                json!({ "details": [["Door code", "2468#"], ["Wi-Fi", "Forge-Guest"]] }),
+            ),
+        )
+        .acting_as_past_challenge(&moderator)
+        .submitted_from(&edit)
+        .await
+        .assert_redirect_contains("/edit");
+    let reordered = [("Door code", "2468#"), ("Wi-Fi", "Forge-Guest")];
+    assert_eq!(saved("The Forge Loft").await?.details.0, pairs(&reordered));
+    app.halogen()
+        .tenant(&forge)
+        .edit::<VenueResource>(loft.id)
+        .acting_as_past_challenge(&moderator)
+        .await
+        .assert_halogen()
+        .equals(
+            "record.details",
+            json!([["Door code", "2468#"], ["Wi-Fi", "Forge-Guest"]]),
+        );
+
     let invalid = [
         (json!({ "postal_code": "1000" }), "postal_code"),
         (json!({ "postal_code": "10000a" }), "postal_code"),
         (json!({ "postal_code": "1000000" }), "postal_code"),
         (json!({ "country_code": "US" }), "country_code"),
         (json!({ "country_code": "V1" }), "country_code"),
+        (json!({ "phone": "+1 415 555 2671" }), "phone"),
         (json!({ "website": "loft.theforge.example" }), "website"),
         (json!({ "amenities": ["sauna"] }), "amenities"),
-        (json!({ "details": { "Floor": 2 } }), "details"),
+        (json!({ "details": [["Floor", 2]] }), "details"),
+        (json!({ "details": [["Floor"]] }), "details"),
+        (json!({ "details": { "Floor": "2" } }), "details"),
         (json!({ "capacity": 0 }), "capacity"),
     ];
     for (fields, name) in invalid {
@@ -315,7 +289,7 @@ async fn the_view_page_shows_the_logistics_and_the_meetups_held_there(app: Appli
     let loft = create!(Venue::factory() {
         name: "The Forge Loft",
         photos: Json(vec!["venues/hanoi-1.jpg".to_owned(), "venues/hanoi-2.jpg".to_owned()]),
-        details: Json(BTreeMap::from([("Wi-Fi".to_owned(), "Forge-Guest".to_owned())])),
+        details: Json(pairs(&[("Door code", "2468#"), ("Wi-Fi", "Forge-Guest")])),
     })
     .await?;
     create!(Meetup::factory() { title: "Rust night", venue: &loft, paid: true, price: 150_000 }).await?;
@@ -328,33 +302,32 @@ async fn the_view_page_shows_the_logistics_and_the_meetups_held_there(app: Appli
         .await
         .assert_halogen();
     show.equals("resource.infolist.columns", json!({ "default": 1, "md": 2 }))
-        .equals("record.details", json!({ "Wi-Fi": "Forge-Guest" }))
+        .equals(
+            "record.details",
+            json!([["Door code", "2468#"], ["Wi-Fi", "Forge-Guest"]]),
+        )
         .equals("record.meetups.0.values.title", "Rust night")
         .equals("record.meetups.0.values.price", 150_000)
         .has_count("record.photos", 2);
     let entries = show.prop("resource.infolist.components").expect("the entries").clone();
+    assert_eq!(entries[0]["icon"], "map-pin");
     assert_eq!(
-        (&entries[0]["inlineLabel"], &entries[0]["icon"]),
-        (&json!(true), &json!("map-pin"))
+        (&entries[3]["name"], &entries[3]["nameOf"]),
+        (&json!("country_code"), &json!("country"))
     );
-    assert_eq!(entries[1]["alignment"], "end");
-    // The address, the capacity, the city and the phone pair up in the two columns.
-    for entry in &entries.as_array().expect("a list of entries")[..4] {
-        assert_eq!(entry["columnSpan"], json!({ "default": 1 }));
-    }
     assert_eq!(
-        (&entries[4]["component"], &entries[4]["stacked"], &entries[4]["limit"]),
+        (&entries[5]["component"], &entries[5]["stacked"], &entries[5]["limit"]),
         (&json!("ImageEntry"), &json!(true), &json!(4))
     );
     assert_eq!(
-        (&entries[5]["component"], &entries[5]["keyLabel"]),
+        (&entries[6]["component"], &entries[6]["keyLabel"]),
         (&json!("KeyValueEntry"), &json!("Detail"))
     );
-    let meetups = &entries[8];
-    assert_eq!(
-        (&meetups["component"], &meetups["grid"]),
-        (&json!("RepeatableEntry"), &json!({ "default": 1, "md": 2 }))
-    );
+    let meetups = entries
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["component"] == "RepeatableEntry"))
+        .expect("the meetups held there");
+    assert_eq!(meetups["grid"], json!({ "default": 1, "md": 2 }));
     assert_eq!(meetups["children"][3]["numeric"], json!({ "currency": "VND" }));
     assert_eq!(meetups["children"][2]["format"], "time");
 
@@ -371,11 +344,14 @@ async fn the_view_page_shows_the_logistics_and_the_meetups_held_there(app: Appli
 }
 
 #[laravel::test]
-async fn the_view_page_counts_the_meetups_booked_there_with_the_record(app: Application) -> laravel::Result<()> {
+async fn the_view_page_counts_the_meetups_booked_there_and_draws_them_per_month(
+    app: Application,
+) -> laravel::Result<()> {
     let forge = forge().await?;
     let loft = create!(Venue::factory() { name: "The Forge Loft" }).await?;
-    create!(Meetup::factory() { title: "Rust night", venue: &loft }).await?;
-    create!(Meetup::factory() { title: "Go night", venue: &loft }).await?;
+    for title in ["Rust night", "Go night"] {
+        create!(Meetup::factory() { title, venue: &loft, starts_at: laravel::now().timestamp() }).await?;
+    }
     let counted = Queries::matching(|sql| {
         sql.contains("from meetups") && sql.contains("count(") && sql.contains("group by meetups.venue_id")
     });
@@ -386,9 +362,13 @@ async fn the_view_page_counts_the_meetups_booked_there_with_the_record(app: Appl
         .acting_as_past_challenge(&staff(Role::Moderator).await?)
         .await
         .assert_halogen()
-        .equals("resource.infolist.components.7.name", "meetups_count")
-        .equals("resource.infolist.components.7.label", "Meetups booked")
-        .equals("record.meetups_count", 2);
+        .equals("resource.infolist.components.8.name", "meetups_count")
+        .equals("resource.infolist.components.8.label", "Meetups booked")
+        .equals("record.meetups_count", 2)
+        .equals(
+            "record.meetups_trend_starts_at",
+            json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+        );
     assert_eq!(counted.count(), 1, "one grouped query counts the bookings by venue");
     Ok(())
 }
@@ -461,7 +441,7 @@ async fn schedule_a_meetup_plans_a_night_at_the_venue_in_two_steps(app: Applicat
         .with_cookies_from(&scheduled)
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Meetup scheduled.");
+        .assert_notified(Status::Success, "Meetup scheduled");
     Ok(())
 }
 
@@ -536,7 +516,8 @@ async fn the_footer_widget_counts_the_meetups_held_and_the_seats_reserved(app: A
             json!({ "type": "moment", "format": "since" }),
         )
         .equals("widget:venue-activity.stats.1.label", "Seats reserved")
-        .equals("widget:venue-activity.stats.1.value", 15);
+        .equals("widget:venue-activity.stats.1.value", 15)
+        .equals("widget:venue-activity.stats.1.progress", json!({ "maxValue": 160 }));
     Ok(())
 }
 
@@ -569,7 +550,7 @@ async fn a_venue_that_has_held_no_meetup_offers_to_plan_one(app: Application) ->
 }
 
 #[laravel::test]
-async fn the_meetups_manager_comes_with_the_page_and_is_read_only_on_the_view_page(
+async fn the_meetups_manager_comes_with_the_page_and_writes_nothing_of_its_own_on_the_view_page(
     app: Application,
 ) -> laravel::Result<()> {
     let forge = forge().await?;
@@ -590,7 +571,11 @@ async fn the_meetups_manager_comes_with_the_page_and_is_read_only_on_the_view_pa
         .has_count("relationManager:meetups.records.data", 1)
         .equals("relationManager:meetups.records.data.0.id", held.id)
         .equals("relationManager:meetups.resource.table.headerActions", json!([]))
-        .equals("relationManager:meetups.resource.table.recordActions", json!([]));
+        .equals(
+            "relationManager:meetups.resource.table.recordActions.0.name",
+            "cancel-meetup",
+        )
+        .missing("relationManager:meetups.resource.table.recordActions.1");
     let kind = show
         .prop("relationManager:meetups.resource.table.columns.0")
         .expect("the kind column");
@@ -700,7 +685,7 @@ async fn the_community_team_cancels_a_meetup_from_its_venue_in_a_slide_over(app:
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Meetup cancelled.");
+        .assert_notified(Status::Success, "Meetup cancelled");
     let cancelled = Meetup::find_or_fail(coming.id).await?;
     assert!(cancelled.cancelled_at.is_some());
     assert_eq!(cancelled.cancellation_reason.as_deref(), Some("The loft floods."));

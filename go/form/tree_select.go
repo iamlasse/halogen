@@ -24,26 +24,31 @@ type TreeSelect struct {
 
 	expanded     bool
 	ignoreRecord bool
-	narrow       *narrowing
+	narrowed     bind.Narrowed
 	source       func(probe *bind.Probe, column bind.Field) (selectSource, error)
-	node         func() (func(ctx context.Context, key any) (any, bool, error), error)
+	tree         func() (*bind.Tree, error)
 }
 
 // NewTreeSelect returns a choice of a record of the model that relation, a
 // pointer to the probe's field of a belongs-to relationship, points to,
 // whose key the column of field, the relationship's foreign key, holds. The
-// records show by their titleColumn, each under the record whose key their
-// parentColumn holds:
+// records show by title, each under the record whose key parent holds, both
+// pointers to columns of the relationship's record:
 //
-//	form.NewTreeSelect(&c.ParentID, &c.Parent, "name", "parent_id")
+//	form.NewTreeSelect(&c.ParentID, &c.Parent, &c.Parent.Name, &c.Parent.ParentID)
 //
 // The options come from the field-options endpoint, every one of them with
 // its parent, within the scope of the related model's resource in the
 // panel, and a write chooses one of them, or keeps the record's value.
-func NewTreeSelect[V, R any](field *V, relation **R, titleColumn, parentColumn string) *TreeSelect {
+func NewTreeSelect[V, R, T, P any](field *V, relation **R, title *T, parent *P) *TreeSelect {
+	titleColumn, titleErr := bind.ColumnIn(*relation, title)
+	parentColumn, parentErr := bind.ColumnIn(*relation, parent)
 	t := &TreeSelect{}
 	t.field = newField(t, field)
 	t.source = func(probe *bind.Probe, column bind.Field) (selectSource, error) {
+		if err := errors.Join(titleErr, parentErr); err != nil {
+			return selectSource{}, err
+		}
 		found, err := probe.Relation(relation)
 		if err != nil {
 			return selectSource{}, err
@@ -55,11 +60,11 @@ func NewTreeSelect[V, R any](field *V, relation **R, titleColumn, parentColumn s
 			return selectSource{}, fmt.Errorf("the %s tree select leaves out the record being edited, which isn't among its options of another model, %s: drop IgnoreRecord", column.Column, reflect.TypeFor[R]())
 		}
 		choices := bind.Choices{Model: rows.ModelOf[R](), Title: titleColumn}
-		if narrow := t.narrow; narrow != nil {
-			if narrow.related != reflect.TypeFor[R]() {
-				return selectSource{}, fmt.Errorf("the %s tree select's QueryFunc narrows a query of %s, but the relationship's records are %s", column.Column, narrow.related, reflect.TypeFor[R]())
-			}
-			choices.Narrow = narrow.narrow
+		if err := t.narrowed.CheckRelated("the "+column.Column+" tree select's", "the relationship's", reflect.TypeFor[R]()); err != nil {
+			return selectSource{}, err
+		}
+		if t.narrowed.IsSet() {
+			choices.Narrow = t.narrowed.Apply
 		}
 		records, err := bind.NewRecords(choices)
 		if err != nil {
@@ -83,9 +88,7 @@ func NewTreeSelect[V, R any](field *V, relation **R, titleColumn, parentColumn s
 			holds:        records.Holds,
 		}, nil
 	}
-	t.node = func() (func(ctx context.Context, key any) (any, bool, error), error) {
-		return bind.TreeNode(rows.ModelOf[R](), parentColumn)
-	}
+	t.tree = func() (*bind.Tree, error) { return bind.NewTree(rows.ModelOf[R](), parentColumn) }
 
 	return t
 }
@@ -100,13 +103,20 @@ func (t *TreeSelect) IgnoreRecord() *TreeSelect {
 	return t
 }
 
-// QueryFunc narrows the records that the tree offers, and that a write may
-// choose, to those of the query that narrow returns from the related
-// model's query, within its resource's scope in the panel, for the user, as
-// [Select.QueryFunc] does. A record whose parent the query leaves out leaves
-// the tree with it.
-func (t *TreeSelect) QueryFunc[R any, U any](narrow func(ctx context.Context, query *model.Builder[R], user *U) *model.Builder[R]) *TreeSelect {
-	t.narrow = &narrowing{related: reflect.TypeFor[R](), user: reflect.TypeFor[U](), narrow: bind.ChoicesNarrowedFor(narrow)}
+// Scope keeps the records that the tree offers, and that a write may choose,
+// to those that scope keeps of the related model's, within its resource's
+// scope in the panel, as [Select.Scope] does. A record whose parent it
+// leaves out leaves the tree with it.
+func (t *TreeSelect) Scope[R any](scope func(query *model.Builder[R]) *model.Builder[R]) *TreeSelect {
+	t.narrowed.Scope = bind.ScopeOf(scope)
+
+	return t
+}
+
+// QueryFunc narrows the records as Scope does, for the request on ctx and
+// its user, as [Select.QueryFunc] does.
+func (t *TreeSelect) QueryFunc[R any, U any](narrow func(ctx context.Context, query *model.Builder[R], user *U) (*model.Builder[R], error)) *TreeSelect {
+	t.narrowed.Query = bind.QueryOf(narrow)
 
 	return t
 }
@@ -129,12 +139,13 @@ func (t *TreeSelect) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 	if err != nil {
 		problems = append(problems, err)
 	}
-	var node func(ctx context.Context, key any) (any, bool, error)
+	var tree *bind.Tree
 	if t.ignoreRecord {
-		if node, err = t.node(); err != nil {
+		if tree, err = t.tree(); err != nil {
 			problems = append(problems, err)
 		}
 	}
+	t.needsChoice = needsChoice(column.Type)
 	resolved, err := t.resolve(probe)
 	if err != nil {
 		problems = append(problems, err)
@@ -142,19 +153,18 @@ func (t *TreeSelect) bind(probe *bind.Probe) (schema.Component, []bind.Input, er
 	if err := errors.Join(problems...); err != nil {
 		return schema.Component{}, nil, err
 	}
-	tree := &schema.TreeSelect{FieldBase: resolved.base, Relationship: *source.relationship}
-	setFlags(map[**bool]bool{&tree.Expanded: t.expanded, &tree.Nullable: isNullable(column.Type)})
+	builtin := &schema.TreeSelect{FieldBase: resolved.base, Relationship: *source.relationship}
+	setFlags(map[**bool]bool{&builtin.Expanded: t.expanded, &builtin.Nullable: isNullable(column.Type)})
 	input := resolved.input
+	withoutEmptyChoice(&input, column.Type, nil)
 	input.Related = source.related
 	input.Exists = source.exists
 	input.Options = source.options
 	input.OptionLabels = source.labels
 	input.Holds = source.holds
-	input.TreeNode = node
-	if t.narrow != nil {
-		input.NarrowsFor = t.narrow.user
-	}
-	component, err := schema.ComponentOf(schema.BuiltinComponent{TreeSelect: tree})
+	input.Tree = tree
+	input.NarrowsFor = t.narrowed.User()
+	component, err := schema.ComponentOf(schema.BuiltinComponent{TreeSelect: builtin})
 
 	return component, []bind.Input{input}, err
 }

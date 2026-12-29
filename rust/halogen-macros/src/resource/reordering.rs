@@ -18,7 +18,12 @@ pub(super) fn reorder_column(declaration: &Declaration) -> Option<Ident> {
 }
 
 pub(super) fn reordering(declaration: &Declaration) -> syn::Result<Reordering> {
-    let Declaration { user, manager, .. } = *declaration;
+    let Declaration {
+        user,
+        manager,
+        generic_model,
+        ..
+    } = *declaration;
     let hooks = ["before_reorder", "after_reorder"].map(|name| declaration.function(name));
     let Some(column) = reorder_column(declaration) else {
         if let Some(hook) = hooks.iter().flatten().next() {
@@ -49,6 +54,42 @@ pub(super) fn reordering(declaration: &Declaration) -> syn::Result<Reordering> {
         None => TokenStream::new(),
     });
     let column_name = quote_spanned!(column.span()=> ::laravel::model::Column::name(&ResourceModel::#column));
+    // A model that is one of the host's parameters has no field by its column's name, so `after_reorder` reads the records
+    // again in their new order.
+    let (current, set, read_again) = if generic_model {
+        let read_again = (!after.is_empty()).then(|| {
+            quote! {
+                let keys = records
+                    .iter()
+                    .map(route_key_of)
+                    .collect::<::laravel::Result<::std::vec::Vec<::std::string::String>>>()?;
+                let parsed = keys
+                    .iter()
+                    .map(|key| ::halogen::macro_support::parse_key::<RouteKey>(key))
+                    .collect::<::laravel::Result<::std::vec::Vec<RouteKey>>>()?;
+                let read = untrashed(scoped(user, self.current_scope()))
+                    .filter(model_facts().route_key_column().is_in(parsed))
+                    .get();
+                let mut found = trace
+                    .query(read)
+                    .await?
+                    .into_iter()
+                    .map(|record| ::core::result::Result::Ok((route_key_of(&record)?, record)))
+                    .collect::<::laravel::Result<::std::collections::HashMap<::std::string::String, ResourceModel>>>()?;
+                records = keys
+                    .iter()
+                    .map(|key| found.remove(key).ok_or_else(|| ::laravel::abort(404)))
+                    .collect::<::laravel::Result<::std::vec::Vec<ResourceModel>>>()?;
+            }
+        });
+        (
+            quote!(::laravel::model::Column::get(&ResourceModel::#column, record)),
+            TokenStream::new(),
+            read_again,
+        )
+    } else {
+        (quote!(&record.#column), quote!(record.#column = position;), None)
+    };
     Ok(Reordering {
         items: quote! {
             /// The position, from 1, of the record at `index` among `count`, as the type of `column`.
@@ -64,88 +105,70 @@ pub(super) fn reordering(declaration: &Declaration) -> syn::Result<Reordering> {
             }
         },
         methods: quote! {
-            fn reorder<'a>(
+            fn arrange<'a>(
                 &'a self,
                 resource: ::halogen::macro_support::Declared<'a, #user>,
                 user: &'a #user,
-                keys: ::std::vec::Vec<::std::string::String>,
-            ) -> ::halogen::macro_support::BoxFuture<'a, ::halogen::macro_support::Reordering> {
+                records: ::std::vec::Vec<::halogen::ErasedRecord<'static>>,
+                order: ::halogen::table::ReorderColumn,
+                moved: ::core::option::Option<usize>,
+            ) -> ::halogen::macro_support::BoxFuture<'a, ()> {
                 ::std::boxed::Box::pin(async move {
-                    let scope = self.current_scope();
                     let trace = ::halogen::macro_support::Trace::new(resource.slug(), "reorder");
-                    trace.authorize(resource.reorder_access(user)).await?.authorize()?;
-                    let table = ::halogen::macro_support::table_for(&resource.table, ::core::option::Option::Some(user)).await?;
-                    if table.is_read_only() {
-                        return ::core::result::Result::Err(::laravel::abort(403));
+                    let mut records = records
+                        .into_iter()
+                        .map(::halogen::ErasedRecord::downcast::<ResourceModel>)
+                        .collect::<::laravel::Result<::std::vec::Vec<ResourceModel>>>()?;
+                    #before
+                    let count = records.len();
+                    let mut placed = ::std::collections::BTreeMap::new();
+                    let mut positions = ::std::vec::Vec::new();
+                    for (index, record) in records.iter_mut().enumerate() {
+                        let position = reorder_position(ResourceModel::#column, &order, index, count)?;
+                        let current = #current;
+                        if *current == position {
+                            continue;
+                        }
+                        let new = ::halogen::json::to_value(position)?;
+                        positions.push((key_value(record)?, ::core::clone::Clone::clone(&new)));
+                        placed.insert(index, ::std::vec![::halogen::events::FieldChange::new(
+                            #column_name,
+                            ::halogen::json::to_value(current)?,
+                            new,
+                        )]);
+                        #set
                     }
-                    let ::core::option::Option::Some(order) = table.reorder_column() else {
-                        return ::core::result::Result::Err(::laravel::abort(404));
-                    };
-                    ::halogen::macro_support::check_reorder_keys(&keys, table.selection_limit()).await?;
-                    let parsed = keys
-                        .iter()
-                        .map(|key| ::halogen::macro_support::parse_key::<RouteKey>(key))
-                        .collect::<::laravel::Result<::std::vec::Vec<RouteKey>>>()?;
-                    transaction(true, async move || {
-                        let matching = untrashed(scoped(user, scope));
-                        let found = ::core::clone::Clone::clone(&matching)
-                            .filter(model_facts().route_key_column().is_in(parsed))
-                            .lock_for_update()
-                            .get();
-                        let found = trace.query(found).await?;
-                        // A key outside the scope reads as a key that no record has.
-                        if found.len() != keys.len() {
-                            return ::core::result::Result::Err(::laravel::abort(404));
-                        }
-                        // Every record of the scope takes a place, so that no two share one.
-                        if trace.query(matching.count()).await? != keys.len() as u64 {
-                            return ::core::result::Result::Ok(::halogen::macro_support::Reordering::Changed);
-                        }
-                        let mut found = found
-                            .into_iter()
-                            .map(|record| ::core::result::Result::Ok((route_key_of(&record)?, record)))
-                            .collect::<::laravel::Result<::std::collections::HashMap<::std::string::String, ResourceModel>>>()?;
-                        let mut records = keys
-                            .iter()
-                            .map(|key| found.remove(key).ok_or_else(|| ::laravel::abort(404)))
-                            .collect::<::laravel::Result<::std::vec::Vec<ResourceModel>>>()?;
-                        #before
-                        let count = records.len();
-                        let (panel, actor, origin) = ::halogen::macro_support::written_by(user)?;
+                    if let ::core::option::Option::Some(top) = placed.keys().next().copied() {
                         let key = <ResourceModel as ::laravel::model::Model>::META.key;
-                        for (index, record) in records.iter_mut().enumerate() {
-                            let position = reorder_position(ResourceModel::#column, &order, index, count)?;
-                            if record.#column == position {
-                                continue;
+                        let keys: ::std::vec::Vec<_> = placed
+                            .keys()
+                            .map(|index| ::core::clone::Clone::clone(key.get(&records[*index])))
+                            .collect();
+                        // A mass update runs no model hooks, as the order is the list's and not an edit of the record.
+                        let positions = ::halogen::macro_support::positions::<ResourceModel>(#column_name, &positions)?;
+                        trace.write(ResourceModel::query().filter(key.is_in(keys)).update_values(positions)).await?;
+                        let moved = moved.unwrap_or(top);
+                        placed.entry(moved).or_default();
+                        let written = ::halogen::macro_support::written_by(user)?;
+                        for (index, changes) in placed {
+                            let record = &records[index];
+                            let updated = ::halogen::macro_support::record_updated(
+                                ::core::clone::Clone::clone(&written),
+                                resource.slug(),
+                                key_value(record)?,
+                                resource.reported_title(&::halogen::ErasedRecord::new(resource.slug(), record))?,
+                                changes,
+                            );
+                            if index == moved {
+                                ::halogen::macro_support::dispatch_as(::halogen::macro_support::REORDER, updated).await?;
+                            } else {
+                                ::halogen::macro_support::dispatch_unlogged(updated).await?;
                             }
-                            // A mass update writes the position alone, with no model hooks, as
-                            // the order is the list's and not an edit of the record.
-                            let write = ResourceModel::query()
-                                .filter(key.eq(::core::clone::Clone::clone(key.get(record))))
-                                .update()
-                                .#column(position);
-                            trace.write(write).await?;
-                            let old = ::halogen::json::to_value(record.#column)?;
-                            record.#column = position;
-                            ::halogen::macro_support::dispatch_write(::halogen::events::RecordUpdated {
-                                panel: ::core::clone::Clone::clone(&panel),
-                                resource: ::std::string::String::from(resource.slug()),
-                                key: key_value(record)?,
-                                actor: ::core::clone::Clone::clone(&actor),
-                                origin: ::core::clone::Clone::clone(&origin),
-                                changes: ::std::vec![::halogen::events::FieldChange {
-                                    field: ::std::string::String::from(#column_name),
-                                    label: ::core::option::Option::None,
-                                    old,
-                                    new: ::halogen::json::to_value(position)?,
-                                }],
-                            })
-                            .await?;
                         }
-                        #after
-                        ::core::result::Result::Ok(::halogen::macro_support::Reordering::Reordered)
-                    })
-                    .await
+                    }
+                    #read_again
+                    #after
+                    ::core::result::Result::Ok(())
                 })
             }
         },

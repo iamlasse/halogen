@@ -14,6 +14,7 @@ import (
 	"go.laravel.com/laraveltest"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/internal/contract"
+	"halogenhq.dev/halogen/internal/development"
 )
 
 type devMCPCase struct {
@@ -25,11 +26,13 @@ type devMCPCase struct {
 	Error       jsontext.Value `json:"error,omitzero"`
 	Rust        *accepted      `json:"rust,omitzero"`
 	Go          *accepted      `json:"go,omitzero"`
+	PHP         *accepted      `json:"php,omitzero"`
 }
 
 // AssertDevMCPCases runs each case of the file at path, such as conformance/dev-mcp/cases.json, which
-// every edition answers the same, as a subtest. A case's persona, such as editor, is the user with
-// the lowest key whose column holds it, and the user's key is the call's as.
+// every implementation answers the same, as a subtest. A case's persona, such as editor, is the user with
+// the lowest key whose column holds it, and the user's key is the call's as. A build without the tag
+// halogen_dev_mcp holds no docs, so it skips the cases that read them.
 func AssertDevMCPCases[U auth.Authenticatable](t *testing.T, client *laraveltest.Client, path, column string) {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -53,6 +56,9 @@ func AssertDevMCPCases[U auth.Authenticatable](t *testing.T, client *laraveltest
 			t.Fatalf("%s isn't a case: %v", sent, err)
 		}
 		t.Run(test.Description, func(t *testing.T) {
+			if development.Docs == nil && (test.Tool == "search-docs" || test.Tool == "read-doc") {
+				t.Skip("build with -tags halogen_dev_mcp to read the docs")
+			}
 			arguments := maps.Clone(test.Arguments)
 			if test.Persona != "" {
 				arguments["as"] = firstOf[U](t, client.Context(), column, test.Persona).AuthIdentifier()
@@ -89,7 +95,7 @@ func devMCPCaseOf(sent jsontext.Value) (devMCPCase, error) {
 	if err := json.Unmarshal(sent, &test, json.RejectUnknownMembers(true)); err != nil {
 		return test, err
 	}
-	for _, accepted := range []*accepted{test.Rust, test.Go} {
+	for _, accepted := range []*accepted{test.Rust, test.Go, test.PHP} {
 		if accepted != nil && strings.TrimSpace(accepted.Note) == "" {
 			return test, errors.New("it accepts a difference without a note")
 		}

@@ -1,33 +1,57 @@
-//! Open-source admin panels for Laravel Rust and Laravel Go, declared in typed code and guarded by your policies.
+//! Admin panels for Laravel Rust. A [`Panel`] registers resources, checks access and serves
+//! the pages that its [`Renderer`] draws from Inertia props.
 //!
-//! This crate provides the Laravel Rust panel, typed resource builders, policy checks and request handlers.
-//! Start with [`Panel`], declare resource forms in [`form`] and lists in [`table`], and verify requests with [`testing`].
+//! # Quick start
 //!
-//! Read the [installation guide](https://halogenhq.dev/rust/docs/0.x/getting-started/installation)
-//! to register a panel and the [resource guide](https://halogenhq.dev/rust/docs/0.x/resources)
-//! to connect models, policies, forms and tables.
+//! 1. Run `cargo add halogen` with a renderer's crate in the application. Keep its database driver enabled.
+//! 2. Add `halogen::HalogenServiceProvider::<R>::new()`, with the renderer's type as `R`, to the providers in
+//!    `src/app.rs` and run `laravel halogen:install`. Replace the installer provider with `admin::panel()`.
+//! 3. Set the admission policy passed to [`Panel::new`]. Keep `.renderer::<R>()` on the panel.
+//! 4. Declare the model and policy with `#[halogen::resource]` on an implementation of [`ResourceHooks`].
+//!    Bind [`form::TextInput`] and [`table::TextColumn`] to the same model column, such as `Product::name`.
+//! 5. Register the resource with `.resource::<ProductResource>()`. Run the generated panel boot test
+//!    and check allowed and denied requests.
 //!
-//! A patch may add an optional field to a public struct that has [`Default`], so end a literal of one
-//! with `..Default::default()`. It adds no field to a struct without it, as the
-//! [support policy](https://halogenhq.dev/docs/0.x/shared/support-policy) says.
+//! See [installation](https://halogenhq.dev/rust/docs/0.x/getting-started/installation) for the provider
+//! setup and [the product quickstart](https://halogenhq.dev/rust/docs/0.x/getting-started/quickstart)
+//! for a complete resource and its tests.
+//!
+//! # Module map
+//!
+//! | Task | Start with |
+//! |---|---|
+//! | Decide who can enter and which records they can reach | [`accounts`], [`tenancy`], [`PanelUser`] |
+//! | Declare a resource and its relationships | [`ResourceHooks`], [`relation_manager::RelationManagers`], [`store`] |
+//! | Edit, list and display records | [`form`], [`table`], [`entries`] |
+//! | Run actions, transfer data and observe writes | [`action`], [`import`], [`export`], [`events`] |
+//! | Build pages and extend the panel | [`Page`], [`widgets`], [`Plugin`], [`custom`], [`i18n`] |
+//! | Give clients scoped access | [`ai`], [`api`], [`assistant`] |
+//! | Check responses and side effects | [`testing`], [`schema`] |
+//!
+//! End public struct literals that implement [`Default`] with `..Default::default()`. The
+//! [support policy](https://halogenhq.dev/rust/docs/0.x/prologue/support-policy) allows a patch to add
+//! optional fields to those structs. It keeps the fields of structs without `Default` fixed.
 
 #![warn(missing_docs, missing_debug_implementations)]
 
+pub mod accounts;
 pub mod action;
 pub mod activity_log;
 pub mod ai;
 pub mod api;
 pub mod assistant;
-pub mod auth;
 mod boot;
 pub mod broadcast;
+mod cache_lock;
 pub mod cluster;
+mod codes;
 pub mod collaboration;
 mod console;
 pub mod csp;
 pub mod custom;
 mod custom_elements;
 mod dashboard;
+mod dashboard_layouts;
 mod database_notifications;
 #[cfg(feature = "dev-mcp")]
 pub(crate) mod dev_mcp;
@@ -37,6 +61,7 @@ pub mod entries;
 mod errors;
 pub mod events;
 pub mod export;
+mod file_details;
 pub mod form;
 pub mod global_search;
 mod hash;
@@ -52,8 +77,10 @@ pub mod mail;
 mod mcp;
 mod model_column;
 mod model_database;
+mod model_type;
 mod navigation;
 mod notification;
+mod offered;
 mod options;
 mod page;
 mod panel;
@@ -61,7 +88,11 @@ mod panel_id;
 mod panel_user;
 mod placement;
 mod plugin;
+mod progress;
 mod public_file;
+#[cfg(test)]
+mod ready;
+mod record_links;
 pub mod records;
 mod redaction;
 pub mod relation_manager;
@@ -72,12 +103,12 @@ mod resource_url;
 pub mod rich_content;
 mod saved_views;
 pub mod screens;
+mod sparkline;
 pub mod store;
 pub mod table;
 pub mod tenancy;
 pub mod testing;
 mod theme;
-mod time;
 mod trace;
 mod url;
 pub mod widgets;
@@ -89,14 +120,16 @@ pub use action::{
 pub use cluster::Cluster;
 pub use custom_elements::CustomElements;
 pub use dashboard::Dashboard;
+pub use dashboard_layouts::PlacedWidget;
 pub use database_notifications::{Database, DatabaseNotificationPage, NotifiableKey};
 pub use discussions::{DiscussionChannel, DiscussionReason};
 pub use halogen_macros::{
     AccessTokenStore, Action, ActivityLogStore, Blocks, Cluster, CollaborationDraftStore, ConversationStore,
-    DatabaseNotificationStore, DiscussionStore, HasColor, HasDescription, HasIcon, HasLabel, HasOptions, Input,
-    OauthStore, Row, SavedViewStore, ScreenStore, ability, page, relation_manager, resource,
+    DashboardLayoutStore, DatabaseNotificationStore, DiscussionStore, HasColor, HasDescription, HasIcon, HasLabel,
+    HasOptions, Input, OauthStore, Row, SavedViewStore, ScreenStore, ability, page, relation_manager, resource,
 };
 pub use halogen_schema as schema;
+pub use halogen_schema::props::NamedImage;
 pub use halogen_schema::{
     Color, DatabaseNotificationsPosition, Density, Icon, IconAlias, Key, KeyBinding, NotificationsPosition, ScreenSize,
     Status, SubNavigationPosition, ThemeMode, UserMenuPosition, Width,
@@ -106,8 +139,8 @@ pub use http::middleware::is_session_read_only;
 pub use icon_set::IconSet;
 pub use model_column::{
     Boolean, Code, DateTime, FileNames, FilePath, HasRelation, HoldsValue, IntoModelColumns, LocaleMap, ModelColumn,
-    MorphColumn, Numeric, Position, RichContent, Searchable, SliderValue, Ternary, Text, TextInputValue, TextList,
-    TextMap, Time, TimeOfDay,
+    MorphColumn, Numeric, Position, RichContent, Searchable, SliderValue, StandardCode, Ternary, Text, TextInputValue,
+    TextList, TextMap, TextPairs, Time, TimeOfDay,
 };
 pub use navigation::{Badge, MenuItem, NavigationBuilder, NavigationGroup, NavigationItem, NavigationParent, Sidebar};
 pub use notification::{Notification, NotificationAction};
@@ -116,13 +149,15 @@ pub use page::{
     NestedResource, Page, PageOptions, PageStore, PageTable, PanelPage, RecordPage, SubNavigation, SubNavigationPage,
 };
 pub use panel::{
-    AbilitySubject, AnyPanel, AuthorizeWith, ByName, Colors, Font, HalogenServiceProvider, IntoAbility, NamedAbility,
-    Panel, PanelAbility, PolicyAbility, ThemeColor, Unnamed, any_user, panel, user_name,
+    AbilitySubject, AnyPanel, AuthorizeWith, ByName, Colors, EnvironmentIndicator, Font, HalogenServiceProvider,
+    IntoAbility, NamedAbility, Panel, PanelAbility, PolicyAbility, ThemeColor, Unnamed, any_user, can_open_a_panel,
+    panel, panel_url_for, user_name,
 };
 pub use panel_id::{Admin, PanelId, is_panel};
-pub use panel_user::PanelUser;
+pub use panel_user::{PanelUser, user};
 pub use placement::Placement;
-pub use plugin::{AssetModule, ModuleTarget, Plugin, RendererId, plugin};
+pub use plugin::{AssetModule, ModuleTarget, Plugin, RendererId, plugin, plugin_now};
+pub use record_links::{RecordLink, record_links};
 pub use render_hook::RenderHook;
 pub use render_hook::{HookComponent, HookPage, HookRegistration};
 pub use renderer::Renderer;

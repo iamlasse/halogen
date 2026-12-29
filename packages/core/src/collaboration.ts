@@ -1,8 +1,9 @@
 // `@halogenhq/core/collaboration`: how a collaborative field's Yjs document syncs, which every renderer's editor binds
 // to its own editing library. The document syncs through the panel's sync route, which merges each update into the
 // stored draft and relays it on the document's channel, and the carets travel between the browsers as client events on
-// that channel (`roadmap/research/collaborative-text-transport-2026-12-08.md`). Only the editors import it, so it is an
-// entry of its own, with Yjs, which the panel's shell leaves out.
+// that channel. A client event can't carry the document: a paste of a long article is twice Reverb's cap, which closes
+// the sender's connection, and an event passes the server by, so no draft would be stored for the next browser. Only the
+// editors import it, so it is an entry of its own, with Yjs, which the panel's shell leaves out.
 import { HttpResponseError } from '@inertiajs/core';
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness';
 import * as Y from 'yjs';
@@ -13,9 +14,10 @@ import type {
     CollaborationUpdated,
 } from './contract.gen';
 import { CARET_AWARENESS, COLLABORATION_UPDATED } from './broadcast-events';
-import { requestJson } from './writes';
+import { isTokenMismatch, requestJson } from './writes';
 
 // Fires again each time the socket reconnects.
+/** @internal */
 export const SUBSCRIBED = 'pusher:subscription_succeeded';
 
 // The origin of what the server or the others sent, which the provider doesn't send back.
@@ -264,20 +266,22 @@ export class CollaborationProvider {
     }
 }
 
-// `403` when the user may not join the document, and `404` when it isn't one. The CSRF check's `403`, which its
-// `X-CSRF-Error: token-mismatch` header tells apart, refuses nobody: the session expired, and the sync tries again.
+// `403` when the user may not join the document, and `404` when it isn't one. After the CSRF check's `403` the session
+// expired, and the sync tries again.
 function isRefused(error: unknown): boolean {
     if (!(error instanceof HttpResponseError)) return false;
-    const { status, headers } = error.response;
-    return status === 404 || (status === 403 && headers['x-csrf-error'] !== 'token-mismatch');
+    const { status } = error.response;
+    return status === 404 || (status === 403 && !isTokenMismatch(error));
 }
 
+/** @internal */
 export function toBase64(bytes: Uint8Array): string {
     let binary = '';
     for (const byte of bytes) binary += String.fromCharCode(byte);
     return btoa(binary);
 }
 
+/** @internal */
 export function fromBase64(text: string): Uint8Array {
     return Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 }

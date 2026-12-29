@@ -56,6 +56,22 @@ function issues(locked: boolean) {
 }
 
 describe('ResourceForm', () => {
+    it.each([
+        ["one card in the card's footer", [text('title', 'Title')], true],
+        [
+            'several cards under them',
+            [text('title', 'Title'), { component: 'Section', heading: 'Cover', children: [text('line', 'Line')] }],
+            false,
+        ],
+    ])('keeps the buttons at the end of %s, once the resource takes them off the window', (_, components, inCard) => {
+        const resource = issues(false);
+        resource.form = { ...resource.form, components: components as Component[] };
+        render(<ResourceForm resource={resource} />);
+        const button = screen.getByRole('button', { name: 'Create' });
+        expect(!!button.closest('[data-slot="card-footer"]')).toBe(inCard);
+        expect(button.closest('[data-sticky-action-bar]')).toBeNull();
+    });
+
     it("moves a locked record's wizard between steps without asking the server to validate (B2)", async () => {
         const fetch = vi.spyOn(globalThis, 'fetch');
         render(<ResourceForm resource={issues(true)} record={{ id: 1, title: 'Spring' }} />);
@@ -92,13 +108,6 @@ describe('ResourceForm', () => {
         expect((cover as HTMLInputElement).value).toBe('Spring, in full');
     });
 
-    it("draws its buttons at the fields' height in every density", async () => {
-        render(<ResourceForm resource={issues(false)} record={{ id: 1, title: 'Spring' }} />);
-        const control = (name: string) => screen.getByRole(name === 'Cancel' ? 'link' : 'button', { name });
-        await next();
-        for (const name of ['Next', 'Cancel']) expect(control(name).className.split(' ')).toContain('h-control');
-    });
-
     it('draws its form again for the letter that leaves it unsaved, and for none after it', () => {
         const posts = { ...issues(false), form: { columns: {}, components: [text('title', 'Title')] } };
         render(<ResourceForm resource={posts as Resource} record={{ id: 1, title: 'Spring' }} />);
@@ -132,7 +141,7 @@ describe('ResourceForm', () => {
         const title = () => screen.getByRole('textbox', { name: 'Title' }) as HTMLInputElement;
         expect(title().value).toBe('Spring, rewritten');
 
-        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Discard' })));
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Discard changes' })));
         expect(title().value).toBe('Spring');
         expect(remembered.get(key)).toBeNull();
 
@@ -171,5 +180,42 @@ describe('ResourceForm', () => {
             preserveScroll: true,
             preserveState: true,
         });
+    });
+
+    it('saves with what a save button sets, which it offers until the form holds it', async () => {
+        const patch = vi.spyOn(router, 'patch').mockImplementation(() => {});
+        const resource = {
+            ...issues(false),
+            form: {
+                columns: {},
+                components: [
+                    text('title', 'Title'),
+                    {
+                        component: 'Select',
+                        name: 'stage',
+                        label: 'Stage',
+                        options: [
+                            { value: 'draft', label: 'Draft' },
+                            { value: 'published', label: 'Published' },
+                        ],
+                    },
+                ],
+                saveButtons: [
+                    { name: 'publish', label: 'Publish', values: { stage: 'published' } },
+                    { name: 'withdraw', label: 'Withdraw', values: { stage: 'draft' } },
+                ],
+            },
+        } as unknown as Resource;
+        render(<ResourceForm resource={resource} record={{ id: 1, title: 'Spring', stage: 'draft' }} />);
+        const names = () => screen.getAllByRole('button').map((button) => button.textContent.trim());
+        expect(names().slice(-2)).toEqual(['Save changes', 'Publish']);
+        const publish = screen.getByRole('button', { name: 'Publish' });
+        // Enter submits with the form's own save.
+        expect((publish as HTMLButtonElement).type).toBe('button');
+        fireEvent.click(publish);
+        await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce());
+        const [url, data] = patch.mock.calls[0];
+        expect(url).toMatch(/\?_button=publish$/);
+        expect(data).toMatchObject({ title: 'Spring', stage: 'draft' });
     });
 });

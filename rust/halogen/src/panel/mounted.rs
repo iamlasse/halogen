@@ -1,9 +1,11 @@
 use std::any::{Any, TypeId};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use super::AnyPanel;
 use crate::PanelUser;
-use crate::boot::short_name;
+use crate::ai::oauth::sites::{Place, Site, Sites, TenantSites};
+use crate::boot::{short, short_name};
 use crate::console::{PanelDoctor, PanelFiles, PanelSsr};
 #[cfg(feature = "dev-mcp")]
 use crate::dev_mcp::DevelopmentPanel;
@@ -11,6 +13,7 @@ use crate::discussions::notifications::PanelDiscussions;
 use crate::i18n::{self, Translator};
 use crate::panel_id::PanelKey;
 use crate::plugin::InstalledPlugin;
+use crate::schema::names;
 
 pub(crate) const CURRENT: &str = "halogen.panel_type";
 
@@ -25,14 +28,16 @@ pub(crate) fn current_id() -> Option<String> {
 pub(crate) const CURRENT_URL: &str = "halogen.panel_url";
 
 #[derive(Default)]
-pub(crate) struct Panels(RwLock<Vec<Mounted>>);
+pub(crate) struct Panels(RwLock<Vec<Mounted>>, Arc<Sites>);
 
 struct Mounted {
     user: TypeId,
+    user_type: &'static str,
     name: String,
     key: PanelKey,
     domain: Option<String>,
     path: String,
+    shares_path: Arc<AtomicBool>,
     panel: Arc<dyn Any + Send + Sync>,
     translator: Arc<Translator>,
     plugins: Vec<InstalledPlugin>,
@@ -83,12 +88,32 @@ impl Panels {
                 ));
             }
         }
+        for other in panels.iter().filter(|other| other.path == path) {
+            other.shares_path.store(true, Ordering::Relaxed);
+            panel.shares_path.store(true, Ordering::Relaxed);
+        }
+        let index = self.1.add(Site {
+            domain: domain.clone(),
+            path: path.clone(),
+            tenants: panel.tenancy.is_enabled().then(|| TenantSites {
+                domain: panel.tenancy.domain.as_deref().map(str::to_owned),
+                prefix: panel.tenancy.route_prefix.as_deref().map(str::to_owned),
+            }),
+        });
+        if let Some(oauth) = &panel.ai.oauth {
+            oauth.is_at(Place {
+                sites: Arc::clone(&self.1),
+                index,
+            });
+        }
         panels.push(Mounted {
             user: TypeId::of::<U>(),
+            user_type: std::any::type_name::<U>(),
             name: panel.name(),
             key,
             domain,
             path,
+            shares_path: Arc::clone(&panel.shares_path),
             files: PanelFiles::of(&panel),
             doctor: PanelDoctor::of(&panel),
             discussions: PanelDiscussions::of(&panel),
@@ -109,6 +134,21 @@ impl Panels {
             panel,
         });
         Ok(())
+    }
+
+    // What tells the keys of the users `U` from those of the application's other user types, or none with one type alone.
+    pub(crate) fn user_type<U: 'static>(&self) -> Option<String> {
+        let panels = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let declared = std::any::type_name::<U>();
+        let mut others = panels
+            .iter()
+            .filter(|panel| panel.user != TypeId::of::<U>())
+            .map(|panel| panel.user_type)
+            .peekable();
+        others.peek()?;
+        let (name, whole) = type_names(declared);
+        let is_shared = others.any(|other| type_names(other).0 == name);
+        Some(if is_shared { whole } else { name })
     }
 
     pub(crate) fn files(&self) -> Vec<PanelFiles> {
@@ -182,7 +222,7 @@ impl Panels {
 
 // The message of `key` in the catalogs of the request's panel, whatever its users' type, or in Halogen's own outside one.
 pub(crate) async fn message(key: &'static str) -> laravel::Result<String> {
-    Ok(translator().await?.message(&i18n::locale(), key).to_owned())
+    Ok(translator().await?.message(&i18n::locale(), key))
 }
 
 // The catalogs of the request's panel, whatever its users' type, or Halogen's own outside one, as in a unit test.
@@ -200,6 +240,34 @@ pub(crate) async fn translator() -> laravel::Result<Arc<Translator>> {
         .map_or_else(|| Arc::clone(&HALOGEN), |panel| Arc::clone(&panel.translator)))
 }
 
+const TYPE_NAME_LENGTH: usize = 64;
+
+// A user type's name by the contract's naming rule, as `customer`, and one that no other type has. A channel's name takes
+// ASCII alone and is short.
+fn type_names(declared: &str) -> (String, String) {
+    let hash = &crate::hash::sha256_hex(declared)[..16];
+    let name = names::words(short(declared)).join("-");
+    if name.is_empty() || !name.is_ascii() || name.len() > TYPE_NAME_LENGTH {
+        return (hash.to_owned(), hash.to_owned());
+    }
+    let whole = format!("{name}-{hash}");
+    (name, whole)
+}
+
+// As `user_type`, for an assertion, which awaits nothing. The container holds the panels from the start.
+pub(crate) fn user_type_now<U: 'static>() -> Option<String> {
+    let resolving = std::pin::pin!(user_type::<U>());
+    match resolving.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(user_type) => user_type,
+        std::task::Poll::Pending => None,
+    }
+}
+
+pub(crate) async fn user_type<U: 'static>() -> Option<String> {
+    // An application without a panel may send a user a notification too, and has no `Panels`.
+    laravel::resolve::<Panels>().await.ok()?.user_type::<U>()
+}
+
 /// The panel of the users `U` that the request reached, or that the request which dispatched the job
 /// did. Outside both, it is the first panel of those users that booted.
 ///
@@ -213,6 +281,32 @@ pub(crate) async fn translator() -> laravel::Result<Arc<Translator>> {
 /// Fails when no panel of the users `U` is registered.
 pub async fn panel<U: PanelUser>() -> laravel::Result<Arc<AnyPanel<U>>> {
     current().await
+}
+
+/// Whether the access rule of any panel lets `user` in, as at a login: what `make:halogen-user` asks
+/// before it keeps a new user. A panel that needs a verified address or a second factor asks for it
+/// after the login, so it counts.
+///
+/// # Errors
+///
+/// Fails when an access rule does.
+pub async fn can_open_a_panel<U: PanelUser>(user: &U) -> laravel::Result<bool> {
+    Ok(panel_url_for(user).await?.is_some())
+}
+
+/// The address of the first panel whose access rule lets `user` in, as
+/// [`can_open_a_panel`] asks them, where `make:halogen-user` sends the user to log in.
+///
+/// # Errors
+///
+/// Fails when an access rule does.
+pub async fn panel_url_for<U: PanelUser>(user: &U) -> laravel::Result<Option<String>> {
+    for panel in laravel::resolve::<Panels>().await?.all::<U>() {
+        if panel.access.rule.check(user).await?.allowed() {
+            return Ok(Some(panel.address()));
+        }
+    }
+    Ok(None)
 }
 
 /// The name that the panel of the request, or of the request that dispatched the job, shows for

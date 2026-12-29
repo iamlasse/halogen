@@ -24,15 +24,12 @@ type presentation struct {
 	columnBorders          bool
 	withoutStackedOnMobile bool
 	recordClick            schema.RecordClick
-	openInNewTab           bool
 	expansion              *entries.Infolist
 	expandSingle           bool
 	selectable             bool
 	withoutPersistence     bool
 	withoutSavedViews      bool
 	density                schema.TableDensity
-	managerLayout          schema.ColumnManagerLayout
-	managerColumns         int
 	actionsPosition        schema.RecordActionsPosition
 	clientSide             bool
 }
@@ -54,8 +51,7 @@ func (t *Table) ResponsiveContentGrid(columns schema.Responsive[int]) *Table {
 	return t
 }
 
-// Heading sets the heading above the table: words, or a catalog's label,
-// which reads in the request's locale.
+// Heading sets the heading above the table.
 func (t *Table) Heading[T i18n.Words](heading T) *Table {
 	var key *i18n.Label
 	t.heading, key = messages.WordsOf(heading)
@@ -64,8 +60,7 @@ func (t *Table) Heading[T i18n.Words](heading T) *Table {
 	return t
 }
 
-// Description sets the text under the table's Heading: words, or a
-// catalog's label.
+// Description sets the text under the table's Heading.
 func (t *Table) Description[T i18n.Words](description T) *Table {
 	var key *i18n.Label
 	t.description, key = messages.WordsOf(description)
@@ -102,14 +97,6 @@ func (t *Table) WithoutStackedOnMobile() *Table {
 // record's View page in a modal.
 func (t *Table) RecordClick(click schema.RecordClick) *Table {
 	t.recordClick = click
-
-	return t
-}
-
-// OpenRecordURLInNewTab opens each row's URL in a new tab, for a table whose
-// rows lead outside the panel.
-func (t *Table) OpenRecordURLInNewTab() *Table {
-	t.openInNewTab = true
 
 	return t
 }
@@ -162,25 +149,6 @@ func (t *Table) Density(density schema.TableDensity) *Table {
 	return t
 }
 
-// ColumnManagerLayout opens the column manager in a modal rather than a
-// dropdown, for a table with many columns.
-func (t *Table) ColumnManagerLayout(layout schema.ColumnManagerLayout) *Table {
-	t.managerLayout = layout
-
-	return t
-}
-
-// ColumnManagerColumns lists the table's columns in the column manager in
-// columns columns, from 1 to 4.
-func (t *Table) ColumnManagerColumns(columns int) *Table {
-	if columns < 1 || columns > 4 {
-		t.problems = append(t.problems, fmt.Errorf("the table's column manager lists its columns in 1 to 4 columns, not %d", columns))
-	}
-	t.managerColumns = columns
-
-	return t
-}
-
 // RecordActionsPosition moves the row actions between the selection's
 // checkboxes and the other columns, or before every column. They come after
 // the other columns by default.
@@ -214,16 +182,11 @@ func (t *Table) present(table *schema.Table, names map[Column]string) {
 	}
 	table.RecordClick = p.recordClick
 	table.Density = p.density
-	table.ColumnManagerLayout = p.managerLayout
-	if p.managerColumns > 0 {
-		table.ColumnManagerColumns = new(p.managerColumns)
-	}
 	table.RecordActionsPosition = p.actionsPosition
 	for flag, set := range map[**bool]bool{
 		&table.Striped:                 p.striped,
 		&table.ColumnBorders:           p.columnBorders,
 		&table.WithoutStackedOnMobile:  p.withoutStackedOnMobile,
-		&table.OpenRecordURLInNewTab:   p.openInNewTab,
 		&table.ExpandSingle:            p.expandSingle,
 		&table.Selectable:              p.selectable,
 		&table.WithoutQueryPersistence: p.withoutPersistence,
@@ -246,6 +209,14 @@ func (t *Table) bindExpansion(probe *bind.Probe, table *bind.Table) error {
 	if err != nil {
 		return fmt.Errorf("the table's expansion: %w", err)
 	}
+	if err := expansion.ConditionProblem("the table's expansion"); err != nil {
+		return err
+	}
+	for _, entry := range expansion.Entries {
+		if entry.OpensFiles {
+			return fmt.Errorf("the table's expansion opens the files of its %s entry: open them on the View page", entry.Name)
+		}
+	}
 	table.Expansion = &expansion
 	table.Schema.Expansion = &expansion.Schema
 
@@ -263,6 +234,9 @@ func (t *Table) clientSideProblems(table *bind.Table, maxSelectable int, shown m
 	}
 	if len(table.Groups) > 0 {
 		problems = append(problems, errors.New("the table can't group its records in the browser: drop its Groups or ClientSide"))
+	}
+	for _, name := range bind.CustomSummaries(table.Summaries) {
+		problems = append(problems, fmt.Errorf("the table can't sum up its %s summary in the browser, which has no query to run its aggregate on: drop the summary or ClientSide", name))
 	}
 	for _, name := range table.Sortable {
 		if columns, computed := table.SortBy[name]; computed && !slices.Equal(columns, []string{name}) {

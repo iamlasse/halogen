@@ -1,4 +1,5 @@
 import {
+    isReturning,
     MAX_COLUMN_WIDTH,
     MIN_COLUMN_WIDTH,
     type RecordGroup,
@@ -9,28 +10,28 @@ import {
     type TableQuery,
 } from '@halogenhq/core';
 import {
+    ACTIONS,
+    EXPAND,
     groupId,
     groupRows,
     groupTitle,
     joinGroups,
     MAX_SORT_LEVELS,
-    shownRecords,
-    sortParam,
-} from '@halogenhq/core/table';
-import { createColumnHelper, functionalUpdate, useTable, type SortingState } from '@tanstack/react-table';
-import { useDeferredValue, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
-import {
-    ACTIONS,
-    ActionsCell,
-    DataCell,
-    EXPAND,
-    ExpandCell,
     SELECT,
     SELECT_WIDTH,
+    shownRecords,
+    sortParam,
+    type RowRules,
+} from '@halogenhq/core/table';
+import { createColumnHelper, functionalUpdate, useTable, type SortingState } from '@tanstack/react-table';
+import { useCallback, useDeferredValue, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+    ActionsCell,
+    DataCell,
+    ExpandCell,
     SelectPageCheckbox,
     SelectRowCheckbox,
 } from '@/components/table/data-table-cells';
-import type { RowRules } from '@/components/table/use-row-target';
 import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
 import { listFeatures, type ClientTable, type ListFeatures } from '@/lib/table-features';
@@ -48,6 +49,8 @@ type Options = {
     resource: Resource;
     records: Records;
     query: TableQuery;
+    // The one that the headers show: the query's, or that of the visit on its way.
+    sort: TableQuery['sort'];
     groups?: RecordGroup[] | null;
     client?: ClientTable;
     infinite: boolean;
@@ -56,8 +59,10 @@ type Options = {
     layout: TableLayout;
     setLayout: Dispatch<SetStateAction<TableLayout>>;
     columnPinning: { start: string[]; end: string[] };
-    // The rows set their selection, expansion and actions aside while they move.
+    // The rows set their selection and expansion aside while they move, and their actions for the menu that moves them.
     reordering: boolean;
+    // The rows of a tree that no closed branch holds.
+    open: ReadonlySet<string> | undefined;
     // The actions' column stays out while no row of the page has anything to put in it.
     showsActions: boolean;
     sortBy: (sort: string | undefined) => void;
@@ -69,6 +74,7 @@ export function useListTable({
     resource,
     records,
     query,
+    sort,
     groups,
     client,
     infinite,
@@ -78,6 +84,7 @@ export function useListTable({
     setLayout,
     columnPinning,
     reordering,
+    open,
     showsActions,
     sortBy,
 }: Options) {
@@ -134,14 +141,14 @@ export function useListTable({
 
     // TanStack compares a slice of its state by identity, and draws every cell anew as the columns' change.
     const sorting = useMemo<SortingState>(
-        () => query.sort.map((level) => ({ id: level.name, desc: level.descending })),
-        [query.sort],
+        () => sort.map((level) => ({ id: level.name, desc: level.descending })),
+        [sort],
     );
     const columnVisibility = useMemo(
         () => ({
             ...layout.columnVisibility,
             ...(reordering && { [SELECT]: false, [EXPAND]: false }),
-            ...((reordering || !showsActions) && { [ACTIONS]: false }),
+            ...(!reordering && !showsActions && { [ACTIONS]: false }),
         }),
         [layout.columnVisibility, reordering, showsActions],
     );
@@ -156,7 +163,8 @@ export function useListTable({
         columns,
         data: records.data,
         getRowId: key,
-        manualSorting: !client,
+        // A tree comes in its own order.
+        manualSorting: !client || !!open,
         // A shift-click on a header adds its column to the sort, as the next level.
         enableMultiSort: true,
         maxMultiSortColCount: MAX_SORT_LEVELS,
@@ -186,8 +194,10 @@ export function useListTable({
 
     const rows = table.getRowModel().rows;
     // A long page shows its first rows at once, and the rest in a render of their own that doesn't hold the first paint.
-    // React renders again after any initial value, so a short page has none.
-    const settled = useDeferredValue(true, rows.length > EAGER_ROWS ? false : undefined);
+    // React renders again after any initial value, so a short page has none, and nor has one that the user came back to,
+    // whose scroll needs every row's height.
+    const [returns] = useState(isReturning);
+    const settled = useDeferredValue(true, rows.length > EAGER_ROWS && !returns ? false : undefined);
     // A client-side table's pages count the records that its search in the browser leaves, which its rows are.
     const paged = useMemo(
         () =>
@@ -199,25 +209,27 @@ export function useListTable({
                 : records,
         [client, records, rows],
     );
-    const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-    const runs = useMemo(
-        () =>
-            groupRows(
-                settled ? rows : rows.slice(0, EAGER_ROWS),
-                query.group ? (infinite ? joinGroups(groups) : groups) : null,
-            ),
-        [settled, rows, query.group, infinite, groups],
+    const [toggled, setToggled] = useState<Record<string, boolean>>({});
+    const runs = useMemo(() => {
+        const drawn = open ? rows.filter((row) => open.has(row.id)) : rows;
+        return groupRows(
+            settled ? drawn : drawn.slice(0, EAGER_ROWS),
+            query.group ? (infinite ? joinGroups(groups) : groups) : null,
+        );
+    }, [settled, rows, open, query.group, infinite, groups]);
+    const groupSpec = (resource.table.groups ?? []).find((group) => group.name === query.group?.name);
+    const startsCollapsed = !!groupSpec?.collapsed;
+    const isCollapsed = useCallback(
+        (group: RecordGroup | null) => !!group && (toggled[groupId(group)] ?? startsCollapsed),
+        [toggled, startsCollapsed],
     );
-    const isCollapsed = (group: RecordGroup | null) => !!group && !!collapsed[groupId(group)];
     const shownRows = useMemo(
-        () => runs.flatMap((run) => (run.group && collapsed[groupId(run.group)] ? [] : run.rows)),
-        [runs, collapsed],
+        () => runs.flatMap((run) => (isCollapsed(run.group) ? [] : run.rows)),
+        [runs, isCollapsed],
     );
     const rowIndexes = useMemo(() => new Map(shownRows.map((row, index) => [row.id, index])), [shownRows]);
-    const groupSpec = (resource.table.groups ?? []).find((group) => group.name === query.group?.name);
     return {
         table,
-        sorting,
         rows,
         paged,
         runs,
@@ -228,7 +240,7 @@ export function useListTable({
             title: groupTitle(group, groupSpec, t, panel.formattingLocale),
             collapsible: !!groupSpec?.collapsible,
             collapsed: isCollapsed(group),
-            onToggle: () => setCollapsed((current) => ({ ...current, [groupId(group)]: !current[groupId(group)] })),
+            onToggle: () => setToggled((current) => ({ ...current, [groupId(group)]: !isCollapsed(group) })),
         }),
     };
 }

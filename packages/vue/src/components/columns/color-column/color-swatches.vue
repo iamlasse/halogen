@@ -1,0 +1,20 @@
+<script setup lang="ts">
+import { cn } from '@/lib/cn';
+// The text names the color to everyone who can't tell the swatch apart.
+const { colors, wrap } = defineProps<{ colors: string[]; wrap?: boolean | null }>();
+</script>
+
+<template>
+    <span data-cell-values="" :class="cn('inline-flex items-center gap-x-2 gap-y-1', wrap && 'flex-wrap')">
+        <!-- The text sets the baseline, which an empty swatch would set at its bottom edge. -->
+        <span v-for="(color, index) in colors" :key="index" class="inline-flex items-baseline gap-1.5">
+            <!-- Set through the element's style, which a strict CSP allows, and ignored when not a color. -->
+            <span
+                aria-hidden="true"
+                class="size-4 shrink-0 self-center rounded-sm border"
+                :style="{ backgroundColor: color }"
+            />
+            <bdi class="font-mono text-xs">{{ color }}</bdi>
+        </span>
+    </span>
+</template>

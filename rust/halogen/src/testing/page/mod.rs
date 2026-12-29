@@ -1,7 +1,6 @@
 mod actions;
 mod entries;
 mod form;
-#[cfg(feature = "contract-checks")]
 mod render_hooks;
 mod table;
 #[cfg(test)]
@@ -187,6 +186,16 @@ impl<R> AssertableHalogenPage<R> {
             .unwrap_or_else(|error| self.fail(format!("the prop `aiAccess` doesn't read as one: {error}")))
     }
 
+    /// The profile's section that deletes the user's account, with the policy's reason when it
+    /// refuses them, which [`account_deletion`](crate::Panel::account_deletion) places. None on
+    /// another page and in a panel without it.
+    #[track_caller]
+    pub fn account_deletion(&self) -> Option<schema::props::AccountDeletionState> {
+        let deletion = self.page.prop("accountDeletion").cloned().unwrap_or(Value::Null);
+        serde_json::from_value(deletion)
+            .unwrap_or_else(|error| self.fail(format!("the prop `accountDeletion` doesn't read as one: {error}")))
+    }
+
     /// Reloads the props `props` alone, as a lazy section, a widget or a poll does, and asserts on the
     /// page that it gives.
     pub fn reload_only(&self, props: &[&str]) -> impl Future<Output = Self> + Send + use<R> {
@@ -333,11 +342,7 @@ impl<R> AssertableHalogenPage<R> {
 
     #[track_caller]
     fn header_actions(&self) -> Vec<&str> {
-        let states = self.expect("actionStates");
         action_names(self.expect("headerActions"))
-            .into_iter()
-            .filter(|name| states.get(name).is_some())
-            .collect()
     }
 
     #[track_caller]

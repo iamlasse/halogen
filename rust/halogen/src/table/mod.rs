@@ -1,6 +1,8 @@
 //! The list page of a resource, built from columns and filters bound to typed model columns.
 
+pub(crate) mod board;
 mod builder;
+pub(crate) mod calendar;
 pub(crate) mod callback;
 mod cards;
 mod column;
@@ -10,37 +12,44 @@ mod filter;
 pub(crate) mod filters;
 mod group;
 mod layout;
-mod pagination;
+pub(crate) mod pagination;
 mod query;
 pub(crate) mod reorder;
 pub(crate) mod saved_view;
 pub(crate) mod search;
 pub(crate) mod sort;
-mod source;
+pub(crate) mod source;
 pub(crate) mod spec;
 mod summaries;
 mod tab;
 #[cfg(test)]
 mod tests;
 mod to_schema;
+pub(crate) mod tree;
 
+pub use crate::sparkline::{RelatedRows, Trended};
+pub use board::Board;
+pub use calendar::Calendar;
+pub(crate) use calendar::is_backwards;
 pub use callback::{KeysCallback, QueryCallback, SortCallback};
 pub(crate) use column::column;
 pub use column::{Collation, Column, Nulls};
 pub use columns::checkbox_column::CheckboxColumn;
 pub use columns::color_column::{ColorColumn, Colors};
 pub use columns::icon_column::{IconColumn, ListItems, Listed};
-pub use columns::image_column::{Described, ImageColumn, Undescribed};
+pub use columns::image_column::{Described, ImageColumn, StoredImages, Undescribed};
+pub use columns::progress_column::ProgressColumn;
 pub use columns::select_column::SelectColumn;
+pub use columns::sparkline_column::SparklineColumn;
 pub use columns::text_column::{
-    Aggregated, ColumnList, Computed, Counted, Joined, Loaded, Related, Stored, TextColumn,
+    Aggregated, ColumnList, Computed, Existence, Joined, Loaded, Related, Stored, TextColumn,
 };
 pub use columns::text_input_column::TextInputColumn;
 pub use columns::toggle_column::ToggleColumn;
 pub(crate) use count::{limited_total, reversed_window};
 pub use filter::{
     Constraint, Filter, FilterValue, FiltersFormPart, FiltersGrid, FiltersSection, IntoFiltersFormParts,
-    MAX_FILTER_DEPTH, MAX_FILTER_VALUES,
+    MAX_FILTER_VALUES,
 };
 pub(crate) use filter::{FiltersForm, filter, filter_modifiers, filters_form_problems, read_filter_key};
 pub use filters::custom::{HostFilter, Indicator};
@@ -58,24 +67,29 @@ pub use filters::trashed_filter::{Trashed, TrashedFilter};
 pub use filters::untranslated_filter::UntranslatedFilter;
 pub use group::{Group, GroupOrder, GroupSpec, IntoGroups};
 pub use layout::{CollapsiblePanel, ColumnGroup, IntoLayoutComponents, LayoutComponent, Part, Split, Stack};
-pub use pagination::{MAX_CLIENT_SIDE_RECORDS, MAX_SELECTABLE_RECORDS, PER_PAGE_OPTIONS, PaginationMode};
+pub use pagination::{MAX_CLIENT_SIDE_RECORDS, MAX_SELECTABLE_RECORDS, PaginationMode};
 pub use query::LazyStates;
 pub use reorder::ReorderColumn;
-pub use search::{IntoSearchColumns, MAX_ENGINE_RESULTS, MAX_RELATED_MATCHES, SearchColumn, SearchMode};
-pub use sort::{MAX_SORT_LEVELS, Sort, SortDirection, SortTarget, level_param, sort_param};
+pub(crate) use search::MAX_RELATED_MATCHES;
+pub use search::{IntoSearchColumns, MAX_ENGINE_RESULTS, SearchColumn, SearchMode};
+pub use sort::{MAX_SORT_LEVELS, Sort, SortDirection, SortTarget};
+pub(crate) use sort::{level_param, sort_param};
 pub(crate) use source::SourceOffer;
 pub(crate) use source::records_of;
 pub use source::{Row, RowField, SourcePage, SourceQuery, TableSource, source_problems};
 pub(crate) use spec::{ColumnSpec, FilterSpec, TableSpec};
 pub use spec::{RecordUrl, TableAccess};
-pub use summaries::{Average, Count, IntoSummarizers, Range, RangeValues, Ranged, Sum, Summarizer, Summary};
+pub use summaries::{
+    Average, Count, CustomSummary, IntoSummarizers, Range, RangeValues, Ranged, Sum, Summarizer, Summary,
+};
 pub use tab::{Is, Tab};
 
 pub use crate::model_column::{RelationKey, RelationValue};
 pub use crate::resource::TableQuery;
+pub use crate::schema::props::CalendarView;
 pub use crate::schema::{
-    Alignment, CardRole, ColumnManagerLayout, Columns, ContainerSize, DateStyle, FiltersLayout, FontFamily, FontWeight,
-    IconSize, RecordActionsPosition, RecordClick, Responsive, TableDensity, TextSize, VerticalAlignment, Width,
+    Alignment, CardRole, Columns, ContainerSize, DateRange, DateStyle, FiltersLayout, FontFamily, FontWeight, IconSize,
+    PhoneFormat, RecordActionsPosition, RecordClick, Responsive, TableDensity, TextSize, VerticalAlignment, Width,
 };
 
 /// The columns that a table's filters take unless it sets them: as many of four as keep 14rem each in
@@ -101,7 +115,8 @@ use crate::schema;
     message = "`{Self}` isn't a column of a `Table<{M}>`",
     label = "this column isn't bound to a column of `{M}`",
     note = "a table's columns take its own model's columns, as in `TextColumn::new(Post::title)` in a `Table<Post>`",
-    note = "an `ImageColumn` is a column once `alt(..)` describes its images or `decorative()` says they need no description"
+    note = "an `ImageColumn` is a column once `alt(..)` describes its images or `decorative()` says they need no \
+            description"
 )]
 pub trait TableColumn<M>: Send + Sync + 'static {
     /// The column without its model, as the panel reads it.
@@ -112,7 +127,8 @@ pub trait TableColumn<M>: Send + Sync + 'static {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a filter of a `Table<{M}>`",
     label = "this filter isn't bound to a column of `{M}`",
-    note = "a table's filters take its own model's columns, as in `TernaryFilter::new(Post::published)` in a `Table<Post>`"
+    note = "a table's filters take its own model's columns, as in `TernaryFilter::new(Post::published)` in a \
+            `Table<Post>`"
 )]
 pub trait TableFilter<M>: Send + Sync + 'static {
     /// The filter without its model, as the panel reads it.
@@ -161,7 +177,7 @@ pub struct Table<M> {
 
 impl<M> From<Table<M>> for TableSpec {
     fn from(table: Table<M>) -> Self {
-        table.spec
+        table.spec.in_order()
     }
 }
 
@@ -204,7 +220,7 @@ impl<M: 'static> Table<M> {
     /// The table's schema, whose cards take their default places without the record's title: the
     /// first text column that isn't a badge heads them.
     pub fn to_schema(&self) -> schema::Table {
-        self.spec.to_schema()
+        self.spec.clone().in_order().to_schema()
     }
 }
 
@@ -221,9 +237,12 @@ impl<M: 'static> Default for Table<M> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a list of table columns for this model",
     label = "expected a tuple, array or `Vec` of columns bound to this table's model",
-    note = "write the columns as a tuple to mix types: `(TextColumn::new(Post::title), IconColumn::new(Post::published).boolean())`",
+    note = "write the columns as a tuple to mix types: `(TextColumn::new(Post::title), \
+            IconColumn::new(Post::published).boolean())`",
+    note = "for one column, write `[column]`",
     note = "a tuple holds up to 32 columns: call `.columns(..)` again with the rest",
-    note = "an `ImageColumn` is a column once `alt(..)` describes its images or `decorative()` says they need no description"
+    note = "an `ImageColumn` is a column once `alt(..)` describes its images or `decorative()` says they need no \
+            description"
 )]
 pub trait IntoColumns<M> {
     /// The columns, without their model.
@@ -235,7 +254,9 @@ pub trait IntoColumns<M> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a list of table filters for this model",
     label = "expected a tuple, array or `Vec` of filters bound to this table's model",
-    note = "write the filters as a tuple to mix types: `(TernaryFilter::new(Post::published), SelectFilter::new(Post::status))`",
+    note = "write the filters as a tuple to mix types: `(TernaryFilter::new(Post::published), \
+            SelectFilter::new(Post::status))`",
+    note = "for one filter, write `[filter]`",
     note = "a tuple holds up to 32 filters: call `.filters(..)` again with the rest"
 )]
 pub trait IntoFilters<M> {

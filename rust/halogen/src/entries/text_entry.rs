@@ -4,24 +4,31 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use laravel::time::tz::TimeZone;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::relation::{aggregate_key, column_of, related_column};
-use super::{EntryBase, EntryRelationSpec, EntrySpec, entry, entry_component, form_entry};
-use crate::form::fields::rich_editor::{rewrite_images, sanitize_html};
+use super::spec::EntryPeek;
+use super::{
+    EntryBase, EntryRelationSpec, EntrySpec, Peek, PeekSpec, PrivateFiles, entry, entry_component, form_entry,
+};
+use crate::form::fields::rich_editor::{Rules, rewrite_images, sanitize_html, sanitize_html_with};
 use crate::form::{self, FileStorage, FileVisibility, List, RelatedValue};
-use crate::i18n::{CatalogLabels, Label};
+use crate::i18n::{self, KeyLabels, Label};
 use crate::model_column::{
-    DateTime, HasRelation, LocaleMap, Marker, ModelColumn, Numeric, RelationValue, Text, TimeOfDay,
+    DateTime, HasRelation, LocaleMap, MappedValue, Marker, ModelColumn, Numeric, RelationValue, StandardCode, Text,
+    TimeOfDay,
 };
+use crate::options::{EnumColumn, HasColor, HasIcon, HasOptions};
 use crate::resource::{BoxFuture, ErasedRecord, RecordFn};
+use crate::rich_content::{CustomBlock, replace_nodes};
 use crate::schema::{
-    self, Color, DateFormat, DateStyle, FontFamily, FontWeight, Icon, IconPosition, TextSize, ValueColor, ValueLabel,
+    self, CodeKind, Color, DateFormat, DateStyle, FontFamily, FontWeight, Icon, IconPosition, PhoneFormat, TextSize,
+    ValueColor, ValueIcon, ValueLabel,
 };
-use crate::table::{Aggregated, Computed, Counted, Loaded, Related, Stored};
+use crate::table::{Aggregated, Computed, Existence, Loaded, Related, Stored};
+use laravel::model::Ordered;
 
 /// Read-only text under a label: the record's value of a column, a state computed from the record,
 /// or a column of a related record. It writes nothing, so it is never validated or dehydrated. It
@@ -42,8 +49,8 @@ use crate::table::{Aggregated, Computed, Counted, Loaded, Related, Stored};
 /// `V` is the value's type, which decides whether the entry can show as a date, a number or a list,
 /// and what its [`colors`](Self::colors) and [`labels`](Self::labels) are keyed by. `S` is where the
 /// value comes from: a model column ([`Stored`]), the record ([`Computed`]), a relation
-/// ([`Related`]), or the count ([`Counted`]) or another aggregate ([`Aggregated`]) of a relation's
-/// records.
+/// ([`Related`]), a total of a relation's records ([`Aggregated`]), or whether it relates any
+/// ([`Existence`]).
 ///
 /// The create page has no record, so an entry shows its [`placeholder`](Self::placeholder) there.
 pub struct TextEntry<M, V, S = Stored> {
@@ -56,16 +63,47 @@ struct TextEntrySpec {
     builtin: schema::TextEntry,
     prefix: Option<Label>,
     suffix: Option<Label>,
-    labels: CatalogLabels<Value>,
+    labels: KeyLabels<Value>,
     relation: Option<(TypeId, &'static str)>,
     aggregate: Option<(TypeId, RelationValue)>,
     rendering: Option<Rendering>,
     attachments: Option<FileStorage>,
+    // The custom blocks that the HTML keeps.
+    rules: Rules,
     loader: Option<Loader>,
+    peek: Option<EntryPeek>,
+    currency: Option<RecordFn<Option<String>>>,
 }
 
 /// Reads the value of the record whose key the entry's state holds.
-type Loader = Arc<dyn Fn(Value) -> BoxFuture<'static, Value> + Send + Sync>;
+pub(super) type Loader = Arc<dyn Fn(Value) -> BoxFuture<'static, Value> + Send + Sync>;
+
+/// The state of an entry that a [`Loader`] resolves: the record's key.
+pub(super) fn key_state<M: 'static, K: Serialize>(key: impl Fn(&M) -> K + Send + Sync + 'static) -> RecordFn<Value> {
+    RecordFn::new(move |record: &M| serde_json::to_value(key(record)).unwrap_or(Value::Null))
+}
+
+pub(super) fn keyed_loader<K, V, L, Fut>(load: L) -> Loader
+where
+    V: Serialize + Send + 'static,
+    K: DeserializeOwned + Eq + Hash + Clone + Send + Sync + 'static,
+    L: Fn(Vec<K>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<HashMap<K, V>>> + Send + 'static,
+{
+    let load = Arc::new(load);
+    Arc::new(move |key: Value| {
+        let load = Arc::clone(&load);
+        Box::pin(async move {
+            let Ok(key) = serde_json::from_value::<K>(key) else {
+                return Ok(Value::Null);
+            };
+            let values = load(vec![key.clone()]).await?;
+            Ok(values
+                .get(&key)
+                .map_or(Value::Null, |value| serde_json::to_value(value).unwrap_or(Value::Null)))
+        })
+    })
+}
 
 impl<M, V, S> std::fmt::Debug for TextEntry<M, V, S> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -138,21 +176,8 @@ impl<M: 'static, V> TextEntry<M, V, Loaded> {
         L: Fn(Vec<K>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = laravel::Result<HashMap<K, V>>> + Send + 'static,
     {
-        let state = RecordFn::new(move |record: &M| serde_json::to_value(key(record)).unwrap_or(Value::Null));
-        let mut entry = Self::of(EntryBase::computed(name, state), None);
-        let load = Arc::new(load);
-        entry.spec.loader = Some(Arc::new(move |key: Value| {
-            let load = Arc::clone(&load);
-            Box::pin(async move {
-                let Ok(key) = serde_json::from_value::<K>(key) else {
-                    return Ok(Value::Null);
-                };
-                let values = load(vec![key.clone()]).await?;
-                Ok(values
-                    .get(&key)
-                    .map_or(Value::Null, |value| serde_json::to_value(value).unwrap_or(Value::Null)))
-            })
-        }));
+        let mut entry = Self::of(EntryBase::computed(name, key_state(key)), None);
+        entry.spec.loader = Some(keyed_loader(load));
         entry
     }
 }
@@ -174,9 +199,30 @@ impl<M, V> TextEntry<M, V, Related> {
     {
         Self::of(EntryBase::new(column.name()), Some((TypeId::of::<R>(), column.name())))
     }
+
+    /// Shows more of the related record in a card, which hovering or focusing the value opens, and
+    /// pressing it: the entries of the infolist of its model's resource, outside its lazy sections. The
+    /// card loads as it first opens, as that resource's View page would: under its `query` and its
+    /// policy's `view`, without which the entry has no card, and with the entries that the infolist
+    /// shows the user. The panel checks at boot that the relation relates one record and that the
+    /// related model has a resource with an infolist.
+    pub fn peek(self) -> Self {
+        self.peeking(PeekSpec::default())
+    }
+
+    /// [`peek`](Self::peek), with the entries of the infolist that `choose` names, in its order, as in
+    /// `peek_with(|peek| peek.entry(Post::title).relationship(Post::user, User::name))`.
+    pub fn peek_with<N: 'static>(self, choose: impl FnOnce(Peek<N>) -> Peek<N>) -> Self {
+        self.peeking(PeekSpec::choosing(choose))
+    }
+
+    fn peeking(mut self, spec: PeekSpec) -> Self {
+        self.spec.peek = Some(EntryPeek::new(spec));
+        self
+    }
 }
 
-impl<M> TextEntry<M, i64, Counted> {
+impl<M> TextEntry<M, i64, Aggregated> {
     /// Shows how many records `relation` relates to the record, as in
     /// `TextEntry::count(Venue::meetups)`. The View page's query counts them with the record, as a
     /// [`TextColumn::count`](crate::table::TextColumn::count) does.
@@ -193,7 +239,7 @@ impl<M> TextEntry<M, i64, Counted> {
     }
 }
 
-impl<M> TextEntry<M, bool, Aggregated> {
+impl<M> TextEntry<M, bool, Existence> {
     /// Shows whether `relation` relates any record to the record, as in
     /// `TextEntry::exists(Post::comments)`, which the View page's query checks with the record.
     pub fn exists<R, Q>(_relation: R) -> Self
@@ -233,6 +279,34 @@ impl<M> TextEntry<M, Option<f64>, Aggregated> {
     }
 }
 
+impl<M, V> TextEntry<M, Option<V>, Aggregated> {
+    /// Shows the largest value of `column` over the records that `relation` relates to the
+    /// record, as in `TextEntry::max(Customer::orders, Order::placed_at)`, or the placeholder when none has a
+    /// value.
+    pub fn max<R, Q, C>(_relation: R, column: C) -> Self
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+        C: ModelColumn<<M as HasRelation<R>>::Related>,
+        C::Value: Ordered<Value = V>,
+    {
+        Self::of_aggregate::<R>(RelationValue::Max(column.name()))
+    }
+
+    /// Shows the smallest value of `column` over the records that `relation` relates to the
+    /// record, as in `TextEntry::min(Customer::orders, Order::placed_at)`, or the placeholder when none has a
+    /// value.
+    pub fn min<R, Q, C>(_relation: R, column: C) -> Self
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+        C: ModelColumn<<M as HasRelation<R>>::Related>,
+        C::Value: Ordered<Value = V>,
+    {
+        Self::of_aggregate::<R>(RelationValue::Min(column.name()))
+    }
+}
+
 impl<M, V, S> TextEntry<M, V, S> {
     fn of(entry: EntryBase, relation: Option<(TypeId, &'static str)>) -> Self {
         Self {
@@ -241,12 +315,15 @@ impl<M, V, S> TextEntry<M, V, S> {
                 builtin: schema::TextEntry::default(),
                 prefix: None,
                 suffix: None,
-                labels: CatalogLabels::default(),
+                labels: KeyLabels::default(),
                 relation,
                 aggregate: None,
                 rendering: None,
                 attachments: None,
+                rules: Rules::default(),
                 loader: None,
+                peek: None,
+                currency: None,
             },
             model: PhantomData,
         }
@@ -282,6 +359,13 @@ impl<M, V, S> TextEntry<M, V, S> {
         self
     }
 
+    /// Shows the initials of the person that the value names before it, in a tone that the name
+    /// picks, as in `TextEntry::relationship(Post::user, User::name).avatar()`.
+    pub fn avatar(mut self) -> Self {
+        self.spec.builtin.avatar = true;
+        self
+    }
+
     /// Adds a button that copies the value to the clipboard.
     pub fn copyable(mut self) -> Self {
         self.spec.builtin.copyable = true;
@@ -308,37 +392,146 @@ impl<M, V, S> TextEntry<M, V, S> {
     ///
     /// When a value doesn't serialize to JSON, so that the panel fails to boot.
     #[track_caller]
-    pub fn colors<K: Into<V>>(mut self, colors: impl IntoIterator<Item = (K, Color)>) -> Self
-    where
-        V: Serialize,
-    {
+    pub fn colors<K: MappedValue<V, Kind>, Kind>(mut self, colors: impl IntoIterator<Item = (K, Color)>) -> Self {
         for (value, color) in colors {
-            let value = self.spec.json(value.into());
-            self.spec.builtin.colors.retain(|entry| entry.value != value);
-            self.spec.builtin.colors.push(ValueColor { value, color });
+            self.spec.set_color(value.into_mapped(), color);
         }
         self
     }
 
-    /// Shows each value as a label, as in `[("draft", "Draft"), ("review", "In review")]`, or
-    /// `Status::options()` for a type that implements [`HasOptions`](crate::HasOptions). A catalog's
-    /// key reads in the request's locale. A value without one shows as it is. A later label for the
-    /// same value replaces the earlier one.
+    /// Colors each value by its enum's [`HasColor`](crate::HasColor), as [`colors`](Self::colors) does with
+    /// `Status::colors()`.
     ///
     /// # Panics
     ///
     /// When a value doesn't serialize to JSON, so that the panel fails to boot.
     #[track_caller]
-    pub fn labels<K: Into<V>, L: Into<Label>>(mut self, labels: impl IntoIterator<Item = (K, L)>) -> Self
+    pub fn enum_colors(mut self) -> Self
     where
-        V: Serialize,
+        V: EnumColumn<Enum: HasColor>,
     {
-        for (value, label) in labels {
-            let value = self.spec.json(value.into());
-            self.spec.builtin.labels.retain(|entry| entry.value != value);
-            let label = self.spec.labels.add(value.clone(), label.into());
-            self.spec.builtin.labels.push(ValueLabel { value, label });
+        for (value, color) in V::Enum::colors() {
+            self.spec.set_color(value, color);
         }
+        self
+    }
+
+    /// Shows an icon with each value, as in `[("draft", Icon::Pencil)]`, or `Status::icons()` for a type that
+    /// implements [`HasIcon`](crate::HasIcon): in its [`badge`](Self::badge), or before a single value shown as
+    /// text. It wins over [`icon`](Self::icon), and a later icon for the same value replaces the earlier one.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn icons<K: MappedValue<V, Kind>, Kind>(mut self, icons: impl IntoIterator<Item = (K, Icon)>) -> Self {
+        for (value, icon) in icons {
+            self.spec.set_icon(value.into_mapped(), icon);
+        }
+        self
+    }
+
+    /// Shows the icon that each value's enum gives it with [`HasIcon`](crate::HasIcon), as [`icons`](Self::icons)
+    /// does with `Status::icons()`.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn enum_icons(mut self) -> Self
+    where
+        V: EnumColumn<Enum: HasIcon>,
+    {
+        for (value, icon) in V::Enum::icons() {
+            self.spec.set_icon(value, icon);
+        }
+        self
+    }
+
+    /// Shows each value as a label, as in `[("draft", "Draft"), ("review", "In review")]`, or
+    /// `Status::options()` for a type that implements [`HasOptions`](crate::HasOptions). A value
+    /// without one shows as it is. A later label for the same value replaces the earlier one.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn labels<K: MappedValue<V, Kind>, L: Into<Label>, Kind>(
+        mut self,
+        labels: impl IntoIterator<Item = (K, L)>,
+    ) -> Self {
+        for (value, label) in labels {
+            self.spec.set_label(value.into_mapped(), label.into());
+        }
+        self
+    }
+
+    /// Shows the label that each value's enum gives it with [`HasLabel`](crate::HasLabel), as
+    /// [`labels`](Self::labels) does with `Status::options()`.
+    ///
+    /// # Panics
+    ///
+    /// When a value doesn't serialize to JSON, so that the panel fails to boot.
+    #[track_caller]
+    pub fn enum_labels(mut self) -> Self
+    where
+        V: EnumColumn,
+    {
+        for (value, label) in V::Enum::options() {
+            self.spec.set_label(value, label);
+        }
+        self
+    }
+
+    /// Shows the name of a time zone of the IANA database with its offset from UTC, as in "Asia/Ho Chi
+    /// Minh (GMT+7)" for `Asia/Ho_Chi_Minh`. A value that the browser knows no name of shows as it
+    /// is, as with each of the three below.
+    pub fn time_zone_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::TimeZone)
+    }
+
+    /// Shows the name of an ISO 3166-1 country code in the viewer's language, as in "Vietnam" for
+    /// `VN`.
+    pub fn country_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::Country)
+    }
+
+    /// Shows the name of an ISO 4217 currency code in the viewer's language, as in "Vietnamese Dong
+    /// (VND)" for `VND`.
+    pub fn currency_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::Currency)
+    }
+
+    /// Shows the name of a BCP 47 language tag in the viewer's language, as in "Vietnamese" for `vi`.
+    pub fn language_name(self) -> Self
+    where
+        V: StandardCode,
+    {
+        self.name_of(CodeKind::Language)
+    }
+
+    fn name_of(mut self, kind: CodeKind) -> Self {
+        self.spec.builtin.name_of = Some(kind);
+        self
+    }
+
+    /// Shows a phone number that the column holds in E.164, as [`PhoneInput`](crate::form::PhoneInput) writes it, in
+    /// `format`, as in "+84 24 3826 0199" for `+842438260199`, with a link that calls it. Any other text shows as it
+    /// is.
+    pub fn phone(mut self, format: PhoneFormat) -> Self
+    where
+        V: Text,
+    {
+        self.spec.builtin.phone = Some(format);
         self
     }
 
@@ -411,6 +604,32 @@ impl<M, V, S> TextEntry<M, V, S> {
             self.spec.entry.name(),
         );
         self.spec.builtin.numeric.get_or_insert_default().currency = Some(currency.to_ascii_uppercase());
+        self
+    }
+
+    /// Shows the number as an amount of the currency that `currency` gives the record, an ISO 4217
+    /// code, as in `money_with(|order: &Order| order.currency.clone())`, in place of
+    /// [`money`](Self::money)'s, which shows for `None`. An amount without either, or of a code that
+    /// isn't three letters, shows as a plain number.
+    pub fn money_with<R: Into<Option<String>>>(mut self, currency: impl Fn(&M) -> R + Send + Sync + 'static) -> Self
+    where
+        M: 'static,
+        V: Numeric,
+    {
+        self.spec.builtin.numeric.get_or_insert_default();
+        self.spec.currency = Some(RecordFn::new(move |record: &M| {
+            i18n::currency_of(currency(record).into())
+        }));
+        self
+    }
+
+    /// Reads the amount in the minor unit of its currency, as one stored in cents: 500 shows as $5.00
+    /// in US dollars and as ¥500 in yen. An amount without a currency shows as it is.
+    pub fn minor_units(mut self) -> Self
+    where
+        V: Numeric,
+    {
+        self.spec.builtin.numeric.get_or_insert_default().minor_units = true;
         self
     }
 
@@ -522,6 +741,23 @@ impl<M, V, S> TextEntry<M, V, S> {
     {
         self.spec.rendering = Some(Rendering::Html);
         self.spec.builtin.html = true;
+        self
+    }
+
+    /// Shows the custom blocks of type `B` in the [`html`](Self::html), each by its
+    /// [`render`](CustomBlock::render), as in `TextEntry::new(Post::content).html().custom_block::<MeetupCard>()`.
+    /// Name each block of the [`RichEditor`](crate::form::RichEditor) that writes the column, since
+    /// the page leaves out any other.
+    ///
+    /// # Panics
+    ///
+    /// When the infolist takes an entry that doesn't render [`html`](Self::html), so that the panel
+    /// fails to boot.
+    pub fn custom_block<B: CustomBlock>(mut self) -> Self
+    where
+        V: Text,
+    {
+        self.spec.rules.add_block::<B>();
         self
     }
 
@@ -669,7 +905,7 @@ impl<M, V, S> TextEntry<M, V, S> {
             "the `{}` entry holds a date or a wall time, which no time zone shifts, so it takes no `timezone`",
             self.spec.entry.name(),
         );
-        if let Err(error) = TimeZone::get(zone) {
+        if let Err(error) = i18n::time_zone(zone) {
             panic!("`{zone}` isn't a time zone: {error}");
         }
         self.spec.builtin.timezone = Some(zone.to_owned());
@@ -698,6 +934,28 @@ impl<M, V, S> TextEntry<M, V, S> {
 
 impl TextEntrySpec {
     #[track_caller]
+    fn set_color(&mut self, value: impl Serialize, color: Color) {
+        let value = self.json(value);
+        self.builtin.colors.retain(|entry| entry.value != value);
+        self.builtin.colors.push(ValueColor { value, color });
+    }
+
+    #[track_caller]
+    fn set_icon(&mut self, value: impl Serialize, icon: Icon) {
+        let value = self.json(value);
+        self.builtin.icons.retain(|entry| entry.value != value);
+        self.builtin.icons.push(ValueIcon { value, icon });
+    }
+
+    #[track_caller]
+    fn set_label(&mut self, value: impl Serialize, label: Label) {
+        let value = self.json(value);
+        self.builtin.labels.retain(|entry| entry.value != value);
+        let label = self.labels.add(value.clone(), label);
+        self.builtin.labels.push(ValueLabel { value, label });
+    }
+
+    #[track_caller]
     fn json(&self, value: impl Serialize) -> Value {
         serde_json::to_value(value).unwrap_or_else(|error| {
             panic!(
@@ -706,6 +964,32 @@ impl TextEntrySpec {
             )
         })
     }
+}
+
+async fn with_attachments(html: &str, storage: &FileStorage) -> laravel::Result<String> {
+    let mut urls = BTreeMap::new();
+    rewrite_images(html, |attributes| {
+        if let Some((_, path)) = attributes.iter().find(|(name, _)| name == "data-id") {
+            urls.insert(path.clone(), String::new());
+        }
+    });
+    for (path, url) in &mut urls {
+        *url = storage.url(path).await?;
+    }
+    Ok(rewrite_images(html, |attributes| {
+        let url = attributes
+            .iter()
+            .find(|(name, _)| name == "data-id")
+            .and_then(|(_, path)| urls.get(path).cloned());
+        if let Some(url) = url {
+            attributes.retain(|(name, _)| name != "src");
+            attributes.push(("src".to_owned(), url));
+        }
+    }))
+}
+
+fn without_attachments(html: &str) -> String {
+    rewrite_images(html, |attributes| attributes.retain(|(name, _)| name != "data-id"))
 }
 
 /// A value that a [`TextEntry`] shows as a list: a list column's or a computed list, or a
@@ -741,49 +1025,49 @@ impl EntrySpec for TextEntrySpec {
         builtin.into()
     }
 
+    fn currency_of(&self, record: &ErasedRecord<'_>) -> Option<String> {
+        self.currency.as_ref().and_then(|currency| currency.call(record))
+    }
+
     fn state(&self, record: &ErasedRecord<'_>, attributes: &Map<String, Value>) -> laravel::Result<Value> {
         let mut value = self.entry.value(record, attributes);
         if let (Some(rendering), Value::String(text)) = (self.rendering, &mut value) {
             *text = match rendering {
                 Rendering::Markdown => form::Text::markdown(&*text).html().unwrap_or_default(),
-                Rendering::Html => sanitize_html(text),
+                Rendering::Html if self.rules.blocks.is_empty() => sanitize_html(text),
+                Rendering::Html => sanitize_html_with(text, &self.rules),
             };
         }
         Ok(value)
     }
 
-    /// Puts in each image of the HTML that holds a path on the attachments' disk its URL.
-    fn resolve<'a>(&'a self, state: &'a mut Value) -> BoxFuture<'a, ()> {
+    /// Puts in each image of the HTML that holds a path on the attachments' disk its URL, and in place of each custom
+    /// block its HTML.
+    fn resolve<'a>(&'a self, state: &'a mut Value, private_files: PrivateFiles) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let Some(load) = &self.loader {
                 *state = load(state.take()).await?;
             }
-            let (Some(storage), Some(Rendering::Html), Value::String(html)) =
-                (&self.attachments, self.rendering, &mut *state)
-            else {
+            let (Some(Rendering::Html), Value::String(html)) = (self.rendering, &mut *state) else {
                 return Ok(());
             };
-            let mut urls = BTreeMap::new();
-            rewrite_images(html, |attributes| {
-                if let Some((_, path)) = attributes.iter().find(|(name, _)| name == "data-id") {
-                    urls.insert(path.clone(), String::new());
+            if let Some(storage) = &self.attachments {
+                match private_files {
+                    PrivateFiles::Links => *html = with_attachments(html, storage).await?,
+                    _ if storage.is_public() => *html = with_attachments(html, storage).await?,
+                    PrivateFiles::Paths => {}
+                    PrivateFiles::Hidden => *html = without_attachments(html),
                 }
-            });
-            for (path, url) in &mut urls {
-                *url = storage.url(path).await?;
             }
-            *html = rewrite_images(html, |attributes| {
-                let url = attributes
-                    .iter()
-                    .find(|(name, _)| name == "data-id")
-                    .and_then(|(_, path)| urls.get(path).cloned());
-                if let Some(url) = url {
-                    attributes.retain(|(name, _)| name != "src");
-                    attributes.push(("src".to_owned(), url));
-                }
-            });
+            if !self.rules.blocks.is_empty() {
+                *html = replace_nodes(html, &self.rules, None).await?;
+            }
             Ok(())
         })
+    }
+
+    fn has_private_files(&self) -> bool {
+        self.attachments.as_ref().is_some_and(|storage| !storage.is_public())
     }
 
     fn bind(&mut self, relations: &[EntryRelationSpec]) {
@@ -791,6 +1075,11 @@ impl EntrySpec for TextEntrySpec {
             self.attachments.is_none() || matches!(self.rendering, Some(Rendering::Html)),
             "the `{}` entry's `file_attachments_disk` and `file_attachments_visibility` read the images of HTML, which \
              it doesn't render: add `html()`, or drop them",
+            self.entry.name()
+        );
+        assert!(
+            self.rules.blocks.is_empty() || matches!(self.rendering, Some(Rendering::Html)),
+            "the `{}` entry's `custom_block` shows a block of HTML, which it doesn't render: add `html()`, or drop it",
             self.entry.name()
         );
         if let Some((relation, value)) = self.aggregate {
@@ -806,14 +1095,22 @@ impl EntrySpec for TextEntrySpec {
         let Some((relation, column)) = self.relation else {
             return;
         };
-        let Some((key, related)) = related_column(relations, relation, column) else {
+        let Some(shown) = related_column(relations, relation, column) else {
             panic!(
                 "an infolist can't name the relationship entry of `{column}`: write its relation as a path, as in \
                  `TextEntry::relationship(Post::user, User::name)`, in the `infolist()` of a `#[halogen::resource]`"
             );
         };
-        self.entry.set_name(key);
-        self.entry.set_state(related.map(move |value| column_of(value, column)));
+        self.entry.set_name(shown.key);
+        if let Some(peek) = &mut self.peek {
+            peek.bind(&shown);
+        }
+        self.entry
+            .set_state(shown.related.map(move |value| column_of(value, column)));
+    }
+
+    fn peek(&self) -> Option<&EntryPeek> {
+        self.peek.as_ref()
     }
 
     fn relation(&self) -> Option<TypeId> {
@@ -835,10 +1132,12 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::*;
-    use crate::entries::tests::{ready, record};
+    use crate::entries::tests::record;
     use crate::entries::{Alignment, EntryRelation, Infolist};
-    use crate::form::{Form, Operation, TextInput};
+    use crate::form::{FieldAccess, Form, Operation, TextInput};
     use crate::model_column::fixtures::{Comment, Post, Tag, User};
+    use crate::ready::ready;
+    use crate::rich_content::tests::Quote;
 
     fn schema<V, S>(entry: &TextEntry<Post, V, S>) -> Value {
         serde_json::to_value(entry.spec.to_builtin()).unwrap()
@@ -928,6 +1227,7 @@ mod tests {
             .labels([("draft", "Draft"), ("published", "Published")])
             .colors([("published", Color::Success)])
             .colors([("published", Color::Info)])
+            .icons([("published", Icon::Eye), ("published", Icon::Check)])
             .copyable()
             .limit(40)
             .line_clamp(2)
@@ -941,6 +1241,7 @@ mod tests {
             json!([{ "value": "draft", "label": "Draft" }, { "value": "published", "label": "Published" }])
         );
         assert_eq!(status["colors"], json!([{ "value": "published", "color": "info" }]));
+        assert_eq!(status["icons"], json!([{ "value": "published", "icon": "check" }]));
         assert_eq!(
             (&status["copyable"], &status["limit"], &status["lineClamp"]),
             (&json!(true), &json!(40), &json!(2))
@@ -1024,7 +1325,7 @@ mod tests {
         };
         let states = form
             .spec
-            .entry_states(Operation::Edit, &record(&Post), &attributes)
+            .entry_states(Operation::Edit, &record(&Post), &attributes, &FieldAccess::default())
             .unwrap();
         assert_eq!(
             Value::Object(states.values),
@@ -1033,7 +1334,7 @@ mod tests {
         assert_eq!(states.urls, [("greeting".to_owned(), "/hello".to_owned())].into());
         let shown = form
             .spec
-            .entry_states(Operation::Create, &record(&Post), &Map::new())
+            .entry_states(Operation::Create, &record(&Post), &Map::new(), &FieldAccess::default())
             .unwrap();
         assert_eq!(shown.values["hidden"], json!(1));
         assert_eq!(
@@ -1158,6 +1459,34 @@ mod tests {
             Value::Object(states.values),
             json!({ "comments_count": 3, "comments_sum_votes": 12 })
         );
+    }
+
+    #[test]
+    fn html_shows_the_custom_blocks_that_the_entry_declares() {
+        let quote = r#"<p>Hi</p><div data-type="customBlock" data-id="quote" data-config="{&quot;source&quot;:&quot;A &amp;lt; B&quot;}"></div>"#;
+        let shown = |entry: TextEntry<Post, String>| {
+            let infolist = Infolist::new().components((entry.html(),));
+            let attributes = Map::from_iter([("title".to_owned(), json!(quote))]);
+            ready(
+                infolist
+                    .spec
+                    .entry_states(&record(&Post), &attributes, &Default::default()),
+            )
+            .unwrap()
+            .values["title"]
+                .clone()
+        };
+        assert_eq!(
+            shown(TextEntry::new(Post::TITLE).custom_block::<Quote>()),
+            json!("<p>Hi</p><aside>A &amp;lt; B</aside>")
+        );
+        assert_eq!(shown(TextEntry::new(Post::TITLE)), json!("<p>Hi</p>"));
+    }
+
+    #[test]
+    #[should_panic(expected = "the `title` entry's `custom_block` shows a block of HTML, which it doesn't render")]
+    fn a_custom_block_needs_the_html_that_holds_it() {
+        let _ = Infolist::new().components((TextEntry::new(Post::TITLE).custom_block::<Quote>(),));
     }
 
     #[test]

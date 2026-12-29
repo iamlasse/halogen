@@ -1,13 +1,11 @@
 package admin
 
 import (
-	"go.laravel.com/validation/rule"
-
+	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 
-	"demo/admin/newsroom"
 	"demo/models"
 	"demo/policies"
 )
@@ -20,12 +18,10 @@ import (
 // and the form that names them, deriving the handle from the name.
 func Tags() *Resource[models.Tag] {
 	return panels.NewResource[models.Tag]().
-		ModelLabel(newsroom.Words.Label("tags.model")).
-		PluralModelLabel(newsroom.Words.Label("tags.plural")).
-		NavigationLabel(newsroom.Words.Label("tags.navigation")).
 		TenantOwnershipRelationship(func(t *models.Tag) *int64 { return &t.PublicationID }).
 		Simple().
 		RecordTitleAttribute(func(t *models.Tag) *string { return &t.Name }).
+		AI(func(*models.Tag) *ai.Access { return ai.NewReadAccess() }).
 		Policy(Policy[models.Tag]{
 			Owner:   "PostTagPolicy",
 			ViewAny: policies.ViewAnyTags,
@@ -39,17 +35,18 @@ func Tags() *Resource[models.Tag] {
 				form.NewTextInput(&t.Handle).
 					DeriveFrom(&t.Name, schema.DeriveTransformLowercase).
 					Prefix("#").
+					StripCharacters(" ", "-").
 					Required().
 					MaxLength(255).
-					Rules(rule.AlphaNum).
+					AlphaNum().
 					Unique(),
-			)
+			).MaxWidth(schema.WidthLG)
 		}).
 		Table(func(t *models.Tag) *table.Table {
 			return table.New(
 				table.NewTextColumn(&t.Name).Sortable().Searchable(),
 				table.NewTextColumn(&t.Handle).Prefix("#").Copyable(),
-				table.NewCountTextColumn(&t.Posts).Label(newsroom.Words.Label("tags.posts")).Sortable(),
+				table.NewCountTextColumn(&t.Posts).Label("Posts").Sortable(),
 			)
 		})
 }

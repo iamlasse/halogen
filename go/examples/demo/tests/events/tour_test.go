@@ -41,9 +41,9 @@ func TestATouringSpeakerJoinsEverySelectedMeetupOrNone(t *testing.T) {
 	halogentest.CallBulkAction(organiser.WithoutRedirects(), "/admin/forge/meetups", "add-speakers-to-selected", keys, tour).AssertFound()
 	page := organiser.Get("/admin/forge/meetups").AssertOK()
 	// The moderator reads the panel in Vietnamese.
-	reason := full.Title + "'s lineup is full."
-	halogentest.AssertNotification(t, page, halogen.NewNotification("Not every meetup got the speakers").
-		Body("Chưa thử "+open.Title+": "+reason+" "+full.Title+" không thành công: "+reason).
+	reason := "Danh sách diễn giả của " + full.Title + " đã đủ."
+	halogentest.AssertNotification(t, page, halogen.NewNotification("Không phải buổi gặp mặt nào cũng nhận được diễn giả").
+		Body("Chưa xử lý "+open.Title+": "+reason+" "+full.Title+" không thành công: "+reason).
 		Status(schema.StatusDanger))
 	reread := client.Find[models.Meetup](open.ID)
 	if len(reread.Speakers.V) != before {
@@ -53,7 +53,7 @@ func TestATouringSpeakerJoinsEverySelectedMeetupOrNone(t *testing.T) {
 	one := map[string]any{"speakers": []map[string]any{{"name": "Ferris", "topic": "Async Rust", "minutes": 30}}}
 	halogentest.CallBulkAction(organiser.WithoutRedirects(), "/admin/forge/meetups", "add-speakers-to-selected", keys, one).AssertFound()
 	page = organiser.Get("/admin/forge/meetups").AssertOK()
-	halogentest.AssertNotified(t, page, schema.StatusSuccess, "Thêm diễn giả: đã xong 2.")
+	halogentest.AssertNotified(t, page, schema.StatusSuccess, "Thêm diễn giả: đã xong 2")
 	if reread = client.Find[models.Meetup](full.ID); len(reread.Speakers.V) != 8 {
 		t.Errorf("the meetup that had room holds %d speakers", len(reread.Speakers.V))
 	}

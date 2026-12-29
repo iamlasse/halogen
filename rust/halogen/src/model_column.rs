@@ -7,6 +7,7 @@ use laravel::db::{Json, col};
 use laravel::hash::PasswordHash;
 use laravel::model::{Column, CreateBuilder, Model, Morph, MorphType, Relation};
 use laravel::numeric::Decimal;
+use laravel::str::Str;
 use laravel::time::{Timestamp, civil};
 use laravel::validation::{DatabaseRules, Exists, Rule, Unique};
 use serde::Serialize;
@@ -74,6 +75,12 @@ impl<M, C: ModelColumn<M>, const N: usize> IntoModelColumns<M> for [C; N] {
 impl<M, C: ModelColumn<M>> IntoModelColumns<M> for Vec<C> {
     fn into_names(self) -> Vec<&'static str> {
         self.iter().map(ModelColumn::name).collect()
+    }
+}
+
+impl<M> IntoModelColumns<M> for () {
+    fn into_names(self) -> Vec<&'static str> {
+        Vec::new()
     }
 }
 
@@ -289,7 +296,7 @@ impl<V> HoldsValue<V> for V {}
 impl<V> HoldsValue<V> for Option<V> {}
 
 /// A model whose queries are laravel-rust's `Builder<Self>`, which a relationship select's
-/// [`modify_query`](crate::form::Select::query_with) takes.
+/// [`scope`](crate::form::Select::scope) takes.
 pub trait HasQuery: 'static {
     /// `laravel::db::Builder<Self>`.
     type Query: Send + 'static;
@@ -301,6 +308,7 @@ impl<M: Model> HasQuery for M {
 
 /// What a relation column shows of the records that its relation relates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelationValue {
     /// The value of the related record's column with this name.
     Column(&'static str),
@@ -312,6 +320,12 @@ pub enum RelationValue {
     Sum(&'static str),
     /// The average of their column with this name.
     Avg(&'static str),
+    /// The largest value of their column with this name.
+    Max(&'static str),
+    /// The smallest value of their column with this name.
+    Min(&'static str),
+    /// The trend of them by their date column with this name.
+    Trend(&'static str),
 }
 
 /// The name of a relation column, such as `user__name` for
@@ -749,24 +763,113 @@ impl<T: TextList> TextList for Option<T> {
     const NULLABLE: bool = true;
 }
 
-/// A column type that holds text by key in a JSON object, which `KeyValue` edits a row per key of.
+/// A value that `icons`, `colors` and `labels` map for a value of type `V`: one that converts into
+/// `V`, or into an item of the list that `V` holds, such as `"rust"` for a `Json<Vec<String>>`. The
+/// compiler picks `Kind`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a value of the type `{V}`",
+    label = "this is neither the value's type nor an item of its list"
+)]
+pub trait MappedValue<V, Kind> {
+    /// What the value converts into.
+    type Value: Serialize;
+
+    /// Converts the value.
+    fn into_mapped(self) -> Self::Value;
+}
+
+/// A [`MappedValue`] of the value's own type.
+#[derive(Debug)]
+pub enum Whole {}
+
+/// A [`MappedValue`] of the type of the list's items.
+#[derive(Debug)]
+pub enum Item {}
+
+impl<K: Into<V>, V: Serialize> MappedValue<V, Whole> for K {
+    type Value = V;
+
+    fn into_mapped(self) -> V {
+        self.into()
+    }
+}
+
+macro_rules! map_items {
+    ($($list:ty),*) => {$(
+        impl<K: Into<T>, T: Serialize> MappedValue<$list, Item> for K {
+            type Value = T;
+
+            fn into_mapped(self) -> T {
+                self.into()
+            }
+        }
+    )*};
+}
+
+map_items!(Json<Vec<T>>, Vec<T>, Option<Json<Vec<T>>>, Option<Vec<T>>);
+
+/// A column type that holds codes of a standard, such as a country's, which `Select::time_zone`,
+/// `Select::country`, `Select::currency` and `Select::language` write, and a text column's
+/// `country_name` and its like name: text, or a list of it.
+#[diagnostic::on_unimplemented(
+    message = "a column of type `{Self}` holds no codes of a standard",
+    label = "this column isn't text or a list of text",
+    note = "a code is the text of a `String` or `Json<Vec<String>>` column, or of an `Option` of one"
+)]
+pub trait StandardCode {}
+
+impl StandardCode for String {}
+impl StandardCode for Vec<String> {}
+impl StandardCode for Json<Vec<String>> {}
+impl<T: StandardCode> StandardCode for Option<T> {}
+
+/// A column type that holds text by key, which `KeyValue` edits a row per key of: a JSON object, whose
+/// keys keep no order, or a JSON list of `(key, value)` pairs, which keeps the order that the user gives
+/// them.
 #[diagnostic::on_unimplemented(
     message = "a key-value field can't edit a column of type `{Self}`",
-    label = "this column isn't a JSON object of text",
-    note = "`KeyValue` takes a `Json<BTreeMap<String, String>>` column, or an `Option` of one"
+    label = "this column isn't a JSON object of text or a list of pairs of text",
+    note = "`KeyValue` takes a `Json<BTreeMap<String, String>>` column, a `Json<Vec<(String, String)>>` that keeps the pairs' order, or an `Option` of one"
 )]
 pub trait TextMap {
     /// Whether the column takes `null`.
     const NULLABLE: bool;
+    /// Whether the column keeps the pairs in order, as a list.
+    const ORDERED: bool;
 }
 
 impl TextMap for Json<BTreeMap<String, String>> {
     const NULLABLE: bool = false;
+    const ORDERED: bool = false;
+}
+
+impl TextMap for Json<Vec<(String, String)>> {
+    const NULLABLE: bool = false;
+    const ORDERED: bool = true;
 }
 
 impl TextMap for Option<Json<BTreeMap<String, String>>> {
     const NULLABLE: bool = true;
+    const ORDERED: bool = false;
 }
+
+impl TextMap for Option<Json<Vec<(String, String)>>> {
+    const NULLABLE: bool = true;
+    const ORDERED: bool = true;
+}
+
+/// A column type that keeps a `KeyValue`'s pairs in the order that the user gives them, a JSON list of
+/// `(key, value)` pairs, whose rows `KeyValue::without_reordering_buttons` leaves to their handles.
+#[diagnostic::on_unimplemented(
+    message = "the pairs of a column of type `{Self}` keep no order",
+    label = "this column isn't a list of pairs of text",
+    note = "a JSON object keeps its keys in an order of its own; bind the field to a `Json<Vec<(String, String)>>`, or an `Option` of one, to let the user reorder its pairs"
+)]
+pub trait TextPairs: TextMap {}
+
+impl TextPairs for Json<Vec<(String, String)>> {}
+
+impl TextPairs for Option<Json<Vec<(String, String)>>> {}
 
 /// A number column, an integer, a float or a `Decimal`, or an `Option` of one, which number
 /// modifiers such as `TextInput::min_value` and a query builder's `NumberConstraint` apply to.
@@ -1025,16 +1128,11 @@ impl Code for Option<serde_json::Value> {
 }
 
 pub(crate) fn label_for(name: &str) -> String {
-    let words = name
-        .split('_')
+    name.split('_')
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = words.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
+        .join(" ")
+        .upper_first()
 }
 
 #[cfg(test)]
@@ -1178,6 +1276,7 @@ pub(crate) mod fixtures {
         pub const STARTS_AT: Column<civil::Time> = Column("starts_at", PhantomData);
         pub const ENDS_AT: Column<Option<civil::Time>> = Column("ends_at", PhantomData);
         pub const DETAILS: Column<Json<BTreeMap<String, String>>> = Column("details", PhantomData);
+        pub const LINKS: Column<Json<Vec<(String, String)>>> = Column("links", PhantomData);
         pub const CONTENT: Column<Option<serde_json::Value>> = Column("content", PhantomData);
         pub const REMIND_AT: Column<Option<civil::DateTime>> = Column("remind_at", PhantomData);
         pub const PRICE: Column<Decimal> = Column("price", PhantomData);

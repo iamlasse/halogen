@@ -5,6 +5,7 @@ package rows
 
 import (
 	"context"
+	"database/sql/driver"
 	"reflect"
 
 	"go.laravel.com/db"
@@ -60,8 +61,12 @@ type Rows interface {
 	OrWhereRaw(sql string, args ...any) Rows
 	WhereFullText(text db.FullText) Rows
 	WhereExists(sub *db.Query) Rows
+	WhereNotExists(sub *db.Query) Rows
+	// WhereSub compares the one value that sub reads with value.
+	WhereSub(sub *db.Query, operator string, value any) Rows
 	WhereRelation(relation, column, operator string, value any) Rows
 	Has(relation string) Rows
+	HasCount(relation, operator string, count int) Rows
 	DoesntHave(relation string) Rows
 	WhereGroup(group func(q Rows) Rows) Rows
 	OrWhereGroup(group func(q Rows) Rows) Rows
@@ -72,9 +77,11 @@ type Rows interface {
 	WithExists(relation string) Rows
 	WithSum(relation, column string) Rows
 	WithAvg(relation, column string) Rows
+	WithMax(relation, column string) Rows
+	WithMin(relation, column string) Rows
 
 	OrderByDirection(column string, direction db.Direction) Rows
-	OrderByRaw(sql string) Rows
+	OrderByRaw(sql string, args ...any) Rows
 	OrderBySub(sub *db.Query) Rows
 	OrderBySubDesc(sub *db.Query) Rows
 	OrderByCount(relation string) Rows
@@ -122,6 +129,27 @@ func Builder[M any](q Rows) *model.Builder[M] {
 func Narrowed[M any](narrow func(query *model.Builder[M]) *model.Builder[M]) func(q Rows) Rows {
 	return func(q Rows) Rows { return Of(narrow(Builder[M](q))) }
 }
+
+// NarrowedOr is [Narrowed] for a function that may fail, whose error fails
+// the query that it returns, wherever the engine reads it.
+func NarrowedOr[M any](narrow func(query *model.Builder[M]) (*model.Builder[M], error)) func(q Rows) Rows {
+	return Narrowed(func(query *model.Builder[M]) *model.Builder[M] {
+		narrowed, err := narrow(query)
+		if err != nil {
+			return query.WhereRaw("1 = ?", failure{err})
+		}
+
+		return narrowed
+	})
+}
+
+// A failure is a query's argument that no database reads: the query returns its error, a subquery's too.
+type failure struct{ err error }
+
+func (f failure) Value() (driver.Value, error) { return nil, f.err }
+
+// GoString keeps the error's fields out of a driver's message.
+func (f failure) GoString() string { return "the narrowed query's error" }
 
 func held[M any](narrow func(q Rows) Rows) func(query *model.Builder[M]) *model.Builder[M] {
 	return func(query *model.Builder[M]) *model.Builder[M] { return Builder[M](narrow(Of(query))) }
@@ -181,12 +209,24 @@ func (q of[M]) WhereExists(sub *db.Query) Rows {
 	return Of(q.query.WhereExists(sub))
 }
 
+func (q of[M]) WhereNotExists(sub *db.Query) Rows {
+	return Of(q.query.WhereNotExists(sub))
+}
+
+func (q of[M]) WhereSub(sub *db.Query, operator string, value any) Rows {
+	return Of(q.query.WhereSub(sub, operator, value))
+}
+
 func (q of[M]) WhereRelation(relation, column, operator string, value any) Rows {
 	return Of(q.query.WhereRelation(relation, column, operator, value))
 }
 
 func (q of[M]) Has(relation string) Rows {
 	return Of(q.query.Has(relation))
+}
+
+func (q of[M]) HasCount(relation, operator string, count int) Rows {
+	return Of(q.query.HasCount(relation, operator, count))
 }
 
 func (q of[M]) DoesntHave(relation string) Rows {
@@ -225,12 +265,20 @@ func (q of[M]) WithAvg(relation, column string) Rows {
 	return Of(q.query.WithAvg(relation, column))
 }
 
+func (q of[M]) WithMax(relation, column string) Rows {
+	return Of(q.query.WithMax(relation, column))
+}
+
+func (q of[M]) WithMin(relation, column string) Rows {
+	return Of(q.query.WithMin(relation, column))
+}
+
 func (q of[M]) OrderByDirection(column string, direction db.Direction) Rows {
 	return Of(q.query.OrderByDirection(column, direction))
 }
 
-func (q of[M]) OrderByRaw(sql string) Rows {
-	return Of(q.query.OrderByRaw(sql))
+func (q of[M]) OrderByRaw(sql string, args ...any) Rows {
+	return Of(q.query.OrderByRaw(sql, args...))
 }
 
 func (q of[M]) OrderBySub(sub *db.Query) Rows {

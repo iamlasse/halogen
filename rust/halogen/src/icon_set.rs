@@ -33,6 +33,11 @@ use crate::schema::{Icon, IconAlias, contract};
 /// draws them in its first paint and the application needs no Node. The drawings are the application's: any panel's
 /// response draws a set's icon once a panel adds the set. A published set gives every place an icon of its own, which
 /// [`assert_icon_set_conforms`](crate::testing::assert_icon_set_conforms) checks.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't an icon set",
+    label = "no `impl halogen::IconSet` for this type",
+    note = "implement `halogen::IconSet` for `{Self}` with its `ID` and `DRAWINGS`"
+)]
 pub trait IconSet: 'static {
     /// The set's ID, in kebab-case, such as `phosphor-icons`: the crate's name without `halogen-`. Every name that the
     /// set draws starts with it and a hyphen, `phosphor-icons-house`.
@@ -215,6 +220,7 @@ fn drawing_problem(drawing: &str) -> Option<String> {
 #[derive(Default)]
 struct Registry {
     sets: HashMap<&'static str, &'static str>,
+    names: HashMap<&'static str, Vec<String>>,
     drawn: HashMap<String, &'static RawValue>,
 }
 
@@ -228,6 +234,12 @@ pub(crate) fn drawing(name: &str) -> Option<&'static RawValue> {
         .drawn
         .get(name)
         .copied()
+}
+
+/// The names that the set `id` draws, in order, without `custom:`.
+pub(crate) fn names(id: &str) -> Vec<String> {
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    registry.names.get(id).cloned().unwrap_or_default()
 }
 
 fn register(set: &AddedSet, drawn: BTreeMap<String, &'static RawValue>) -> Option<String> {
@@ -250,6 +262,7 @@ fn register(set: &AddedSet, drawn: BTreeMap<String, &'static RawValue>) -> Optio
         ));
     }
     registry.sets.insert(set.id, set.drawings);
+    registry.names.insert(set.id, drawn.keys().cloned().collect());
     registry.drawn.extend(drawn);
     None
 }

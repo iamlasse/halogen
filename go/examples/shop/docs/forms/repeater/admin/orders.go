@@ -6,16 +6,16 @@ import (
 	"shop/models"
 )
 
-//#region forms/repeater/28
-
 // ItemsForm writes the order's lines, each a record of its own.
 func ItemsForm(o *models.Order) *form.Form {
 	return form.New(
+		//#region forms/repeater/28
 		form.NewHasManyRepeater(&o.Items).
 			Schema(func(i *models.OrderItem) []form.Component {
 				return []form.Component{
 					form.NewSelect(&i.ProductID).
-						Relationship(&i.Product, "name").
+						Relationship(&i.Product, &i.Product.Name).
+						Label("Product").
 						Searchable().
 						Required(),
 					form.NewTextInput(&i.Quantity).Required().MinValue(1),
@@ -29,7 +29,6 @@ func ItemsForm(o *models.Order) *form.Form {
 			).
 			Label("Items").
 			AddActionLabel("Add item"),
+		//#endregion forms/repeater/28
 	)
 }
-
-//#endregion forms/repeater/28

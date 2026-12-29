@@ -36,6 +36,10 @@ const (
 // which package collaboration implements over the application's database:
 // one draft per document, which holds the Yjs document's state, every update
 // merged into it.
+//
+// An application may implement one of its own. Halogen adds no method to it:
+// what a later release asks of a store is an interface of its own, which a
+// store may implement too.
 type CollaborationDraftStore interface {
 	// Find returns the document's draft, or nil.
 	Find(ctx context.Context, document collaboration.Document) (*collaboration.Draft, error)
@@ -116,14 +120,14 @@ func (p *panel) pruneDrafts(ctx context.Context) error {
 	if retention <= 0 {
 		retention = defaultDraftRetention
 	}
-	_, err := p.collaboration.drafts.Prune(ctx, p.path, date.Now(ctx).UTC().Add(-retention))
+	_, err := p.collaboration.drafts.Prune(ctx, p.rowsPath(), date.Now(ctx).UTC().Add(-retention))
 
 	return err
 }
 
 func (r *resource) collaborativeFields() []string {
 	var fields []string
-	for _, input := range r.inputs {
+	for _, input := range r.resolved.inputs {
 		if isCollaborative(input) {
 			fields = append(fields, input.Field.Column)
 		}
@@ -138,15 +142,18 @@ func isCollaborative(input bind.Input) bool {
 
 // The user may join when they could write the field now: the policy, the form's lock and the field's conditions allow it.
 func (r *resource) joinDocument(ctx context.Context, routeKey, field string) (string, error) {
-	at := slices.IndexFunc(r.inputs, func(input bind.Input) bool { return input.Field.Column == field && isCollaborative(input) })
-	if at < 0 {
+	if !slices.Contains(r.collaborativeFields(), field) {
 		return "", web.Errorf(http.StatusNotFound, "Not Found")
 	}
 	forbidden := web.Errorf(http.StatusForbidden, "Forbidden")
-	input := r.inputs[at]
-	if !input.Writes(schema.OperationEdit) {
+	// The create page may write the column through a field of its own.
+	at := slices.IndexFunc(r.resolved.inputs, func(input bind.Input) bool {
+		return input.Field.Column == field && isCollaborative(input) && input.Writes(schema.OperationEdit)
+	})
+	if at < 0 {
 		return "", forbidden
 	}
+	input := r.resolved.inputs[at]
 	record, err := r.find(ctx, routeKey)
 	if err != nil {
 		return "", err
@@ -157,14 +164,14 @@ func (r *resource) joinDocument(ctx context.Context, routeKey, field string) (st
 	if locked, err := r.lockedForm(ctx, record); err != nil || locked != nil {
 		return "", cmpError(err, forbidden)
 	}
-	access, err := bind.ResolveAccess(ctx, r.inputs)
+	access, err := r.fieldAccess(ctx)
 	if err != nil {
 		return "", err
 	}
 	if access.IsHidden(field) || access.IsLocked(field) {
 		return "", forbidden
 	}
-	attributes, err := r.attributes(ctx, record)
+	attributes, err := r.attributes(ctx, pageReader, record)
 	if err != nil {
 		return "", err
 	}
@@ -176,8 +183,8 @@ func (r *resource) joinDocument(ctx context.Context, routeKey, field string) (st
 		}
 		values[column] = decoded
 	}
-	values = bind.InLocale(r.inputs, values, bind.FirstContentLocale(ctx))
-	states, _, settled := bind.ResolveStates(r.inputs, values, schema.OperationEdit, access)
+	values = bind.InLocale(r.resolved.inputs, values, bind.FirstContentLocale(ctx))
+	states, _, settled := bind.ResolveStates(r.resolved.inputs, values, schema.OperationEdit, access)
 	conditions := input.Conditions
 	hidden := conditions.VisibleWhen != nil && !conditions.VisibleWhen.Evaluate(values) || conditions.HiddenWhen != nil && conditions.HiddenWhen.Evaluate(values)
 	if !settled || states.IsExcluded(field) || hidden {
@@ -202,7 +209,7 @@ func (p *panel) joinDocument(ctx context.Context, resource *resource, routeKey, 
 	}
 	key, err := resource.joinDocument(ctx, routeKey, field)
 
-	return collaboration.Document{Panel: p.path, Resource: resource.Labels().Slug, Key: key, Field: field}, err
+	return collaboration.Document{Panel: p.rowsPath(), Resource: resource.Labels().Slug, Key: key, Field: field}, err
 }
 
 func (p *panel) collaborationRoutes(route *routing.Router, pages *resourcePages) {
@@ -228,7 +235,7 @@ func (p *panel) collaborationRoutes(route *routing.Router, pages *resourcePages)
 }
 
 func (p *panel) showDraft(r *web.Request, document collaboration.Document) *web.Response {
-	draft, err := p.collaboration.drafts.Find(r, document)
+	draft, err := drafts.Find(r, p.collaboration.drafts, document)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -262,7 +269,7 @@ func (p *panel) syncDraft(r *web.Request, document collaboration.Document) *web.
 	if err != nil {
 		return web.Fail(drafts.InvalidUpdate())
 	}
-	if _, err := crdt.EncodeStateVectorFromUpdate(update); err != nil {
+	if _, err := crdt.EncodeStateVectorFromUpdate(update); err != nil || !drafts.IsBounded(update) {
 		return web.Fail(drafts.InvalidUpdate())
 	}
 	var accepted bool
@@ -344,7 +351,7 @@ func (p *panel) uploadDocument(r *web.Request, sent uploadRequest, field bind.In
 
 // Swaps spent upload tokens for stored paths in each open editor; on failure the uploads stay for the next save.
 func (p *panel) settleAttachments(ctx context.Context, slug string, attached *upload.Attached) {
-	for document, update := range drafts.Settle(ctx, p.collaboration.drafts, p.path, slug, attached) {
+	for document, update := range drafts.Settle(ctx, p.collaboration.drafts, p.rowsPath(), slug, attached) {
 		if p.broadcasting.isConnected() {
 			p.relay(ctx, document, update)
 		}

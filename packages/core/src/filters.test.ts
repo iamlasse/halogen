@@ -10,11 +10,12 @@ import {
     EMPTY_OPTION,
     filterParams,
     formFilterRecord,
+    formFilterState,
     formFilterValue,
     filtersFormParts,
+    filtersInlineFrom,
     indicatorOf,
     isBuiltinFilter,
-    isBuiltinFilterName,
     isCollapsible,
     isCustomFilter,
     opensFilters,
@@ -24,9 +25,11 @@ import {
     searchesServer,
     selectOptions,
     ternaryOptions,
+    unreadFilters,
     toList,
     type FilterOf,
 } from './filters';
+import { isBuiltinFilterName } from './components';
 import type { MessageKey } from './i18n';
 import type { Filter } from './contract.gen';
 
@@ -54,6 +57,22 @@ function corpusFilters(): Filter[] {
             return cases.flatMap((testCase) => testCase.resource?.table.filters ?? []);
         });
 }
+
+describe('filtersInlineFrom', () => {
+    it('is the width from which no filter waits behind the button', () => {
+        const table = (...promoted: boolean[]) => ({
+            filtersLayout: 'dropdown' as const,
+            filters: promoted.map((is, index) => ({
+                component: 'QueryFilter',
+                name: `f${index}`,
+                promoted: is,
+            })) as never[],
+        });
+        expect(filtersInlineFrom(table(true, true), null)).toBe('3xl');
+        expect(filtersInlineFrom(table(true, false), null)).toBeNull();
+        expect(filtersInlineFrom(table(false), '4xl')).toBe('4xl');
+    });
+});
 
 describe('the filter guards', () => {
     const near: Filter = { component: 'VenueRadius', name: 'near', label: 'Near', custom: 'filter', props: {} };
@@ -137,6 +156,21 @@ describe('filters', () => {
         expect(formFilterRecord('5')).toEqual({});
     });
 
+    it('start a form with the values that the server decoded, and the text of a field that has changed since', () => {
+        const applied = { km: '05', user_id: '7' };
+        const form = { values: { km: 5, user_id: 7 }, optionLabels: { user_id: 'Ada' } };
+        expect(formFilterState(applied, applied, form)).toEqual({
+            record: { km: 5, user_id: 7 },
+            optionLabels: { user_id: 'Ada' },
+        });
+        expect(formFilterState({ km: '05', user_id: '8' }, applied, form)).toEqual({
+            record: { km: 5, user_id: '8' },
+            optionLabels: {},
+        });
+        expect(formFilterState({ km: '05' }, applied, form)).toEqual({ record: { km: 5 }, optionLabels: {} });
+        expect(formFilterState(applied, applied, undefined)).toEqual({ record: applied, optionLabels: {} });
+    });
+
     it('travel in the query string by nested keys', () => {
         expect(filterParams('filter[status]', 'draft')).toEqual([['filter[status]', 'draft']]);
         expect(filterParams('filter[stage]', ['pitch', 'ready'])).toEqual([
@@ -203,6 +237,9 @@ describe('filters', () => {
         expect(indicatorOf(received, '2026-01-01T09:00..2026-01-02', {}, t)).toBe(
             'table.filters.date.range_indicator label=Received from=2026-01-01 09:00 until=2026-01-02',
         );
+        expect(indicatorOf(received, 'last_7_days', {}, t)).toBe(
+            'table.filters.indicator label=Received value=table.filters.date.last_7_days',
+        );
         expect(indicatorOf(received, '..2026-01-02', {}, t)).toBe(
             'table.filters.date.until_indicator label=Received until=2026-01-02',
         );
@@ -220,6 +257,44 @@ describe('filters', () => {
         expect(indicatorOf(segment, { '0': { constraint: 'email', operator: 'contains', value: 'a' } }, {}, t)).toBe(
             'Segment',
         );
+    });
+});
+
+describe('unreadFilters', () => {
+    const received: Filter = { component: 'DateFilter', name: 'created_at', label: 'Received' };
+    const rules = 'filter[builder][0][constraint]=gone&filter[builder][0][operator]=is_date';
+    const builder: Filter = {
+        component: 'QueryBuilder',
+        name: 'builder',
+        label: 'Rules',
+        constraints: [],
+        maxRules: 100,
+        maxDepth: 5,
+    };
+    const filters: Filter[] = [stage, received, builder];
+    const lost = (address: string, kept = {}, namespace?: string) =>
+        unreadFilters({ filters, kept, namespace }, address, t, 'en');
+
+    it('names the filters that the address gives a value and the server left out', () => {
+        expect(lost(`/admin/posts?${rules}`)).toBe('table.filters.unread count=1 filters=Rules');
+        expect(lost(`/admin/posts?${rules}&filter%5Bcreated_at%5D=soon`)).toBe(
+            'table.filters.unread count=2 filters=Received and Rules',
+        );
+        expect(lost('/admin/posts?filter[stage][]=gone')).toBe('table.filters.unread count=1 filters=Stage');
+    });
+
+    it('says nothing of a filter that the server kept, one without a value or one that the table lacks', () => {
+        expect(lost('/admin/posts')).toBeNull();
+        expect(lost(`/admin/posts?${rules}`, { builder: {} })).toBeNull();
+        expect(lost('/admin/posts?filter[]=&filter[stage][]=&filter[created_at]=+')).toBeNull();
+        expect(lost('/admin/posts?filter[unknown]=1&filter[stage_id]=2')).toBeNull();
+    });
+
+    it('reads the filters of a table beside others by its namespace', () => {
+        expect(lost('/admin/users/1?posts[filter][created_at]=soon', {}, 'posts')).toBe(
+            'table.filters.unread count=1 filters=Received',
+        );
+        expect(lost('/admin/users/1?filter[created_at]=soon', {}, 'posts')).toBeNull();
     });
 });
 

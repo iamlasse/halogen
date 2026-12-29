@@ -1,0 +1,3 @@
+The panel's own colors, fonts and density win over the theme's.
+
+If your application compiles its own stylesheet, you may import the theme's [npm package](../ui/README.md) instead.

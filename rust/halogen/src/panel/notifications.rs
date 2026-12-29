@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::http::StatusCode;
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::ExactDuration;
 
 use super::{AnyPanel, Panel};
 use crate::PanelUser;
@@ -58,7 +58,7 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     }
 
     /// Words the toast of a request that fails with `status`, in place of Halogen's own, as
-    /// Filament's `registerErrorNotification` does, with words or a catalog's keys:
+    /// Filament's `registerErrorNotification` does:
     ///
     /// ```ignore
     /// Panel::new(AdminPolicy::view_panel).error_notification(
@@ -119,8 +119,8 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// How often the bell reloads the unread count of the users'
     /// [`database_notifications`](Self::database_notifications). It defaults to 30 seconds. The panel
     /// fails to boot when `interval` is shorter than a millisecond.
-    pub fn database_notifications_polling_interval(mut self, interval: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let interval = crate::time::exact(interval);
+    pub fn database_notifications_polling_interval(mut self, interval: impl Into<ExactDuration>) -> Self {
+        let interval = *interval.into();
         self.checks.sets("database_notifications_polling_interval");
         if interval.as_millis() == 0 {
             self.checks

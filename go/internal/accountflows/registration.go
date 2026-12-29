@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"go.laravel.com/rate"
 	"go.laravel.com/urls"
@@ -51,7 +50,7 @@ func (a *Accounts) RegistrationURL(ctx context.Context) schema.Nullable[string] 
 }
 
 func (a *Accounts) registrationPath() string {
-	return strings.TrimSuffix(a.services.Path, "/") + "/" + a.services.RegistrationSlug
+	return a.services.url("/register")
 }
 
 func (a *Accounts) showRegistration(r *web.Request) *web.Response {
@@ -79,7 +78,7 @@ func (a *Accounts) register(r *web.Request) *web.Response {
 	}
 	path, field := a.services.Path, a.services.LoginField
 	login, _ := body[field].(string)
-	for _, key := range []string{"halogen.registration.ip:" + path + "|" + r.IP(), "halogen.registration:" + path + "|" + LoginKey(login)} {
+	for _, key := range []string{"halogen.registration.ip:" + path + "|" + r.IPNetwork(), "halogen.registration:" + path + "|" + LoginKey(login)} {
 		if _, err := rate.Attempt(r, key, rate.PerMinute(2)); err != nil {
 			return a.rateError(r, field, err)
 		}
@@ -96,17 +95,17 @@ func (a *Accounts) register(r *web.Request) *web.Response {
 		return web.Fail(errors.New("halogen: registration returned no user"))
 	}
 	dispatchUnlogged(r, a.users.Registered(user))
-	if err := a.users.Login(r, user, false); err != nil {
-		return web.Fail(err)
+	dispatch(r, accounts.Registered{Panel: path, Actor: user.AuthIdentifier(), IP: r.IP()})
+	if elsewhere := a.LogIn(r, user, false); elsewhere != nil {
+		return elsewhere
 	}
 	accounts.RecordLogin(r, user)
-	dispatch(r, accounts.Registered{Panel: path, Actor: user.AuthIdentifier(), IP: r.IP()})
 	home := urls.To(r, path)
 	if a.services.Verification {
 		a.services.Verify(r)
-		r.Session().Put(accountsession.VerificationPromptKey, path+"/verify-email")
+		r.Session().Put(accountsession.VerificationPromptKey, a.services.url("/verify-email"))
 		r.Session().Put(a.services.Intended, home)
-		return web.Redirect(urls.To(r, path+"/verify-email"))
+		return web.Redirect(urls.To(r, a.services.url("/verify-email")))
 	}
 
 	return web.Redirect(home)

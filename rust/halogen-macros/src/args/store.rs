@@ -3,7 +3,7 @@ use darling::ast::NestedMeta;
 use darling::util::{Flag, PreservedStrExpr};
 use syn::{Expr, LitInt, LitStr, Path, Type};
 
-use super::{Labels, Navigation, check_labels, expr, navigation_structure, read};
+use super::{Labels, Navigation, expr, navigation_structure, read};
 
 pub(crate) struct StoreArgs {
     pub store: Path,
@@ -57,19 +57,22 @@ struct StoreResourceArgs {
     labels: Labels<Navigation<()>>,
 }
 
-const MODEL_ARGUMENTS: [(&str, &str); 12] = [
+const MODEL_ARGUMENTS: [(&str, &str); 15] = [
     ("version", "a model's version column"),
     ("input", "a model's write hooks"),
+    ("representation", "a model's records"),
     ("parent", "a model's relation to its parent"),
     ("parent_relationship", "a model's relation to its parent"),
     ("soft_deletes", "a model's deletion time"),
     ("database_transactions", "a model's database transaction"),
     ("without_projection", "a model's serialized record"),
     ("discussions", "a model's records"),
+    ("restorable", "a model's writes"),
     ("globally_searchable_attributes", "a model's query"),
     ("global_search_results_limit", "a model's query"),
     ("global_search_sort", "a model's query"),
     ("split_global_search_terms", "a model's query"),
+    ("rank_global_search_results", "a model's query"),
 ];
 
 impl StoreArgs {
@@ -122,7 +125,6 @@ impl StoreArgs {
         let (navigation, ()) = navigation.split()?;
         let (model_label, plural_model_label, navigation_label) =
             (expr(model_label), expr(plural_model_label), expr(navigation_label));
-        check_labels(&model_label, &plural_model_label, Some(&navigation_label))?;
         navigation_structure(
             navigation.parent_item.as_ref(),
             navigation.active_icon.as_ref(),

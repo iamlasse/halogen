@@ -1,5 +1,5 @@
-// Package admin holds the reports dashboard that only the admins read, of
-// the Go edition's page "Build a dashboard" (docs/go/widgets/dashboards.md).
+// Package admin holds the reports dashboard that only the admins read, of the
+// page "Dashboards" (docs/widgets/dashboards.md).
 package admin
 
 //#region widgets/dashboards/3
@@ -31,6 +31,7 @@ func ReadReports() auth.Ability[models.User] {
 func ReportsDashboard() *halogen.Dashboard[models.User, struct{}] {
 	return panels.NewDashboard[struct{}]("reports").
 		Title("Reports").
+		NavigationLabel("Sales reports").
 		NavigationIcon(schema.IconChartLine).
 		NavigationGroup("Sales").
 		NavigationSort(3).

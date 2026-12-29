@@ -1,51 +1,49 @@
 import {
-    isObject,
     sameJson,
     cspNonce,
-    errorId,
     type FieldProps,
-    type MergeTag,
     type RichEditor,
-    type RichEditorBlock,
-    type TextColor,
     type UploadTarget,
     formatKilobytes,
 } from '@halogenhq/core';
-import { registeredEditorExtensions } from '@halogenhq/core/registry';
 import { editorUrl } from '@halogenhq/core/rich-content';
+import {
+    documentKey,
+    editorAdapter,
+    editorExtensions,
+    editorTriggers,
+    holds,
+    floatingToolbars,
+    imageSource,
+    insertUpload,
+    loadEditorExtensions,
+    placeBlock,
+    toContent,
+    toolsOf,
+    toValue,
+    type BlockEdit,
+    type CollaborationTarget,
+    type EditorSettings,
+} from '@halogenhq/core/rich-editor';
 import { uploadError, uploadFile } from '@halogenhq/core/upload';
-import type { FormDataConvertible } from '@inertiajs/core';
-import { createDocument, type AnyExtension } from '@tiptap/core';
-import { Details, DetailsContent, DetailsSummary } from '@tiptap/extension-details';
-import Highlight from '@tiptap/extension-highlight';
-import Subscript from '@tiptap/extension-subscript';
-import Superscript from '@tiptap/extension-superscript';
-import { TableKit } from '@tiptap/extension-table';
-import TextAlign from '@tiptap/extension-text-align';
-import { Placeholder } from '@tiptap/extensions';
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
-import { EditorContent, useEditor, type Editor, type JSONContent } from '@tiptap/react';
-import StarterKit from '@tiptap/starter-kit';
+import type { AnyExtension } from '@tiptap/core';
+import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import { createFileInputController, FileInput } from '@ui-sdk/react/file-input';
 import { TriggerMenu } from '@ui-sdk/react/trigger-menu';
 import { use, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MentionList } from '@/components/patterns/mention-list';
 import { Suspense } from '@/components/suspense';
-import { controlState } from '@/components/fields/control-state';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
 import { useLiveFields } from '@/components/presence-avatars';
-import { Field, FieldError } from '@/components/ui/field';
+import { InputGroup } from '@/components/ui/input-group';
 import { cn } from '@/lib/cn';
 import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
 import { useAuth, usePanel } from '@/lib/panel-context';
-import { CustomBlock, type BlockEdit } from './custom-block';
-import { AttachedImage, Grid, GridColumn, Lead, Small, StickyBarsMargin, TextColorMark } from './extensions';
-import { editorTriggers, MentionNode, mergeTagNode, tiptapAdapter, triggerMenuKeys } from './mentions';
-import { FloatingToolbars, RichEditorToolbar, toolsOf } from './toolbar';
+import { CustomBlockView } from './custom-block';
+import { FloatingToolbars, RichEditorToolbar } from './toolbar';
 import { ToolsProvider } from './tools-context';
-import { documentKey, useCollaboration, type CollaborationTarget } from './use-collaboration';
+import { useCollaboration } from './use-collaboration';
 
 // The modal loads the form renderer, so it loads as it first opens.
 const BlockDialog = lazyExport(() => import('./block-dialog'), 'BlockDialog');
@@ -59,45 +57,13 @@ type Props = FieldProps<RichEditor> & {
     urls?: Record<string, string>;
     // The form doesn't save until the returned function ends the upload.
     trackUpload?: () => () => void;
-    // The editor searches mentions and previews blocks under it.
+    // The editor searches mentions and previews blocks under it, for the record that the form edits.
     resourceUrl?: string;
+    recordKey?: string;
 };
 
 // File Input holds no file of its own: each goes to the upload as it is chosen.
 const NO_FILES: File[] = [];
-
-// By token. They outlive the editor, as a tab that hides it unmounts it.
-const previews = new Map<string, string>();
-
-// By the field's extensions, which every editor with the same ones shares.
-const extensionLoads = new Map<string, Promise<AnyExtension[]>>();
-
-// An extension that registered none, or whose module fails to load, is reported and left out, so that the editor works
-// without it.
-function loadExtensions(names: string[]): Promise<AnyExtension[]> {
-    const key = names.join('\n');
-    let load = extensionLoads.get(key);
-    if (!load) {
-        load = Promise.all(
-            names.map((name) => {
-                const loader = registeredEditorExtensions(name);
-                if (!loader) {
-                    console.error(`halogen: the rich editor extension ${name} registered no TipTap extensions`);
-                    return [];
-                }
-                return loader().then(
-                    (module) => module.default as AnyExtension[],
-                    (error: unknown) => {
-                        console.error(`halogen: the rich editor extension ${name} failed to load:`, error);
-                        return [];
-                    },
-                );
-            }),
-        ).then((lists) => lists.flat());
-        extensionLoads.set(key, load);
-    }
-    return load;
-}
 
 const NO_EXTENSIONS: AnyExtension[] = [];
 
@@ -107,7 +73,7 @@ const NO_EXTENSIONS: AnyExtension[] = [];
 // read-only or disabled editor joins no document, as the server lets no one join one that they can't write.
 export function RichEditorField(props: Props) {
     const { extensions } = props.component;
-    const registered = extensions?.length ? use(loadExtensions(extensions)) : NO_EXTENSIONS;
+    const registered = extensions?.length ? use(loadEditorExtensions(extensions)) : NO_EXTENSIONS;
     return <EditorField {...props} registered={registered} />;
 }
 
@@ -125,6 +91,7 @@ function EditorField({
     urls,
     trackUpload,
     resourceUrl,
+    recordKey,
     registered,
 }: Props & { registered: AnyExtension[] }) {
     const { name, label, placeholder, readOnly, nullable, json, toolbarButtons } = component;
@@ -152,7 +119,7 @@ function EditorField({
     useLayoutEffect(() => {
         sources.current = urls;
     }, [urls]);
-    const [source] = useState(() => (id: string) => sources.current?.[id] ?? previews.get(id));
+    const [source] = useState(() => (id: string) => imageSource(id, sources.current));
 
     // The document that the server refused to let the user join, whose field they then edit alone.
     const [refused, setRefused] = useState<string>();
@@ -177,14 +144,21 @@ function EditorField({
         resizableImages: !!component.resizableImages,
         expand: t('forms.fields.editor.details_expand'),
         collapse: t('forms.fields.editor.details_collapse'),
-        url: resourceUrl ? editorUrl(resourceUrl, name) : '',
+        url: resourceUrl ? editorUrl(resourceUrl, name, recordKey) : '',
         blocks: component.customBlocks ?? [],
         mentions: !!component.mentions,
         mergeTags: component.mergeTags ?? [],
         collaborative: !!shared,
-    } satisfies Settings);
+    } satisfies EditorSettings);
     const ownExtensions = useMemo(
-        () => editorExtensions(JSON.parse(settings) as Settings, registered, isMenuOpen, setBlockEdit, source),
+        () =>
+            editorExtensions(JSON.parse(settings) as EditorSettings, {
+                registered,
+                block: CustomBlockView,
+                isMenuOpen,
+                edit: setBlockEdit,
+                source,
+            }),
         [settings, registered, isMenuOpen, source],
     );
     const collaborating = useCollaboration(shared, ownExtensions, auth.user);
@@ -198,7 +172,7 @@ function EditorField({
     const loading = !!collaborating && (!collaborating.ready || collaborating.refused);
     // A locked editor reads as text, so its box holds what it shows and keeps no room to write more.
     const size = [
-        !locked && `min-height: ${component.minHeight ?? '10rem'};`,
+        !locked && `min-height: ${component.minHeight ?? 'var(--editor-min-height)'};`,
         component.maxHeight && `max-height: ${component.maxHeight}; overflow-y: auto;`,
     ]
         .filter(Boolean)
@@ -213,6 +187,8 @@ function EditorField({
             editorProps: {
                 attributes: {
                     id,
+                    // The group draws the focus and the invalid ring of the control in this slot.
+                    'data-slot': 'input-group-control',
                     role: 'textbox',
                     'aria-multiline': 'true',
                     'aria-label': label,
@@ -220,9 +196,7 @@ function EditorField({
                     ...(disabled ? { 'aria-disabled': 'true' } : readOnly ? { 'aria-readonly': 'true' } : {}),
                     ...(ariaDescribedBy ? { 'aria-describedby': ariaDescribedBy } : {}),
                     class: cn(
-                        'rich-content px-3 py-2 outline-none max-md:text-base/relaxed',
-                        'editor-content',
-                        'editor-placeholder',
+                        'rich-content editor-content editor-placeholder px-2.5 py-2 outline-none max-md:text-base/relaxed',
                     ),
                     style: size,
                 },
@@ -287,13 +261,7 @@ function EditorField({
             setUploading((count) => count + 1);
             try {
                 const token = await uploadFile({ panelPath: panel.path, target, field: path ?? name, file });
-                // The image shows from this page's preview, which no other browser of a shared document could open.
-                previews.set(token, URL.createObjectURL(file));
-                editor
-                    .chain()
-                    .focus()
-                    .insertContent({ type: 'image', attrs: { alt: file.name, id: token } })
-                    .run();
+                insertUpload(editor, token, file);
             } catch (failure) {
                 setFailure(uploadError(failure) ?? t('forms.fields.file_upload.failed'));
             } finally {
@@ -306,31 +274,26 @@ function EditorField({
     const triggers = useMemo(
         () =>
             editorTriggers({
-                url: resourceUrl ? editorUrl(resourceUrl, name) : '',
+                url: resourceUrl ? editorUrl(resourceUrl, name, recordKey) : '',
                 mentions: !!component.mentions,
                 mergeTags: component.mergeTags ?? [],
             }),
-        [resourceUrl, name, component.mentions, component.mergeTags],
+        [resourceUrl, name, recordKey, component.mentions, component.mergeTags],
     );
     const adapter = useMemo(
-        () => (editor && triggers.length > 0 ? tiptapAdapter(editor) : undefined),
+        () => (editor && triggers.length > 0 ? editorAdapter(editor) : undefined),
         [editor, triggers],
     );
 
-    const floating = component.floatingToolbars ?? {};
+    const floating = floatingToolbars(component.floatingToolbars);
     const tools = [...new Set([...toolsOf(toolbarButtons), ...Object.values(floating).flat()])];
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
-            <div ref={box} className="relative">
-                <div
-                    className={cn(
-                        'rounded-lg border border-input bg-transparent shadow-xs transition-(--control-transition) focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 overflow-clip',
-                        error &&
-                            'border-destructive ring-3 ring-destructive/20 dark:border-destructive/50 dark:ring-destructive/40',
-                        controlState({ readOnly, disabled }),
-                    )}
+        <>
+            <div ref={box} data-table-toolbar={floating.table && ''} className="relative">
+                <InputGroup
+                    aria-disabled={disabled || undefined}
+                    className={cn('h-auto flex-col items-stretch', disabled && 'opacity-50')}
                 >
                     {editor && !locked && !waiting ? (
                         <ToolsProvider
@@ -353,7 +316,7 @@ function EditorField({
                     ) : (
                         <EditorContent editor={editor} />
                     )}
-                </div>
+                </InputGroup>
                 {adapter && !locked && (
                     <TriggerMenu
                         editor={adapter}
@@ -372,26 +335,11 @@ function EditorField({
             {editor && blockEdit && resourceUrl && (
                 <Suspense>
                     <BlockDialog
-                        url={editorUrl(resourceUrl, name)}
+                        url={editorUrl(resourceUrl, name, recordKey)}
                         resourceUrl={resourceUrl}
                         edit={blockEdit}
                         onSaved={(config) => {
-                            const attrs = { id: blockEdit.block.id, config };
-                            const { pos } = blockEdit;
-                            if (pos === undefined) {
-                                // After the selection, so that a block that the user selected stays.
-                                const at = editor.state.selection.to;
-                                editor.chain().focus().insertContentAt(at, { type: 'customBlock', attrs }).run();
-                            } else {
-                                editor
-                                    .chain()
-                                    .focus()
-                                    .command(({ tr }) => {
-                                        tr.setNodeMarkup(pos, undefined, attrs);
-                                        return true;
-                                    })
-                                    .run();
-                            }
+                            placeBlock(editor, { id: blockEdit.block.id, config }, blockEdit.pos);
                         }}
                         onClosed={() => setBlockEdit(null)}
                     />
@@ -423,125 +371,6 @@ function EditorField({
                     {failure}
                 </p>
             )}
-            <FieldHelperText component={component} id={id} value={value} />
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </Field>
+        </>
     );
-}
-
-type Settings = {
-    placeholder: string;
-    linkProtocols: string[];
-    colors: TextColor[];
-    resizableImages: boolean;
-    expand: string;
-    collapse: string;
-    // `''` outside a resource's form, where the editor takes no mention or block.
-    url: string;
-    blocks: RichEditorBlock[];
-    mentions: boolean;
-    mergeTags: MergeTag[];
-    // A shared document's own history replaces the editor's undo.
-    collaborative: boolean;
-};
-
-// The nodes and marks that the server's allow-list keeps, with the custom blocks, mentions and merge tags that the
-// field declares.
-function editorExtensions(
-    settings: Settings,
-    registered: AnyExtension[],
-    isMenuOpen: () => boolean,
-    edit: (edit: BlockEdit) => void,
-    source: (id: string) => string | undefined,
-): AnyExtension[] {
-    const declared: AnyExtension[] = [];
-    if (settings.url && settings.blocks.length > 0) {
-        declared.push(CustomBlock.configure({ url: settings.url, blocks: settings.blocks, edit }));
-    }
-    const mentions = !!settings.url && settings.mentions;
-    if (mentions) declared.push(MentionNode);
-    if (settings.mergeTags.length > 0) declared.push(mergeTagNode(settings.mergeTags));
-    if (mentions || settings.mergeTags.length > 0) declared.push(triggerMenuKeys(isMenuOpen));
-    return [
-        StarterKit.configure({
-            heading: { levels: [1, 2, 3, 4, 5, 6] },
-            link: { openOnClick: false, protocols: ['mailto', 'tel', ...settings.linkProtocols] },
-            ...(settings.collaborative ? { undoRedo: false as const } : {}),
-        }),
-        Subscript,
-        Superscript,
-        Highlight,
-        Small,
-        TextColorMark.configure({ colors: settings.colors }),
-        TextAlign.configure({ types: ['heading', 'paragraph'], alignments: ['start', 'center', 'end', 'justify'] }),
-        Lead,
-        Details.configure({
-            renderToggleButton: ({ element, isOpen }) => {
-                element.setAttribute('aria-label', isOpen ? settings.collapse : settings.expand);
-                element.setAttribute('aria-expanded', String(isOpen));
-            },
-        }),
-        DetailsSummary,
-        DetailsContent,
-        TableKit,
-        Grid,
-        GridColumn,
-        AttachedImage.configure({
-            source,
-            ...(settings.resizableImages && { resize: { enabled: true, alwaysPreserveAspectRatio: true } }),
-        }),
-        Placeholder.configure({ placeholder: settings.placeholder }),
-        StickyBarsMargin,
-        ...declared,
-        ...registered,
-    ];
-}
-
-// An attached image shows from the URL that `urls` gives its path, or from this page's preview of an upload.
-export function toContent(value: FormDataConvertible, urls?: Record<string, string>): string | JSONContent {
-    const source = (id: string) => urls?.[id] ?? previews.get(id);
-    if (typeof value === 'string') {
-        if (!value.includes('data-id')) return value;
-        const document = new DOMParser().parseFromString(value, 'text/html');
-        for (const image of document.querySelectorAll('img[data-id]')) {
-            const src = source(image.getAttribute('data-id') ?? '');
-            if (src) image.setAttribute('src', src);
-        }
-        return document.body.innerHTML;
-    }
-    if (isDocument(value)) return withSources(value, source);
-    return '';
-}
-
-function withSources(node: JSONContent, source: (id: string) => string | undefined): JSONContent {
-    const src = node.type === 'image' && typeof node.attrs?.id === 'string' ? source(node.attrs.id) : undefined;
-    return {
-        ...node,
-        ...(src ? { attrs: { ...node.attrs, src } } : {}),
-        ...(node.content ? { content: node.content.map((child) => withSources(child, source)) } : {}),
-    };
-}
-
-// An editor is empty while it holds one empty paragraph or heading, and an empty table or section is content.
-function toValue(editor: Editor, json: boolean, nullable: boolean): FormDataConvertible {
-    const { doc } = editor.state;
-    if (editor.isEmpty && doc.childCount === 1 && doc.firstChild?.isTextblock) return json || nullable ? null : '';
-    return json ? (editor.getJSON() as FormDataConvertible) : editor.getHTML();
-}
-
-// Compared as documents, since the editor writes a value's HTML its own way, such as a link's attributes in its order.
-function holds({ schema, state }: Editor, value: FormDataConvertible): boolean {
-    return withoutLastLine(state.doc).eq(withoutLastLine(createDocument(toContent(value), schema)));
-}
-
-// TipTap ends a document whose last block is a list or an image with an empty paragraph.
-function withoutLastLine(doc: ProseMirrorNode): ProseMirrorNode {
-    const last = doc.lastChild;
-    return last?.type.name === 'paragraph' && last.childCount === 0
-        ? doc.cut(0, doc.content.size - last.nodeSize)
-        : doc;
-}
-
-function isDocument(value: unknown): value is JSONContent {
-    return isObject(value) && 'type' in value;
 }

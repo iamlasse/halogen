@@ -9,7 +9,7 @@
                 "persona": "moderator",
                 "json": { "password": "password" }
             },
-            "response": { "status": 302 }
+            "response": { "status": 201 }
         },
         {
             "request": {
@@ -53,7 +53,7 @@
             "response": {
                 "status": 404,
                 "headers": { "content-type": "application/problem+json" },
-                "json": { "title": "Not Found", "status": 404, "$etc": true }
+                "json": { "title": "Not Found", "status": 404 }
             }
         },
         {

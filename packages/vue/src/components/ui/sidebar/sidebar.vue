@@ -2,7 +2,6 @@
 import { computed, type HTMLAttributes } from 'vue';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/cn';
-import { useTranslator } from '@/lib/i18n';
 import { useSidebar } from './context';
 
 defineOptions({ inheritAttrs: false });
@@ -14,19 +13,15 @@ const {
     variant = 'sidebar',
     collapsible = 'offcanvas',
     dir,
-    description,
     class: className,
 } = defineProps<{
     side?: 'left' | 'right';
     variant?: 'sidebar' | 'floating' | 'inset';
     collapsible?: 'offcanvas' | 'icon' | 'none';
     dir?: HTMLAttributes['dir'];
-    // The mobile sheet's description, which the catalog has no key for.
-    description?: string;
     class?: HTMLAttributes['class'];
 }>();
 
-const t = useTranslator();
 const { isMobile, state, openMobile, setOpenMobile } = useSidebar();
 const floats = computed(() => variant === 'floating' || variant === 'inset');
 
@@ -67,8 +62,8 @@ const innerClasses =
             :side="side"
         >
             <SheetHeader :class="mobileHeaderClasses">
-                <SheetTitle>{{ t('layout.sidebar.heading') }}</SheetTitle>
-                <SheetDescription v-if="description">{{ description }}</SheetDescription>
+                <SheetTitle>Sidebar</SheetTitle>
+                <SheetDescription>Displays the mobile sidebar.</SheetDescription>
             </SheetHeader>
             <div :class="mobileBodyClasses"><slot /></div>
         </SheetContent>

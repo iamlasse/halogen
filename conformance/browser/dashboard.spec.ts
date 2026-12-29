@@ -1,13 +1,14 @@
 // The dashboard, the editor-in-chief's morning: the audience figures show with the page, against the 30 days before,
-// and the pending comments lead to the moderation queue; the other widgets load after it, from skeletons, and the
-// charts once they scroll into view; the new subscribers' chart with its table of values, which the days narrow;
-// the pending comments in the moderation queue's own table, whose pages keep apart from the page's query; the next
-// meetup with its place on the map; the writer fees and the subscribers' chart, which only those allowed see; an
-// invalid filter shows its error; the posts' weekly chart follows the list's "My posts" toggle; and axe finds no
-// violation (WCAG 2.2 AA) in light and dark mode. It changes no data.
-import type { Page } from '@playwright/test';
+// the new subscribers cover the range that the user picks, which a reload keeps, and the pending comments lead to the
+// moderation queue; the other widgets load after it, from skeletons, and the charts once they scroll into view; the
+// new subscribers' chart with its table of values, which the days narrow; the posts of a section behind its count; the
+// pending comments in the moderation queue's own table, which opens the queue, and whose pages keep apart from the
+// page's query; the next meetup with its place on the map; the writer fees and the subscribers' chart, which only
+// those allowed see; an invalid filter shows its error; the posts' weekly chart follows the list's "My posts" toggle;
+// and axe finds no violation (WCAG 2.2 AA) in light and dark mode. It changes no data.
+import type { Locator, Page } from '@playwright/test';
 
-import { audit, expect, openDashboard, signIn, test } from './support';
+import { audit, dashboardReady, expect, openDashboard, signIn, test } from './support';
 
 /** The ISO date `days` from today. */
 function day(days: number) {
@@ -25,14 +26,43 @@ async function loaded(page: Page, region: string) {
         .waitFor({ state: 'detached' });
 }
 
+/** A chart's drawing: one whose categories the arrow keys step through, or a picture. */
+const drawing = (widget: Locator) => widget.getByRole('application').or(widget.getByRole('img'));
+
 /** Scrolls each chart into view, where it loads, and waits until it draws. */
 async function drawCharts(page: Page) {
     for (const name of ['New subscribers', 'Published posts by section']) {
         const chart = page.getByRole('region', { name });
         await chart.scrollIntoViewIfNeeded();
-        await chart.getByRole('img', { includeHidden: true }).waitFor();
+        await drawing(chart).waitFor();
     }
 }
+
+test('the new subscribers cover the range that the user picks, which a reload keeps', async ({ page }) => {
+    await signIn(page, 'admin');
+    await openDashboard(page);
+
+    const picker = page.getByRole('combobox', { name: 'Range of New subscribers' });
+    await expect(picker, 'the figure covers the last 30 days until the user picks another range').toHaveText(
+        'Last 30 days',
+    );
+    await picker.click();
+    await expect(page.getByRole('option'), "the picker offers the stat's ranges in order").toHaveText([
+        'Last 7 days',
+        'Last 30 days',
+        'Last 90 days',
+        'Month to date',
+        'Quarter to date',
+    ]);
+    await page.getByRole('option', { name: 'Month to date' }).click();
+    await page.waitForURL((url) => url.searchParams.get('audience-overview[range]') === 'mtd');
+    await expect(picker, 'the widget reloads with the month so far').toHaveText('Month to date');
+    await expect(page.getByText('vs the previous 30 days'), 'and compares it with the month before').toHaveCount(0);
+
+    await page.reload();
+    await dashboardReady(page);
+    await expect(picker, 'a reload keeps the pick').toHaveText('Month to date');
+});
 
 test("the dashboard's widgets and filters", async ({ page, browser }) => {
     await signIn(page, 'admin');
@@ -49,13 +79,18 @@ test("the dashboard's widgets and filters", async ({ page, browser }) => {
     const subscribers = page.getByRole('region', { name: 'New subscribers' });
     await subscribers.scrollIntoViewIfNeeded();
     await expect(
-        subscribers.getByRole('img', { includeHidden: true }),
+        subscribers.getByRole('application', { name: 'New subscribers' }),
         "the new subscribers' chart draws once it scrolls into view and its data loads",
     ).toBeVisible();
     await drawCharts(page);
     await expect(page.getByRole('status', { name: /^Loading / }), 'no widget still shows its skeleton').toHaveCount(0);
-    await expect(subscribers.getByRole('img'), 'the drawing is hidden from assistive technology').toHaveCount(0);
-    await subscribers.getByText('Show the data').click();
+    await subscribers.getByRole('application').focus();
+    const tooltip = subscribers.locator('.recharts-tooltip-wrapper, [data-slot=chart-tooltip]');
+    const first = await tooltip.textContent();
+    expect(first, 'the chart shows its first day as it takes the focus').toMatch(/Subscribers/);
+    await page.keyboard.press('ArrowRight');
+    await expect(tooltip, 'and the next one by the arrow keys').not.toHaveText(first!);
+    await subscribers.getByRole('button', { name: 'Show the data' }).click();
     await expect(
         subscribers.getByRole('table').getByRole('row'),
         'the table of values has a row per day of the last 30, under its header',
@@ -65,12 +100,21 @@ test("the dashboard's widgets and filters", async ({ page, browser }) => {
         'the table has a column per dataset',
     ).toHaveCount(1);
     const sections = page.getByRole('region', { name: 'Published posts by section' });
-    await sections.getByText('Show the data').click();
+    await sections.getByRole('button', { name: 'Show the data' }).click();
     await expect(sections.getByRole('row', { name: /^Tutorials/ }), 'the pie counts the posts by section').toHaveCount(
         1,
     );
 
+    await expect(
+        sections.getByRole('row', { name: /^Tutorials/ }).getByRole('link'),
+        "a section's count leads to its published posts",
+    ).toHaveAttribute('href', /\/admin\/forge\/posts\?filter%5Bpublished%5D=true&filter%5Bcategory%5D=\d+$/);
+
     const pending = page.getByRole('region', { name: 'Pending comments' });
+    await expect(
+        pending.getByRole('link', { name: 'Open the list' }),
+        'the table opens the moderation queue as it shows it',
+    ).toHaveAttribute('href', /\/admin\/forge\/comments\?.*tab=pending/);
     const queue = pending.getByRole('table', { name: 'Pending comments' });
     await expect(
         queue.getByRole('cell', { name: 'Pending', exact: true }),
@@ -117,7 +161,7 @@ test("the dashboard's widgets and filters", async ({ page, browser }) => {
     await page.goto(`/admin/forge?filters[from]=${day(-6)}&filters[to]=${day(0)}`);
     const week = page.getByRole('region', { name: 'New subscribers' });
     await drawCharts(page);
-    await week.getByText('Show the data').click();
+    await week.getByRole('button', { name: 'Show the data' }).click();
     await expect(week.getByRole('table').getByRole('row'), 'From and To narrow the chart to their days').toHaveCount(8);
     await page.goto(`/admin/forge?filters[from]=${day(0)}&filters[to]=${day(-6)}`);
     const filters = page.getByRole('form', { name: 'Filters' });
@@ -131,7 +175,12 @@ test("the dashboard's widgets and filters", async ({ page, browser }) => {
     // The posts' weekly chart counts what the list shows, so the "My posts" toggle, applied from the filters' modal,
     // reloads it with the records.
     await page.goto('/admin/forge/posts');
-    await page.getByRole('region', { name: 'Published per week' }).getByRole('img', { includeHidden: true }).waitFor();
+    const perWeek = page.getByRole('region', { name: 'Published per week' });
+    // This window has no room for the chart beside the counts.
+    await perWeek.getByRole('button', { name: /^Show/ }).click();
+    await drawing(perWeek).waitFor();
+    await page.reload();
+    await drawing(perWeek).waitFor();
     const reload = page.waitForRequest(
         (request) => request.headers()['x-inertia-partial-data']?.includes('widget:posts-per-week') ?? false,
     );

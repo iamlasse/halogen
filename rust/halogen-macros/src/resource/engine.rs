@@ -52,6 +52,7 @@ pub(super) fn named_relations<'a>(
 /// What the engine reads of the model, through the types of the columns and the relations that the
 /// declarations name, which only the host's crate knows.
 pub(super) fn model_facts(
+    generic_model: bool,
     args: &Args,
     columns: &[Ident],
     relations: &[NamedRelation],
@@ -92,6 +93,22 @@ pub(super) fn model_facts(
         };
         quote_spanned!(relation.span()=> RelationFact::new::<ResourceModel, _>(#name, ResourceModel::#relation, #queried))
     });
+    let kept = kept_facts(
+        generic_model,
+        quote!(::halogen::macro_support::ModelFacts),
+        quote! {
+            || {
+                ::halogen::macro_support::ModelFacts::of(ResourceModel::query)
+                    #deleted_at
+                    .tenant_ownership(tenant_ownership())
+                    .columns(::std::vec![#(#columns),*])
+                    .relations(::std::vec![#(#relations),*])
+                    .relation_columns(::std::vec![#(#relation_columns),*])
+                    .searched_related(::std::vec![#(#searched_related),*])
+                    .described(::std::vec![#(#described),*])
+            }
+        },
+    );
     quote! {
         fn model_facts() -> &'static ::halogen::macro_support::ModelFacts {
             #[allow(unused_imports)]
@@ -102,16 +119,22 @@ pub(super) fn model_facts(
                 RelationFact, RequiredColumn as _, TextColumnType as _, TypedColumn as _,
                 UndescribedColumn as _, UnsearchedColumnType as _, UntypedColumn as _, ValueColumnType as _,
             };
-            static FACTS: ::std::sync::LazyLock<::halogen::macro_support::ModelFacts> =
-                ::std::sync::LazyLock::new(|| {
-                    ::halogen::macro_support::ModelFacts::of(ResourceModel::query)
-                        #deleted_at
-                        .columns(::std::vec![#(#columns),*])
-                        .relations(::std::vec![#(#relations),*])
-                        .relation_columns(::std::vec![#(#relation_columns),*])
-                        .searched_related(::std::vec![#(#searched_related),*])
-                        .described(::std::vec![#(#described),*])
-                });
+            #kept
+        }
+    }
+}
+
+/// Builds a resource's facts once and keeps them: in a static of their own, or, for a model that is one of the host's
+/// parameters, which no static can name, once for each model that the resource takes.
+pub(super) fn kept_facts(generic_model: bool, facts: TokenStream, build: TokenStream) -> TokenStream {
+    if generic_model {
+        quote! {
+            struct Facts;
+            ::halogen::macro_support::facts_of::<Facts, ResourceModel, #facts>(#build)
+        }
+    } else {
+        quote! {
+            static FACTS: ::std::sync::LazyLock<#facts> = ::std::sync::LazyLock::new(#build);
             &FACTS
         }
     }
@@ -128,7 +151,7 @@ pub(super) fn column_fact(model: &TokenStream, column: &Ident, name: &TokenStrea
     })
 }
 
-fn described_column(column: &TokenStream) -> TokenStream {
+pub(super) fn described_column(column: &TokenStream) -> TokenStream {
     quote!((&&Named::new(&#column)).described())
 }
 
@@ -142,6 +165,7 @@ pub(super) struct EngineParts<'a> {
 
 pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStream {
     let Declaration { user, .. } = *declaration;
+    let (model_field, model_value) = declaration.model_marker();
     let EngineParts {
         related_methods,
         after_save,
@@ -154,6 +178,11 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
         created_notification,
         saved_notification,
     } = after_save;
+    let reported_title = match declaration.manager {
+        Some(_) => quote!(related_title(self.scope, record)),
+        None => quote!(reported_title(record)),
+    };
+    let check_input = super::pageless::check_input(declaration);
     let take_input = match &declaration.args.input {
         Some(input) => quote_spanned!(input.span()=> let input: #input = form.take_input()?;),
         None => quote! {
@@ -168,6 +197,8 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
             slug: &'e str,
             user: ::core::option::Option<&'e #user>,
             scope: Scope<'e>,
+            source: ::halogen::macro_support::ModelSource<'e>,
+            #model_field
         }
 
         impl ::halogen::macro_support::ResourceEngine for Engine<'_> {
@@ -179,8 +210,8 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
                 self.resource.table()
             }
 
-            fn model(&self) -> &'static ::halogen::macro_support::ModelFacts {
-                model_facts()
+            fn source(&self) -> &dyn ::halogen::macro_support::RecordSource {
+                &self.source
             }
 
             fn index_attributes(&self) -> ::core::option::Option<&'static [&'static str]> {
@@ -198,18 +229,21 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
                 ::core::result::Result::Ok(own_title(record.downcast_ref()?))
             }
 
-            fn viewer(&self) -> &dyn ::halogen::macro_support::Viewer {
-                &self.user
+            fn reported_title(
+                &self,
+                record: &::halogen::ErasedRecord<'_>,
+            ) -> ::laravel::Result<::core::option::Option<::std::string::String>> {
+                #reported_title
             }
 
-            fn scoped(&self) -> ::halogen::ModelQuery {
-                ::halogen::ModelQuery::new(scoped(self.user, self.scope))
+            fn viewer(&self) -> &dyn ::halogen::macro_support::Viewer {
+                &self.user
             }
 
             fn versions(&self) -> ::halogen::macro_support::VersionedActions {
                 ::halogen::macro_support::VersionedActions {
                     record_actions: self.resource.record_actions.requires_version(),
-                    toolbar_actions: self.resource.toolbar_actions.requires_version(),
+                    toolbar_actions: self.resource.toolbar_actions.versioned(),
                 }
             }
 
@@ -231,7 +265,7 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
                     let mut answers = ::std::vec::Vec::with_capacity(records.len());
                     for model in records {
                         let version = if shows_versions {
-                            current_version(resource, model)?
+                            current_version(resource, model).await?
                         } else {
                             ::core::option::Option::None
                         };
@@ -283,6 +317,17 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
                 })
             }
 
+            fn fill_form<'a>(
+                &'a self,
+                record: &'a ::halogen::ErasedRecord<'a>,
+                values: &'a mut Map<::std::string::String, Value>,
+            ) -> ::halogen::macro_support::BoxFuture<'a, ()> {
+                ::std::boxed::Box::pin(async move {
+                    let user = self.user.ok_or_else(|| ::laravel::abort(403))?;
+                    fill_form(values, record.downcast_ref()?, user).await
+                })
+            }
+
             fn rules(
                 &self,
                 record: ::core::option::Option<&::halogen::ErasedRecord<'_>>,
@@ -300,6 +345,8 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
                 decode(form);
             }
 
+            #check_input
+
             fn save(
                 &self,
                 form: &mut ::halogen::macro_support::FormInput,
@@ -314,6 +361,7 @@ pub(super) fn engine(declaration: &Declaration, parts: EngineParts) -> TokenStre
                     scope: self.scope,
                     replaceable,
                     input,
+                    #model_value
                 }))
             }
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Toggle as TogglePrimitive } from '@ui-sdk/vue/toggle';
 import { computed, inject, type HTMLAttributes } from 'vue';
-import { toggleVariants } from '@/components/ui/toggle.vue';
+import { toggleVariants } from '@/components/ui/toggle';
 import { cn } from '@/lib/cn';
 import { toggleGroupKey, type ToggleGroupContext } from './context';
 

@@ -6,14 +6,19 @@
 use app::admin::actions::{Publish, PublishInput};
 use app::admin::relation_managers::{BeatsRelationManager, PostsRelationManager, ReviewsRelationManager};
 use app::admin::resources::StaffResource;
-use app::models::{Beat, Category, Post, Role, Stage, Tag, User};
+use app::models::{Beat, Category, Post, Role, Stage, Tag, User, UserPolicy};
 use halogen::Status;
-use halogen::action::{AssociateAction, DeleteAction, DissociateAction};
+use halogen::action::{
+    Actions, AssociateAction, BulkActions, DeleteAction, DissociateAction, DissociateBulkAction, EditAction,
+};
 use halogen::events::{RecordCreated, RecordUpdated};
-use halogen::table::SortDirection;
+use halogen::form::{Form, TextInput};
+use halogen::relation_manager::{HeaderActions, RelationManagers};
+use halogen::table::{SortDirection, Table, TextColumn};
 use halogen::testing::prelude::*;
 use halogen::testing::{AssertableHalogenPage, FieldPath, TestRelationManager};
 use laravel::event;
+use laravel::foundation::Providers;
 use laravel::model::{create, joined};
 use laravel::testing::prelude::*;
 use laravel::time::civil;
@@ -150,7 +155,7 @@ async fn a_writer_creates_edits_and_deletes_their_posts_and_tags_them(app: Appli
         .await
         .assert_halogen()
         .component("Halogen/Resources/Edit")
-        .assert_notified(Status::Success, "Created.");
+        .assert_notified(Status::Success, "Created");
     let created = Post::first_where(Post::title.eq("From the manager"))
         .await?
         .expect("created");
@@ -190,6 +195,43 @@ async fn a_writer_creates_edits_and_deletes_their_posts_and_tags_them(app: Appli
         .assert_redirect_contains("/edit?relation=posts");
     assert!(Post::find(created.id).await?.is_none());
     assert!(Tag::find(react.id).await?.is_some(), "the tag stays");
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_post_written_under_a_staff_record_never_takes_another_posts_address(
+    app: Application,
+) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let owner = staff(Role::Author).await?;
+    draft(&owner, "Taken").await?;
+    let kept = draft(&owner, "Kept").await?;
+    let posts = app
+        .halogen::<User>()
+        .tenant(&forge)
+        .relation_manager::<StaffResource, PostsRelationManager>(owner.id);
+    let from = format!("/admin/forge/staff/{}/edit?relation=posts", owner.id);
+    let taken = || FormData::new().set(Post::title, "Taken").set(Post::stage, Stage::Draft);
+    let refused = r#"Another post already has the address "taken". Choose another title."#;
+
+    posts
+        .store(taken())
+        .acting_as_past_challenge(&owner)
+        .from(&from)
+        .follow_redirects()
+        .await
+        .assert_halogen()
+        .assert_notified(Status::Danger, refused);
+    posts
+        .update(kept.id, taken())
+        .acting_as_past_challenge(&owner)
+        .from(&from)
+        .follow_redirects()
+        .await
+        .assert_halogen()
+        .assert_notified(Status::Danger, refused);
+    assert_eq!(Post::query().filter(Post::slug.eq("taken")).count().await?, 1);
+    assert_eq!(Post::find_or_fail(kept.id).await?.slug, "kept");
     Ok(())
 }
 
@@ -312,8 +354,8 @@ async fn a_post_outside_the_post_resources_scope_is_invisible(app: Application) 
 
     let page = reviews.page().acting_as_past_challenge(&author).await.assert_halogen();
     assert_eq!(titles(&page, &reviews.prop()), ["Own draft"]);
-    // The Reviews tab lists no Edit, so it edits nothing; its Dissociate reaches only the posts in
-    // scope, and finds no other.
+    // The Reviews tab lists no Edit, so it edits nothing, and the posts' form locks the reviewer for an author, so its
+    // Dissociate releases none.
     reviews
         .edit(own.id)
         .acting_as_past_challenge(&author)
@@ -326,7 +368,7 @@ async fn a_post_outside_the_post_resources_scope_is_invisible(app: Application) 
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "The record no longer exists, so nothing was saved.");
+        .assert_notified(Status::Danger, "Forbidden");
     assert_eq!(Post::find_or_fail(foreign.id).await?.reviewer_id, Some(author.id));
 
     // Associating offers the posts of the scope that the user doesn't review yet.
@@ -346,8 +388,11 @@ async fn a_post_outside_the_post_resources_scope_is_invisible(app: Application) 
     reviews
         .link::<AssociateAction>([unrelated.id])
         .acting_as_past_challenge(&author)
+        .from(&reviews.page_url())
+        .follow_redirects()
         .await
-        .assert_status(422);
+        .assert_halogen()
+        .assert_notified(Status::Danger, "Forbidden");
     assert_eq!(Post::find_or_fail(unrelated.id).await?.reviewer_id, None);
     Ok(())
 }
@@ -392,7 +437,7 @@ async fn an_editor_picks_the_reviews_to_hand_out_from_the_posts_own_table(app: A
 #[laravel::test]
 async fn only_an_editor_assigns_and_releases_reviews(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
-    // An author edits their own staff record and their own posts, but an editor chooses reviewers.
+    // An author edits their own staff record and their own posts, but the post's form locks its reviewer for them.
     let author = staff(Role::Author).await?;
     let editor = staff(Role::Editor).await?;
     let own = review(&author, &author, "Own draft").await?;
@@ -412,7 +457,7 @@ async fn only_an_editor_assigns_and_releases_reviews(app: Application) -> larave
             .follow_redirects()
             .await
             .assert_halogen()
-            .assert_notified(Status::Danger, "An editor chooses the reviewer.");
+            .assert_notified(Status::Danger, "Forbidden");
     }
     assert_eq!(Post::find_or_fail(unreviewed.id).await?.reviewer_id, None);
     assert_eq!(Post::find_or_fail(own.id).await?.reviewer_id, Some(author.id));
@@ -559,7 +604,7 @@ async fn the_reviews_page_by_their_own_cursor(app: Application) -> laravel::Resu
 }
 
 #[laravel::test]
-async fn the_view_pages_managers_are_read_only(app: Application) -> laravel::Result<()> {
+async fn the_view_pages_managers_leave_out_the_built_in_writes(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let viewer = staff(Role::Viewer).await?;
     let writer = staff(Role::Author).await?;
@@ -571,8 +616,10 @@ async fn the_view_pages_managers_are_read_only(app: Application) -> laravel::Res
         .await
         .assert_halogen();
     view.component("Halogen/Resources/View")
-        .equals("relationManager:posts.resource.table.headerActions", json!([]))
-        .equals("relationManager:posts.resource.table.recordActions", json!([]));
+        .equals("relationManager:posts.resource.table.headerActions.0.name", "export")
+        .missing("relationManager:posts.resource.table.headerActions.1")
+        .equals("relationManager:posts.resource.table.recordActions.0.name", "publish")
+        .missing("relationManager:posts.resource.table.recordActions.1");
     assert_eq!(titles(&view, "relationManager:posts"), ["Read only"]);
 
     // The viewer may view the staff member but not update them, so the manager's writes are forbidden.
@@ -619,7 +666,7 @@ async fn an_editor_publishes_a_writers_post_from_their_record(app: Application) 
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Published.");
+        .assert_notified(Status::Success, "Published");
     assert!(Post::find_or_fail(post.id).await?.published);
     Ok(())
 }
@@ -642,13 +689,15 @@ async fn publish_on_a_staff_record_needs_the_record_the_action_and_the_posts_sco
     };
     let now = || PublishInput { published_at: None };
 
-    // An editor publishes any post, but can't update an admin's staff record, so its manager runs
-    // nothing.
+    // An editor publishes any post, also from the View page of an admin's staff record, which they can't update.
     manager(&admin)
         .call_action::<Publish>(post.id, now())
         .acting_as_past_challenge(&editor)
+        .follow_redirects()
         .await
-        .assert_status(403);
+        .assert_halogen()
+        .assert_notified(Status::Success, "Published");
+    assert!(Post::find_or_fail(post.id).await?.published);
 
     // A contributor's record lists their drafts, but the action leaves publishing them to an editor,
     // as it refuses on the posts list.
@@ -668,7 +717,7 @@ async fn publish_on_a_staff_record_needs_the_record_the_action_and_the_posts_sco
         .await
         .assert_status(404);
 
-    for refused in [&post, &filed, &handed] {
+    for refused in [&filed, &handed] {
         assert!(!Post::find_or_fail(refused.id).await?.published, "{}", refused.title);
     }
     Ok(())
@@ -1086,18 +1135,130 @@ async fn an_admin_exports_one_writers_posts_with_their_fees(app: Application) ->
         "{file}"
     );
 
-    // A writer's scope hides every colleague. A viewer can find the record but cannot edit it.
+    // A viewer exports what they read on the View page, without the fees.
+    let viewer = staff(Role::Viewer).await?;
+    let file = download(&viewer, &posts).await;
+    assert!(file.contains("Paid feature") && !file.contains("Fee"), "{file}");
+
+    // A writer's scope hides every colleague.
     let colleague = staff(Role::Author).await?;
     posts
         .export()
         .acting_as_past_challenge(&colleague)
         .await
         .assert_not_found();
-    let viewer = staff(Role::Viewer).await?;
-    posts
-        .export()
-        .acting_as_past_challenge(&viewer)
+    Ok(())
+}
+
+const ALREADY_OUT: &str = "This post is already out, so its review is over.";
+
+#[halogen::relation_manager(
+    relationship = User::reviewed_posts,
+    user = User,
+    foreign_key = Post::reviewer_id,
+    record_title_attribute = Post::title
+)]
+impl halogen::RelationManagerHooks for LockedReviewsRelationManager {
+    fn form(form: Form<Post>) -> Form<Post> {
+        form.components((TextInput::new(Post::title).required(),))
+    }
+
+    fn table(table: Table<Post>) -> Table<Post> {
+        table.columns((TextColumn::new(Post::title),))
+    }
+
+    async fn form_locked(post: &Post, _user: &User) -> Option<String> {
+        post.published.then(|| ALREADY_OUT.to_owned())
+    }
+
+    fn header_actions(actions: HeaderActions<Self>) -> HeaderActions<Self> {
+        actions.add::<AssociateAction>()
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add::<EditAction>().add::<DissociateAction>()
+    }
+
+    fn toolbar_actions(actions: BulkActions<Self>) -> BulkActions<Self> {
+        actions.add::<DissociateBulkAction>()
+    }
+}
+
+#[halogen::resource(model = User, policy = UserPolicy, without_tenant_scope, user = User, slug = "reviewers")]
+impl halogen::ResourceHooks for ReviewerResource {
+    fn form(form: Form<User>) -> Form<User> {
+        form.components((TextInput::new(User::name).required(),))
+    }
+
+    fn table(table: Table<User>) -> Table<User> {
+        table.columns((TextColumn::new(User::name),))
+    }
+
+    fn relation_managers(managers: RelationManagers<Self>) -> RelationManagers<Self> {
+        managers.add::<LockedReviewsRelationManager>()
+    }
+}
+
+fn with_locked_reviews() -> Application {
+    app::testing::configure()
+        .with_providers(|providers| {
+            *providers = Providers::default();
+            providers.add(app::admin::panel().resource::<ReviewerResource>());
+            providers.add(app::write::panel());
+        })
+        .create()
+}
+
+#[laravel::test(app = with_locked_reviews)]
+async fn a_locked_record_is_neither_associated_nor_dissociated(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let author = staff(Role::Author).await?;
+    let mut locked = review(&author, &author, "Out already").await?;
+    locked.update().published(true).await?;
+    let open = review(&author, &author, "Still a draft").await?;
+    let mut free = draft(&author, "Out without a review").await?;
+    free.update().published(true).await?;
+    let reviews = app
+        .halogen::<User>()
+        .tenant(&forge)
+        .relation_manager::<ReviewerResource, LockedReviewsRelationManager>(author.id);
+
+    for request in [
+        reviews.update(locked.id, FormData::new().set(Post::title, "Changed")),
+        reviews.call_action::<DissociateAction>(locked.id, ()),
+        reviews.link::<AssociateAction>([free.id]),
+    ] {
+        request
+            .acting_as_past_challenge(&editor)
+            .from(&reviews.page_url())
+            .follow_redirects()
+            .await
+            .assert_halogen()
+            .assert_notified(Status::Danger, ALREADY_OUT);
+    }
+    // A check is refused as the run is.
+    for request in [
+        reviews.call_action::<DissociateAction>(locked.id, ()),
+        reviews.link::<AssociateAction>([free.id]),
+    ] {
+        request
+            .acting_as_past_challenge(&editor)
+            .precognitive()
+            .await
+            .assert_status(409);
+    }
+    assert_eq!(Post::find_or_fail(locked.id).await?.reviewer_id, Some(author.id));
+    assert_eq!(Post::find_or_fail(free.id).await?.reviewer_id, None);
+
+    // A selection releases the open record and rejects the locked one.
+    reviews
+        .call_bulk_action::<DissociateBulkAction>([locked.id, open.id], ())
+        .acting_as_past_challenge(&editor)
+        .submitted_from(&reviews.page_url())
         .await
-        .assert_forbidden();
+        .assert_redirect();
+    assert_eq!(Post::find_or_fail(locked.id).await?.reviewer_id, Some(author.id));
+    assert_eq!(Post::find_or_fail(open.id).await?.reviewer_id, None);
     Ok(())
 }

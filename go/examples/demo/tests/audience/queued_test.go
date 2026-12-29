@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"go.laravel.com/broadcasttest"
 	"go.laravel.com/db"
@@ -26,6 +28,7 @@ import (
 	"halogenhq.dev/halogen/schema"
 
 	"demo/admin"
+	"demo/admin/widgets"
 	"demo/models"
 	"demo/tests"
 )
@@ -100,9 +103,8 @@ func TestUnsubscribingAWholeListRunsOnTheQueueAChunkAtATime(t *testing.T) {
 
 	halogentest.CallBulkAction(linh.From(subscribersList), subscribersList, "unsubscribe-selected", keys, nil).
 		AssertRedirect(subscribersList).
-		AssertFlash("toasts.0.title", "Unsubscribe is running in the background.").
-		AssertFlash("toasts.0.body", "You'll get a notification when it's done.").
-		AssertFlash("toasts.0.status", "info")
+		AssertProp("queuedRuns.0.label", "Unsubscribe").
+		AssertPropMissing("queuedRuns.0.notification")
 	halogentest.AssertActionQueued(t, queue, "subscribers", "unsubscribe-selected")
 	halogentest.AssertBulkBatch(t, queue, 3)
 	if count := unsubscribed(t, ctx); count != 0 {
@@ -124,7 +126,11 @@ func TestUnsubscribingAWholeListRunsOnTheQueueAChunkAtATime(t *testing.T) {
 		client.Attempt(job).AssertSucceeded()
 	}
 	halogentest.RunBatchFinally(t, ctx, batch, false)
-	client.Attempt(halogentest.QueuedRunFinish(t, queue, "subscribers")).AssertSucceeded()
+	finish := halogentest.QueuedRunFinish(t, queue, "subscribers")
+	client.Attempt(finish).AssertSucceeded()
+	// The queue hands the job out again where its worker died at the end.
+	client.Attempt(finish, queuetest.Number(2)).AssertSucceeded()
+	notifications.AssertSentTimes[*halogen.Notification](1)
 
 	if count := unsubscribed(t, ctx); count != 250 {
 		t.Errorf("the run left %d of 250 readers unsubscribed", count)
@@ -133,7 +139,7 @@ func TestUnsubscribingAWholeListRunsOnTheQueueAChunkAtATime(t *testing.T) {
 		t.Errorf("the run's events name %v readers, not 100, 99 and 50", told)
 	}
 	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleAdmin), func(n schema.Notification) bool {
-		return n.Title == "Unsubscribe: done for 249, skipped 1." && n.Status == schema.StatusWarning
+		return n.Title == "Unsubscribe: done for 249, skipped 1" && n.Status == schema.StatusWarning
 	})
 }
 
@@ -169,8 +175,8 @@ func TestAQueuedRunStopsOnceItsMemberLeavesTheTitle(t *testing.T) {
 
 // The admin cancels a run that went to the wrong list: the jobs that hadn't
 // started never run, and the notification counts their readers as not
-// attempted. The pages show the run with its progress until it ends, and
-// once more after, and only the admin who started it cancels it.
+// attempted. The pages show the run as cancelled until it ends, and how
+// it went after, and only the admin who started it cancels it.
 func TestAQueuedRunIsCancelledByTheMemberWhoStartedIt(t *testing.T) {
 	client := tests.New(t, laraveltest.Queue("database"))
 	ctx := client.Context()
@@ -185,7 +191,6 @@ func TestAQueuedRunIsCancelledByTheMemberWhoStartedIt(t *testing.T) {
 		AssertProp("queuedRuns.0.label", "Unsubscribe").
 		AssertProp("queuedRuns.0.records", 250).
 		AssertProp("queuedRuns.0.progress", 0).
-		AssertProp("queuedRuns.0.isFinished", false).
 		AssertProp("queuedRuns.0.isCancelled", false)
 	id := page.Prop[string]("queuedRuns.0.id")
 	cancel := "/admin/forge/queued-runs/" + id
@@ -195,16 +200,84 @@ func TestAQueuedRunIsCancelledByTheMemberWhoStartedIt(t *testing.T) {
 
 	tests.As(t, client, models.RoleModerator).Delete(cancel).AssertNotFound()
 	linh.WithoutRedirects().From(subscribersList).Delete(cancel).AssertRedirect(subscribersList)
-	linh.Get(subscribersList).AssertProp("queuedRuns.0.isCancelled", true)
+	linh.Get(subscribersList).
+		AssertProp("queuedRuns.0.isCancelled", true).
+		AssertPropMissing("queuedRuns.0.cancelUrl").
+		AssertPropMissing("queuedRuns.0.notification")
 
 	client.Command("queue:work --stop-when-empty").AssertSuccessful()
 	if count := unsubscribed(t, ctx); count != 0 {
 		t.Errorf("the cancelled run unsubscribed %d readers", count)
 	}
 	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleAdmin), func(n schema.Notification) bool {
-		return n.Title == "Unsubscribe: done for 0, skipped 250." && n.Body != nil && *n.Body == "250 not attempted: the run was cancelled."
+		return n.Title == "Unsubscribe: done for 0, skipped 250" && n.Body != nil && *n.Body == "250 not attempted: the run was cancelled."
 	})
-	// A cancelled run shows once more, then leaves the pages.
+	linh.Get(subscribersList).
+		AssertProp("queuedRuns.0.id", id).
+		AssertProp("queuedRuns.0.notification.title", "Unsubscribe: done for 0, skipped 250").
+		AssertPropMissing("queuedRuns.0.cancelUrl")
+	linh.WithoutRedirects().From(subscribersList).Delete(cancel).AssertRedirect(subscribersList)
+}
+
+// A moderator leaves The Forge while their run waits on the queue, so its job
+// fails, and once they are back, their pages tell them so for a minute, in the
+// words of their notifications.
+func TestAQueuedRunThatFailedSaysSoForAMinute(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	queue, notifications := queuetest.New(client), notificationtest.New(client)
+	member := tests.Hire(t, ctx, models.RoleModerator, "lan.pham@example.com")
+	moderator := tests.AsUser(client.NewBrowser(), member)
+	halogentest.CallBulkAction(moderator.From(subscribersList), subscribersList, "unsubscribe-selected", closedList(t, ctx, 2), nil).
+		AssertRedirect(subscribersList)
+	client.Freeze()
+
+	batch := halogentest.QueuedRun(t, queue, "subscribers")
+	forge := tests.Forge(t, ctx)
+	if _, err := model.Detach(ctx, member, forge); err != nil {
+		t.Fatal(err)
+	}
+	client.Attempt(batch.Jobs[0]).AssertFailed()
+	if err := model.Attach(ctx, member, forge); err != nil {
+		t.Fatal(err)
+	}
+	halogentest.RunBatchFinally(t, ctx, batch, false)
+	moderator.Get(subscribersList).
+		AssertProp("queuedRuns.0.label", "Unsubscribe").
+		AssertPropMissing("queuedRuns.0.progress").
+		AssertPropMissing("queuedRuns.0.notification")
+
+	client.Attempt(halogentest.QueuedRunFinish(t, queue, "subscribers")).AssertSucceeded()
+	var stored schema.Notification
+	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, member, func(n schema.Notification) bool {
+		stored = n
+		return true
+	})
+	if stored.Title != "Unsubscribe: done for 0, skipped 2" || stored.Status == schema.StatusSuccess {
+		t.Errorf("the notifications tell of the failed run with %+v", stored)
+	}
+	for range 2 {
+		if runs := moderator.Get(subscribersList).Prop[[]schema.QueuedRun]("queuedRuns"); len(runs) != 1 || !reflect.DeepEqual(runs[0].Notification, &stored) {
+			t.Errorf("the pages show the runs %+v, not the notification %+v", runs, stored)
+		}
+	}
+	client.Travel(59 * time.Second)
+	moderator.Get(subscribersList).AssertPropCount("queuedRuns", 1)
+	client.Travel(time.Second)
+	moderator.Get(subscribersList).AssertProp("queuedRuns", []any{})
+}
+
+func TestAQueuedRunIsFollowedUnderItsTitleAndLeavesWithoutAWordAfterFiveMinutes(t *testing.T) {
+	client := tests.New(t)
+	queuetest.New(client)
+	linh := tests.As(t, client, models.RoleAdmin)
+	halogentest.CallBulkAction(linh.From(subscribersList), subscribersList, "unsubscribe-selected", closedList(t, client.Context(), 2), nil).
+		AssertRedirect(subscribersList)
+	client.Freeze()
+
+	linh.Get(subscribersList).AssertPropCount("queuedRuns", 1)
+	linh.Get("/admin/anvil/subscribers").AssertProp("queuedRuns", []any{})
+	client.Travel(5 * time.Minute)
 	linh.Get(subscribersList).AssertProp("queuedRuns", []any{})
 }
 
@@ -259,8 +332,16 @@ func TestTheViewPageSendsTheIssueToTheSubscribedReadersOnce(t *testing.T) {
 	view := issues + strconv.FormatInt(ready.ID, 10)
 	sent := mailtest.New(client)
 	notifications := notificationtest.New(client)
+	broadcasts := broadcasttest.New(client)
 	events := eventtest.New(client, eventtest.Only(halogen.ActionRan{}, halogen.BulkActionRan{}))
 	linh := tests.As(t, client, models.RoleAdmin)
+
+	reach := func() []schema.Stat {
+		return halogentest.StatsOverviewData[widgets.IssueReach](t, linh.Get(view).AssertOK()).Stats
+	}
+	if got := reach(); len(got) != 0 {
+		t.Errorf("the page of an issue that isn't sent shows %+v", got)
+	}
 
 	page := linh.Get(view).AssertOK().
 		AssertProp("headerActions.1.name", "send-issue").
@@ -270,9 +351,11 @@ func TestTheViewPageSendsTheIssueToTheSubscribedReadersOnce(t *testing.T) {
 
 	halogentest.CallAction(linh.From(view), view, "send-issue", nil).
 		AssertRedirect(view).
-		AssertFlash("toasts.0.title", "Send is running in the background.")
+		AssertProp("queuedRuns.0.label", "Send").
+		AssertProp("queuedRuns.0.notification.title", fmt.Sprintf("Sent to %d readers", readers)).
+		AssertPropMissing("queuedRuns.0.progress")
 	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleAdmin), func(n schema.Notification) bool {
-		return n.Title == fmt.Sprintf("Sent to %d readers.", readers) && n.Status == schema.StatusSuccess
+		return n.Title == fmt.Sprintf("Sent to %d readers", readers) && n.Status == schema.StatusSuccess
 	})
 	// The run on the queue is the issue's own, as a send during the request.
 	halogentest.AssertActionEvent(t, events, func(e halogen.ActionRan) bool {
@@ -297,6 +380,23 @@ func TestTheViewPageSendsTheIssueToTheSubscribedReadersOnce(t *testing.T) {
 	}
 	if issue.Status != models.IssueStatusSent || issue.SentAt == nil {
 		t.Errorf("the issue is %s, sent at %v", issue.Status, issue.SentAt)
+	}
+	// The list and the issue's page follow each percent of the send, by the
+	// issue's ID alone, on the title's channel.
+	if issue.Reached == nil || issue.Readers == nil || int(*issue.Reached) != readers || int(*issue.Readers) != readers {
+		t.Errorf("the send reached %v of %v readers, not %d", issue.Reached, issue.Readers, readers)
+	}
+	percents := broadcasts.Named("IssueReachedReaders")
+	if len(percents) != 100 {
+		t.Errorf("the send of %d readers announces itself %d times", readers, len(percents))
+	}
+	for _, percent := range percents {
+		if len(percent.Channels) != 1 || percent.Channels[0].String() != "private-issues.forge" || percent.Payload()["issue"] != float64(ready.ID) {
+			t.Errorf("a percent of the send goes out on %v with %v", percent.Channels, percent.Payload())
+		}
+	}
+	if got := reach(); len(got) != 1 || got[0].Label != "Readers reached" || string(got[0].Value) != strconv.Itoa(readers) || got[0].Progress == nil || string(got[0].Progress.MaxValue) != strconv.Itoa(readers) {
+		t.Errorf("the issue's page shows %+v", got)
 	}
 
 	// A sent issue goes out once.
@@ -386,10 +486,10 @@ func TestPendingReadersAreRemindedOnTheQueueOneReminderAtATime(t *testing.T) {
 	}
 
 	remind().
-		AssertFlash("toasts.0.title", "Remind pending readers is running in the background.").
-		AssertFlash("toasts.0.status", "info")
+		AssertProp("queuedRuns.0.label", "Remind pending readers").
+		AssertProp("queuedRuns.0.records", 0)
 	remind().
-		AssertFlash("toasts.0.title", "Remind pending readers is running already.").
+		AssertFlash("toasts.0.title", "Remind pending readers is running already").
 		AssertFlash("toasts.0.status", "warning")
 	halogentest.AssertActionQueued(t, queue, "subscribers", "remind-pending-readers")
 	if batches := queue.Batches(); len(batches) != 1 || batches[0].Queue != "mail" {
@@ -408,10 +508,10 @@ func TestPendingReadersAreRemindedOnTheQueueOneReminderAtATime(t *testing.T) {
 		return message.Subject == "Confirm your subscription to The Forge"
 	})
 	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleAdmin), func(n schema.Notification) bool {
-		return n.Title == fmt.Sprintf("%d pending readers were reminded.", pending) && n.Status == schema.StatusSuccess
+		return n.Title == fmt.Sprintf("%d pending readers were reminded", pending) && n.Status == schema.StatusSuccess
 	})
 
-	remind().AssertFlash("toasts.0.title", "Remind pending readers is running in the background.")
+	remind().AssertPropMissing("queuedRuns.1.notification")
 	if batches := queue.Batches(); len(batches) != 2 {
 		t.Errorf("the next reminder queued %d batches in all", len(batches))
 	}

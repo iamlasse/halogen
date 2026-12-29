@@ -8,6 +8,7 @@ import parser from 'vue-eslint-parser';
 // templates alone: their text and their class attributes, as oxlint lints a script's (D17). The rules that oxlint runs
 // stay off here.
 export default [
+    { ignores: ['**/*.{js,ts}'] },
     {
         files: ['src/**/*.vue'],
         languageOptions: { parser, parserOptions: { parser: typescript, sourceType: 'module' } },
@@ -44,19 +45,6 @@ export default [
                     ],
                     restrict: [
                         {
-                            pattern: '-\\[[^\\]]+\\](?:/[^:\\s]+)?!?$',
-                            message:
-                                "Name the value as a token of core's `css/tokens.css` instead of an arbitrary value.",
-                        },
-                        {
-                            pattern: '(?:^|:)\\[[a-z-]+:[^\\]]+\\]!?$',
-                            message: "Write the property as a utility of core's CSS instead of an arbitrary property.",
-                        },
-                        {
-                            pattern: '(?:^|:)-?(?:top|bottom)-[0-9]{2}!?$',
-                            message: "Name the offset as a token of core's `css/tokens.css`.",
-                        },
-                        {
                             pattern: '(?:^|[:-])data-selected[:/]',
                             message:
                                 "UI SDK's state attributes are empty strings, which `data-selected:` never matches: write `data-[selected]:`.",
@@ -67,9 +55,9 @@ export default [
         },
     },
     {
-        // The primitives copy the class strings of the React renderer's, which are shadcn's registry files.
-        files: ['src/components/ui/**'],
-        rules: { 'better-tailwindcss/no-restricted-classes': 'off' },
+        // The registry's files keep its classes and its words.
+        files: ['src/components/ui/**/*.vue'],
+        rules: { 'better-tailwindcss/no-restricted-classes': 'off', 'vue/no-bare-strings-in-template': 'off' },
     },
     ...oxlint.buildFromOxlintConfigFile('./.oxlintrc.json'),
 ];

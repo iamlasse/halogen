@@ -3,15 +3,17 @@ package halogen
 import (
 	"context"
 	"errors"
+	"net/http"
 	"reflect"
+	"slices"
 	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 )
@@ -41,11 +43,8 @@ func (r *resource) bootTrash(probe *bind.Probe) []error {
 		if r.policy.restore == nil || r.policy.forceDelete == nil {
 			problems = append(problems, errors.New("SoftDeletes needs both Restore and ForceDelete on its policy"))
 		}
-		if r.nested != nil {
-			problems = append(problems, errors.New("a nested resource cannot use SoftDeletes"))
-		}
 	}
-	for _, filter := range r.list.Schema.Filters {
+	for _, filter := range r.resolved.list.Schema.Filters {
 		if filter.Component == "TrashedFilter" {
 			if !r.hasSoftDeletes() {
 				problems = append(problems, errors.New("TrashedFilter needs SoftDeletes on its resource"))
@@ -54,7 +53,7 @@ func (r *resource) bootTrash(probe *bind.Probe) []error {
 		}
 	}
 	for place := range places {
-		for _, a := range bind.Actions(r.actions.bound[place]) {
+		for _, a := range bind.Actions(r.resolved.actions.bound[place]) {
 			switch a.Builtin {
 			case bind.BuiltinDelete:
 				if r.hasSoftDeletes() {
@@ -71,10 +70,29 @@ func (r *resource) bootTrash(probe *bind.Probe) []error {
 	return problems
 }
 
+// A relation manager lists none of the trash, which stays on the nested resource's own list.
+func (r *resource) withoutTrashedFilter() {
+	name := r.trash.filter
+	r.trash.filter = ""
+	r.resolved.list.Filters = slices.DeleteFunc(slices.Clone(r.resolved.list.Filters), func(filter bind.Filter) bool { return filter.Name == name })
+}
+
+func withoutTrashedFilters(filters []schema.Filter) []schema.Filter {
+	return slices.DeleteFunc(slices.Clone(filters), func(filter schema.Filter) bool { return filter.Component == "TrashedFilter" })
+}
+
 func (r *resource) hasSoftDeletes() bool { return r.trash.field != nil }
 
 func (r *resource) isTrashed(record any) bool {
 	return r.hasSoftDeletes() && !reflect.ValueOf(record).Elem().FieldByIndex(r.trash.index).IsNil()
+}
+
+// outsideTrash refuses what lives under record, a nested resource and its record pages, while record is in the trash.
+func (r *resource) outsideTrash(record any) error {
+	if r.isTrashed(record) {
+		return web.Errorf(http.StatusNotFound, "Not Found")
+	}
+	return nil
 }
 
 func (r *resource) untrashed(q rows.Rows) rows.Rows {
@@ -82,6 +100,54 @@ func (r *resource) untrashed(q rows.Rows) rows.Rows {
 		return q.WhereNull(r.trash.column)
 	}
 	return q
+}
+
+// keepShown leaves in records, for each of relations, the related records that the list shows, as shownRows returns
+// them. The framework constrains a load by the related model's type alone, which a list, whose columns name their
+// relationships, doesn't have.
+func (r *resource) keepShown(ctx context.Context, records []any, relations []string) error {
+	panel, _ := ctx.Value(panelKey{}).(*panel)
+	if panel == nil || len(records) == 0 {
+		return nil
+	}
+	for _, name := range relations {
+		relation, err := bind.RelationNamed(r.model.Type(), name)
+		if err != nil {
+			return err
+		}
+		related, ok := panel.resourceOf(bind.RecordOf(relation.Related))
+		if !ok {
+			continue
+		}
+		fields := make([]reflect.Value, len(records))
+		for i, record := range records {
+			fields[i] = reflect.ValueOf(record).Elem().FieldByIndex(relation.Index)
+		}
+		if relation.Kind != "belongs_to" && related.hasSoftDeletes() {
+			if err := keepRelated(fields, func(items []any) ([]bool, error) { return outOfTrash(related, relation.Related, items), nil }); err != nil {
+				return err
+			}
+		}
+		if countsTenants(related, r.spansTenants()) {
+			own := ofCurrentTenant(ctx, related, related.model.Query())
+			if err := keepRelated(fields, func(items []any) ([]bool, error) { return related.among(ctx, own, items) }); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func outOfTrash(related *resource, element reflect.Type, items []any) []bool {
+	fields := db.Fields(element)
+	deletedAt := fields[slices.IndexFunc(fields, func(field db.Field) bool { return field.Column == related.trash.column })]
+	kept := make([]bool, len(items))
+	for i, item := range items {
+		kept[i] = deletedAt.Value(reflect.Indirect(reflect.ValueOf(item))).IsNil()
+	}
+
+	return kept
 }
 
 func (r *resource) trashScope(ctx context.Context, query schema.TableQuery) rows.Rows {
@@ -101,22 +167,23 @@ func (r *resource) trashScope(ctx context.Context, query schema.TableQuery) rows
 // resource's scope.
 func (r *resource) listScope(ctx context.Context, query schema.TableQuery) rows.Rows {
 	scoped := r.trashScope(ctx, query)
-	if r.lens == nil || r.lens.query == nil {
+	if r.lens == nil {
 		return scoped
 	}
 
-	return r.lens.query(ctx, scoped)
+	return r.lens.narrowed.Apply(ctx, scoped)
 }
 
 func (r *resource) deleteRecord(ctx context.Context, record any) error {
-	if r.records != nil {
-		return r.deleteStored(ctx, record)
-	}
+	return r.records.deleteRecord(ctx, r, record)
+}
+
+func (tableRecords) deleteRecord(ctx context.Context, r *resource, record any) error {
 	if r.isTrashed(record) {
 		return auth.Allow(false)
 	}
-	if r.replacedDelete != nil {
-		return r.replacedDelete(ctx, record)
+	if r.lifecycle.replacedDelete != nil {
+		return r.lifecycle.replacedDelete(ctx, record)
 	}
 
 	return r.deleteModel(ctx, record)
@@ -126,7 +193,7 @@ func (r *resource) deleteModel(ctx context.Context, record any) error {
 	if !r.hasSoftDeletes() {
 		return r.model.Delete(ctx, record)
 	}
-	return r.model.Update(ctx, record, db.Values{r.trash.column: date.Now(ctx).UTC().Truncate(db.From(ctx).TimePrecision())})
+	return r.model.Update(ctx, record, db.Values{r.trash.column: dialect.Now(ctx)})
 }
 
 func (r *resource) authorizeRestore(ctx context.Context, record any) error {
@@ -154,21 +221,32 @@ func (r *resource) restore(ctx context.Context, record any) error {
 	if err = r.model.Update(ctx, record, db.Values{r.trash.column: nil}); err != nil {
 		return err
 	}
-	return dispatchWrite(ctx, RecordUpdated{Panel: panelOf(ctx), Resource: r.labels.Slug, Key: key, Actor: auth.ID(ctx)})
+	title, err := r.reportedTitle(ctx, record)
+	if err != nil {
+		return err
+	}
+	return dispatchWrite(loggedAs(r.logged(ctx), string(bind.BuiltinRestore), ""), RecordUpdated{Panel: panelOf(ctx), Resource: r.labels.Slug, Key: key, Title: title, Actor: auth.ID(ctx)})
 }
 
 func (r *resource) forceDelete(ctx context.Context, record any) error {
 	if err := r.authorizeForceDelete(ctx, record); err != nil {
 		return err
 	}
+	files, err := r.recordFiles(ctx, record)
+	if err != nil {
+		return err
+	}
 	deleted, err := r.deletedEvent(ctx, record)
 	if err != nil {
 		return err
 	}
-	if err = r.model.Delete(ctx, record); err != nil {
+	if err = inUse(ctx, r.model.Delete(ctx, record)); err != nil {
 		return err
 	}
-	return dispatchWrite(ctx, deleted)
+	if err = files.deleteAfterCommit(r.logged(ctx), deleted); err != nil {
+		return err
+	}
+	return dispatchWrite(loggedAs(r.logged(ctx), string(bind.BuiltinForceDelete), ""), deleted)
 }
 
 func (pg *resourcePages) recoverRecord(r *web.Request, a *bind.Action, record any) *web.Response {
@@ -182,21 +260,32 @@ func (pg *resourcePages) recoverRecord(r *web.Request, a *bind.Action, record an
 	if err != nil {
 		return pg.actionFailed(r, err)
 	}
+	message := "resources.notifications.restored"
 	if a.Builtin == bind.BuiltinForceDelete {
-		NewNotification(pg.panel.trans(r, "resources.force_deleted", nil)).Status(schema.StatusSuccess).send(r)
+		message = "resources.notifications.force_deleted"
+	}
+	toast, err := pg.recordToast(r, message, record)
+	if err != nil {
+		return web.Fail(err)
+	}
+	toast.send(r)
+	if a.Builtin == bind.BuiltinForceDelete {
 		return pg.leaveRecord(r)
 	}
-	NewNotification(pg.panel.trans(r, "resources.restored", nil)).Status(schema.StatusSuccess).send(r)
 	return web.Back()
 }
 
 func (pg *resourcePages) runRecovery(ctx context.Context, a *bind.Action, record any, batch string) error {
 	before := snapshotOf(pg.resource, record)
+	running := ctx
+	if batch != "" {
+		running = loggedAs(ctx, "", batch)
+	}
 	var err error
 	if a.Builtin == bind.BuiltinRestore {
-		err = pg.resource.restore(ctx, record)
+		err = pg.resource.restore(running, record)
 	} else {
-		err = pg.resource.forceDelete(ctx, record)
+		err = pg.resource.forceDelete(running, record)
 	}
 	if err != nil {
 		return err

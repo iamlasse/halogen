@@ -47,7 +47,7 @@ func (pg *resourcePages) columnOptions(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	page, err := col.Relationship.Page(r, related.scoped(r), optionsQueryOf(r).Search, r.Page(optionsLimit))
+	page, err := col.Relationship.Page(r, related.offered(r, optionsQueryOf(r).Search), r.Page(optionsLimit))
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -55,7 +55,7 @@ func (pg *resourcePages) columnOptions(r *web.Request) *web.Response {
 }
 
 func (r *resource) cellRelationships(ctx context.Context) (map[string]bind.Editable, error) {
-	if len(r.list.Editable) == 0 {
+	if len(r.resolved.list.Editable) == 0 {
 		return nil, nil
 	}
 	table, err := r.tableFor(ctx)
@@ -118,6 +118,9 @@ func (pg *resourcePages) labelCells(r *web.Request, records schema.Records) erro
 }
 
 func hasEditableCells(table schema.Table) bool {
+	if table.Board != nil || table.Calendar != nil && table.Calendar.WithoutMoves == nil {
+		return true
+	}
 	for _, column := range table.Columns {
 		switch column.Component {
 		case "SelectColumn", "ToggleColumn", "CheckboxColumn", "TextInputColumn":

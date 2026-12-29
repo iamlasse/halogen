@@ -17,12 +17,17 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"go.laravel.com/auth"
 	"go.laravel.com/config"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/mailtest"
 	"go.laravel.com/webtest"
+	"halogenhq.dev/halogen/internal/authenticator"
 	"halogenhq.dev/halogen/internal/contract"
+	"halogenhq.dev/halogen/internal/icons"
 )
 
 // The name under which a case accepts a difference of Go's on purpose.
@@ -69,7 +74,7 @@ func ReadHTTPCases(t testing.TB, directory string) *HTTPCases {
 			return fmt.Errorf("the case %s isn't one: %w", name, err)
 		}
 		for i, step := range c.Steps {
-			for _, accepted := range []*accepted{step.Response.Rust, step.Response.Go} {
+			for _, accepted := range []*accepted{step.Response.Rust, step.Response.Go, step.Response.PHP} {
 				if accepted != nil && strings.TrimSpace(accepted.Note) == "" {
 					return fmt.Errorf("the case %s, step %d, accepts a difference without a note", name, i+1)
 				}
@@ -242,6 +247,12 @@ func (c *HTTPCase) Check(client *laraveltest.Client, actAs ActAs) error {
 	root := origin(config.From(client.Context()).App.URL)
 	browsers := map[string]*webtest.Client{}
 	last, renderer, captured := &contract.Page{}, "", map[string]any{}
+	device := passkeyDevice{appURL: config.From(client.Context()).App.URL}
+	var answered jsontext.Value
+	var emails *mailtest.Fake
+	if slices.ContainsFunc(c.c.Steps, func(step step) bool { return step.Response.ResetLink != nil || step.Response.VerificationLink != nil }) {
+		emails = mailtest.New(client)
+	}
 	for i, step := range c.c.Steps {
 		at := fmt.Sprintf("the case %s, step %d", c.name, i+1)
 		persona := cmpOr(step.Request.Persona, c.c.Persona)
@@ -254,12 +265,22 @@ func (c *HTTPCase) Check(client *laraveltest.Client, actAs ActAs) error {
 			// Again at each step, since a login reads its user as the steps before it left them.
 			browser = actAs(browser, persona)
 		}
-		request, err := step.Request.build(root, last, renderer, captured)
+		credential, err := device.answer(step.Request.Passkey, answered)
+		if err != nil {
+			return fmt.Errorf("%s: %w", at, err)
+		}
+		request, err := step.Request.build(root, last, renderer, captured, credential)
 		if err != nil {
 			return fmt.Errorf("%s: %w", at, err)
 		}
 		if !step.Request.FollowRedirects {
 			browser = browser.WithoutRedirects()
+		}
+		if step.Request.Travel > 0 {
+			client.Travel(time.Duration(step.Request.Travel) * time.Second)
+		}
+		if step.Request.IP != "" {
+			browser = browser.WithIP(step.Request.IP)
 		}
 		response := browser.Do(request)
 		expected, err := step.Response.expected()
@@ -267,6 +288,20 @@ func (c *HTTPCase) Check(client *laraveltest.Client, actAs ActAs) error {
 			return fmt.Errorf("%s: %w", at, err)
 		}
 		problems, shown := expected.check(&step.Request, response, captured)
+		if expected.ResetLink != nil {
+			if sent := emails.Queued[auth.ResetPasswordEmail](); len(sent) > 0 {
+				capture(expected.ResetLink, sent[len(sent)-1].Mailable.URL, captured)
+			} else {
+				problems = append(problems, "no password reset email was queued")
+			}
+		}
+		if expected.VerificationLink != nil {
+			if sent := emails.Queued[auth.VerificationEmail](); len(sent) > 0 {
+				capture(expected.VerificationLink, sent[len(sent)-1].Mailable.URL, captured)
+			} else {
+				problems = append(problems, "no verification email was queued")
+			}
+		}
 		if len(problems) > 0 {
 			return fmt.Errorf("%s (%s):\n  %s", at, c.c.Description, strings.Join(problems, "\n  "))
 		}
@@ -276,9 +311,46 @@ func (c *HTTPCase) Check(client *laraveltest.Client, actAs ActAs) error {
 		if script := rendererScript.FindStringSubmatch(response.Body); script != nil {
 			renderer = script[1]
 		}
+		answered = nil
+		if body := jsontext.Value(response.Body); body.IsValid() {
+			answered = body
+		}
 	}
 
 	return nil
+}
+
+// The case's one passkey, which the authenticator makes and then signs with, its counter growing with each use.
+type passkeyDevice struct {
+	appURL  string
+	device  *authenticator.Authenticator
+	counter uint32
+}
+
+// The credential of the ceremony that options, the step before's answer, asks for, into the body's credential.
+func (d *passkeyDevice) answer(ceremony string, options jsontext.Value) (string, error) {
+	if ceremony == "" {
+		return "", nil
+	}
+	if options == nil {
+		return "", fmt.Errorf("answers a passkey's ceremony after a step that answered no JSON")
+	}
+	if d.device == nil {
+		device, err := authenticator.New([]byte("halogen-fake-authenticator"), d.appURL)
+		if err != nil {
+			return "", err
+		}
+		d.device = device
+	}
+	switch ceremony {
+	case "create":
+		return d.device.Create(options)
+	case "get":
+		d.counter++
+		return d.device.Get(options, d.counter)
+	}
+
+	return "", fmt.Errorf("answers the passkey ceremony %q, which is neither create nor get", ceremony)
 }
 
 // A path goes to APP_URL's origin, as laravel-rust's test client sends it.
@@ -330,9 +402,13 @@ type request struct {
 	Query   map[string]any    `json:"query"`
 	Headers map[string]string `json:"headers"`
 	// From is the page the request is sent from, its Referer, where a redirect back leads.
-	From string         `json:"from"`
-	JSON jsontext.Value `json:"json"`
-	Form map[string]any `json:"form"`
+	From string `json:"from"`
+	// IP is the address that the request comes from, instead of the test client's.
+	IP string `json:"ip"`
+	// Travel is the seconds that pass before the request, by the application's clock.
+	Travel int            `json:"travel"`
+	JSON   jsontext.Value `json:"json"`
+	Form   map[string]any `json:"form"`
 	// Body is sent as it is, of the Content-Type that Headers names.
 	Body  string          `json:"body"`
 	Files map[string]file `json:"files"`
@@ -344,6 +420,8 @@ type request struct {
 	KeepsOnceProps  bool     `json:"keepsOnceProps"`
 	Partial         *partial `json:"partial"`
 	FollowRedirects bool     `json:"followRedirects"`
+	// Passkey is the ceremony, create or get, that the case's authenticator answers into the body's credential.
+	Passkey string `json:"passkey"`
 }
 
 type partial struct {
@@ -370,7 +448,7 @@ func text(value any) string {
 // Every language serves the bundle of the renderer that draws a page at the same path.
 var rendererScript = regexp.MustCompile(`/vendor/halogen-([^/"]+)/app\.js`)
 
-func (r *request) build(root string, last *contract.Page, renderer string, captured map[string]any) (*http.Request, error) {
+func (r *request) build(root string, last *contract.Page, renderer string, captured map[string]any, credential string) (*http.Request, error) {
 	if renderer == "" && strings.Contains(r.Path, "{renderer}") {
 		return nil, fmt.Errorf("a renderer's file before any page: start the case with a full visit")
 	}
@@ -386,12 +464,29 @@ func (r *request) build(root string, last *contract.Page, renderer string, captu
 	contentType := ""
 	switch {
 	case r.JSON != nil:
-		body.WriteString(filledJSON(string(r.JSON), captured))
+		filled := filledJSON(string(r.JSON), captured)
+		if credential != "" {
+			var fields map[string]jsontext.Value
+			if err := json.Unmarshal([]byte(filled), &fields); err != nil {
+				return nil, err
+			}
+			answer, err := json.Marshal(credential)
+			if err != nil {
+				return nil, err
+			}
+			fields["credential"] = answer
+			sent, err := json.Marshal(fields)
+			if err != nil {
+				return nil, err
+			}
+			filled = string(sent)
+		}
+		body.WriteString(filled)
 		contentType = "application/json"
 	case len(r.Files) > 0:
 		form := multipart.NewWriter(&body)
 		for _, key := range slices.Sorted(maps.Keys(r.Form)) {
-			if err := form.WriteField(key, text(r.Form[key])); err != nil {
+			if err := form.WriteField(key, filled(text(r.Form[key]), captured)); err != nil {
 				return nil, err
 			}
 		}
@@ -416,7 +511,7 @@ func (r *request) build(root string, last *contract.Page, renderer string, captu
 	case r.Form != nil:
 		values := url.Values{}
 		for key, value := range r.Form {
-			values.Set(key, text(value))
+			values.Set(key, filled(text(value), captured))
 		}
 		body.WriteString(values.Encode())
 		contentType = "application/x-www-form-urlencoded"
@@ -470,15 +565,21 @@ func (r *request) build(root string, last *contract.Page, renderer string, captu
 type expected struct {
 	Status    int            `json:"status"`
 	Headers   map[string]any `json:"headers,omitzero"`
-	Redirect  *string        `json:"redirect,omitzero"`
+	Redirect  any            `json:"redirect,omitzero"`
 	Component *string        `json:"component,omitzero"`
 	Props     jsontext.Value `json:"props,omitzero"`
 	Flash     jsontext.Value `json:"flash,omitzero"`
 	Errors    jsontext.Value `json:"errors,omitzero"`
 	JSON      jsontext.Value `json:"json,omitzero"`
+	Body      *string        `json:"body,omitzero"`
 	Stream    jsontext.Value `json:"stream,omitzero"`
-	Rust      *accepted      `json:"rust,omitzero"`
-	Go        *accepted      `json:"go,omitzero"`
+	// ResetLink keeps the URL of the case's last password reset email.
+	ResetLink map[string]any `json:"resetLink,omitzero"`
+	// VerificationLink keeps the URL of the case's last verification email.
+	VerificationLink map[string]any `json:"verificationLink,omitzero"`
+	Rust             *accepted      `json:"rust,omitzero"`
+	Go               *accepted      `json:"go,omitzero"`
+	PHP              *accepted      `json:"php,omitzero"`
 }
 
 type accepted struct {
@@ -491,7 +592,7 @@ func (e expected) expected() (expected, error) {
 		return e, nil
 	}
 	shared := e
-	shared.Rust, shared.Go = nil, nil
+	shared.Rust, shared.Go, shared.PHP = nil, nil, nil
 	data, err := json.Marshal(shared)
 	if err != nil {
 		return e, err
@@ -515,6 +616,25 @@ func (e expected) expected() (expected, error) {
 	}
 
 	return replaced, nil
+}
+
+// A renderer draws an icon from the drawing that comes with its name, and from nowhere else.
+func checkDrawings(answer any, what string, problems *[]string) {
+	if undrawn := icons.Undrawn(answer); len(undrawn) > 0 {
+		*problems = append(*problems, fmt.Sprintf("the %s names icons without their drawings: %v", what, undrawn))
+	}
+}
+
+func readRedirect(location string) map[string]any {
+	address, query, _ := strings.Cut(location, "?")
+	parameters := map[string]any{}
+	if parsed, err := url.ParseQuery(query); err == nil {
+		for name := range parsed {
+			parameters[name] = parsed.Get(name)
+		}
+	}
+
+	return map[string]any{"url": address, "query": parameters}
 }
 
 func (e expected) check(r *request, response *webtest.Response, captured map[string]any) ([]string, *contract.Page) {
@@ -543,15 +663,20 @@ func (e expected) check(r *request, response *webtest.Response, captured map[str
 			capture(want, response.Header.Get(name), captured)
 		}
 	}
-	if e.Redirect != nil {
+	switch want := e.Redirect.(type) {
+	case string:
 		location := response.Header.Get("Location")
 		relative := location
 		if parsed, err := url.Parse(location); err == nil && parsed.IsAbs() {
 			relative = parsed.RequestURI()
 		}
-		if relative != *e.Redirect && location != *e.Redirect {
-			problems = append(problems, fmt.Sprintf("the redirect is to %q, not %q", location, *e.Redirect))
+		if relative != want && location != want {
+			problems = append(problems, fmt.Sprintf("the redirect is to %q, not %q", location, want))
 		}
+	case map[string]any:
+		location := readRedirect(response.Header.Get("Location"))
+		match(want, location, "redirect", &problems)
+		capture(want, location, captured)
 	}
 	if e.JSON != nil {
 		want, _ := contract.Decode(e.JSON)
@@ -559,9 +684,13 @@ func (e expected) check(r *request, response *webtest.Response, captured map[str
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("the body isn't JSON: %s", response.Body))
 		} else {
+			checkDrawings(body, "json", &problems)
 			match(want, body, "json", &problems)
 			capture(want, body, captured)
 		}
+	}
+	if e.Body != nil && response.Body != *e.Body {
+		problems = append(problems, fmt.Sprintf("the body is %q, not %q", response.Body, *e.Body))
 	}
 	if e.Stream != nil {
 		problems = append(problems, e.checkStream(response.Body, captured)...)
@@ -578,6 +707,9 @@ func (e expected) check(r *request, response *webtest.Response, captured map[str
 		problems = append(problems, fmt.Sprintf("the component is %s, not %s", p.Component, *e.Component))
 	}
 	problems = append(problems, contract.CheckPage(p, r.Partial != nil)...)
+	if shown, err := contract.Decode([]byte(contract.Encode([]any{p.Props, p.Flash}))); err == nil {
+		checkDrawings(shown, "page", &problems)
+	}
 	errors := p.Props["errors"]
 	delete(p.Props, "errors")
 	if errors == nil {

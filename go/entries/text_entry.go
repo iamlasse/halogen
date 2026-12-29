@@ -12,6 +12,7 @@ import (
 	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/richtext"
 	"halogenhq.dev/halogen/internal/textformat"
+	"halogenhq.dev/halogen/richcontent"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -26,10 +27,29 @@ type TextEntry struct {
 
 	iconColor    schema.Color
 	iconPosition schema.IconPosition
+	icons        []schema.ValueIcon
 	withoutWrap  bool
 	translatable bool
 	// The disk of the HTML's images, or nil to leave their sources as stored.
 	attachments *files.Storage
+	// What the HTML keeps beside the editor's defaults, or nil for no custom block.
+	rules *richtext.Rules
+	peek  *bind.Peek
+	// The model whose records give the amount its currency, and what gives it.
+	currencyOf reflect.Type
+	currency   func(record any) string
+}
+
+// MoneyFunc shows the number as an amount of the currency that currency
+// returns for the record, an ISO 4217 code such as "JPY", as
+// table.TextColumn's does:
+//
+//	entries.NewTextEntry(&o.Total).MoneyFunc(func(o *models.Order) string { return o.Currency })
+func (e *TextEntry) MoneyFunc[M any](currency func(record *M) string) *TextEntry {
+	e.currencyOf, e.currency = reflect.TypeFor[M](), textformat.CurrencyOf(currency)
+	textformat.Number(&e.formatter)
+
+	return e
 }
 
 // Translatable shows a translatable column's value in the page's content
@@ -62,9 +82,15 @@ func newTextEntry() *TextEntry {
 // of the probe:
 //
 //	entries.NewTextEntry(&p.Title)
+//
+// field may point into the record of a relationship to one, one level deep,
+// as in entries.NewTextEntry(&p.Author.Name): the entry shows the related
+// record's value and is named after both, author__name. The View page loads
+// the relationship with the record, so a form holds no such entry.
+// [NewRelationshipTextEntry] shows a column of a relationship to several.
 func NewTextEntry[V any](field *V) *TextEntry {
 	e := newTextEntry()
-	e.of(e, e, field)
+	e.of(e, e.bindEntry, field)
 
 	return e
 }
@@ -80,7 +106,7 @@ func NewTextEntry[V any](field *V) *TextEntry {
 //	entries.NewLoadedTextEntry("page_views", func(p *models.Post) int64 { return p.ID }, analytics.PageViews)
 func NewLoadedTextEntry[M any, K comparable, V any](name string, key func(record *M) K, load func(ctx context.Context, keys []K) (map[K]V, error)) *TextEntry {
 	e := newTextEntry()
-	ofLoaded(&e.entry, e, e, name, key, load)
+	ofLoaded(&e.entry, e, e.bindEntry, name, key, load)
 
 	return e
 }
@@ -93,25 +119,67 @@ func NewLoadedTextEntry[M any, K comparable, V any](name string, key func(record
 //	entries.NewRelatedTextEntry(&p.ReorderBelow)
 func NewRelatedTextEntry[V any](field *V) *TextEntry {
 	e := newTextEntry()
-	e.ofRelated(e, e, field)
+	e.ofRelated(e, e.bindEntry, field)
 
 	return e
 }
 
-// NewRelationshipTextEntry returns an entry of column of the record that
-// relation, a pointer to a relationship's field of the probe, relates to the
-// record, or of each record it relates, as a list. Its name is the
-// relationship's and the column's, joined by two underscores, and the View
-// page loads the relationship with the record. Its setters are checked
-// against the column's type, or a list of it for a relationship to several
-// records, so Bulleted needs one of those:
+// NewRelationshipTextEntry returns an entry of the list of the values of
+// column, a column of the records that relation, a pointer to the probe's
+// field of a relationship to several, relates to the record:
 //
-//	entries.NewRelationshipTextEntry(&p.Author, "name")
-func NewRelationshipTextEntry[R any](relation *R, column string) *TextEntry {
+//	entries.NewRelationshipTextEntry(&p.Tags, func(t *models.Tag) *string { return &t.Name })
+//
+// Its name is the relationship's and the column's, tags__name, and the View
+// page loads the relationship with the record, so a form holds none. Its
+// setters are checked against a list of the column's type. [NewTextEntry]
+// shows a column of a relationship to one record.
+func NewRelationshipTextEntry[R, V any](relation *[]R, column func(record *R) *V) *TextEntry {
 	e := newTextEntry()
-	e.ofRelationship(e, e, relation, column)
+	e.ofRelationship(e, e.bindEntry, relation)
+	e.relates(bind.RelatedBy(column))
 
 	return e
+}
+
+// Peek shows more of a relationship entry's related record in a card, which
+// hovering or focusing the value opens, and pressing it: the entries of the
+// infolist of its model's resource, outside its lazy sections. The card loads
+// as it first opens, as that resource's View page would: under its query and
+// its policy's View, without which the entry has no card, and with the entries
+// that the infolist shows the user. The relationship must relate one record,
+// and the related model must have a resource with an infolist, which the
+// panel's boot checks. The entry shows on the View page, so a form holds none:
+//
+//	entries.NewTextEntry(&o.Customer.Name).Peek()
+func (e *TextEntry) Peek() *TextEntry {
+	e.peek = &bind.Peek{}
+
+	return e
+}
+
+// PeekFunc is Peek with the entries of the infolist that choose names over
+// the related model's probe, in its order:
+//
+//	entries.NewTextEntry(&c.Post.Title).PeekFunc(func(p *models.Post) *entries.Peek {
+//		return entries.NewPeek(&p.Title, &p.Status, &p.Author.Name)
+//	})
+func (e *TextEntry) PeekFunc[M any](choose func(p *M) *Peek) *TextEntry {
+	e.peek = bind.PeekFuncOf(func(p *M) bind.PeekBinder { return choose(p) })
+
+	return e
+}
+
+func (e *TextEntry) bindPeek(probe *bind.Probe, place bind.EntryPlace, b bound) (*bind.RelatedPeek, error) {
+	what := "the " + b.entry.Name + " entry"
+	if e.source != sourceRelationship {
+		return nil, fmt.Errorf("%s shows no related record that Peek can open: name its column, as in NewTextEntry(&p.Author.Name), or drop Peek", what)
+	}
+	if !place.Infolist {
+		return nil, fmt.Errorf("%s's Peek applies on the View page: put it in the resource's Infolist, or drop Peek", what)
+	}
+
+	return e.peek.Bind(probe, *b.relation, what, b.entry.Name)
 }
 
 // NewCountTextEntry returns an entry of how many records relation, a
@@ -127,7 +195,7 @@ func NewRelationshipTextEntry[R any](relation *R, column string) *TextEntry {
 // resource doesn't let list them. An infolist alone holds it.
 func NewCountTextEntry[R any](relation *R) *TextEntry {
 	e := newTextEntry()
-	e.ofAggregate(e, e, relation, "count", "")
+	e.ofAggregate(e, e.bindEntry, relation, "count")
 
 	return e
 }
@@ -138,7 +206,7 @@ func NewCountTextEntry[R any](relation *R) *TextEntry {
 // them.
 func NewExistsTextEntry[R any](relation *R) *TextEntry {
 	e := newTextEntry()
-	e.ofAggregate(e, e, relation, "exists", "")
+	e.ofAggregate(e, e.bindEntry, relation, "exists")
 
 	return e
 }
@@ -147,9 +215,10 @@ func NewExistsTextEntry[R any](relation *R) *TextEntry {
 // that relation relates to the record, 0 when there are none, named after
 // the relationship, _sum_ and the column, held in the field tagged
 // model:"sum=meetups.price", as NewCountTextEntry counts them.
-func NewSumTextEntry[R any](relation *R, column string) *TextEntry {
+func NewSumTextEntry[T, R, V any](relation *T, column func(record *R) *V) *TextEntry {
 	e := newTextEntry()
-	e.ofAggregate(e, e, relation, "sum", column)
+	e.ofAggregate(e, e.bindEntry, relation, "sum")
+	e.relates(bind.RelatedBy(column))
 
 	return e
 }
@@ -159,9 +228,36 @@ func NewSumTextEntry[R any](relation *R, column string) *TextEntry {
 // has a value, named after the relationship, _avg_ and the column, held in
 // the field tagged model:"avg=meetups.price", as NewCountTextEntry counts
 // them.
-func NewAvgTextEntry[R any](relation *R, column string) *TextEntry {
+func NewAvgTextEntry[T, R, V any](relation *T, column func(record *R) *V) *TextEntry {
 	e := newTextEntry()
-	e.ofAggregate(e, e, relation, "avg", column)
+	e.ofAggregate(e, e.bindEntry, relation, "avg")
+	e.relates(bind.RelatedBy(column))
+
+	return e
+}
+
+// NewMaxTextEntry returns an entry of the largest value of column over the
+// records that relation relates to the record, or the placeholder when none
+// has a value, named after the relationship, _max_ and the column, held in
+// the field tagged model:"max=meetups.starts_at", as NewCountTextEntry counts
+// them.
+func NewMaxTextEntry[T, R, V any](relation *T, column func(record *R) *V) *TextEntry {
+	e := newTextEntry()
+	e.ofAggregate(e, e.bindEntry, relation, "max")
+	e.relates(bind.RelatedBy(column))
+
+	return e
+}
+
+// NewMinTextEntry returns an entry of the smallest value of column over the
+// records that relation relates to the record, or the placeholder when none
+// has a value, named after the relationship, _min_ and the column, held in
+// the field tagged model:"min=meetups.starts_at", as NewCountTextEntry counts
+// them.
+func NewMinTextEntry[T, R, V any](relation *T, column func(record *R) *V) *TextEntry {
+	e := newTextEntry()
+	e.ofAggregate(e, e.bindEntry, relation, "min")
+	e.relates(bind.RelatedBy(column))
 
 	return e
 }
@@ -175,7 +271,7 @@ func NewAvgTextEntry[R any](relation *R, column string) *TextEntry {
 //	entries.NewComputedTextEntry("words", func(_ context.Context, p *models.Post) int { return wordCount(p.Content) })
 func NewComputedTextEntry[M, V any](name string, state func(ctx context.Context, record *M) V) *TextEntry {
 	e := newTextEntry()
-	ofComputed(&e.entry, e, e, name, state)
+	ofComputed(&e.entry, e, e.bindEntry, name, state)
 
 	return e
 }
@@ -187,9 +283,40 @@ func (e *TextEntry) IconColor(color schema.Color) *TextEntry {
 	return e
 }
 
+// Icons sets the icon of each value, as table.ValueIcon gives it: in the
+// value's Badge, or before a single value shown as text. It wins over Icon,
+// and a later icon of a value replaces the earlier one.
+func (e *TextEntry) Icons(icons ...schema.ValueIcon) *TextEntry {
+	e.icons = bind.AddIcons(e.icons, icons)
+
+	return e
+}
+
+// EnumIcons shows the icon of each of values, such as each constant of an
+// enum type, from their Icon method.
+func (e *TextEntry) EnumIcons[E schema.Iconed](values ...E) *TextEntry {
+	return e.Icons(bind.EnumIcons(values)...)
+}
+
 // IconPosition puts the icon before or after the value.
 func (e *TextEntry) IconPosition(position schema.IconPosition) *TextEntry {
 	e.iconPosition = position
+
+	return e
+}
+
+// CustomBlock shows the custom blocks of block's type in the HTML that HTML
+// renders, each by its RenderFunc. Name each block of the form.RichEditor
+// that writes the column, since the page leaves out any other:
+//
+//	entries.NewTextEntry(&p.Content).HTML().CustomBlock(meetupCard)
+//
+// The panel refuses to boot an entry that sets it without HTML.
+func (e *TextEntry) CustomBlock(block richcontent.Block) *TextEntry {
+	if e.rules == nil {
+		e.rules = &richtext.Rules{}
+	}
+	e.rules.Blocks = append(e.rules.Blocks, block)
 
 	return e
 }
@@ -232,8 +359,10 @@ func (e *TextEntry) WithoutWrap() *TextEntry {
 	return e
 }
 
-// BindEntry binds the entry over probe in place.
-func (e *TextEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
+func (e *TextEntry) bindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
+	if err := e.relate(probe); err != nil {
+		return schema.Component{}, nil, err
+	}
 	b, err := e.bind(probe, place)
 	if err != nil && b.entry.Name == "" {
 		return schema.Component{}, nil, err
@@ -242,6 +371,21 @@ func (e *TextEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.
 	if e.attachments != nil && !textformat.RendersHTML(&e.formatter) {
 		formatErr = errors.Join(formatErr, fmt.Errorf("the %s entry's FileAttachmentsDisk and FileAttachmentsVisibility read the images of HTML, which it doesn't render: add HTML, or drop them", b.entry.Name))
 	}
+	if e.rules != nil && !textformat.RendersHTML(&e.formatter) {
+		formatErr = errors.Join(formatErr, fmt.Errorf("the %s entry's CustomBlock shows a block of HTML, which it doesn't render: add HTML, or drop it", b.entry.Name))
+	}
+	if e.peek != nil {
+		var peekErr error
+		b.entry.Peek, peekErr = e.bindPeek(probe, place, b)
+		formatErr = errors.Join(formatErr, peekErr)
+	}
+	if e.currency != nil {
+		b.entry.Currency = e.currency
+		if e.currencyOf != probe.Type() {
+			formatErr = errors.Join(formatErr, fmt.Errorf("the %s entry's MoneyFunc takes a *%s, but it shows the records of %s: write it over *%s", b.entry.Name, e.currencyOf.Name(), probe.Model(), probe.Model()))
+		}
+	}
+	b.entry.HTML = textformat.RendersHTML(&e.formatter)
 	if e.withoutWrap {
 		format.Wrap = new(false)
 	}
@@ -251,7 +395,7 @@ func (e *TextEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.
 			formatErr = errors.Join(formatErr, fmt.Errorf("the %s entry is Translatable, which shows a value of a JSON map of content locales: make its field a db.JSON[any], or drop Translatable", b.entry.Name))
 		}
 	}
-	text := schema.TextEntry{EntryBase: b.base, TextFormat: format, IconColor: e.iconColor, IconPosition: e.iconPosition}
+	text := schema.TextEntry{EntryBase: b.base, TextFormat: format, IconColor: e.iconColor, IconPosition: e.iconPosition, Icons: e.icons}
 	if render != nil {
 		state := b.entry.State
 		b.entry.State = func(ctx context.Context, record any, attributes schema.ResourceRecord) (any, error) {
@@ -263,12 +407,18 @@ func (e *TextEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.
 			if !ok {
 				return value, nil
 			}
-			if e.attachments == nil {
-				return render(source), nil
+			if e.rules != nil {
+				source = richtext.SanitizeHTML(source, e.rules)
+			} else {
+				source = render(source)
 			}
-			return richtext.ShowAttachments(render(source), func(path string) (string, error) {
-				return e.attachments.URL(ctx, path)
-			})
+			if e.attachments != nil {
+				source, err = attached(ctx, *e.attachments, source)
+			}
+			if err != nil || e.rules == nil {
+				return source, err
+			}
+			return richtext.ReplaceNodes(ctx, source, e.rules, nil)
 		}
 	}
 
@@ -278,6 +428,21 @@ func (e *TextEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.
 	component, props, err := e.finish(probe, b, schema.BuiltinComponent{TextEntry: &text}, joinErrors([]error{err, formatErr}))
 
 	return component, withLabels(props, format.Labels, textformat.ValueLabels(&e.formatter)), err
+}
+
+func attached(ctx context.Context, storage files.Storage, content string) (string, error) {
+	shown, err := storage.IsShown(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !shown {
+		return richtext.WithoutAttachments(content), nil
+	}
+	if storage.IsPath(ctx) {
+		return content, nil
+	}
+
+	return richtext.ShowAttachments(content, func(path string) (string, error) { return storage.URL(ctx, path) })
 }
 
 // A translatable entry's field: a JSON map of content locales.

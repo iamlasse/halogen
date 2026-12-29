@@ -17,6 +17,7 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/ai"
+	"halogenhq.dev/halogen/internal/accountflows"
 	"halogenhq.dev/halogen/internal/oauth"
 	"halogenhq.dev/halogen/internal/pages"
 	"halogenhq.dev/halogen/schema"
@@ -33,8 +34,18 @@ func (p *panel) consentRoutes(member *routing.Router) {
 	if p.ai.oauth == nil {
 		return
 	}
+	member = member.Middleware(web.MiddlewareFunc(refuseImpersonator))
 	member.Get(authorizePath, p.showConsent).Name("oauth.authorize")
 	member.Post(authorizePath, p.storeConsent)
+}
+
+// A client would keep acting as the user after the impersonation.
+func refuseImpersonator(r *web.Request, next web.Next) *web.Response {
+	if accountflows.IsImpersonated(r) {
+		return web.Abort(http.StatusForbidden)
+	}
+
+	return next(r)
 }
 
 // A client or a redirect URI that isn't trusted shows an error and goes nowhere. Any other wrong request goes back to
@@ -49,7 +60,7 @@ func (p *panel) showConsent(r *web.Request) *web.Response {
 	}
 	client, err := p.ai.oauth.Client(r, asked["client_id"])
 	if err != nil {
-		return refusedClient(err)
+		return p.refusedClient(r, asked["client_id"], err)
 	}
 	redirectURI, err := asked.RedirectURI(client)
 	if err != nil {
@@ -92,7 +103,7 @@ func (p *panel) showConsent(r *web.Request) *web.Response {
 	}
 	resources := consentResources(offer)
 	props := pages.OAuthAuthorize{
-		Client: schema.OAuthClientInfo{Name: client.Name, Host: client.Host(), LogoURI: client.LogoURI, ClientURI: client.ClientURI},
+		Client: schema.OAuthClientInfo{Name: client.Name, Host: client.HostAt(pending.RedirectURI), LogoURI: client.LogoURI, ClientURI: client.ClientURI},
 		Server: schema.OAuthServer{URL: target.url, Label: p.doorLabel(r, target)},
 		URL:    p.rootURL(r) + authorizePath, Request: id, RedirectURI: pending.RedirectURI, IsStepUp: len(granted) > 0,
 		Scopes: p.consentScopes(r, pending.Grant, granted, offer.scopes), Resources: resources, SelectedResources: []string{},
@@ -122,9 +133,18 @@ func (p *panel) storeConsent(r *web.Request) *web.Response {
 	if err := r.ValidateInto(&answer); err != nil {
 		return web.Fail(err)
 	}
-	pending, err := p.takePending(r, answer.Request)
+	if answer.Allow {
+		if err := p.accounts.CheckConfirmed(r); err != nil {
+			return web.Fail(err)
+		}
+	}
+	pending, found, err := p.takePending(r, answer.Request)
 	if err != nil {
 		return web.Fail(err)
+	}
+	if !found {
+		expired := p.trans(r, "oauth.consent.expired", nil)
+		return consentErrorPage(http.StatusBadRequest, expired, expired)
 	}
 	// The user may have left the tenant since the page showed.
 	target, err := p.door(r, p.users.Current(r), pending.Resource)
@@ -154,7 +174,7 @@ func (p *panel) storeConsent(r *web.Request) *web.Response {
 	}
 	client, err := p.ai.oauth.KnownClient(r, pending.ClientID)
 	if err != nil {
-		return refusedClient(err)
+		return p.refusedClient(r, pending.ClientID, err)
 	}
 	allowed, err := p.ai.oauth.Allow(r, auth.ID(r), client, p.serverURL(r, target.server), grant)
 	if err != nil {
@@ -164,7 +184,7 @@ func (p *panel) storeConsent(r *web.Request) *web.Response {
 		p.dispatchAI(r, allowed)
 	}
 
-	return p.authorized(r, pending, target.narrow(grant))
+	return p.authorized(r, &pending, target.narrow(grant))
 }
 
 func (p *panel) authorized(r *web.Request, pending *oauth.Authorization, grant ai.Grant) *web.Response {
@@ -176,12 +196,30 @@ func (p *panel) authorized(r *web.Request, pending *oauth.Authorization, grant a
 	return sendBack(r, oauth.Answer(pending.RedirectURI, pending.State, p.rootURL(r), "code", code))
 }
 
-func refusedClient(err error) *web.Response {
-	if refusal, ok := errors.AsType[*oauth.Error](err); ok {
-		return web.Fail(web.Errorf(http.StatusBadRequest, "%s", refusal.Description))
+// The page names the host of a client whose ID is its document's URL.
+func (p *panel) refusedClient(r *web.Request, clientID string, err error) *web.Response {
+	refusal, ok := errors.AsType[*oauth.Error](err)
+	if !ok {
+		return web.Fail(err)
+	}
+	var host string
+	if strings.HasPrefix(clientID, "https://") {
+		host = oauth.HostOf(clientID)
+	}
+	status, key := http.StatusBadRequest, "oauth.consent.unknown"
+	switch {
+	case refusal.Status() == http.StatusServiceUnavailable:
+		status, key = http.StatusServiceUnavailable, "oauth.consent.unreachable"
+	case host != "":
+		key = "oauth.consent.unreadable"
 	}
 
-	return web.Fail(err)
+	return consentErrorPage(status, refusal.Description, p.trans(r, key, map[string]string{"host": host}))
+}
+
+func consentErrorPage(status int, message, description string) *web.Response {
+	return inertia.RenderPage(pages.Error{Error: schema.PageError{Status: status, Message: message}, Description: &description}).
+		WithStatus(status)
 }
 
 // The pending request is in the cache, not the session, which each request writes whole as it ends: one that overlapped
@@ -194,22 +232,17 @@ func (p *panel) pendingKey(r *web.Request, id string) string {
 }
 
 // A cache's read and its removal are two steps, so the mark that only one request can add decides who answers.
-func (p *panel) takePending(r *web.Request, id string) (*oauth.Authorization, error) {
+func (p *panel) takePending(r *web.Request, id string) (pending oauth.Authorization, found bool, err error) {
 	key := p.pendingKey(r, id)
-	pending, found, err := cache.Get[oauth.Authorization](r, key)
-	if err != nil {
-		return nil, err
+	pending, found, err = cache.Get[oauth.Authorization](r, key)
+	if err != nil || !found {
+		return pending, false, err
 	}
-	if found {
-		if found, err = cache.Add(r, key+":answered", true, pendingConsent); err != nil {
-			return nil, err
-		}
-	}
-	if !found {
-		return nil, web.Errorf(http.StatusBadRequest, "%s", p.trans(r, "oauth.consent.expired", nil))
+	if found, err = cache.Add(r, key+":answered", true, pendingConsent); err != nil || !found {
+		return pending, false, err
 	}
 
-	return &pending, cache.Forget(r, key)
+	return pending, true, cache.Forget(r, key)
 }
 
 // An Inertia visit can't follow a redirect to another site, so it gets a full page load. The client's registration or
@@ -225,17 +258,17 @@ func sendBack(r *web.Request, location string) *web.Response {
 	return web.Redirect(location).WithStatus(http.StatusSeeOther)
 }
 
-// Never more than the client asked for. listed is the resources that the user may open.
+// Never more than the client asked for. listed is the resources that the user may open, and an answer that names
+// resources keeps to those, which may be none.
 func chosenGrant(asked ai.Grant, scopes, resources, listed []string) ai.Grant {
 	ticked := ai.GrantOf(slices.DeleteFunc(asked.Scopes(), func(scope ai.ResourceScope) bool {
 		return !slices.Contains(scopes, string(scope.Scope))
 	})...)
-	narrowed := slices.DeleteFunc(slices.Clone(resources), func(slug string) bool { return !slices.Contains(listed, slug) })
-	if len(narrowed) == 0 {
+	if len(resources) == 0 {
 		return ticked
 	}
 
-	return ticked.Only(narrowed...)
+	return ticked.Only(slices.DeleteFunc(slices.Clone(resources), func(slug string) bool { return !slices.Contains(listed, slug) })...)
 }
 
 // Whether grant asks for nothing but the scopes that the user's role is offered at the client's server: no client gets

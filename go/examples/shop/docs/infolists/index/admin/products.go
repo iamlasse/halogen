@@ -1,5 +1,5 @@
-// Package admin holds the products resource with its View page, of the Go
-// edition's page "Infolists" (docs/go/infolists/index.md).
+// Package admin holds the products resource with its View page, of the page
+// "Infolists" (docs/infolists/index.md).
 package admin
 
 //#region infolists/index/2
@@ -7,7 +7,6 @@ import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/entries"
 	"halogenhq.dev/halogen/form"
-	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 
 	"shop/models"
@@ -38,17 +37,9 @@ func Products() *halogen.Resource[models.Product, models.User] {
 					ColumnSpanFull(),
 				entries.NewTextEntry(&p.Status).
 					Badge().
-					Labels(
-						table.ValueLabel(models.ProductStatusDraft, "Draft"),
-						table.ValueLabel(models.ProductStatusActive, "Active"),
-						table.ValueLabel(models.ProductStatusArchived, "Archived"),
-					).
-					Colors(
-						table.ValueColor(models.ProductStatusDraft, schema.ColorGray),
-						table.ValueColor(models.ProductStatusActive, schema.ColorSuccess),
-						table.ValueColor(models.ProductStatusArchived, schema.ColorWarning),
-					),
-				entries.NewRelationshipTextEntry(&p.Category, "name").Label("Category"),
+					EnumLabels(models.ProductStatuses...).
+					EnumColors(models.ProductStatuses...),
+				entries.NewTextEntry(&p.Category.Name).Label("Category"),
 				entries.NewTextEntry(&p.Price).Money("USD"),
 				entries.NewTextEntry(&p.Stock).Numeric(0).Suffix(" units"),
 			)

@@ -38,7 +38,7 @@ func dispatches() *Table {
 
 func orderOf(t *testing.T, d db.Dialect, query schema.TableQuery) []string {
 	t.Helper()
-	terms := dispatches().order(d, query, "id", nil)
+	terms := dispatches().order(d, query, "id", Totals{})
 	order := make([]string, len(terms))
 	for i, term := range terms {
 		order[i] = term.sql + term.column
@@ -104,18 +104,18 @@ func TestASortPutsTheMissingValuesWhereItAsksOnEachEngine(t *testing.T) {
 		descending, nullsFirst bool
 		want                   []orderTerm
 	}{
-		{db.Postgres, true, false, []orderTerm{{sql: name, descending: true, nulls: "nulls last"}}},
-		{db.Postgres, false, false, []orderTerm{{sql: name}}},
-		{db.Postgres, false, true, []orderTerm{{sql: name, nulls: "nulls first"}}},
-		{db.Postgres, true, true, []orderTerm{{sql: name, descending: true}}},
-		{db.SQLite, true, false, []orderTerm{{sql: name, descending: true}}},
-		{db.SQLite, false, false, []orderTerm{{sql: name, nulls: "nulls last"}}},
-		{db.SQLite, false, true, []orderTerm{{sql: name}}},
-		{db.SQLite, true, true, []orderTerm{{sql: name, descending: true, nulls: "nulls first"}}},
-		{db.MySQL, true, false, []orderTerm{{sql: quoted, descending: true}}},
-		{db.MySQL, false, false, []orderTerm{{sql: quoted + " is null"}, {sql: quoted}}},
-		{db.MariaDB, false, true, []orderTerm{{sql: quoted}}},
-		{db.MariaDB, true, true, []orderTerm{{sql: quoted + " is null", descending: true}, {sql: quoted, descending: true}}},
+		{db.Postgres, true, false, []orderTerm{{sql: name, nullable: true, descending: true, nulls: "nulls last"}}},
+		{db.Postgres, false, false, []orderTerm{{sql: name, nullable: true}}},
+		{db.Postgres, false, true, []orderTerm{{sql: name, nullable: true, nulls: "nulls first"}}},
+		{db.Postgres, true, true, []orderTerm{{sql: name, nullable: true, descending: true}}},
+		{db.SQLite, true, false, []orderTerm{{sql: name, nullable: true, descending: true}}},
+		{db.SQLite, false, false, []orderTerm{{sql: name, nullable: true, nulls: "nulls last"}}},
+		{db.SQLite, false, true, []orderTerm{{sql: name, nullable: true}}},
+		{db.SQLite, true, true, []orderTerm{{sql: name, nullable: true, descending: true, nulls: "nulls first"}}},
+		{db.MySQL, true, false, []orderTerm{{sql: quoted, nullable: true, descending: true}}},
+		{db.MySQL, false, false, []orderTerm{{sql: "(" + quoted + " is null)"}, {sql: quoted, nullable: true}}},
+		{db.MariaDB, false, true, []orderTerm{{sql: quoted, nullable: true}}},
+		{db.MariaDB, true, true, []orderTerm{{sql: "(" + quoted + " is null)", descending: true}, {sql: quoted, nullable: true, descending: true}}},
 	} {
 		got := columnTerms(c.dialect, "posts.sent_at", ordering{nullable: true, nullsFirst: c.nullsFirst}, c.descending)
 		if !reflect.DeepEqual(got, c.want) {
@@ -141,7 +141,7 @@ func TestOnlyAFullTextSearchReadsScores(t *testing.T) {
 	search, unindexed := "rust", "the of"
 	table := dispatches()
 	reads := func(d db.Dialect, search string) bool {
-		_, scores := joined(db.Table("dispatches"), table.order(d, schema.TableQuery{Search: &search}, "id", nil))
+		_, scores := joined(db.Table("dispatches"), table.order(d, schema.TableQuery{Search: &search}, "id", Totals{}))
 		return scores
 	}
 	if !reads(db.Postgres, search) {
@@ -163,14 +163,14 @@ func TestASearchReadsEachIndexAlone(t *testing.T) {
 
 	t.Run("the index alone", func(t *testing.T) {
 		for _, elsewhere := range [][][]match{{nil}, {{writer}, nil}} {
-			found, _ := searched.found([][]match{index}, elsewhere, nil)
+			found, _ := searched.found(index, elsewhere, nil)
 			if len(found) != 1 || found[0].clause != "in the index" {
 				t.Errorf("a word found nowhere else searches %+v", found)
 			}
 		}
 	})
 	t.Run("the keys of each", func(t *testing.T) {
-		found, _ := searched.found([][]match{index}, [][]match{{writer, key}}, nil)
+		found, _ := searched.found(index, [][]match{{writer, key}}, nil)
 		if _, ok := found[0].values.(*db.Query); len(found) != 1 || found[0].column != "dispatches.id" || !ok {
 			t.Errorf("a writer's name searches %+v", found)
 		}

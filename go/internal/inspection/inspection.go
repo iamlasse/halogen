@@ -2,7 +2,7 @@
 // database has it, for halogen:doctor and a panel's checkup.
 //
 // The comparison is driver-free: it reads only the presence of the columns,
-// their nullability and the indexes, through Laravel for Go's schema
+// their nullability and the indexes, through Laravel Go's schema
 // inspection, since every engine names its types its own way.
 package inspection
 
@@ -13,11 +13,13 @@ import (
 	"strings"
 
 	"go.laravel.com/db"
+
+	"halogenhq.dev/halogen/internal/doctor"
 )
 
-// Large is how many rows a table holds before its list should page
-// without counting them, and its searches need an index of their own.
-const Large = 100_000
+// large is how many rows a table holds before a page that counts, sorts,
+// looks up or searches them all is slow.
+const large = 100_000
 
 // Resource is what halogen:doctor reads of a resource: how the resource
 // reads its model's table, and the table as the database has it.
@@ -50,13 +52,14 @@ type Resource struct {
 	Unique []string
 	// Sorted are the model's columns that the list sorts by.
 	Sorted []string
-	// Searched are the model's columns that the list searches.
+	// Searched are the model's columns that a search of the list reads in
+	// every row, and none for a search mode that reads an index.
 	Searched []string
 	// OrderIndex is the index that the order the list opens in lacks, such as
 	// "stage, published_at desc, id desc", or "" when the table has one or
 	// none can hold it.
 	OrderIndex string
-	// Counted is whether each page of the list counts the records.
+	// Counted is whether each page of the list counts every record.
 	Counted bool
 	// WholeRecords is whether the pages receive every column of a record,
 	// rather than those that the resource shows (WithoutProjection).
@@ -67,12 +70,10 @@ type Resource struct {
 	Indexes []db.IndexInfo
 	// ForeignKeys are the table's foreign keys.
 	ForeignKeys []db.ForeignKeyInfo
-	// Rows is how many rows the table holds.
-	Rows int64
 }
 
-// Read reads table's columns, indexes, foreign keys and rows into i from
-// the database on ctx.
+// Read reads table's columns, indexes and foreign keys into i from the
+// database on ctx.
 func (i *Resource) Read(ctx context.Context, table string) error {
 	i.Table = table
 	schema := db.From(ctx).Schema()
@@ -86,49 +87,28 @@ func (i *Resource) Read(ctx context.Context, table string) error {
 	if i.Indexes, err = schema.Indexes(ctx, table); err != nil {
 		return err
 	}
-	if i.ForeignKeys, err = schema.ForeignKeys(ctx, table); err != nil {
-		return err
-	}
-	rows, err := db.Table(table).Count(ctx)
-	i.Rows = int64(rows)
+	i.ForeignKeys, err = schema.ForeignKeys(ctx, table)
 
 	return err
 }
 
-// Findings returns the problems of the resource that i inspects.
-func (i Resource) Findings() []string {
-	name := i.Table
-	if len(i.Columns) == 0 {
-		return []string{fmt.Sprintf("The table `%s` doesn't exist: run its migration.", name)}
+// Growth returns what the table's many rows make slow, which is advice, and
+// no problem. It counts no more rows than tell a large table.
+func (i Resource) Growth(ctx context.Context) ([]string, error) {
+	advice := i.advice()
+	if len(i.Columns) == 0 || len(advice) == 0 {
+		return nil, nil
 	}
-	var findings []string
-	for _, column := range i.ModelColumns {
-		if _, ok := i.column(column); !ok {
-			findings = append(findings, fmt.Sprintf("`%s.%s` is missing, which the model reads.", name, column))
-		}
+	rows, err := db.Table(i.Table).Limit(large).Count(ctx)
+	if err != nil || rows < large {
+		return nil, err
 	}
-	for _, column := range i.Written {
-		stored, ok := i.column(column)
-		switch {
-		case !ok:
-		// A NOT NULL column with a default takes it for a nil pointer that
-		// the field's db:",default" leaves out.
-		case slices.Contains(i.Pointers, column) && !stored.Nullable && stored.Default == nil:
-			findings = append(findings, fmt.Sprintf("`%s.%s` is `NOT NULL` with no default, but the model's field is a pointer, so a save without a value fails.", name, column))
-		case !slices.Contains(i.Pointers, column) && !slices.Contains(i.Scanners, column) && stored.Nullable:
-			findings = append(findings, fmt.Sprintf("`%s.%s` allows `NULL`, but the model's field isn't a pointer, so a record with none fails to load.", name, column))
-		}
-	}
-	for _, column := range i.Unique {
-		if i.hasUniqueIndex(column) {
-			continue
-		}
-		if i.TenantKey != "" {
-			findings = append(findings, fmt.Sprintf("`%s.%s` is unique with no unique index on it alone or on `(%s, %s)`, so two saves at once can both pass the check.", name, column, i.TenantKey, column))
-		} else {
-			findings = append(findings, fmt.Sprintf("`%s.%s` is unique with no unique index on it alone, so two saves at once can both pass the check.", name, column))
-		}
-	}
+
+	return advice, nil
+}
+
+func (i Resource) advice() []string {
+	var advice []string
 	var keys [][]string
 	for _, key := range i.ForeignKeys {
 		keys = append(keys, key.Columns)
@@ -141,7 +121,7 @@ func (i Resource) Findings() []string {
 	keys = append(keys, i.MorphKeys...)
 	for _, key := range keys {
 		if !i.isLookedUpBy(key) {
-			findings = append(findings, fmt.Sprintf("`%s.%s` is a relation's key with no index, which its relation managers, filters, counts and cascades look up.", name, strings.Join(key, ", ")))
+			advice = append(advice, fmt.Sprintf("`%s.%s` is a relation's key with no index, which its relation managers, filters, counts and cascades look up.", i.Table, strings.Join(key, ", ")))
 		}
 	}
 	for _, column := range i.Sorted {
@@ -149,27 +129,62 @@ func (i Resource) Findings() []string {
 			continue
 		}
 		if i.TenantKey != "" {
-			findings = append(findings, fmt.Sprintf("`%s.%s` sorts the list with no index on it after `%s`, so each sort reads the whole table.", name, column, i.TenantKey))
+			advice = append(advice, fmt.Sprintf("`%s.%s` sorts the list with no index on it after `%s`, so each sort reads the whole table.", i.Table, column, i.TenantKey))
 		} else {
-			findings = append(findings, fmt.Sprintf("`%s.%s` sorts the list with no index, so each sort reads the whole table.", name, column))
+			advice = append(advice, fmt.Sprintf("`%s.%s` sorts the list with no index, so each sort reads the whole table.", i.Table, column))
 		}
 	}
-	// A search for a part of a value reads every row whatever the column's
-	// B-tree index, which matters only once the table is large.
-	if i.Rows >= Large {
-		// An order that an index holds in part still sorts the rows that tie on what it holds.
-		if i.OrderIndex != "" {
-			findings = append(findings, fmt.Sprintf("`%s` holds %d rows with no index in the list's default order, so each page sorts the rows it matches: index `(%s)`.", name, i.Rows, i.OrderIndex))
+	// An order that an index holds in part still sorts the rows that tie on what it holds.
+	if i.OrderIndex != "" {
+		advice = append(advice, fmt.Sprintf("`%s` holds 100,000 rows or more with no index in the list's default order, so each page sorts the rows it matches: index `(%s)`.", i.Table, i.OrderIndex))
+	}
+	// A search for a part of a value reads every row whatever the column's B-tree index.
+	for _, column := range i.Searched {
+		advice = append(advice, fmt.Sprintf("`%s.%s` is searched in 100,000 rows or more, each of which a search reads: choose a SearchMode that reads an index.", i.Table, column))
+	}
+	if i.Counted {
+		advice = append(advice, fmt.Sprintf("`%s` holds 100,000 rows or more, which each page of the list counts: CountLimit bounds the count, and SimplePaginate and CursorPaginate skip it.", i.Table))
+	}
+
+	return advice
+}
+
+// Findings returns the problems of the resource that i inspects.
+func (i Resource) Findings() []doctor.Finding {
+	name := i.Table
+	if len(i.Columns) == 0 {
+		return []doctor.Finding{doctor.Blocker(fmt.Sprintf("The table `%s` doesn't exist: run its migration.", name))}
+	}
+	var findings []doctor.Finding
+	for _, column := range i.ModelColumns {
+		if _, ok := i.column(column); !ok {
+			findings = append(findings, doctor.Blocker(fmt.Sprintf("`%s.%s` is missing, which the model reads.", name, column)))
 		}
-		for _, column := range i.Searched {
-			findings = append(findings, fmt.Sprintf("`%s.%s` is searched in %d rows, each of which a search reads: give it a trigram or full-text index.", name, column, i.Rows))
+	}
+	for _, column := range i.Written {
+		stored, ok := i.column(column)
+		switch {
+		case !ok:
+		// A NOT NULL column with a default takes it for a nil pointer that
+		// the field's db:",default" leaves out.
+		case slices.Contains(i.Pointers, column) && !stored.Nullable && stored.Default == nil:
+			findings = append(findings, doctor.Advice(fmt.Sprintf("`%s.%s` is `NOT NULL` with no default, but the model's field is a pointer, so a save without a value fails.", name, column)))
+		case !slices.Contains(i.Pointers, column) && !slices.Contains(i.Scanners, column) && stored.Nullable:
+			findings = append(findings, doctor.Advice(fmt.Sprintf("`%s.%s` allows `NULL`, but the model's field isn't a pointer, so a record with none fails to load.", name, column)))
 		}
-		if i.Counted {
-			findings = append(findings, fmt.Sprintf("`%s` holds %d rows, which each page of the list counts: SimplePaginate or CursorPaginate skip the count.", name, i.Rows))
+	}
+	for _, column := range i.Unique {
+		if i.hasUniqueIndex(column) {
+			continue
+		}
+		if i.TenantKey != "" {
+			findings = append(findings, doctor.Advice(fmt.Sprintf("`%s.%s` is unique with no unique index on it alone or on `(%s, %s)`, so two saves at once can both pass the check.", name, column, i.TenantKey, column)))
+		} else {
+			findings = append(findings, doctor.Advice(fmt.Sprintf("`%s.%s` is unique with no unique index on it alone, so two saves at once can both pass the check.", name, column)))
 		}
 	}
 	if i.WholeRecords {
-		findings = append(findings, "WithoutProjection sends the pages whole records, every column a user may not see included.")
+		findings = append(findings, doctor.Advice("WithoutProjection sends the pages whole records, every column a user may not see included."))
 	}
 
 	return findings

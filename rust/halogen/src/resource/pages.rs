@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
-use laravel::str::Str;
 use serde_json::Value;
 
 use crate::action::{ActionsSpec, BulkActionsSpec};
 use crate::form::FieldAccess;
 use crate::panel::AnyPanel;
 use crate::resource::{PageAnswer, PageForm, RunsOn, SavedRecord, TableAnswer, TableQuery, key_segment};
-use crate::schema::props::RecordAbility;
-use crate::schema::{self, Status};
+use crate::schema;
+use crate::schema::props::{ListLayout, RecordAbility};
 use crate::table::{EMPTY_OPTION, FilterValue};
 use crate::{ActionResult, Notification, NotificationAction, PanelUser, RedirectPage, Resource, ResourcePage};
 
@@ -46,6 +45,17 @@ pub(crate) fn applied(mut query: TableQuery, table: &schema::Table) -> TableQuer
             table.default_pagination_page_option
         }
     });
+    query.layout = query.layout.filter(|layout| match layout {
+        ListLayout::Board => table.board.is_some(),
+        ListLayout::Calendar => table.calendar.is_some(),
+    });
+    if query.layout != Some(ListLayout::Board) {
+        query.limits.clear();
+    }
+    if query.layout != Some(ListLayout::Calendar) {
+        query.calendar = None;
+        query.date = None;
+    }
     if !table.searchable {
         query.search = None;
     }
@@ -69,6 +79,25 @@ pub(crate) fn applied(mut query: TableQuery, table: &schema::Table) -> TableQuer
         }
     });
     query
+}
+
+/// The query that the list of `resource` runs of `query_string`, with the defaults of `table`, its schema as `user` sees
+/// it. A run on every record that the page's query matches selects those that the page shows, so the query holds no
+/// filter that the list doesn't read.
+pub(crate) async fn list_query<U: PanelUser>(
+    resource: &dyn Resource<U>,
+    user: Option<&U>,
+    table: &schema::Table,
+    query_string: &str,
+) -> laravel::Result<TableQuery> {
+    let mut query = applied(TableQuery::parse(query_string), table);
+    if !query.filters.is_empty() {
+        let answer = resource.schema().table_answer(user).await?;
+        for name in resource.schema().unread_filters(&answer, &query) {
+            query.filters.remove(&name);
+        }
+    }
+    Ok(query.apply_defaults(table, query_string))
 }
 
 // Where the pages show the action named `name`, of `lists`: the rows', then those of the headers of the list, the create,
@@ -129,7 +158,9 @@ pub(crate) async fn offer_related<U: PanelUser>(
 ) -> laravel::Result<()> {
     let mut related = Vec::new();
     for (column, _) in resource.schema().relationships() {
-        if let Some(found) = panel.related(user, resource, column).await? {
+        if let Some(found) = panel.related(Some(user), resource, column).await?
+            && panel.refused_offer(found).await?.is_none()
+        {
             related.push((column, found));
         }
     }
@@ -142,7 +173,7 @@ pub(crate) async fn visible_schema<U: PanelUser>(
     user: &U,
 ) -> laravel::Result<(schema::Resource, Arc<FieldAccess>)> {
     let access = resource.schema().form_access(user).await?;
-    let form = PageForm::Seen(FieldAccess::clone(&access));
+    let form = PageForm::Seen(Box::new(FieldAccess::clone(&access)));
     let answer = PageAnswer::of(resource, Some(user), Some(form), None).await?;
     Ok((answer.schema(resource), access))
 }
@@ -190,18 +221,20 @@ pub(crate) async fn refuse_read_only<U: PanelUser>(
 
 pub(crate) fn saved_url<U: PanelUser>(
     panel: &AnyPanel<U>,
-    slug: &str,
+    resource: &dyn Resource<U>,
     saved: &SavedRecord,
     page: RedirectPage,
 ) -> String {
-    panel.url(&saved_path(slug, saved, page))
+    let access = resource.authorization();
+    let has = (access.has_edit_page(), access.has_view_page());
+    panel.url(&saved_path(resource.identity().slug(), saved, has, page))
 }
 
-pub(crate) fn saved_path(slug: &str, saved: &SavedRecord, page: RedirectPage) -> String {
+fn saved_path(slug: &str, saved: &SavedRecord, (has_edit, has_view): (bool, bool), page: RedirectPage) -> String {
     let key = key_segment(&saved.key);
     let (update, view) = (
-        saved.can.contains(&RecordAbility::Update),
-        saved.can.contains(&RecordAbility::View),
+        has_edit && saved.can.contains(&RecordAbility::Update),
+        has_view && saved.can.contains(&RecordAbility::View),
     );
     match page {
         RedirectPage::Index => format!("/{slug}"),
@@ -214,19 +247,30 @@ pub(crate) fn saved_path(slug: &str, saved: &SavedRecord, page: RedirectPage) ->
 
 /// The result of a [`ReplicateAction`](crate::action::ReplicateAction)'s run that created `saved`, a copy
 /// of a record of `resource`: the create's toast, then the copy's edit page, or else the page of it
-/// that the user may open.
-pub async fn replicated<U: PanelUser>(resource: &dyn Resource<U>, saved: SavedRecord) -> laravel::Result<ActionResult> {
+/// that the user may open. The toast names `left`, the items that the copy goes without.
+pub(crate) async fn replicated<U: PanelUser>(
+    resource: &dyn Resource<U>,
+    saved: SavedRecord,
+    left: &[String],
+) -> laravel::Result<ActionResult> {
     let panel = crate::panel::current::<U>().await?;
     let result = match saved_toast(&panel, resource, &saved, "resources.notifications.created") {
+        Some(toast) if saved.notification.is_none() && !left.is_empty() => {
+            let items = left.join(", ");
+            ActionResult::notify(
+                toast.body(match saved.title.as_deref().filter(|title| !title.is_empty()) {
+                    Some(title) => panel.trans(
+                        "resources.notifications.copied_without",
+                        &[("record", &title), ("items", &items)],
+                    ),
+                    None => panel.trans("resources.notifications.not_copied", &[("items", &items)]),
+                }),
+            )
+        }
         Some(toast) => ActionResult::notify(toast),
         None => ActionResult::none(),
     };
-    Ok(result.redirect(saved_url(
-        &panel,
-        resource.identity().slug(),
-        &saved,
-        RedirectPage::Edit,
-    )))
+    Ok(result.redirect(saved_url(&panel, resource, &saved, RedirectPage::Edit)))
 }
 
 pub(crate) fn saved_toast<U: PanelUser>(
@@ -239,12 +283,9 @@ pub(crate) fn saved_toast<U: PanelUser>(
         return notification.clone();
     }
     let schema = resource.schema().declared();
-    let label = panel.trans(message, &[("label", &schema.model_label)]).upper_first();
-    let mut toast = Notification::new(label).status(Status::Success);
-    if let Some(title) = &saved.title {
-        toast = toast.body(title);
-    }
-    if saved.can.contains(&RecordAbility::View) {
+    let message = panel.trans(message, &[("label", &schema.model_label)]);
+    let mut toast = Notification::about(message, saved.title.clone());
+    if resource.authorization().has_view_page() && saved.can.contains(&RecordAbility::View) {
         let url = panel.url(&format!("/{}/{}", schema.slug, key_segment(&saved.key)));
         toast = toast.actions([NotificationAction::new(panel.trans("actions.view", &[])).url(url)]);
     }
@@ -266,15 +307,32 @@ mod tests {
             notification: None,
         };
         let all = saved(&[RecordAbility::View, RecordAbility::Update]);
-        assert_eq!(saved_path("posts", &all, RedirectPage::Edit), "/posts/a%20b/edit");
-        assert_eq!(saved_path("posts", &all, RedirectPage::View), "/posts/a%20b");
-        assert_eq!(saved_path("posts", &all, RedirectPage::Index), "/posts");
+        assert_eq!(
+            saved_path("posts", &all, (true, true), RedirectPage::Edit),
+            "/posts/a%20b/edit"
+        );
+        assert_eq!(
+            saved_path("posts", &all, (true, true), RedirectPage::View),
+            "/posts/a%20b"
+        );
+        assert_eq!(saved_path("posts", &all, (true, true), RedirectPage::Index), "/posts");
         let viewer = saved(&[RecordAbility::View]);
-        assert_eq!(saved_path("posts", &viewer, RedirectPage::Edit), "/posts/a%20b");
+        assert_eq!(
+            saved_path("posts", &viewer, (true, true), RedirectPage::Edit),
+            "/posts/a%20b"
+        );
+        assert_eq!(
+            saved_path("posts", &all, (false, true), RedirectPage::Edit),
+            "/posts/a%20b"
+        );
+        assert_eq!(saved_path("posts", &all, (false, false), RedirectPage::Edit), "/posts");
         let editor = saved(&[RecordAbility::Update]);
-        assert_eq!(saved_path("posts", &editor, RedirectPage::View), "/posts/a%20b/edit");
+        assert_eq!(
+            saved_path("posts", &editor, (true, true), RedirectPage::View),
+            "/posts/a%20b/edit"
+        );
         for page in [RedirectPage::Edit, RedirectPage::View] {
-            assert_eq!(saved_path("posts", &saved(&[]), page), "/posts");
+            assert_eq!(saved_path("posts", &saved(&[]), (true, true), page), "/posts");
         }
     }
 }

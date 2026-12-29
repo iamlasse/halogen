@@ -1,6 +1,15 @@
 import { mergeDataIntoQueryString, router, type RequestPayload } from '@inertiajs/core';
 import { announce } from '@ui-sdk/core';
-import type { FilterValue, Records, Resource, SortLevel, Table, TableQuery } from './contract.gen';
+import type {
+    FilterValue,
+    ListLayout,
+    Records,
+    Resource,
+    SortLevel,
+    Table,
+    TableQuery,
+    TableWidgetData,
+} from './contract.gen';
 import type { Translator } from './i18n';
 import { RECORD_PROPS } from './record-props';
 import { arrivalQuery, rememberedQuery, rememberQuery } from './remembered-query';
@@ -14,7 +23,9 @@ import {
     querySearches,
     sameSearches,
     searchParams,
+    withoutLimits,
     withoutNamespace,
+    withoutPlace,
     type ListParams,
 } from './table-query';
 import { sortLevels } from './table-sort';
@@ -24,9 +35,15 @@ import type { StorageOwner } from './user-storage';
 // changes, such as paging through, are read once.
 export const ANNOUNCE_DELAY = 500;
 
+type Pending = { tab?: string; sort?: SortLevel[] };
+
+const NOTHING_PENDING: Pending = {};
+
 type ListSnapshot = {
     // While a visit loads the next records.
     loading: boolean;
+    // The tab and the sort that this visit asks for, which the list marks before the records come.
+    pending: Pending;
     // What the search inputs start from, which changes only as something other than them moves the searches, as a reset
     // or the browser's history does.
     searched: Record<string, string>;
@@ -68,6 +85,8 @@ export type ListSession = {
     // Such as `-published_at,title`, or none for the default order.
     sort: (sort: string | undefined) => void;
     group: (group: SortLevel | null) => void;
+    // None for the rows.
+    showLayout: (layout: ListLayout | undefined) => void;
     showTab: (tab: string) => void;
     // The content locale that the translatable columns show, which the server reads their values in.
     showLocale: (locale: string) => void;
@@ -89,7 +108,7 @@ export function createListSession(initial: ListSessionOptions): ListSession {
     let options = initial;
     // What the list last searched with.
     let committed = querySearches(initial.query);
-    let snapshot: ListSnapshot = { loading: false, searched: committed };
+    let snapshot: ListSnapshot = { loading: false, pending: NOTHING_PENDING, searched: committed };
     let started = false;
     let arrived = false;
     let announcing = false;
@@ -102,17 +121,18 @@ export function createListSession(initial: ListSessionOptions): ListSession {
 
     // The schema and `canCreate` don't change with the query; the abilities, URLs and actions belong to the records.
     // An embedded table is one prop of its page, which holds all of them.
-    const visitOptions = () => {
+    const visitOptions = (layout: unknown, pending = NOTHING_PENDING) => {
         const { resource, queryProps, embedded } = options;
+        const props = layout === 'board' ? RECORD_PROPS : RECORD_PROPS.filter((prop) => prop !== 'boardColumns');
         return {
             preserveState: true,
             preserveScroll: true,
             replace: true,
-            only: embedded ? [embedded.prop] : [...RECORD_PROPS, 'query', ...queryProps],
+            only: embedded ? [embedded.prop] : [...props, 'query', ...queryProps],
             // A visit of its own starts the pages of a list that scrolls infinitely again, rather than joining them.
             reset: resource.table.infiniteScroll && !embedded ? RECORD_PROPS : undefined,
-            onStart: () => show({ loading: true }),
-            onFinish: () => show({ loading: false }),
+            onStart: () => show({ loading: true, pending }),
+            onFinish: () => show({ loading: false, pending: NOTHING_PENDING }),
         };
     };
 
@@ -124,7 +144,14 @@ export function createListSession(initial: ListSessionOptions): ListSession {
         return next;
     };
 
-    const visit = (changes: ListParams, filters?: Record<string, FilterValue>, defaults?: boolean) => {
+    const visit = (
+        changes: ListParams,
+        {
+            filters,
+            defaults,
+            pending,
+        }: { filters?: Record<string, FilterValue>; defaults?: boolean; pending?: Pending } = {},
+    ) => {
         const { base, embedded, load } = options;
         const next = params(changes, filters, defaults);
         announcing = true;
@@ -133,10 +160,12 @@ export function createListSession(initial: ListSessionOptions): ListSession {
             router.get(
                 withoutNamespace(window.location.href, embedded.namespace),
                 namespaced(embedded.namespace, next),
-                visitOptions(),
+                visitOptions(next.layout, pending),
             );
-        else router.get(base, next, visitOptions());
+        else router.get(base, next, visitOptions(next.layout, pending));
     };
+
+    const open = (url: string) => router.visit(url, visitOptions(new URLSearchParams(url.split('?')[1]).get('layout')));
 
     const inBrowser = () => options.resource.table.clientSide === true && !options.embedded;
 
@@ -150,14 +179,16 @@ export function createListSession(initial: ListSessionOptions): ListSession {
         });
     };
 
-    const filter = (filters: Record<string, FilterValue>) => visit({ page: undefined }, filters);
+    const filter = (filters: Record<string, FilterValue>) => visit({ page: undefined }, { filters });
 
     // A visit of the list's own announces the summary of the records it brings, which a screen reader otherwise doesn't
     // hear of (WCAG 2.2 SC 4.1.3).
     const announceSummary = () => {
         const { records, resource, searchCapped, t } = options;
         announcing = false;
-        announce(paginationSummary(records, t, cappedTotal(records, resource.table.countLimit, searchCapped)));
+        announce(
+            paginationSummary(records, resource, t, cappedTotal(records, resource.table.countLimit, searchCapped)),
+        );
     };
 
     // The browser remembers the user's last query of the list, which the panel's links to the list carry, so only a
@@ -174,7 +205,7 @@ export function createListSession(initial: ListSessionOptions): ListSession {
             : arrivalQuery(current, rememberedQuery('list', owner, base), { loaded: isDocumentLoad(), hasDefaultView });
         arrived = true;
         rememberQuery('list', owner, base, hasDefaultView ? '' : (next ?? current));
-        if (next) router.visit(`${base}?${next}`, visitOptions());
+        if (next) open(`${base}?${next}`);
         // The server leaves a partial reload of the bare list as it is.
         else if (next === '') router.visit(base, { replace: true });
     };
@@ -211,11 +242,15 @@ export function createListSession(initial: ListSessionOptions): ListSession {
             };
         },
         visit: (changes) => visit(changes),
-        open: (url) => router.visit(url, visitOptions()),
-        sort: (sort) =>
-            inBrowser() ? showQuery({ sort }, { sort: sortLevels(sort) }) : visit({ sort, page: undefined }),
+        open,
+        sort: (sort) => {
+            const levels = sortLevels(sort);
+            if (inBrowser()) showQuery({ sort }, { sort: levels });
+            else visit({ sort, page: undefined }, { pending: { sort: levels } });
+        },
         group: (group) => visit({ [GROUP]: groupParam(options.resource.table, group), page: undefined }),
-        showTab: (tab) => visit({ tab, page: undefined }),
+        showLayout: (layout) => visit({ layout, page: undefined, ...withoutPlace(options.query) }),
+        showTab: (tab) => visit({ tab, page: undefined }, { pending: { tab } }),
         showLocale: (locale) => visit({ locale, page: undefined }),
         filter,
         changeFilter: (name, value) => {
@@ -236,7 +271,7 @@ export function createListSession(initial: ListSessionOptions): ListSession {
         reset: () => {
             committed = Object.fromEntries(Object.keys(committed).map((name) => [name, '']));
             show({ searched: committed });
-            visit({ ...searchParams(committed), page: undefined }, {}, true);
+            visit({ ...searchParams(committed), page: undefined }, { filters: {}, defaults: true });
         },
     };
 }
@@ -256,4 +291,26 @@ function isDocumentLoad() {
     const loaded = firstList && load?.name === window.location.href;
     firstList = false;
     return loaded;
+}
+
+// The list's query as the pages of its records carry it, empty for the list as it opens by itself, or none for a
+// resource whose records lead to no other. It names no page, since the records go on past the one that the list shows.
+export function carriedList(resource: Resource, query: TableQuery): string | undefined {
+    if (resource.withoutRecordNavigation) return undefined;
+    return withListQuery('/', resource, query, { lens: resource.lens }).slice('/?'.length);
+}
+
+// The resource's list with what the widget's table shows, from its first page, or none for a widget without a list.
+export function widgetListUrl({ listUrl, resource, query }: TableWidgetData): string | undefined {
+    return listUrl && withListQuery(listUrl, resource, query);
+}
+
+function withListQuery(url: string, { table }: Resource, query: TableQuery, changes: ListParams = {}) {
+    const params = listParams(table, query, shownTab(table, query), query.filters, {
+        page: undefined,
+        per_page: undefined,
+        ...withoutLimits(query),
+        ...changes,
+    });
+    return mergeDataIntoQueryString('get', url, params as RequestPayload)[0];
 }

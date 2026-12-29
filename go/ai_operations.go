@@ -3,6 +3,7 @@ package halogen
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"go.laravel.com/rate"
 	"go.laravel.com/web"
@@ -22,7 +23,7 @@ const (
 	closed
 	// The credential's grant lacks the scope that the operation needs.
 	insufficientScope
-	// The policy that the panel asks for the same operation denies it.
+	// The policy that the panel asks for the same operation denies it, or the tenant lacks the subscription.
 	denied
 )
 
@@ -34,7 +35,7 @@ type verdict struct {
 
 func scopeOf(operation bind.OperationKind) ai.Scope {
 	switch operation {
-	case bind.OperationCreate, bind.OperationUpdate:
+	case bind.OperationCreate, bind.OperationUpdate, bind.OperationRelationship:
 		return ai.ScopeWrite
 	case bind.OperationDelete:
 		return ai.ScopeDelete
@@ -45,18 +46,26 @@ func scopeOf(operation bind.OperationKind) ai.Scope {
 	}
 }
 
-// can is the intersection that D49 sets, which no credential widens: the resource's exposure, then the grant's scope on
-// the resource, then the policy that the panel's pages ask. Without a record, an operation that the panel checks per
-// record asks ViewAny, as the list that leads to those records does, and the record's own check comes once the panel
-// reads it. An action's record asks View, since a program reaches a record only by reading it, and the action's own
-// Authorize runs where the panel runs the action.
+// can is the intersection that D49 sets, which no credential widens: the resource's exposure, then the grant's scope
+// on the resource, then the tenant's subscription, where it needs one, then the policy that the panel's pages ask.
+// Without a record, an operation that the panel checks per record asks ViewAny, as the list that leads to those
+// records does, and the record's own check comes once the panel reads it. An action's record asks View, since a
+// program reaches a record only by reading it, and the action's own Authorize runs where the panel runs the action.
 func can(r *web.Request, c *caller, res *resource, operation interfaceOperation, record any) (verdict, error) {
-	if !res.exposures[operation.Interface].Allows(operation.Operation) {
+	panel, _ := r.Context().Value(panelKey{}).(*panel)
+	if !res.exposure(panel, operation.Interface).Allows(operation.Operation) {
 		return verdict{kind: closed}, nil
 	}
 	scope, slug := scopeOf(operation.Kind), res.ownSlug()
 	if !c.grant.Allows(scope, slug) {
 		return verdict{kind: insufficientScope, scope: c.grant.Needed(scope, slug)}, nil
+	}
+	if panel != nil {
+		if err := panel.refusesUnsubscribed(r, res, operation.Operation); web.StatusOf(err) == http.StatusPaymentRequired {
+			return verdict{kind: denied, denial: err}, nil
+		} else if err != nil {
+			return verdict{}, err
+		}
 	}
 	var err error
 	switch kind := operation.Kind; {
@@ -67,7 +76,8 @@ func can(r *web.Request, c *caller, res *resource, operation interfaceOperation,
 	default:
 		ability := schema.RecordAbilityView
 		switch kind {
-		case bind.OperationUpdate:
+		// A record's relation changes on its edit page, as the panel's manager changes it.
+		case bind.OperationUpdate, bind.OperationRelationship:
 			ability = schema.RecordAbilityUpdate
 		case bind.OperationDelete:
 			ability = schema.RecordAbilityDelete

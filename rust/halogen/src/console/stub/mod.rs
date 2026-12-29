@@ -22,7 +22,7 @@ const DIRECTORY: &str = "stubs/halogen";
 const TEMPLATES: Embedded = laravel::embed!("src/console/stubs");
 
 /// The names of [`TEMPLATES`], which an [`Embedded`] doesn't list.
-const NAMES: [&str; 144] = [
+const NAMES: [&str; 159] = [
     "action.bulk.rs.stub",
     "action.bulk.test.rs.stub",
     "action.input.rs.stub",
@@ -54,6 +54,7 @@ const NAMES: [&str; 144] = [
     "migration.activity-log.rs.stub",
     "migration.collaboration-drafts.rs.stub",
     "migration.conversations.rs.stub",
+    "migration.dashboard-layouts.rs.stub",
     "migration.discussion-messages.rs.stub",
     "migration.imported-rows.rs.stub",
     "migration.notifications.rs.stub",
@@ -65,6 +66,7 @@ const NAMES: [&str; 144] = [
     "model.collaboration-draft.rs.stub",
     "model.conversation-message.rs.stub",
     "model.conversation.rs.stub",
+    "model.dashboard-layout.rs.stub",
     "model.database-notification.rs.stub",
     "model.discussion-message.rs.stub",
     "model.oauth-authorization-code.rs.stub",
@@ -92,19 +94,24 @@ const NAMES: [&str; 144] = [
     "plugin.crate.ci.test.yml.stub",
     "plugin.crate.ci.yml.stub",
     "plugin.crate.compatibility.yml.stub",
+    "plugin.crate.contributing.databases.md.stub",
+    "plugin.crate.contributing.engines.md.stub",
+    "plugin.crate.contributing.first-release.md.stub",
+    "plugin.crate.contributing.md.stub",
+    "plugin.crate.contributing.release.md.stub",
     "plugin.crate.deny.toml.stub",
     "plugin.crate.dependabot.yml.stub",
     "plugin.crate.gitignore.stub",
     "plugin.crate.migration.rs.stub",
     "plugin.crate.migrations.rs.stub",
     "plugin.crate.readme.database.md.stub",
-    "plugin.crate.readme.edition.md.stub",
-    "plugin.crate.readme.engines.md.stub",
+    "plugin.crate.readme.language.md.stub",
     "plugin.crate.readme.md.stub",
     "plugin.crate.register-migrations.rs.stub",
     "plugin.crate.release.check.yml.stub",
     "plugin.crate.release.yml.stub",
     "plugin.crate.rs.stub",
+    "plugin.crate.security.md.stub",
     "plugin.crate.test.rs.stub",
     "plugin.crate.toml.stub",
     "plugin.notice.rs.stub",
@@ -114,6 +121,11 @@ const NAMES: [&str; 144] = [
     "plugin.test.rs.stub",
     "plugin/changelog.md.stub",
     "plugin/compatibility.yml.stub",
+    "plugin/contributing.element.md.stub",
+    "plugin/contributing.icon-set.md.stub",
+    "plugin/contributing.md.stub",
+    "plugin/contributing.renderer.md.stub",
+    "plugin/contributing.theme.md.stub",
     "plugin/dependabot.ui.yml.stub",
     "plugin/dependabot.yml.stub",
     "plugin/elements.test.ts.stub",
@@ -126,13 +138,12 @@ const NAMES: [&str; 144] = [
     "plugin/package.copy.json.stub",
     "plugin/package.element.json.stub",
     "plugin/package.renderer.json.stub",
-    "plugin/readme.element.md.stub",
-    "plugin/readme.icon-set.md.stub",
     "plugin/readme.md.stub",
-    "plugin/readme.renderer.md.stub",
-    "plugin/readme.theme.md.stub",
     "plugin/release.yml.stub",
+    "plugin/security.md.stub",
     "plugin/stylelint.config.mjs.stub",
+    "plugin/theme.contributing.first-release.md.stub",
+    "plugin/theme.contributing.release.md.stub",
     "plugin/theme.css.stub",
     "plugin/theme.package.copy.json.stub",
     "plugin/theme.package.json.stub",
@@ -150,6 +161,7 @@ const NAMES: [&str; 144] = [
     "relation-manager.rs.stub",
     "resource.export.rs.stub",
     "resource.import.rs.stub",
+    "resource.panel.test.rs.stub",
     "resource.relation-managers.rs.stub",
     "resource.rs.stub",
     "resource.test.rs.stub",
@@ -158,6 +170,9 @@ const NAMES: [&str; 144] = [
     "theme.crate.rs.stub",
     "theme.crate.test.rs.stub",
     "theme.crate.toml.stub",
+    "user-command.enum.argument.rs.stub",
+    "user-command.enum.value.rs.stub",
+    "user-command.flag.argument.rs.stub",
     "user-command.name.argument.rs.stub",
     "user-command.name.prompt.rs.stub",
     "user-command.rs.stub",
@@ -250,6 +265,17 @@ pub(super) struct Uses(BTreeMap<String, BTreeSet<String>>);
 impl Uses {
     pub(super) fn add(&mut self, module: &str, item: &str) {
         self.0.entry(module.to_owned()).or_default().insert(item.to_owned());
+    }
+
+    /// How the file names `item` of `module`: as it imports it, or by its path when `taken` or another
+    /// module's import has its name.
+    pub(super) fn name(&mut self, module: &str, item: &str, taken: &[&str]) -> String {
+        let is_imported = |(other, items): (&String, &BTreeSet<String>)| other != module && items.contains(item);
+        if taken.contains(&item) || self.0.iter().any(is_imported) {
+            return format!("{module}::{item}");
+        }
+        self.add(module, item);
+        item.to_owned()
     }
 
     /// The lines of the other crates, then those of the application.

@@ -6,6 +6,8 @@
 use app::admin::actions::Approve;
 use app::admin::resources::CommentResource;
 use app::models::{Comment, CommentStatus, Role, User};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use halogen::testing::prelude::*;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -52,6 +54,7 @@ async fn the_queue_opens_on_the_pending_comments_newest_first(app: Application) 
             "resource.table.defaultGroup",
             json!({ "column": "created_at", "descending": true }),
         )
+        .equals("resource.table.columns.4.visibleFrom", "5xl")
         .equals("query.tab", "pending")
         .equals("records.data.0.id", newer.id)
         .equals("records.data.1.id", older.id)
@@ -202,7 +205,7 @@ async fn the_date_filters_days_are_those_of_the_moderators_zone(app: Application
 }
 
 #[laravel::test]
-async fn the_queue_groups_its_comments_by_the_day_they_arrived_in_the_moderators_zone(
+async fn the_queue_groups_and_counts_its_comments_by_the_day_they_arrived_in_the_moderators_zone(
     app: Application,
 ) -> laravel::Result<()> {
     let forge = forge().await?;
@@ -234,8 +237,14 @@ async fn the_queue_groups_its_comments_by_the_day_they_arrived_in_the_moderators
         .equals(
             "groups",
             json!([
-                { "key": "2026-03-05", "title": "2026-03-05", "start": 0, "count": 2 },
-                { "key": "2026-03-04", "title": "2026-03-04", "start": 2, "count": 1 },
+                {
+                    "key": "2026-03-05", "title": "2026-03-05", "start": 0, "count": 2,
+                    "summaries": { "body": { "count": 2 } },
+                },
+                {
+                    "key": "2026-03-04", "title": "2026-03-04", "start": 2, "count": 1,
+                    "summaries": { "body": { "count": 1 } },
+                },
             ]),
         );
     app.halogen()
@@ -246,11 +255,17 @@ async fn the_queue_groups_its_comments_by_the_day_they_arrived_in_the_moderators
         .assert_halogen()
         .equals(
             "groups.0",
-            json!({ "key": "2026-03-05", "title": "2026-03-05", "start": 0, "count": 1 }),
+            json!({
+                "key": "2026-03-05", "title": "2026-03-05", "start": 0, "count": 1,
+                "summaries": { "body": { "count": 1 } },
+            }),
         )
         .equals(
             "groups.1",
-            json!({ "key": "2026-03-04", "title": "2026-03-04", "start": 1, "count": 2 }),
+            json!({
+                "key": "2026-03-04", "title": "2026-03-04", "start": 1, "count": 2,
+                "summaries": { "body": { "count": 2 } },
+            }),
         );
     // An empty `group` lists the queue ungrouped, and a group the table lacks is ignored.
     for group in ["", "body"] {
@@ -268,7 +283,8 @@ async fn the_queue_groups_its_comments_by_the_day_they_arrived_in_the_moderators
 }
 
 /// The queue loads the older comments as a moderator scrolls past the last one: each page carries the
-/// cursor of the next, and its rows, with what each allows, join those above them.
+/// cursor of the next, and its rows, with what each allows, join those above them, under a day that
+/// counts them all.
 #[laravel::test]
 async fn the_queue_loads_the_older_comments_as_it_scrolls(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
@@ -288,10 +304,13 @@ async fn the_queue_loads_the_older_comments_as_it_scrolls(app: Application) -> l
     };
 
     let first = list(None).await.assert_halogen();
+    // The day's count covers the comment that the next page holds.
     first
         .has_count("records.data", 10)
         .missing("records.total")
-        .equals("resource.table.infiniteScroll", true);
+        .equals("resource.table.infiniteScroll", true)
+        .equals("groups.0.count", 10)
+        .equals("groups.0.summaries", json!({ "body": { "count": 11 } }));
     let metadata = &first.page().metadata;
     for merged in ["records.data", "can", "recordActions", "bulkActions", "groups"] {
         assert!(
@@ -308,6 +327,13 @@ async fn the_queue_loads_the_older_comments_as_it_scrolls(app: Application) -> l
         .expect("an older page")
         .to_owned();
     list(Some(&next)).await.assert_halogen().has_count("records.data", 1);
+
+    // The order may compare a value that the list masks, so its cursor tells none.
+    let told = URL_SAFE_NO_PAD.decode(&next).expect("the cursor is URL-safe base64");
+    assert!(!String::from_utf8_lossy(&told).contains("created_at"));
+    first.equals("records.next_cursor", next.as_str());
+    let url = first.prop("records.next_page_url").and_then(Value::as_str);
+    assert!(url.is_some_and(|url| url.ends_with(&format!("cursor={next}"))));
     Ok(())
 }
 
@@ -425,8 +451,7 @@ async fn a_row_selects_on_a_click_and_expands_to_the_whole_comment(app: Applicat
         .assert_halogen()
         .equals("resource.table.recordClick", "select")
         .equals("resource.table.expandSingle", true)
-        .equals("resource.table.expansion.components.0.name", "body")
-        .equals(&format!("recordUrls.{}", comment.id), json!(null));
+        .equals("resource.table.expansion.components.0.name", "body");
 
     // The row reads its entries as it expands.
     let expanded = app

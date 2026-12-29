@@ -1,0 +1,59 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Admin\Pages;
+
+use App\Models\User;
+use Halogen\Attributes\Navigation;
+use Halogen\Eloquent\Columns;
+use Halogen\Form\Form;
+use Halogen\Form\RuleKind;
+use Halogen\Form\Select;
+use Halogen\Form\TextInput;
+use Halogen\RecordFormPage;
+use Halogen\Schema\Icon;
+
+/**
+ * The editors keep a colleague's address and working hours current here, without the profile's role, password and beats.
+ *
+ * @extends RecordFormPage<User, Contact>
+ */
+#[Navigation(icon: Icon::Mail)]
+final class ContactDetailsPage extends RecordFormPage
+{
+    protected string $data = Contact::class;
+
+    public function title(): string
+    {
+        return __('Contact details');
+    }
+
+    public function form(Columns $contact): Form
+    {
+        $staff = new Columns(User::class);
+
+        return Form::make([
+            TextInput::make($contact->email)
+                ->email()
+                ->required()
+                ->maxLength(255)
+                ->uniqueIn($staff->email)
+                ->validationMessage(RuleKind::Unique, __('This email is already in use')),
+            Select::timeZone($contact->timezone)
+                ->label(__('Time zone'))
+                ->nullable()
+                ->placeholder(__("Hanoi, the newsroom's")),
+        ]);
+    }
+
+    public function mount(User $member): Contact
+    {
+        return new Contact($member->email, $member->timezone);
+    }
+
+    public function submit(User $member, Contact $contact): void
+    {
+        $member->forceFill(['email' => $contact->email, 'timezone' => $contact->timezone])->saveOrFail();
+    }
+}

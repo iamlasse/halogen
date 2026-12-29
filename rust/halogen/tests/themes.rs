@@ -18,7 +18,7 @@ struct Soft;
 
 impl Theme for Soft {
     const ID: &'static str = "soft-theme";
-    const CONTRACT: u32 = 1;
+    const CONTRACT: u32 = 3;
     const ASSETS: Embedded = laravel::embed!("tests/support/themes/soft");
     const DENSITY: Option<Density> = Some(Density::Compact);
 
@@ -32,7 +32,7 @@ struct Twin;
 
 impl Theme for Twin {
     const ID: &'static str = "soft-theme";
-    const CONTRACT: u32 = 1;
+    const CONTRACT: u32 = 3;
     const ASSETS: Embedded = Soft::ASSETS;
 }
 
@@ -41,7 +41,7 @@ struct Broken;
 
 impl Theme for Broken {
     const ID: &'static str = "broken-theme";
-    const CONTRACT: u32 = 1;
+    const CONTRACT: u32 = 3;
     const ASSETS: Embedded = laravel::embed!("tests/support/themes/broken");
 }
 
@@ -50,7 +50,7 @@ struct Ahead;
 
 impl Theme for Ahead {
     const ID: &'static str = "ahead-theme";
-    const CONTRACT: u32 = 2;
+    const CONTRACT: u32 = 4;
     const ASSETS: Embedded = Soft::ASSETS;
 }
 
@@ -77,8 +77,8 @@ async fn the_page_layers_the_theme_between_the_renderers_stylesheet_and_the_pane
     let position = |needle: &str| html.find(needle).unwrap_or_else(|| panic!("no `{needle}`: {html}"));
     let renderer = position(r#"href="http://localhost/vendor/halogen-fixture/app.css?id="#);
     let theme = position(r#"href="http://localhost/vendor/soft-theme/theme.css?id="#);
-    let theme_colors = position(":root{--success:#");
-    let panel_colors = position(":root{--primary:#");
+    let theme_colors = position(":root{--success-");
+    let panel_colors = position(":root{--primary-");
     assert!(
         renderer < theme && theme < theme_colors && theme_colors < panel_colors,
         "{html}"
@@ -159,8 +159,8 @@ fn a_theme_for_another_version_of_the_theme_contract_fails_the_boot() {
     let report = boot_report(&panel().theme_preset::<Ahead>());
     assert!(
         report.contains(
-            "- the theme `Ahead`: it targets version 2 of the theme contract, but this Halogen draws version 1: update \
-             Halogen to a release that draws version 2, or take the theme's release for version 1"
+            "- the theme `Ahead`: it targets version 4 of the theme contract, but this Halogen draws version 3: update \
+             Halogen to a release that draws version 4, or take the theme's release for version 3"
         ),
         "{report}"
     );

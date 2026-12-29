@@ -1,12 +1,10 @@
 use halogen::Status;
-use halogen::auth::{NewAccount, Registration, RegistrationFields};
+use halogen::accounts::{NewAccount, Registration, RegistrationFields};
 use halogen::form::{Callout, Form};
-use halogen::i18n::Catalog;
 use halogen::json::Value;
 use laravel::http::Request;
 use laravel::model::create;
 
-use super::Portal;
 use crate::models::{Role, User};
 
 /// The portal's sign-up, where a freelance writer opens their account with their name, email and password. They
@@ -24,12 +22,13 @@ impl Registration for SignUpPage {
             login,
             password,
             password_confirmation,
+            ..
         } = fields;
         form.components((
-            Callout::new(Portal::SignUpHeading.message())
-                .description(Portal::SignUpNotice.message())
+            Callout::new("Write for us")
+                .description("Once you verify your email address, an editor adds you to the publications you write for")
                 .status(Status::Info),
-            name.helper_text(Portal::SignUpByline.message()),
+            name.helper_text("Shown under your articles"),
             // An address opens one account, whatever its case.
             login
                 .dehydrate_state_with(|email| match email {

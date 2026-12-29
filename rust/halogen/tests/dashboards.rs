@@ -1,11 +1,12 @@
 //! What the reference app has no place for: a panel whose home is another page (`Panel::home_url`),
 //! and the dashboards that its boot refuses: one at a slug without a title, one beside a `home_url`,
-//! and one whose widget is placed on a resource's page.
+//! one whose widget is placed on a resource's page, and one that offers a widget which nobody may add.
 
 use halogen::i18n::Label;
 use halogen::testing::prelude::*;
 use halogen::widgets::{Context, StatsOverviewWidget, Widget, WidgetPage, Widgets};
 use halogen::{Dashboard, Panel, PanelPage, any_user};
+use laravel::lang;
 use laravel::testing::prelude::*;
 
 pub mod support;
@@ -15,7 +16,7 @@ use support::{User, boot_report};
 
 const USER: User = User::new(1, "Ann");
 
-/// A widget without figures.
+/// A widget without figures, described to its user.
 #[derive(Widget)]
 struct Figures;
 
@@ -23,6 +24,10 @@ impl Widget for Figures {
     type User = User;
     type Filters = ();
     type Content = StatsOverviewWidget;
+
+    fn description(context: &Context<'_, Self>) -> Option<String> {
+        Some(lang::get!("Read by :name", name = context.user().name))
+    }
 
     async fn content(_context: &Context<'_, Self>) -> laravel::Result<StatsOverviewWidget> {
         Ok(StatsOverviewWidget::new([]))
@@ -65,6 +70,26 @@ impl Dashboard for Home {
     }
 }
 
+/// A home dashboard with a title, which its sidebar item takes.
+struct Newsroom;
+
+impl PanelPage for Newsroom {
+    type User = User;
+    const SLUG: &'static str = "";
+
+    fn title() -> Label {
+        "Newsroom".into()
+    }
+}
+
+impl Dashboard for Newsroom {
+    type Filters = ();
+
+    fn widgets(widgets: Widgets<User>) -> Widgets<User> {
+        widgets
+    }
+}
+
 /// A dashboard at a slug, which its sidebar item has no title to name.
 struct Untitled;
 
@@ -101,6 +126,26 @@ impl Dashboard for Placed {
     }
 }
 
+/// A dashboard that offers a widget, which nobody may add in a panel without dashboard layouts.
+struct Offering;
+
+impl PanelPage for Offering {
+    type User = User;
+    const SLUG: &'static str = "offering";
+
+    fn title() -> Label {
+        "Offering".into()
+    }
+}
+
+impl Dashboard for Offering {
+    type Filters = ();
+
+    fn widgets(widgets: Widgets<User>) -> Widgets<User> {
+        widgets.add_with::<Figures>(|widget| widget.hidden_by_default())
+    }
+}
+
 /// A panel without a home dashboard, whose home is its Reports dashboard.
 fn panel() -> Panel<User> {
     Panel::new(any_user::<User>)
@@ -130,7 +175,28 @@ async fn the_panels_path_leads_to_its_home_and_the_logo_too(app: Application) {
         .equals("panel.homeUrl", "/admin/reports")
         .equals("dashboard.title", "Reports")
         .equals("dashboard.url", "/admin/reports")
-        .equals("dashboard.widgets.0.name", "figures");
+        .equals("dashboard.widgets.0.name", "figures")
+        .equals("dashboard.widgets.0.description", "Read by Ann");
+}
+
+fn titled() -> Application {
+    support::create(
+        Panel::new(any_user::<User>)
+            .renderer::<Fixture>()
+            .dashboard::<Newsroom>(),
+    )
+}
+
+#[laravel::test(app = titled)]
+async fn a_home_dashboards_title_names_the_panels_home(app: Application) {
+    app.halogen()
+        .page::<Newsroom>()
+        .acting_as(&USER)
+        .await
+        .assert_ok()
+        .assert_halogen()
+        .equals("dashboard.title", "Newsroom")
+        .equals("panel.homeLabel", "Newsroom");
 }
 
 #[test]
@@ -152,4 +218,14 @@ fn the_boot_refuses_a_dashboard_that_claims_what_another_place_has() {
     let report = boot_report(&Panel::new(any_user::<User>).renderer::<Fixture>().dashboard::<Placed>());
     assert!(report.contains("`figures`"), "{report}");
     assert!(report.contains("`on`"), "{report}");
+
+    let report = boot_report(
+        &Panel::new(any_user::<User>)
+            .renderer::<Fixture>()
+            .dashboard::<Offering>(),
+    );
+    assert!(
+        report.contains("Offering's widget `figures` is `hidden_by_default`, and nobody can add it there"),
+        "{report}"
+    );
 }

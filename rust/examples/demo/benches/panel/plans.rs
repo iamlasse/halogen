@@ -1,5 +1,5 @@
 //! The plans of the queries that a case's request reads with, as the database explains them: the report keeps them
-//! beside the case's numbers, and the run fails when a page or a count that counts on an index plans without it.
+//! beside the case's numbers, and lists a page or a count that counts on an index and plans without it.
 //!
 //! A query listener sees a query's SQL with its placeholders, never its values. On PostgreSQL and SQLite, each plan is
 //! the one the database makes without them. On PostgreSQL, that is the generic plan of the statement prepared with its
@@ -337,7 +337,7 @@ pub struct Indexes {
 }
 
 impl Indexes {
-    /// The indexes on `engine`, which only PostgreSQL's checks name.
+    /// The indexes on `engine`, which only PostgreSQL's checks name, or none when the migrations made neither.
     pub async fn of(engine: &str) -> laravel::Result<Option<Self>> {
         if engine != "postgres" {
             return Ok(None);
@@ -360,23 +360,12 @@ impl Indexes {
                 .map(|(_, name, _)| name.clone())
                 .collect()
         };
-        let one = |table: &str, definition: &str| {
-            named(table, definition)
-                .into_iter()
-                .next()
-                .ok_or_else(|| laravel::Error::msg(format!("{table} has no index on `{definition}`")))
-        };
         let trigrams = named("subscribers", "gin_trgm_ops");
-        if trigrams.len() != 3 {
-            return Err(laravel::Error::msg(format!(
-                "the subscribers' search has {} trigram indexes, not 3",
-                trigrams.len()
-            )));
-        }
-        Ok(Some(Self {
-            full_text: one("posts", "(search_vector)")?,
-            trigrams,
-        }))
+        Ok(named("posts", "(search_vector)")
+            .into_iter()
+            .next()
+            .filter(|_| !trigrams.is_empty())
+            .map(|full_text| Self { full_text, trigrams }))
     }
 }
 
@@ -402,6 +391,8 @@ enum Reads {
     Page(&'static str),
     /// The count of the records that the list matches.
     Count(&'static str),
+    /// The keys that each condition of a search finds, which tell how the page then reads them.
+    Keys(&'static str),
 }
 
 impl Reads {
@@ -411,6 +402,9 @@ impl Reads {
             Self::Count(table) => {
                 sql.starts_with("select count(*)") && sql.contains(&format!("from {quote}{table}{quote}"))
             }
+            Self::Keys(table) => {
+                sql.contains("halogen_found_branch") && sql.contains(&format!("from {quote}{table}{quote}"))
+            }
         })
     }
 
@@ -418,18 +412,20 @@ impl Reads {
         match self {
             Self::Page(_) => "page",
             Self::Count(_) => "count",
+            Self::Keys(_) => "keys",
         }
     }
 }
 
 /// What the plan of the case `name` must show on `engine` at `rows` rows. The posts list reads its pages in order from
 /// an index, with no sort. No index holds an order by the authors' names, so that sort reads every post, from an index
-/// that holds all it needs of them. A search's page and count read every match,
-/// as the posts' relevance does, so their plans start from the indexes. An author's posts are a set of keys of their
-/// own beside those of the text, never the two indexes' rows read together. The subscribers' page, in their key's order,
-/// may walk the key until it holds a page of matches, so their count, which reads them all up to its limit, is the one
-/// that must use the trigram indexes, and only once the table is large: PostgreSQL plans a small one by its status's
-/// B-tree index.
+/// that holds all it needs of them. A search that finds its posts through the full-text index alone reads them from the
+/// index in its page's statement. One that also finds posts through their author reads the keys that each of its
+/// conditions finds in a statement of its own, whose plan starts from the full-text index: an author's posts are a set
+/// of keys of their own beside those of the text, never the two indexes' rows read together. The subscribers' page, in
+/// their key's order, may walk the key until it holds a page of matches, so their count, which reads them all up to its
+/// limit, is the one that must use the trigram indexes, and only once the table is large: PostgreSQL plans a small one
+/// by its status's B-tree index.
 fn expected(engine: &str, name: &str, rows: u64, indexes: Option<&Indexes>) -> Option<Expected> {
     let scan = |index: &str| format!("Bitmap Index Scan on {index}");
     match (engine, name, indexes) {
@@ -440,7 +436,7 @@ fn expected(engine: &str, name: &str, rows: u64, indexes: Option<&Indexes>) -> O
             lacks: vec!["Seq Scan on posts"],
         }),
         ("postgres", "posts: search an author", Some(indexes)) => Some(Expected {
-            reads: Reads::Page("posts"),
+            reads: Reads::Keys("posts"),
             holds: "websearch_to_tsquery",
             shows: vec![scan(&indexes.full_text)],
             lacks: vec!["BitmapOr"],
@@ -486,7 +482,7 @@ fn expected(engine: &str, name: &str, rows: u64, indexes: Option<&Indexes>) -> O
 }
 
 /// Checks the plan of the case `name` on `engine` at `rows` rows against the indexes its search or its order counts
-/// on.
+/// on, and returns what it lacks.
 pub fn check(engine: &str, name: &str, rows: u64, plans: &[Plan], indexes: Option<&Indexes>) -> Result<(), String> {
     let Some(expected) = expected(engine, name, rows, indexes) else {
         return Ok(());

@@ -1,8 +1,8 @@
-//! The samples of docs/rust/users-and-access/registration.md.
+//! The samples of docs/users/registration.md.
 
 pub mod generate_registration_page {
     //#region users-and-access/registration/2
-    use halogen::auth::{NewAccount, Registration, RegistrationFields};
+    use halogen::accounts::{NewAccount, Registration, RegistrationFields};
     use halogen::form::Form;
     use halogen::json::Value;
     use laravel::http::Request;
@@ -28,6 +28,7 @@ pub mod generate_registration_page {
                 login,
                 password,
                 password_confirmation,
+                ..
             } = fields;
             form.components((
                 name,
@@ -65,37 +66,31 @@ pub mod generate_registration_page {
 }
 
 pub mod register_page_verification_gate {
-    //#region users-and-access/registration/3
+    mod pages {
+        pub use crate::registration::generate_registration_page::RegisterPage;
+    }
     use halogen::Panel;
     use halogen_react::React;
-    use laravel::auth::policy;
 
-    use crate::models::{Role, User};
+    use crate::models::User;
+    use crate::policies::AdminPolicy;
 
-    pub struct TeamPolicy;
-
-    #[policy]
-    impl TeamPolicy {
-        pub fn view_panel(user: &User) -> bool {
-            matches!(user.role, Role::Admin | Role::Staff)
-        }
-    }
-
-    pub fn with_registration<P: halogen::auth::Registration<User = User>>() -> Panel<User>
-    {
-        Panel::new(TeamPolicy::view_panel)
+    pub fn panel() -> Panel<User> {
+        Panel::new(AdminPolicy::view_panel)
             .renderer::<React>()
-            .registration::<P>()
+            //#region users-and-access/registration/3
+            .registration::<pages::RegisterPage>()
             .email_verification()
+        //#endregion users-and-access/registration/3
     }
-    //#endregion users-and-access/registration/3
 }
 
 pub mod collect_additional_requirements {
     //#region users-and-access/registration/4
     use halogen::Input;
-    use halogen::auth::{NewAccount, Registration, RegistrationFields};
+    use halogen::accounts::{NewAccount, Registration, RegistrationFields};
     use halogen::form::{Checkbox, Form};
+    use halogen::json::Value;
     use laravel::http::Request;
     use laravel::model::create;
     use serde::{Deserialize, Serialize};
@@ -123,6 +118,7 @@ pub mod collect_additional_requirements {
                 login,
                 password,
                 password_confirmation,
+                ..
             } = fields;
             form.components((
                 name,
@@ -130,13 +126,17 @@ pub mod collect_additional_requirements {
                     .helper_text(
                         "Your work address, which receives the link to verify it.",
                     )
+                    .dehydrate_state_with(|email| match email {
+                        Value::String(email) => Value::String(email.to_lowercase()),
+                        other => other,
+                    })
                     .ends_with(["@example.com"])
                     .unique_in(User::email),
-                password,
-                password_confirmation,
                 Checkbox::new(TeamRules::accepts_rules)
                     .label("I've read the team's rules for handling customers' data")
                     .accepted(),
+                password,
+                password_confirmation,
             ))
         }
 
@@ -154,4 +154,49 @@ pub mod collect_additional_requirements {
         }
     }
     //#endregion users-and-access/registration/4
+}
+
+pub mod enable_verified_address_gate {
+    use halogen::Panel;
+    use halogen_react::React;
+
+    use crate::models::User;
+    use crate::policies::AdminPolicy;
+
+    pub fn panel() -> Panel<User> {
+        Panel::new(AdminPolicy::view_panel)
+            .renderer::<React>()
+            //#region users-and-access/registration/email-verification-1
+            .password_reset()
+            .email_verification()
+        //#endregion users-and-access/registration/email-verification-1
+    }
+}
+
+pub mod enable_verified_address_gate_2 {
+    //#region users-and-access/registration/email-verification-2
+    use laravel::auth::{Authenticatable, MustVerifyEmail, RememberToken};
+    use laravel::hash::PasswordHash;
+    use laravel::model::model;
+    use laravel::time::Timestamp;
+
+    #[model]
+    #[derive(Authenticatable, MustVerifyEmail)]
+    pub struct User {
+        pub id: i64,
+        pub name: String,
+        pub email: String,
+        pub email_verified_at: Option<Timestamp>,
+        #[serde(skip)]
+        pub password: PasswordHash,
+        #[serde(skip)]
+        pub remember_token: Option<RememberToken>,
+    }
+    //#endregion users-and-access/registration/email-verification-2
+
+    impl From<&User> for laravel::mail::Address {
+        fn from(user: &User) -> Self {
+            Self::new(&user.email).with_name(&user.name)
+        }
+    }
 }

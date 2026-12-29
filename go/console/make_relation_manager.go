@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	laravel "go.laravel.com"
@@ -15,10 +16,12 @@ import (
 )
 
 // makeRelationManagerCommand is make:halogen-relation-manager, which writes the
-// relation manager of a has_many or a belongs_to_many relation of a model
-// of the application's models package, under its resource's edit page: its
-// form and table over the related model's name or title, and the rows'
-// edit and delete, or for a belongs_to_many their attach and detach.
+// relation manager of a has_many, has_many_through, morph_many,
+// belongs_to_many, morph_to_many or morphed_by_many relation of a model of
+// the application's models package, under its resource's edit page, with the
+// rows' edit and delete, or for a relation with a join table their attach and
+// detach. Its form, its table and its filters come from the related model and
+// its table in the database, as make:halogen-resource writes a resource's.
 type makeRelationManagerCommand struct {
 	dir string
 }
@@ -65,82 +68,121 @@ func (m *makeRelationManagerCommand) Run(ctx context.Context, c *console.Console
 	if err != nil {
 		return err
 	}
-	function, err := writeRelationManager(c, base, module, m.dir, models, owner, relation)
+	panel, err := readResources(base, m.dir)
 	if err != nil {
 		return err
 	}
-	c.Infof("List it with `.RelationManagers(%s())` on the %s resource, beside a resource of the related model in the panel.", function, strings.ToLower(str.Headline(owner)))
+	manager, err := newRelationManager(models, owner, relation, panel)
+	if err != nil {
+		return err
+	}
+	if !panel.have(manager.related) {
+		return fmt.Errorf("the panel has no resource of %s, whose policy and scope bound the manager's records: run `%s` first", manager.related, panel.command("halogen-resource", manager.related))
+	}
+	manager.fill(ctx, c, models)
+	if err := manager.write(c, base, module, m.dir); err != nil {
+		return err
+	}
+	c.Infof("List it with `.RelationManagers(%s())` on the %s resource.", manager.function, strings.ToLower(str.Headline(owner)))
 
 	return nil
 }
 
-func writeRelationManager(c *console.Console, base, module, dir string, models map[string]modelStruct, owner, relation string) (string, error) {
-	data, err := relationManagerData(models, owner, relation)
-	if err != nil {
-		return "", err
-	}
-	data["Package"], data["Module"] = dir, module
-	source, err := render(base, "relation_manager.go.stub", data)
-	if err != nil {
-		return "", err
-	}
-	function := data["Function"].(string)
-	file := str.Snake(function) + ".go"
-	display := filepath.ToSlash(filepath.Join(dir, file))
-	err = create(filepath.Join(base, dir, file), source)
-	if exists(err) {
-		return "", fmt.Errorf("a relation manager is at `%s` already", display)
-	}
-	if err != nil {
-		return "", err
-	}
-	c.Successf("Relation manager created at `%s`.", display)
-	if data["Title"] == "" {
-		c.Warnf("%s has no name or title column to show its records by: name one with RecordTitleAttribute before adding an attach or an associate.", data["Related"])
-	}
-
-	return function, nil
+type relationManagerStub struct {
+	function, related, title string
+	many                     bool
+	owner, relation          string
+	filled                   []string
+	body                     generated
+	panel                    resources
 }
 
-func relationManagerData(models map[string]modelStruct, owner, relation string) (map[string]any, error) {
+func newRelationManager(models map[string]modelStruct, owner, relation string, panel resources) (*relationManagerStub, error) {
 	model, ok := models[owner]
 	if !ok {
 		return nil, fmt.Errorf("the models package declares no %s struct", owner)
 	}
-	var field *modelField
-	for i := range model.fields {
-		if model.fields[i].name == relation {
-			field = &model.fields[i]
-		}
-	}
-	if field == nil {
+	i := slices.IndexFunc(model.fields, func(field modelField) bool { return field.name == relation })
+	if i < 0 {
 		return nil, fmt.Errorf("%s has no field %s", owner, relation)
 	}
-	if field.relation != "has_many" && field.relation != "belongs_to_many" {
-		return nil, fmt.Errorf("%s.%s isn't a has_many or a belongs_to_many relation: tag it model:\"has_many\" or model:\"belongs_to_many\"", owner, relation)
+	field := model.fields[i]
+	if !field.isManaged() {
+		return nil, fmt.Errorf("%s.%s isn't a relation whose records a manager lists: tag it model:\"has_many\", model:\"has_many_through\", model:\"morph_many\", model:\"belongs_to_many\", model:\"morph_to_many\" or model:\"morphed_by_many\"", owner, relation)
 	}
 	related, ok := models[field.goType]
 	if !ok {
 		return nil, fmt.Errorf("the models package declares no %s struct, which %s.%s relates to", field.goType, owner, relation)
 	}
-	title := ""
-	if column := titleColumn(related); column != "" {
-		for _, f := range related.fields {
-			if f.column == column {
-				title = f.name
-			}
+	manager := &relationManagerStub{
+		function: owner + relation,
+		owner:    owner,
+		relation: relation,
+		related:  field.goType,
+		many:     field.isJoined(),
+		panel:    panel,
+		filled:   field.filled(),
+	}
+	// An Order's Items take the name of the OrderItem resource.
+	for name := range models {
+		if str.Plural(name) == manager.function {
+			manager.function += "Manager"
+			break
 		}
 	}
+	if title, ok := related.titleField(); ok {
+		manager.title = title.name
+	}
 
+	return manager, nil
+}
+
+func (m *relationManagerStub) fill(ctx context.Context, c *console.Console, models map[string]modelStruct) {
+	related := models[m.related]
+	m.body = generate(models, related, modelTable(ctx, c, m.related, related), m.panel, "r", m.filled...)
+}
+
+func (m *relationManagerStub) write(c *console.Console, base, module, dir string) error {
+	file, err := m.draft(base, module, dir)
+	if err != nil {
+		return err
+	}
+
+	return m.create(c, base, file)
+}
+
+func (m *relationManagerStub) draft(base, module, dir string) (draft, error) {
+	return drafted(base, filepath.Join(dir, fileStem(m.function, "manager")+".go"), "relation_manager.go.stub", m.data(module, dir))
+}
+
+func (m *relationManagerStub) create(c *console.Console, base string, file draft) error {
+	if err := file.create(base); err != nil {
+		return err
+	}
+	m.body.report(c, m.related, m.panel)
+	c.Successf("Relation manager created at `%s`.", filepath.ToSlash(file.file))
+	if m.title == "" {
+		c.Warnf("%s has no name or title column to show its records by: name one with RecordTitleAttribute before adding an attach or an associate.", m.related)
+	}
+
+	return nil
+}
+
+func (m *relationManagerStub) data(module, dir string) map[string]any {
 	return map[string]any{
-		"Function":     owner + relation,
-		"Owner":        owner,
-		"OwnerLabel":   strings.ToLower(str.Headline(owner)),
-		"Relation":     relation,
-		"Label":        strings.ToLower(str.Headline(relation)),
-		"Related":      field.goType,
-		"RelatedLabel": strings.ToLower(str.Headline(field.goType)),
-		"Title":        title,
-		"Many":         field.relation == "belongs_to_many",
-	}, nil
+		"Package":      dir,
+		"Module":       module,
+		"Function":     m.function,
+		"Owner":        m.owner,
+		"OwnerLabel":   strings.ToLower(str.Headline(m.owner)),
+		"Relation":     m.relation,
+		"Label":        strings.ToLower(str.Headline(m.relation)),
+		"Related":      m.related,
+		"RelatedLabel": strings.ToLower(str.Headline(m.related)),
+		"Title":        m.title,
+		"Many":         m.many,
+		"Fields":       m.body.fields,
+		"Columns":      m.body.columns,
+		"Filters":      m.body.filters,
+	}
 }

@@ -1,22 +1,19 @@
+import { errorId, fieldWidth, formatPattern, textValue, type FieldProps, type TextInput } from '@halogenhq/core';
 import {
-    errorId,
-    fieldWidth,
-    formatMoney,
-    formatPattern,
-    parseMoney,
-    textValue,
-    type FieldProps,
-    type TextInput,
-} from '@halogenhq/core';
-import { currencyAffix, numberInputText, readNumber } from '@halogenhq/core/number-input';
+    amountInputMode,
+    amountOf,
+    currencyAffix,
+    numberInputText,
+    readNumber,
+    stepOf,
+} from '@halogenhq/core/number-input';
 import type { FormDataConvertible } from '@inertiajs/core';
 import { stepBy, stepFromKey } from '@ui-sdk/core/number';
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from '@ui-sdk/react/password-input';
 import { CopyIcon, EyeIcon, EyeOffIcon } from 'lucide-react';
 import { useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
+import { FieldHeading, FieldHelperText, InsideLabel, useLabelInside } from '@/components/fields/field-label';
 import { AffixActions, useHasAffixActions } from '@/components/fields/form-actions';
-import { controlState, groupControlState } from '@/components/fields/control-state';
 import { Icon } from '@/components/icon';
 import { Field, FieldError } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -28,14 +25,8 @@ import {
     InputGroupText,
 } from '@/components/ui/input-group';
 import { copyText } from '@/lib/clipboard';
-import { cn } from '@/lib/cn';
 import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
-
-// A text prefix or suffix sits on a muted add-on of its own, apart from what the user types, with a divider in the
-// frame's colour.
-const MUTED_PREFIX = 'self-stretch rounded-s-inherit border-e border-input bg-inset pe-2.5';
-const MUTED_SUFFIX = 'self-stretch rounded-e-inherit border-s border-input bg-inset ps-2.5';
 
 // A number input reads what is typed in the page's formatting locale, as "1,5" in Vietnamese, and writes a JSON number,
 // or the text as typed when the locale can't read it, which the server refuses as a field error. A money mask groups
@@ -43,7 +34,7 @@ const MUTED_SUFFIX = 'self-stretch rounded-e-inherit border-s border-input bg-in
 export function TextInputField(props: FieldProps<TextInput>) {
     const { component, value, onChange, onBlur, id, ariaDescribedBy, error, disabled } = props;
     const { name, required, placeholder, maxLength, minLength, pattern, inputMode } = component;
-    const { prefix, suffix, prefixIcon, suffixIcon, minValue, maxValue, step, readOnly } = component;
+    const { prefix, suffix, prefixIcon, suffixIcon, minValue, maxValue, readOnly } = component;
     const { prefixActions, suffixActions, mask, datalist, copyable, currency } = component;
     const money = mask && 'money' in mask ? mask.money : undefined;
     const shape = mask && 'pattern' in mask ? mask.pattern : undefined;
@@ -55,16 +46,15 @@ export function TextInputField(props: FieldProps<TextInput>) {
     const revealable = isPassword && !!component.revealable;
     const t = useTranslator();
     const locale = useFormattingLocale();
-    const read = (text: string) => (money ? parseMoney(text, money) : readNumber(text, locale, currency));
-    const show = (written: FormDataConvertible) =>
-        money ? formatMoney(written, money) : numberInputText(written, locale, currency);
+    const show = (written: FormDataConvertible) => numberInputText(written, locale, component);
     const [numberText, setNumberText] = useNumberText(value, show);
     const symbol = currency ? currencyAffix(locale, currency) : undefined;
     const prefixText = symbol?.side === 'start' ? symbol.symbol : prefix;
     const suffixText = symbol?.side === 'end' ? symbol.symbol : suffix;
     const hasActions = useHasAffixActions(prefixActions, suffixActions);
     const listId = datalist?.length ? `${id}-suggestions` : undefined;
-    const box = cn('h-control', controlState({ readOnly, disabled }), fieldWidth(component));
+    const width = fieldWidth(component);
+    const labelInside = useLabelInside(component);
 
     const input = {
         id,
@@ -77,22 +67,18 @@ export function TextInputField(props: FieldProps<TextInput>) {
         maxLength: maxLength ?? undefined,
         minLength: minLength ?? undefined,
         pattern: pattern ?? undefined,
-        inputMode: money
-            ? money.precision > 0
-                ? 'decimal'
-                : 'numeric'
-            : (inputMode ?? (isNumber ? 'decimal' : undefined)),
+        inputMode: amountInputMode(component) ?? inputMode ?? (isNumber ? 'decimal' : undefined),
         list: listId,
         role: spins ? 'spinbutton' : undefined,
-        'aria-valuenow': spins && typeof value === 'number' ? value : undefined,
-        'aria-valuemin': spins ? (minValue ?? undefined) : undefined,
-        'aria-valuemax': spins ? (maxValue ?? undefined) : undefined,
+        'aria-valuenow': spins && typeof value === 'number' ? amountOf(value, component) : undefined,
+        'aria-valuemin': spins ? amountOf(minValue, component) : undefined,
+        'aria-valuemax': spins ? amountOf(maxValue, component) : undefined,
         autoCapitalize: component.autocapitalize ?? undefined,
         value: isNumber ? numberText : isPassword ? (typeof value === 'string' ? value : '') : textOf(value),
         onChange: (event: ChangeEvent<HTMLInputElement>) => {
             const text = event.target.value;
             if (!isNumber) return onChange(textValue(component, shape ? formatPattern(text, shape) : text));
-            const next = read(text);
+            const next = readNumber(text, locale, component);
             setNumberText(text, next);
             onChange(next);
         },
@@ -101,8 +87,11 @@ export function TextInputField(props: FieldProps<TextInput>) {
             const move = spins && !readOnly ? stepFromKey(event, { arrows: 'vertical' }) : null;
             if (!move?.direction) return;
             event.preventDefault();
-            const range = { min: minValue ?? -Infinity, max: maxValue ?? Infinity, step: step ?? 1 };
-            const next = stepBy(typeof value === 'number' ? value : (minValue ?? 0), move, range);
+            const range = { min: minValue ?? -Infinity, max: maxValue ?? Infinity, step: stepOf(component) };
+            // Text whose digits a number would round, or that isn't one, stays as it is.
+            const from = typeof value === 'string' ? readNumber(value) : value;
+            if (typeof from === 'string') return;
+            const next = stepBy(typeof from === 'number' ? from : (minValue ?? 0), move, range);
             setNumberText(show(next), next);
             onChange(next);
         },
@@ -114,12 +103,12 @@ export function TextInputField(props: FieldProps<TextInput>) {
         'aria-invalid': !!error,
         'aria-describedby': ariaDescribedBy,
     };
-    const copy = copyable && !isPassword && (
+    const copies = !!copyable && !isPassword;
+    const copy = copies && value != null && value !== '' && (
         <InputGroupButton
             size="icon-xs"
             aria-label={t('table.copy', { label: component.label })}
-            disabled={value == null || value === ''}
-            onClick={() => copyText(textOf(value), t)}
+            onClick={() => copyText(textOf(amountOf(value, component)), t)}
         >
             <CopyIcon />
         </InputGroupButton>
@@ -137,38 +126,52 @@ export function TextInputField(props: FieldProps<TextInput>) {
                 disabled={disabled}
                 readOnly={readOnly ?? undefined}
                 autoComplete={input.autoComplete}
-                render={<InputGroup aria-disabled={disabled || undefined} className={box} />}
+                render={<InputGroup aria-disabled={disabled || undefined} className={width} />}
             >
-                <PasswordInputControl
-                    render={<InputGroupInput {...control} className={groupControlState({ disabled })} />}
-                />
+                <PasswordInputControl render={<InputGroupInput {...control} />} />
                 {children}
             </PasswordInput>
         ) : (
             // A disabled group is inactive as a whole, its prefix and suffix included.
-            <InputGroup aria-disabled={disabled || undefined} className={box}>
-                <InputGroupInput {...input} className={groupControlState({ disabled })} />
+            <InputGroup aria-disabled={disabled || undefined} className={width}>
+                <InputGroupInput {...input} />
                 {children}
             </InputGroup>
         );
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
-            {prefixText || suffixText || prefixIcon || suffixIcon || revealable || copy || hasActions ? (
+        <Field data-invalid={!!error} data-disabled={disabled || undefined}>
+            {!labelInside && <FieldHeading component={component} id={id} />}
+            {labelInside ||
+            prefixText ||
+            suffixText ||
+            prefixIcon ||
+            suffixIcon ||
+            revealable ||
+            copies ||
+            hasActions ? (
                 group(
                     <>
+                        {labelInside && <InsideLabel label={component.label} id={id} />}
                         {(prefixText || prefixIcon) && (
-                            <InputGroupAddon align="inline-start" className={cn(prefixText && MUTED_PREFIX)}>
-                                {prefixText && <InputGroupText>{prefixText}</InputGroupText>}
+                            <InputGroupAddon align="inline-start">
+                                {prefixText && (
+                                    <InputGroupText>
+                                        <bdi>{prefixText}</bdi>
+                                    </InputGroupText>
+                                )}
                                 {prefixIcon && <Icon name={prefixIcon} aria-hidden="true" />}
                             </InputGroupAddon>
                         )}
                         <AffixActions actions={prefixActions} align="inline-start" />
                         {(suffixText || suffixIcon || revealable || copy) && (
-                            <InputGroupAddon align="inline-end" className={cn(suffixText && MUTED_SUFFIX)}>
+                            <InputGroupAddon align="inline-end">
                                 {suffixIcon && <Icon name={suffixIcon} aria-hidden="true" />}
-                                {suffixText && <InputGroupText>{suffixText}</InputGroupText>}
+                                {suffixText && (
+                                    <InputGroupText>
+                                        <bdi>{suffixText}</bdi>
+                                    </InputGroupText>
+                                )}
                                 {copy}
                                 {revealable && (
                                     <PasswordInputToggle
@@ -184,7 +187,7 @@ export function TextInputField(props: FieldProps<TextInput>) {
                     </>,
                 )
             ) : (
-                <Input {...input} className={box} />
+                <Input {...input} className={width} />
             )}
             {listId && (
                 <datalist id={listId}>

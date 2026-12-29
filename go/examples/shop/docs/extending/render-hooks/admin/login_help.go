@@ -1,6 +1,4 @@
-// Package admin holds the note under the login form and the panel that
-// registers it of the Go edition's page "Insert content with render hooks"
-// (docs/go/extending/render-hooks.md).
+// Package admin contains the examples for docs/customization/render-hooks.md.
 package admin
 
 //#region extending/render-hooks/1

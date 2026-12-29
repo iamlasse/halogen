@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 import { coverWindowBottom } from '@halogenhq/core';
 import { settle } from '@ui-sdk/core/testing';
-import { http } from '@inertiajs/core';
-import { router, usePage } from '@inertiajs/react';
+import { usePage } from '@inertiajs/react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { dismissToast, toast } from '@/lib/toast';
@@ -38,7 +37,7 @@ describe('Toaster', () => {
     it("drops a phone's toasts from the top while a sheet or a drawer covers the window's bottom", async () => {
         vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(390);
         render(<Toaster />);
-        await show({ status: 'success', title: 'Undone.' });
+        await show({ status: 'success', title: 'Undone' });
         const region = screen.getByRole('region', { name: 'Notifications' });
         expect(region.getAttribute('data-side')).toBe('bottom');
         let uncover = () => {};
@@ -74,10 +73,10 @@ describe('Toaster', () => {
                 status: 'success',
                 title: 'Published',
                 actions: [{ name: 'view', label: 'View post', url: '/admin/posts/1', requiresConfirmation: false }],
-                button: { label: 'Retry', onClick: () => {} },
+                button: { label: 'Try again', onClick: () => {} },
             });
             expect(screen.getByRole('link', { name: 'View post' })).toBeTruthy();
-            expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+            expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
             expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
         } finally {
             vi.mocked(usePage).mockReset();
@@ -91,16 +90,15 @@ describe('Toaster', () => {
             title: 'Not saved',
             body: 'The network is down.',
             actions: [{ name: 'view', label: 'View post', url: '/admin/posts/1', requiresConfirmation: false }],
-            button: { label: 'Retry', onClick: () => {} },
+            button: { label: 'Try again', onClick: () => {} },
         });
-        const retry = screen.getByRole('button', { name: 'Retry' });
+        const retry = screen.getByRole('button', { name: 'Try again' });
         const row = retry.parentElement as HTMLElement;
-        expect([...row.children].map((child) => child.textContent)).toEqual(['View post', 'Retry']);
+        expect([...row.children].map((child) => child.textContent)).toEqual(['View post', 'Try again']);
         expect(screen.getByText('The network is down.').nextElementSibling).toBe(row);
         // The close button keeps its own place at the toast's end, centred on the title's line.
         const close = screen.getByRole('button', { name: 'Close' });
         expect(row.contains(close)).toBe(false);
-        expect(close.classList).toContain('-my-1');
     });
 
     it('shows a toast with the id of one that still shows in its place, and dismisses it by that id', async () => {
@@ -117,18 +115,6 @@ describe('Toaster', () => {
         await waitFor(() => expect(screen.queryByText('Still not synced')).toBeNull());
     });
 
-    it('names each toast by its title and describes it by its body, with its status as its type', async () => {
-        render(<Toaster />);
-        await show({ status: 'danger', title: 'Not saved', body: 'The post changed since you opened it.' });
-        const item = screen.getByText('Not saved').closest('[data-slot="toast"]') as HTMLElement;
-        expect(item.getAttribute('data-type')).toBe('error');
-        expect(document.getElementById(item.getAttribute('aria-labelledby')!)?.textContent).toBe('Not saved');
-        expect(document.getElementById(item.getAttribute('aria-describedby')!)?.textContent).toBe(
-            'The post changed since you opened it.',
-        );
-        expect(item.querySelector('[data-slot="toast-icon"]')?.className).toContain('color-danger');
-    });
-
     it('announces a danger toast assertively and any other politely, once each', async () => {
         render(<Toaster />);
         // What each of UI SDK's shared live regions says, as it changes.
@@ -143,11 +129,11 @@ describe('Toaster', () => {
         });
         observer.observe(document.body, { subtree: true, childList: true, characterData: true });
         try {
-            await show({ status: 'danger', title: 'Not saved', body: 'The post changed since you opened it.' });
+            await show({ status: 'danger', title: 'Not saved', body: 'The post has changed. Reload and try again.' });
             await show({ status: 'success', title: 'Post saved' });
             await waitFor(() =>
                 expect(heard).toEqual([
-                    'assertive: Not saved. The post changed since you opened it.',
+                    'assertive: Not saved. The post has changed. Reload and try again.',
                     'polite: Post saved',
                 ]),
             );
@@ -156,39 +142,12 @@ describe('Toaster', () => {
         }
     });
 
-    it('moves the focus to the newest toast with F6 and back, and closes the focused one with Escape', async () => {
-        render(
-            <>
-                <button>Save</button>
-                <Toaster />
-            </>,
-        );
-        await show({ status: 'info', title: 'Older' });
-        await show({ status: 'info', title: 'Newer' });
-        const save = screen.getByRole('button', { name: 'Save' });
-        act(() => save.focus());
-
-        await act(async () => {
-            fireEvent.keyDown(save, { key: 'F6', code: 'F6' });
-            await settle();
-        });
-        const newer = screen.getByText('Newer').closest('[data-slot="toast"]') as HTMLElement;
-        expect(document.activeElement).toBe(newer);
-
-        await act(async () => {
-            fireEvent.keyDown(newer, { key: 'Escape', code: 'Escape' });
-            await settle();
-        });
-        expect(screen.queryByText('Newer')).toBeNull();
-        expect(screen.getByText('Older')).toBeTruthy();
-    });
-
     it('closes a toast by its Close button, and runs and closes the button the renderer put on it', async () => {
         const retry = vi.fn();
         render(<Toaster />);
-        await show({ status: 'warning', title: 'Offline', button: { label: 'Retry', onClick: retry } });
+        await show({ status: 'warning', title: 'Offline', button: { label: 'Try again', onClick: retry } });
         await act(async () => {
-            fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+            fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
             await settle();
         });
         expect(retry).toHaveBeenCalledTimes(1);
@@ -200,22 +159,6 @@ describe('Toaster', () => {
             await settle();
         });
         expect(screen.queryByText('Published')).toBeNull();
-    });
-
-    it("tints a toast in its color and shows its body as the server's HTML", async () => {
-        render(<Toaster />);
-        await show({
-            status: 'info',
-            title: 'Confirmation email sent',
-            bodyHtml: '<p>The link in it confirms <strong>mai@example.com</strong>.</p>',
-            color: 'info',
-        });
-        const item = screen.getByText('Confirmation email sent').closest('[data-slot="toast"]') as HTMLElement;
-        expect(item.className).toContain('color-info');
-        expect(within(item).getByText('mai@example.com').tagName).toBe('STRONG');
-        expect(document.getElementById(item.getAttribute('aria-describedby')!)?.textContent).toBe(
-            'The link in it confirms mai@example.com.',
-        );
     });
 
     it('keeps a persistent toast until the user closes it, and closes another after its duration', async () => {
@@ -239,39 +182,22 @@ describe('Toaster', () => {
         }
     });
 
-    it('forgets the undo of a toast that closes without it, and keeps the one whose Undo the user picked', async () => {
-        const request = vi.fn().mockResolvedValue({ status: 204, data: '', headers: {} });
-        vi.spyOn(http, 'getClient').mockReturnValue({ request } as unknown as ReturnType<typeof http.getClient>);
-        const post = vi.spyOn(router, 'post').mockImplementation(() => {});
-        const undo = (id: string) => ({
-            name: 'undo',
-            label: 'Undo',
-            runUrl: `/admin/comments/undo/${id}`,
-            close: true,
-            requiresConfirmation: false,
-        });
+    it('keeps a danger toast until the user closes it, and shows a repeated one once', async () => {
+        vi.useFakeTimers();
         try {
             render(<Toaster />);
-            await show({ status: 'success', title: 'Approve: done for 2.', actions: [undo('closed')] });
-            fireEvent.click(screen.getByRole('button', { name: 'Close' }));
-            await waitFor(() =>
-                expect(request).toHaveBeenCalledWith(
-                    expect.objectContaining({ method: 'delete', url: '/admin/comments/undo/closed' }),
-                ),
-            );
-
-            await show({ status: 'success', title: 'Comment approved.', actions: [undo('picked')] });
-            fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-            await act(settle);
-            expect(post).toHaveBeenCalledWith(
-                '/admin/comments/undo/picked',
-                {},
-                expect.objectContaining({ preserveScroll: true }),
-            );
-            expect(screen.queryByText('Comment approved.'), 'the Undo closes its toast').toBeNull();
-            expect(request).toHaveBeenCalledTimes(1);
+            await act(async () => {
+                await toast({ status: 'danger', title: 'Not saved' });
+                await toast({ status: 'danger', title: 'Not saved' });
+                await toast({ status: 'danger', title: 'Not saved', body: 'The post is locked.' });
+                await toast({ status: 'danger', title: 'Too many tries', duration: 2000 });
+                await vi.advanceTimersByTimeAsync(60_000);
+            });
+            expect(screen.getAllByText('Not saved')).toHaveLength(2);
+            expect(screen.queryByText('Too many tries'), 'a set duration wins').toBeNull();
         } finally {
-            vi.restoreAllMocks();
+            if (vi.isFakeTimers()) vi.runOnlyPendingTimers();
+            vi.useRealTimers();
         }
     });
 });

@@ -1,7 +1,7 @@
 package widgets
 
 //#region widgets/charts/1
-//#region tutorial/dashboard/3
+//#region getting-started/tutorial-actions/dashboard-3
 import (
 	"context"
 	"time"
@@ -24,7 +24,7 @@ func (RevenuePerWeek) Heading(context.Context, *widgets.Context[models.User, str
 }
 
 // Description says which weeks and orders count.
-func (RevenuePerWeek) Description() string {
+func (RevenuePerWeek) Description(context.Context, *widgets.Context[models.User, struct{}]) string {
 	return "The last 16 weeks, cancelled orders excluded."
 }
 
@@ -45,6 +45,6 @@ func (RevenuePerWeek) Content(ctx context.Context, c *widgets.Context[models.Use
 		YAxis(schema.NumberFormat{Currency: new("USD"), DecimalPlaces: new(0)}), nil
 }
 
-//#endregion tutorial/dashboard/3
+//#endregion getting-started/tutorial-actions/dashboard-3
 
 //#endregion widgets/charts/1

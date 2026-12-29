@@ -18,8 +18,11 @@ import (
 	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
+	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/httpapi"
+	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/internal/wire"
 	"halogenhq.dev/halogen/schema"
 )
@@ -34,10 +37,19 @@ type exposed struct {
 	panel    *panel
 	resource *resource
 	at       bind.Interface
+	// caller is who reads the answers, nil where something else has decided what they read.
+	caller *caller
+	// unnamed keeps the titles out whatever the caller reads, as of records related to one that they don't.
+	unnamed bool
+}
+
+// reads reports whether the caller may read e's records, whose attributes and titles no answer holds else.
+func (e exposed) reads() bool {
+	return !e.unnamed && (e.caller == nil || e.exposure().Allows(bind.Operation{Kind: bind.OperationRead}) && e.caller.grant.Allows(ai.ScopeRead, e.resource.ownSlug()))
 }
 
 func (e exposed) exposure() bind.Exposure {
-	return e.resource.exposures[e.at]
+	return e.resource.exposure(e.panel, e.at)
 }
 
 func (e exposed) pages() *resourcePages {
@@ -95,13 +107,14 @@ func (e exposed) shaped(record schema.ResourceRecord) schema.ResourceRecord {
 // uncomputed is values, what the View page shows of record, as a program kept from some fields reads it. A function or
 // a hook of the host's may read one of them, which Halogen can't see, so each value is the record's own, as its edit
 // page starts with it before any hook, or what an entry shows of the record's relationships. The record's own value may
-// be more than the page shows, so it leaves out what the page doesn't: a column that a computed entry of its name may
-// mask, a name that another part of the panel hides and what a VisibleFunc refuses, in a list's items too.
+// be more than the page shows, so it leaves out what the page doesn't: a column that a computed entry of its name or
+// MutateBeforeFill may mask, a name that another part of the panel hides and what a VisibleFunc refuses, in a list's
+// items too.
 func (e exposed) uncomputed(ctx context.Context, record any, values schema.ResourceRecord) (schema.ResourceRecord, error) {
 	if e.exposure().KeptOut == nil {
 		return values, nil
 	}
-	own, err := e.resource.editAttributes(record)
+	own, err := e.resource.editAttributes(ctx, record)
 	if err != nil {
 		return nil, err
 	}
@@ -109,19 +122,25 @@ func (e exposed) uncomputed(ctx context.Context, record any, values schema.Resou
 	if err != nil {
 		return nil, err
 	}
-	access, err := e.resource.hidingAccess(ctx)
+	// The View page left the related records that a policy refuses out of values already.
+	access, err := e.resource.readerAccess(ctx, programReader)
 	if err != nil {
 		return nil, err
 	}
-	shown := e.resource.entries.form
-	if infolist := e.resource.entries.infolist; infolist != nil {
+	shown := e.resource.resolved.entries.form
+	if infolist := e.resource.resolved.entries.infolist; infolist != nil {
 		shown = infolist.Entries
 	}
 	// What an entry shows of a relationship is the page's own value.
-	drawn := func(entry bind.Entry) bool { return len(entry.Relations) > 0 || entry.Aggregate != nil }
+	drawn := func(entry bind.Entry) bool {
+		return len(entry.Relations) > 0 || entry.Aggregate != nil || entry.Trend != nil
+	}
 	kept := schema.ResourceRecord{}
-	for name := range values {
+	for name, shown := range values {
 		if value, ok := own[name]; ok {
+			if e.resource.resolved.entries.infolist == nil && e.resource.lifecycle.mutateBeforeFill != nil && !bytes.Equal(value, shown) {
+				continue
+			}
 			kept[name] = value
 		} else if value, ok := whole[name]; ok {
 			kept[name] = value
@@ -140,16 +159,16 @@ func (e exposed) uncomputed(ctx context.Context, record any, values schema.Resou
 	return kept, nil
 }
 
-// listFor is the list that a program asks for: the resource's, or the lens's that its read names, with what is left of
-// asked, since none of the resource's tabs are the lens's.
+// listFor is the list that a program asks for: the resource's, or its lens's, with what is left of asked. A lens that
+// the resource lacks, or that comes with a tab, stays in asked for clientQuery to refuse.
 func (e exposed) listFor(asked url.Values) (exposed, url.Values) {
-	list := e.resource.lensNamed(strings.TrimSpace(asked.Get("read")))
-	if list == nil {
+	list := e.resource.lensNamed(strings.TrimSpace(asked.Get("lens")))
+	if list == nil || strings.TrimSpace(asked.Get("tab")) != "" {
 		return e, asked
 	}
 	e.resource = list
 	left := maps.Clone(asked)
-	left.Del("read")
+	left.Del("lens")
 
 	return e, left
 }
@@ -158,15 +177,21 @@ func (e exposed) listFor(asked url.Values) (exposed, url.Values) {
 // don't know: a program learns what it asked for that the records don't have. A program reads what it asks for, with
 // none of the tab, the group and the filters that the list opens with. It answers the query and whether the program
 // asked for the summaries.
-func (e exposed) clientQuery(list *bind.Table, asked url.Values) (schema.TableQuery, bool, error) {
+func (e exposed) clientQuery(ctx context.Context, list *bind.Table, asked url.Values) (schema.TableQuery, bool, error) {
 	text := func(name string) string { return strings.TrimSpace(asked.Get(name)) }
 	var invalid validation.Errors
 	kept := url.Values{}
-	if read := text("read"); read != "" {
-		if slices.ContainsFunc(list.Tabs, func(tab bind.Tab) bool { return tab.Name == read }) {
-			kept.Set("tab", read)
+	tab, lens := text("tab"), text("lens")
+	switch {
+	case tab != "" && lens != "":
+		invalid.Add("lens", "A list takes a `tab` or a `lens`, not both.")
+	case lens != "":
+		invalid.Add("lens", fmt.Sprintf("These records have no lens `%s`.%s", lens, offered("lenses", namesOf(e.resource.resolved.lensLists, func(listed *resource) string { return listed.lens.name }))))
+	case tab != "":
+		if slices.ContainsFunc(list.Tabs, func(offered bind.Tab) bool { return offered.Name == tab }) {
+			kept.Set("tab", tab)
 		} else {
-			invalid.Add("read", fmt.Sprintf("`%s` is neither a tab nor a lens of these records' list.", read))
+			invalid.Add("tab", fmt.Sprintf("These records' list has no tab `%s`.%s", tab, offered("tabs", namesOf(list.Tabs, func(tab bind.Tab) string { return tab.Name }))))
 		}
 	}
 	// An empty group= and an empty filter[] stand for the list's default group and default filters.
@@ -177,11 +202,11 @@ func (e exposed) clientQuery(list *bind.Table, asked url.Values) (schema.TableQu
 		if slices.ContainsFunc(list.Groups, func(offered bind.Group) bool { return offered.Name == name }) {
 			kept.Set("group", group)
 		} else {
-			invalid.Add("group", fmt.Sprintf("These records can't be grouped by `%s`.", group))
+			invalid.Add("group", fmt.Sprintf("These records can't be grouped by `%s`.%s", group, offered("groups", namesOf(list.Groups, func(group bind.Group) string { return group.Name }))))
 		}
 	}
 	if search := text("search"); search != "" {
-		if len(list.Searchable)+len(list.SearchRelated) > 0 || list.SearchQuery != nil {
+		if list.IsSearchable() {
 			kept.Set("search", search)
 		} else {
 			invalid.Add("search", "These records can't be searched.")
@@ -193,7 +218,7 @@ func (e exposed) clientQuery(list *bind.Table, asked url.Values) (schema.TableQu
 			continue
 		}
 		if !slices.ContainsFunc(list.Filters, func(filter bind.Filter) bool { return filter.Name == name }) {
-			invalid.Add("filters."+name, fmt.Sprintf("`%s` isn't a filter of these records.", name))
+			invalid.Add("filters."+name, fmt.Sprintf("`%s` isn't a filter of these records.%s", name, offered("filters", namesOf(list.Filters, func(filter bind.Filter) string { return filter.Name }))))
 			continue
 		}
 		for _, value := range asked[key] {
@@ -202,10 +227,19 @@ func (e exposed) clientQuery(list *bind.Table, asked url.Values) (schema.TableQu
 			}
 		}
 	}
+	unread, err := list.UnreadByProgram(ctx, kept.Encode())
+	if err != nil {
+		return schema.TableQuery{}, false, err
+	}
+	for _, field := range unread {
+		if name, ok := strings.CutPrefix(field, "filters."); ok {
+			invalid.Add(field, fmt.Sprintf("The filter `%s` doesn't take this value.%s", name, offeredValues(list, name)))
+		}
+	}
 	if sort := text("sort"); sort != "" {
 		for level := range strings.SplitSeq(sort, ",") {
 			if name := strings.TrimLeft(strings.TrimSpace(level), "-"); !slices.Contains(list.Sortable, name) {
-				invalid.Add("sort", fmt.Sprintf("These records can't be sorted by `%s`.", name))
+				invalid.Add("sort", fmt.Sprintf("These records can't be sorted by `%s`.%s", name, offered("sorts", list.Sortable)))
 			}
 		}
 		kept.Set("sort", sort)
@@ -215,8 +249,6 @@ func (e exposed) clientQuery(list *bind.Table, asked url.Values) (schema.TableQu
 			kept.Set(name, value)
 		}
 	}
-	size := exposedPageSize(list.PageSizes, text("per_page"))
-	kept.Set("per_page", strconv.Itoa(size))
 	if len(invalid) > 0 {
 		return schema.TableQuery{}, false, &web.InputError{Fields: invalid}
 	}
@@ -224,10 +256,44 @@ func (e exposed) clientQuery(list *bind.Table, asked url.Values) (schema.TableQu
 	if !kept.Has("tab") {
 		query.Tab = nil
 	}
+	size, err := strconv.Atoi(text("per_page"))
+	if err != nil || size <= 0 {
+		size = list.PageSizes[0]
+	}
+	if size <= 0 {
+		size = maxExposedPage
+	}
 	query.PerPage = new(int64(min(size, maxExposedPage)))
 	summaries := text("summaries") == "true" || text("summaries") == "1"
 
 	return query, summaries, nil
+}
+
+func namesOf[T any](offered []T, name func(T) string) []string {
+	names := make([]string, len(offered))
+	for i, one := range offered {
+		names[i] = name(one)
+	}
+
+	return names
+}
+
+// offeredValues are the values of the filter that its refusal names, none for one that takes others.
+func offeredValues(list *bind.Table, name string) string {
+	index := slices.IndexFunc(list.Filters, func(filter bind.Filter) bool { return filter.Name == name })
+	filter := list.Filters[index]
+	values := filter.Choices
+	if shown := slices.IndexFunc(list.Schema.Filters, func(filter schema.Filter) bool { return filter.Name == name }); shown >= 0 {
+		switch list.Schema.Filters[shown].Component {
+		case "TernaryFilter", "TrashedFilter":
+			values = []string{"true", "false"}
+		}
+	}
+	if len(values) == 0 || len(values) > mostOfferedValues || filter.Related != nil {
+		return ""
+	}
+
+	return offered("values", values)
 }
 
 // filter[status] and filter[status][] name the filter status.
@@ -264,7 +330,8 @@ func exposedPageSize(offered []int, asked string) int {
 type exposedList struct {
 	// The list's paginator as it writes it, with the groups beside it for a grouped list and the summaries for a program
 	// that asked.
-	page *schema.RecordPage
+	page  *schema.RecordPage
+	query schema.TableQuery
 	// Each row with the record that it shows, which a store's page may lack.
 	rows    []schema.ResourceRecord
 	records []any
@@ -277,7 +344,7 @@ func (e exposed) list(r *web.Request) (*exposedList, error) {
 	if err != nil {
 		return nil, err
 	}
-	query, summaries, err := list.clientQuery(seen.list, asked)
+	query, summaries, err := list.clientQuery(r, seen.list, asked)
 	if err != nil {
 		return nil, err
 	}
@@ -285,11 +352,14 @@ func (e exposed) list(r *web.Request) (*exposedList, error) {
 	if err != nil {
 		return nil, err
 	}
-	listed := &exposedList{page: &schema.RecordPage{}, records: listing.Rows}
+	listed := &exposedList{page: &schema.RecordPage{}, query: query, records: listing.Rows}
 	if err := remarshal(listing.Records, &listed.page.Page); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(listed.page.Page["data"], &listed.rows); err != nil {
+		return nil, err
+	}
+	if err := list.withholdImages(r, seen.list.Images, listed); err != nil {
 		return nil, err
 	}
 	if query.Group != nil {
@@ -310,12 +380,40 @@ func (e exposed) list(r *web.Request) (*exposedList, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(all) > 0 {
-			listed.page.Summaries = &schema.TableSummaries{All: all, Page: ofPage}
+		if all != nil || ofPage != nil {
+			listed.page.Summaries = &schema.TableSummaries{All: summariesOrNull(all), Page: ofPage}
 		}
 	}
 
 	return listed, nil
+}
+
+// withholdImages leaves the path of a private image out of each row whose record the user may not view, as the panel's
+// list does.
+func (e exposed) withholdImages(r *web.Request, images []bind.ImageColumn, listed *exposedList) error {
+	images = slices.DeleteFunc(slices.Clone(images), func(image bind.ImageColumn) bool { return image.Storage.IsPublic() })
+	if len(images) == 0 {
+		return nil
+	}
+	for i, row := range listed.rows {
+		viewed := false
+		if i < len(listed.records) && listed.records[i] != nil {
+			var err error
+			if viewed, err = isAllowed(e.authorizeView(r, listed.records[i])); err != nil {
+				return err
+			}
+		}
+		if viewed {
+			continue
+		}
+		for _, image := range images {
+			if _, ok := row[image.Name]; ok {
+				row[image.Name] = jsontext.Value("null")
+			}
+		}
+	}
+
+	return nil
 }
 
 // page answers a page of the records as the list's paginator writes it.
@@ -327,22 +425,11 @@ func (e exposed) page(r *web.Request) (*schema.RecordPage, error) {
 	}
 	shown := listed.rows
 	if e.exposure().Represent != nil {
-		// A record that the user may list but not view is left out of the page.
-		var viewed []any
-		for _, record := range listed.records {
-			err := e.authorizeView(r, record)
-			if web.StatusOf(err) == http.StatusForbidden || web.StatusOf(err) == http.StatusNotFound {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			viewed = append(viewed, record)
-		}
-		represented, err := e.represented(r, viewed, true)
+		represented, err := e.representedRows(r, listed.records)
 		if err != nil {
 			return nil, err
 		}
+		represented = slices.DeleteFunc(represented, func(row schema.ResourceRecord) bool { return row == nil })
 		shown = append(represented, shown[min(len(listed.records), len(shown)):]...)
 	}
 	for i, row := range shown {
@@ -351,6 +438,34 @@ func (e exposed) page(r *web.Request) (*schema.RecordPage, error) {
 	listed.page.Page["data"], err = json.Marshal(shown)
 
 	return listed.page, err
+}
+
+// representedRows is what the host builds from each of the listed records, nil for one that the user may list but not
+// view.
+func (e exposed) representedRows(r *web.Request, records []any) ([]schema.ResourceRecord, error) {
+	rows := make([]schema.ResourceRecord, len(records))
+	var viewed []any
+	var places []int
+	for i, record := range records {
+		err := e.authorizeView(r, record)
+		switch web.StatusOf(err) {
+		case http.StatusForbidden, http.StatusNotFound:
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		viewed, places = append(viewed, record), append(places, i)
+	}
+	represented, err := e.represented(r, viewed, true)
+	if err != nil {
+		return nil, err
+	}
+	for i, place := range places {
+		rows[place] = represented[i]
+	}
+
+	return rows, nil
 }
 
 func remarshal(value, into any) error {
@@ -363,7 +478,7 @@ func remarshal(value, into any) error {
 }
 
 // exposedRecord is a record as a program reads it, with the version that its edit page carries and the entity tag over
-// it.
+// it, which a resource without its version check has none of.
 type exposedRecord struct {
 	key        string
 	attributes schema.ResourceRecord
@@ -372,6 +487,8 @@ type exposedRecord struct {
 	record     any
 	// The resource as the user sees it on the record, the zero value for a record that the host represents.
 	shown schema.Resource
+	// labels are those of the records that the fields of its form choose.
+	labels schema.OptionLabels
 }
 
 // read answers the record as its View page shows it, or as the exposure's representation builds it.
@@ -396,7 +513,7 @@ func (e exposed) read(r *web.Request, key string) (exposedRecord, error) {
 		if represented, err = e.represented(r, []any{record}, false); err == nil {
 			attributes = represented[0]
 		}
-	} else if view, err = e.pages().recordViewOf(r, record); err == nil {
+	} else if view, err = e.pages().recordViewOf(r.WithContext(files.ReadingPaths(r.Context())), record); err == nil {
 		attributes, err = e.uncomputed(r, record, view.Record)
 	}
 	if err != nil {
@@ -408,9 +525,14 @@ func (e exposed) read(r *web.Request, key string) (exposedRecord, error) {
 	if err != nil {
 		return exposedRecord{}, err
 	}
-	etag, err := httpapi.ETag(routeKey, version)
+	var etag string
+	if !e.resource.withoutVersionCheck {
+		if etag, err = httpapi.ETag(routeKey, version); err != nil {
+			return exposedRecord{}, err
+		}
+	}
 
-	return exposedRecord{key: routeKey, attributes: e.shaped(attributes), version: version, etag: etag, record: record, shown: view.Resource}, err
+	return exposedRecord{key: routeKey, attributes: e.shaped(attributes), version: version, etag: etag, record: record, shown: view.Resource, labels: view.OptionLabels}, nil
 }
 
 // represented is what the host builds from each of records, which the user may view. It holds the record whole, so what
@@ -423,36 +545,36 @@ func (e exposed) represented(r *web.Request, records []any, listed bool) ([]sche
 			return nil, err
 		}
 	}
-	access, err := e.resource.hidingAccess(r)
-	if err != nil {
-		return nil, err
-	}
 	var asked []bind.Entry
-	if infolist := e.resource.entries.infolist; infolist != nil {
+	if infolist := e.resource.resolved.entries.infolist; infolist != nil {
 		asked = infolist.Entries
 	}
+	var lenses bind.Access
 	for _, list := range e.resource.everyList() {
-		expansion := list.list.Expansion
+		expansion := list.resolved.list.Expansion
 		switch {
 		case expansion == nil:
 		case list.lens == nil:
 			asked = slices.Concat(asked, expansion.Entries)
 		default:
 			// Its VisibleFunc may read what the lens's query alone loads.
-			access = access.Hiding(bind.Refusable(expansion.Entries))
+			lenses = lenses.Hiding(bind.Refusable(expansion.Entries))
 		}
 	}
 	// The load below keeps the related records that the user reaches alone, which would hide one that the policy refuses.
 	accesses := make([]bind.Access, len(records))
 	for i, record := range records {
-		if accesses[i], err = e.resource.onRecord(r, access, record); err != nil {
+		access, err := e.resource.accessOn(r, programReader, record)
+		if err != nil {
 			return nil, err
 		}
+		accesses[i] = access.Hiding(lenses)
 	}
 	// The host's function reads the record as the list or the View page loaded it, so what a VisibleFunc reads loads
 	// after it.
 	lacking := make([]bool, len(records))
 	if readRecord(asked) {
+		var err error
 		if lacking, err = e.resource.loadViewed(r, records, listed); err != nil {
 			return nil, err
 		}
@@ -484,7 +606,7 @@ func (e exposed) writeBody(body jsontext.Value, takes map[string]any) (map[strin
 	if input := e.exposure().Input; input != nil {
 		filled, err := input(body, e.resource.inputFor)
 		if err != nil {
-			return nil, &web.InputError{Fields: validation.Errors{{Field: "", Messages: []string{"The body isn't the input that this write takes: " + err.Error()}}}}
+			return nil, refusedBody(err)
 		}
 		values = make(map[string]jsontext.Value, len(filled))
 		for name, value := range filled {
@@ -498,7 +620,7 @@ func (e exposed) writeBody(body jsontext.Value, takes map[string]any) (map[strin
 	var invalid validation.Errors
 	for _, name := range slices.Sorted(maps.Keys(values)) {
 		if _, ok := takes[name]; !ok {
-			invalid.Add(name, fmt.Sprintf("`%s` isn't a field that this write takes.", name))
+			invalid.Add(name, fmt.Sprintf("`%s` isn't a field that this write takes.%s", name, offered("fields", slices.Sorted(maps.Keys(takes)))))
 		}
 	}
 	if len(invalid) > 0 {
@@ -506,6 +628,28 @@ func (e exposed) writeBody(body jsontext.Value, takes map[string]any) (map[strin
 	}
 
 	return values, nil
+}
+
+// refusedBody names the member of a body that an input's type doesn't take, and leaves out the decoder's words, which
+// name the application's types. Another error is the input's function's own.
+func refusedBody(err error) error {
+	if _, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
+		return &web.InputError{Fields: validation.Errors{{Field: "", Messages: []string{"The body isn't the input that this write takes."}}}}
+	}
+	semantic, ok := errors.AsType[*json.SemanticError](err)
+	if !ok {
+		return err
+	}
+	field := strings.Join(slices.Collect(semantic.JSONPointer.Tokens()), ".")
+	message := fmt.Sprintf("`%s` isn't a value that this write takes.", field)
+	switch {
+	case field == "":
+		message = "The body isn't the input that this write takes."
+	case errors.Is(err, json.ErrUnknownName):
+		message = fmt.Sprintf("`%s` isn't a field that this write takes.", field)
+	}
+
+	return &web.InputError{Fields: validation.Errors{{Field: field, Messages: []string{message}}}}
 }
 
 // A program's body is JSON, and an empty one is an empty object.
@@ -535,8 +679,9 @@ func uncreatable(requires []string) string {
 	return fmt.Sprintf("A record can't be created here: it requires %s, which only the panel's pages fill.", strings.Join(requires, ", "))
 }
 
-// create writes a record of body through the create page's path, and answers it.
-func (e exposed) create(r *web.Request, body jsontext.Value) (any, error) {
+// create writes a record of body through the create page's path, and answers it. With check it stops once the input is
+// valid, as errPrecognitionValid.
+func (e exposed) create(r *web.Request, body jsontext.Value, check *validate.Precognition) (any, error) {
 	r = e.within(r)
 	takes, requires, err := e.writeSchema(r, schema.OperationCreate)
 	if err != nil {
@@ -556,7 +701,7 @@ func (e exposed) create(r *web.Request, body jsontext.Value) (any, error) {
 	}
 	var record any
 	err = pg.transaction(r, func(r *web.Request) error {
-		record, err = writes.store(r, write{kind: writeProgram, values: values})
+		record, err = writes.store(r, write{kind: writeProgram, values: values, check: check})
 		return err
 	})
 
@@ -564,8 +709,8 @@ func (e exposed) create(r *web.Request, body jsontext.Value) (any, error) {
 }
 
 // update saves the fields of body alone, as a section of the edit page saves, over version, which the save compares with
-// the record that it locks.
-func (e exposed) update(r *web.Request, record any, body jsontext.Value, version string) error {
+// the record that it locks unless it is empty. With check it stops once the input is valid, as errPrecognitionValid.
+func (e exposed) update(r *web.Request, record any, body jsontext.Value, version string, check *validate.Precognition) error {
 	r = e.within(r)
 	takes, _, err := e.writeSchema(r, schema.OperationEdit)
 	if err != nil {
@@ -582,7 +727,7 @@ func (e exposed) update(r *web.Request, record any, body jsontext.Value, version
 	}
 
 	return pg.transaction(r, func(r *web.Request) error {
-		return writes.update(r, record, write{kind: writeProgram, values: values, version: version})
+		return writes.update(r, record, write{kind: writeProgram, values: values, version: version, check: check})
 	})
 }
 

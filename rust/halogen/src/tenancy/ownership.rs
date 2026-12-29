@@ -3,10 +3,14 @@
 
 use std::any::{Any, TypeId, type_name};
 use std::collections::HashMap;
+use std::iter;
 use std::sync::{LazyLock, RwLock};
 
+use laravel::model::Model;
 use serde_json::Value;
 
+use crate::PanelUser;
+use crate::activity_log::names::name_of;
 use crate::form::FormSpec;
 use crate::panel::AnyPanel;
 use crate::resource::{BoxFuture, LensSpec};
@@ -14,6 +18,7 @@ use crate::table::TableSpec;
 
 /// Whose a resource's records are in a panel with tenants, as `#[halogen::resource]` declares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TenantOwnership {
     /// The resource declares nothing, which only a panel without tenants takes.
     Undeclared,
@@ -51,6 +56,7 @@ impl TenantType {
 
 /// What holds the tenant of a tenant-owned record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ownership {
     /// A column that holds the tenant's key, such as `publication_id`.
     Column(&'static str),
@@ -167,6 +173,26 @@ pub fn owner_of<M: 'static, C: 'static, B: 'static>(tenant: Option<&str>) -> Opt
         .flatten()
 }
 
+/// What holds the tenant of a record of `M`, which no field, column or filter may write or filter: the column and the
+/// relations whose key it is, or the join table's relation; for a parent, its foreign key, which the form may write.
+pub fn tenant_owning<M: Model>(by: Ownership) -> Vec<&'static str> {
+    let columns = M::META.columns.iter();
+    match by {
+        Ownership::Column(column) => iter::once(column)
+            .chain(
+                columns
+                    .filter(|field| field.name == column)
+                    .flat_map(|field| field.relations.iter().copied()),
+            )
+            .collect(),
+        Ownership::Parent { relation, .. } => columns
+            .filter(|field| field.relations.contains(&relation))
+            .map(|field| field.name)
+            .collect(),
+        Ownership::Pivot(relation) => vec![relation],
+    }
+}
+
 /// The problems of a tenant-owned resource that its `new` finds: a form field, a filter or a column
 /// that writes or filters what holds the tenant, `owning` (the column, or the join table's relation,
 /// with the relations whose key the column is), which the panel sets from the request's tenant and
@@ -235,6 +261,12 @@ fn table_problems(owner: &str, what: &str, owning: &[&str], table: &TableSpec) -
             ));
         }
     }
+    if let Some(board) = table.board.as_deref().filter(|board| owning.contains(&board.column())) {
+        problems.push(format!(
+            "{owner}'s board moves records by `{}`, {what}, which holds the record's tenant: group it by another column",
+            board.column(),
+        ));
+    }
     for filter in table.to_schema().filters {
         let relation = filter
             .props
@@ -268,8 +300,8 @@ pub(crate) struct PanelResource<'a> {
     pub(crate) ownership: TenantOwnership,
 }
 
-pub(crate) fn panel_problems<U>(panel: &AnyPanel<U>) -> Vec<String> {
-    let resources: Vec<PanelResource<'_>> = panel
+fn panel_resources<U>(panel: &AnyPanel<U>) -> Vec<PanelResource<'_>> {
+    panel
         .resources
         .iter()
         .map(|resource| PanelResource {
@@ -279,8 +311,50 @@ pub(crate) fn panel_problems<U>(panel: &AnyPanel<U>) -> Vec<String> {
                 .tenancy()
                 .map_or(TenantOwnership::Undeclared, |tenancy| tenancy.tenant_ownership()),
         })
-        .collect();
-    problems(panel.tenancy.model(), &resources)
+        .collect()
+}
+
+pub(crate) fn panel_problems<U>(panel: &AnyPanel<U>) -> Vec<String> {
+    problems(panel.tenancy.model(), &panel_resources(panel))
+}
+
+/// The resources of `panel`, by the name that the activity log gives them, whose records more than one tenant may reach.
+pub(crate) fn shared_resources<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
+    let resources = panel_resources(panel);
+    panel
+        .resources
+        .iter()
+        .zip(&resources)
+        .filter(|(_, listed)| spans_tenants(listed.ownership, &resources))
+        .map(|(resource, _)| name_of(panel, &**resource))
+        .collect()
+}
+
+/// Whether more than one tenant may reach a record that they own in `panel` as `ownership` tells.
+pub(crate) fn spans_tenants_in<U>(panel: &AnyPanel<U>, ownership: TenantOwnership) -> bool {
+    spans_tenants(ownership, &panel_resources(panel))
+}
+
+// A store alone knows whose its records are, so it counts as shared.
+fn spans_tenants(mut ownership: TenantOwnership, resources: &[PanelResource<'_>]) -> bool {
+    for _ in resources {
+        let TenantOwnership::Owned { by, .. } = ownership else {
+            return true;
+        };
+        let model = match by {
+            Ownership::Column(_) => return false,
+            Ownership::Pivot(_) => return true,
+            Ownership::Parent { model, .. } => model,
+        };
+        let parent = resources
+            .iter()
+            .find(|parent| parent.model == model && matches!(parent.ownership, TenantOwnership::Owned { .. }));
+        match parent {
+            Some(parent) => ownership = parent.ownership,
+            None => return true,
+        }
+    }
+    true
 }
 
 fn problems(tenants: Option<(TypeId, &'static str)>, resources: &[PanelResource<'_>]) -> Vec<String> {
@@ -431,6 +505,36 @@ mod tests {
             ],
         );
         assert!(owned_posts.is_empty(), "{owned_posts:?}");
+    }
+
+    #[test]
+    fn a_record_that_a_column_or_its_parents_column_owns_is_of_one_tenant() {
+        let through = |model| {
+            owned_by(Ownership::Parent {
+                relation: "parent",
+                model,
+                model_name: "Parent",
+            })
+        };
+        let (post, team, comment) = (POST_ID, TypeId::of::<Team>(), TypeId::of::<Comment>());
+        let column = owned_by(Ownership::Column("publication_id"));
+        let pivot = owned_by(Ownership::Pivot("publications"));
+        let resources = [
+            resource("posts", post, column),
+            resource("teams", team, pivot),
+            resource("comments", comment, through(comment)),
+        ];
+        for (ownership, spans) in [
+            (column, false),
+            (through(post), false),
+            (pivot, true),
+            (through(team), true),
+            (through(comment), true),
+            (TenantOwnership::Shared, true),
+            (TenantOwnership::Store, true),
+        ] {
+            assert_eq!(spans_tenants(ownership, &resources), spans, "{ownership:?}");
+        }
     }
 
     #[test]

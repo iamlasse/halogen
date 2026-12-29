@@ -1,6 +1,8 @@
 import type { GlobalSearchResultGroup } from '@halogenhq/core';
-import { CornerDownRightIcon, ExternalLinkIcon, FileSearchIcon } from 'lucide-react';
-import { CommandGroup, CommandItem } from '@/components/ui/command';
+import { CornerDownRightIcon, ExternalLinkIcon, FileSearchIcon, ListIcon } from 'lucide-react';
+import { CommandRow } from '@/components/shell/command-row';
+import { CommandGroup } from '@/components/ui/command';
+import { useTranslator } from '@/lib/i18n';
 
 // The palette's filter keeps a record's command whatever the user typed.
 export const RECORD_VALUE = 'record:';
@@ -13,9 +15,12 @@ export function GlobalSearchResults({
     groups: GlobalSearchResultGroup[];
     visit: (url: string, newTab?: boolean) => void;
 }) {
+    const t = useTranslator();
     return groups.map((group) => {
         // A resource's group, or a global search provider's, which a resource's slug never matches.
         const source = group.resource ?? `provider:${group.provider}`;
+        const { allResultsUrl } = group;
+        const allResults = t('global_search.all_results', { label: group.label });
         return (
             <CommandGroup key={source} heading={group.label}>
                 {group.results.map((result) => {
@@ -24,21 +29,21 @@ export function GlobalSearchResults({
                         .map((detail) => `${detail.label}: ${detail.value}`)
                         .join(' · ');
                     return [
-                        <CommandItem key={value} value={value} label={result.title} onSelect={() => visit(result.url)}>
+                        <CommandRow key={value} value={value} label={result.title} onSelect={() => visit(result.url)}>
                             <FileSearchIcon />
                             <span className="flex min-w-0 flex-1 flex-col">
                                 <span className="truncate">{result.title}</span>
                                 {details && <span className="truncate text-xs text-muted-foreground">{details}</span>}
                             </span>
-                        </CommandItem>,
+                        </CommandRow>,
                         ...(result.actions ?? []).map((action) => (
-                            <CommandItem
+                            <CommandRow
                                 key={`${value}:${action.name}`}
                                 value={`${value}:${action.name}`}
                                 label={`${action.label}: ${result.title}`}
                                 aria-label={`${action.label}: ${result.title}`}
                                 onSelect={() => visit(action.url, action.openUrlInNewTab)}
-                                className="ps-8"
+                                className="ps-10"
                             >
                                 {action.openUrlInNewTab ? (
                                     <ExternalLinkIcon />
@@ -46,10 +51,20 @@ export function GlobalSearchResults({
                                     <CornerDownRightIcon className="rtl:rotate-180" />
                                 )}
                                 <span className="min-w-0 flex-1 truncate">{action.label}</span>
-                            </CommandItem>
+                            </CommandRow>
                         )),
                     ];
                 })}
+                {allResultsUrl && (
+                    <CommandRow
+                        value={`${RECORD_VALUE}${source}:all`}
+                        label={allResults}
+                        onSelect={() => visit(allResultsUrl)}
+                    >
+                        <ListIcon />
+                        <span className="min-w-0 flex-1 truncate">{allResults}</span>
+                    </CommandRow>
+                )}
             </CommandGroup>
         );
     });

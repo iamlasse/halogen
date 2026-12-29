@@ -1,0 +1,44 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Section",
+                "children": [
+                    {
+                        "component": "TextInput",
+                        "name": "email",
+                        "label": "Email",
+                        "required": true,
+                        "type": "email"
+                    },
+                    {
+                        "component": "TextInput",
+                        "name": "phone",
+                        "label": "Phone",
+                        "required": false,
+                        "nullable": true,
+                        "inputMode": "tel"
+                    }
+                ],
+                "heading": "Contact",
+                "collapsible": true,
+                "collapsed": true
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 2,
+        "name": "Ethan Carter",
+        "email": "ethan.carter@example.com",
+        "phone": "+1 415 555 0142"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

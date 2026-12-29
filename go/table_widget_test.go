@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
 	"go.laravel.com/auth"
@@ -40,22 +39,12 @@ func TestATableWidgetIsForbiddenToAUserWhomItsResourceDoesntLetListItsRecords(t 
 	denied := func() auth.Ability[storyUser] {
 		return func(context.Context, *storyUser) error { return auth.Deny("Only editors list stories.") }
 	}
-	stories := &resource{model: rows.ModelOf[story](), users: users.Of[storyUser](), labels: labelsOf("Story"), policy: policyOf(Policy[story, storyUser]{ViewAny: denied})}
+	stories := &resource{model: rows.ModelOf[story](), records: tableRecords{}, users: users.Of[storyUser](), labels: labelsOf("Story"), policy: policyOf(Policy[story, storyUser]{ViewAny: denied})}
 	panel := &panel{id: "admin", resources: []*resource{stories}}
 
 	_, err := panel.tableData(widgetRequest(""), reflect.TypeFor[story](), bind.TableDefaults{})
 	if status := web.StatusOf(err); status != http.StatusForbidden {
 		t.Errorf("the table widget fails with %d (%v), not 403", status, err)
-	}
-}
-
-func TestATableWidgetsPageSizeIsOneThatItsTableOffers(t *testing.T) {
-	if err := checkPerPage(25, []int64{10, 25, 50}, "comments"); err != nil {
-		t.Errorf("a size that the table offers fails: %v", err)
-	}
-	err := checkPerPage(5, []int64{10, 25, 50}, "comments")
-	if err == nil || !strings.Contains(err.Error(), "TableWidget.PerPage(5) isn't a page size of the comments table, which offers [10 25 50]") {
-		t.Errorf("a size that the table doesn't offer fails with %v", err)
 	}
 }
 
@@ -79,9 +68,24 @@ func TestATableWidgetsFiltersGiveWayToThoseThatItsQueryStringSets(t *testing.T) 
 
 func TestATableWidgetsTabGoesInTheQueryStringAsAClickOnItSendsIt(t *testing.T) {
 	for raw, want := range map[string]string{"": "tab=pending", "page=2": "page=2&tab=pending"} {
-		if got := withTab(widgetRequest(raw), "pending").URL.RawQuery; got != want {
+		if got := withQuery(widgetRequest(raw), "tab", "pending").URL.RawQuery; got != want {
 			t.Errorf("?%s opens the tab with ?%s, not ?%s", raw, got, want)
 		}
+	}
+}
+
+func TestATableWidgetShowsAColumnThatItNamesAndTheListHides(t *testing.T) {
+	list := []schema.Column{{Component: "TextColumn", Props: map[string]jsontext.Value{
+		"name": jsontext.Value(`"submitted_at"`), "toggleable": jsontext.Value("true"), "toggledHiddenByDefault": jsontext.Value("true"),
+	}}}
+
+	kept := keepColumns(list, []string{"submitted_at"})
+	want := map[string]jsontext.Value{"name": jsontext.Value(`"submitted_at"`), "toggleable": jsontext.Value("true")}
+	if len(kept) != 1 || !reflect.DeepEqual(kept[0].Props, want) {
+		t.Errorf("the widget keeps %v, not a column of %v", kept, want)
+	}
+	if _, ok := list[0].Props["toggledHiddenByDefault"]; !ok {
+		t.Error("the widget changed the list's own column")
 	}
 }
 

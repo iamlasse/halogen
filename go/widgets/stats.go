@@ -15,6 +15,8 @@ import (
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/icons"
 	"halogenhq.dev/halogen/internal/localize"
+	"halogenhq.dev/halogen/internal/messages"
+	"halogenhq.dev/halogen/internal/progress"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -36,12 +38,16 @@ func (s *StatsOverview) EmptyState(empty *EmptyState) *StatsOverview {
 	return s
 }
 
-// Schema returns the row as the contract describes it, with its catalogs'
-// labels in the locale of ctx.
+// Schema returns the row as the contract describes it, with its
+// labels in the language of ctx.
 func (s *StatsOverview) Schema(ctx context.Context) schema.StatsOverview {
 	overview := schema.StatsOverview{Stats: make([]schema.Stat, 0, len(s.stats))}
 	for _, stat := range s.stats {
 		shown := stat.stat
+		// An aggregate's stat reads its label as it reads its value.
+		if label := stat.label.Message(ctx); label != "" {
+			shown.Label = label
+		}
 		shown.Description = messageOrNil(ctx, stat.description)
 		overview.Stats = append(overview.Stats, shown)
 	}
@@ -89,19 +95,24 @@ func (s *StatsOverview) data(ctx context.Context, _ bind.WidgetRun) (any, error)
 // fails the widget's data.
 type Stat struct {
 	stat        schema.Stat
+	label       i18n.Label
 	description i18n.Label
 	problems    []error
 }
 
 // NewStat returns the stat labelled label, whose value is a number or a
-// Formatted value, which the browser writes in the user's locale and a
-// moment in their time zone, or a text, shown as it is.
-func NewStat[V Number | ~string | Formatted](label string, value V) *Stat {
+// Formatted value, which the browser writes in the user's locale and a moment
+// in their time zone, or a text, shown as it is.
+func NewStat[V Number | ~string | Formatted, T i18n.Words](label T, value V) *Stat {
+	words, _ := messages.WordsOf(label)
+	stat := &Stat{stat: schema.Stat{Label: words}, label: i18n.LabelOf(label)}
 	if formatted, ok := any(value).(Formatted); ok {
-		return &Stat{stat: schema.Stat{Label: label, Value: formatted.value.Value, ValueFormat: &formatted.value.Format}}
+		stat.stat.Value, stat.stat.ValueFormat = formatted.value.Value, &formatted.value.Format
+	} else {
+		stat.stat.Value = wire(value)
 	}
 
-	return &Stat{stat: schema.Stat{Label: label, Value: wire(value)}}
+	return stat
 }
 
 // Formatted is a value that the browser writes in the user's locale, and a
@@ -155,11 +166,13 @@ type Number interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~float32 | ~float64
 }
 
+const maxSafeInteger = 1<<53 - 1
+
 func wire(value any) jsontext.Value {
 	switch number := reflect.ValueOf(value); {
-	case number.CanInt() && (number.Int() > 1<<53 || number.Int() < -(1<<53)):
+	case number.CanInt() && (number.Int() > maxSafeInteger || number.Int() < -maxSafeInteger):
 		return jsontext.Value(strconv.Quote(strconv.FormatInt(number.Int(), 10)))
-	case number.CanUint() && number.Uint() > 1<<53:
+	case number.CanUint() && number.Uint() > maxSafeInteger:
 		return jsontext.Value(strconv.Quote(strconv.FormatUint(number.Uint(), 10)))
 	case number.CanFloat() && (math.IsNaN(number.Float()) || math.IsInf(number.Float(), 0)):
 		return jsontext.Value("null")
@@ -187,8 +200,7 @@ func (s *Stat) URL(url string) *Stat {
 	return s
 }
 
-// Description sets the text under the stat's value: words, or a catalog's
-// label, which reads in the request's locale.
+// Description sets the text under the stat's value.
 func (s *Stat) Description[T i18n.Words](description T) *Stat {
 	s.description = i18n.LabelOf(description)
 
@@ -204,8 +216,8 @@ func (s *Stat) DescriptionIcon(icon schema.Icon) *Stat {
 
 // DescriptionValue writes value in place of :name in the description, in
 // the user's locale and a moment in their time zone, as :newest in
-// "Newest :newest". A catalog's message keeps a :name that its own
-// replacements don't give.
+// "Newest :newest". The description keeps a :name that
+// neither gives.
 func (s *Stat) DescriptionValue(name string, value Formatted) *Stat {
 	if s.stat.DescriptionValues == nil {
 		s.stat.DescriptionValues = map[string]schema.FormattedValue{}
@@ -249,7 +261,45 @@ func (s *Stat) numberFormat(setter string) *schema.NumberFormat {
 	return s.stat.Numeric
 }
 
-// Color sets the stat's color.
+// Target fills a bar under the value toward target, a number or the text of
+// an exact one, which the renderer writes as it writes the value:
+//
+//	widgets.NewStat("Seats reserved", reserved).Target(capacity)
+//
+// A target of zero draws no bar.
+func (s *Stat) Target[V Number | ~string](target V) *Stat {
+	s.progress().MaxValue = wire(target)
+
+	return s
+}
+
+// Thresholds colors the bar of the Target from a share of it up, as
+// table.ProgressThreshold(50, schema.ColorWarning) gives it. The highest
+// share that the value reaches wins, and a later color of a share replaces
+// the earlier one.
+func (s *Stat) Thresholds(thresholds ...schema.ProgressThreshold) *Stat {
+	s.progress().Thresholds = progress.AddThresholds(s.progress().Thresholds, thresholds)
+
+	return s
+}
+
+// LowerIsBetter warns as the value nears the Target, for a figure that is
+// worse the closer it is, such as a quota's use: schema.ColorWarning from
+// 75% and schema.ColorDanger once it reaches it.
+func (s *Stat) LowerIsBetter() *Stat {
+	return s.Thresholds(progress.LowerIsBetter...)
+}
+
+func (s *Stat) progress() *schema.StatProgress {
+	if s.stat.Progress == nil {
+		s.stat.Progress = &schema.StatProgress{}
+	}
+
+	return s.stat.Progress
+}
+
+// Color sets the color of the stat's description and sparkline, unless they
+// set their own, and of the Target's bar below its Thresholds.
 func (s *Stat) Color(color schema.Color) *Stat {
 	s.stat.Color = color
 
@@ -287,14 +337,12 @@ type EmptyState struct {
 	action      i18n.Label
 }
 
-// NewEmptyState returns the empty state headed heading: words, or a
-// catalog's label, which reads in the request's locale.
+// NewEmptyState returns the empty state headed heading.
 func NewEmptyState[T i18n.Words](heading T) *EmptyState {
 	return &EmptyState{heading: i18n.LabelOf(heading)}
 }
 
-// Description sets the text under the heading: words, or a catalog's label,
-// which reads in the request's locale.
+// Description sets the text under the heading.
 func (e *EmptyState) Description[T i18n.Words](description T) *EmptyState {
 	e.description = i18n.LabelOf(description)
 
@@ -308,8 +356,7 @@ func (e *EmptyState) Icon(icon schema.Icon) *EmptyState {
 	return e
 }
 
-// Action links the empty state to url, labelled label, words or a catalog's
-// label.
+// Action links the empty state to url, labelled label.
 func (e *EmptyState) Action[T i18n.Words](label T, url string) *EmptyState {
 	e.action = i18n.LabelOf(label)
 	e.state.Action = &schema.WidgetLink{URL: url}

@@ -8,9 +8,10 @@ use crate::PanelUser;
 use crate::Resource;
 use crate::ai::Operation;
 use crate::ai::tools::{Refusal, Toolbox};
-use crate::http::handlers::resources::member_record_view;
-use crate::records::{ListQuery, ResourceError, page_size};
+use crate::offered::unread_column;
+use crate::records::{ExposedSchema, ListQuery, MAX_PER_PAGE, ResourceError};
 use crate::resource::engine::aggregates::{Aggregated, Aggregation, Split};
+use crate::resource::member_record_view;
 use crate::schema::{
     self, NumberFormat, Screen, ScreenAggregate, ScreenChart, ScreenChartType, ScreenInterval, ScreenPart,
     ScreenPartData, ScreenRecord, ScreenStat, ScreenStats, ScreenTable, ScreenWidget,
@@ -58,6 +59,21 @@ struct Fault {
 }
 
 impl Faults {
+    // Those of a refused read, whose fields go under `path`.
+    pub(super) fn refuse(&mut self, path: &str, error: ResourceError) -> laravel::Result<()> {
+        match error {
+            ResourceError::Invalid(invalid) => {
+                for (field, messages) in invalid.errors() {
+                    for message in messages {
+                        self.add(format!("{path}.{field}"), message.clone());
+                    }
+                }
+            }
+            error => self.add(path, refused(error.into())?),
+        }
+        Ok(())
+    }
+
     pub(crate) fn add(&mut self, path: impl Into<String>, message: impl Into<String>) {
         self.0.push(Fault {
             path: path.into(),
@@ -135,7 +151,7 @@ async fn part<U: PanelUser>(
     }
 }
 
-async fn stats<U: PanelUser>(
+pub(super) async fn stats<U: PanelUser>(
     toolbox: &Toolbox<'_, U>,
     part: &ScreenStats,
     path: &str,
@@ -198,7 +214,8 @@ async fn stat<U: PanelUser>(
         split,
     };
     let query = ListQuery {
-        read: stat.read.clone(),
+        tab: stat.tab.clone(),
+        lens: stat.lens.clone(),
         search: stat.search.clone(),
         filters: stat.filters.clone(),
         ..ListQuery::default()
@@ -260,7 +277,8 @@ async fn chart<U: PanelUser>(
         split,
     };
     let query = ListQuery {
-        read: chart.read.clone(),
+        tab: chart.tab.clone(),
+        lens: chart.lens.clone(),
         search: chart.search.clone(),
         filters: chart.filters.clone(),
         ..ListQuery::default()
@@ -357,35 +375,18 @@ async fn table<U: PanelUser>(
             return Ok(None);
         }
     };
-    let request = ListQuery {
-        read: part.read.clone(),
-        search: part.search.clone(),
-        filters: part.filters.clone(),
-        sort: part.sort.clone(),
-        group: part.group.clone(),
-        per_page: part.per_page.map(u64::from),
-        ..ListQuery::default()
-    };
-    let (lens, schema) = match toolbox.records(&*resource).checked(request).await {
+    let (lens, schema) = match toolbox.records(&*resource).checked(list_query(part)).await {
         Ok(checked) => checked,
-        Err(ResourceError::Invalid(invalid)) => {
-            for (field, messages) in invalid.errors() {
-                for message in messages {
-                    faults.add(format!("{path}.{field}"), message.clone());
-                }
-            }
-            return Ok(None);
-        }
         Err(error) => {
-            faults.add(path, refused(error.into())?);
+            faults.refuse(path, error)?;
             return Ok(None);
         }
     };
     for (index, column) in part.columns.iter().enumerate() {
-        if !schema.fields.iter().any(|field| field.name == column) {
+        if !schema.columns.iter().any(|name| name == column) {
             faults.add(
                 format!("{path}.columns[{index}]"),
-                format!("These records have no column `{column}` that you may read."),
+                unread_column(column, &schema.columns),
             );
         }
     }
@@ -393,9 +394,8 @@ async fn table<U: PanelUser>(
         return Ok(None);
     }
     let shown = lens.as_ref().unwrap_or(&resource);
-    // A page size that the list doesn't offer takes the nearest that it does, as the HTTP API's.
-    let per_page = part.per_page.map(|asked| page_size(&schema, Some(u64::from(asked))));
-    let own = own_query(part, lens.is_some(), per_page);
+    let per_page = part.per_page.map(|asked| page_size(&schema, u64::from(asked)));
+    let own = own_query(part, per_page);
     let defaults = TableDefaults::of_screen(shown.identity().model(), part.columns.clone());
     let page = table_page(toolbox.panel, toolbox.user, &**shown, defaults, &over(&own, query)).await?;
     let count = page
@@ -423,11 +423,24 @@ async fn table<U: PanelUser>(
     }))
 }
 
-// The part's query as a list's query string. A lens is a list of its own, which `read` names in place of a tab.
-fn own_query(part: &ScreenTable, is_lens: bool, per_page: Option<u64>) -> String {
+pub(super) fn list_query(part: &ScreenTable) -> ListQuery {
+    ListQuery {
+        tab: part.tab.clone(),
+        lens: part.lens.clone(),
+        search: part.search.clone(),
+        filters: part.filters.clone(),
+        sort: part.sort.clone(),
+        group: part.group.clone(),
+        per_page: part.per_page.map(u64::from),
+        ..ListQuery::default()
+    }
+}
+
+// The part's query as its list's query string, whose address names a lens.
+pub(super) fn own_query(part: &ScreenTable, per_page: Option<u64>) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     let pairs = [
-        ("tab", part.read.as_ref().filter(|_| !is_lens)),
+        ("tab", part.tab.as_ref()),
         ("search", part.search.as_ref()),
         ("sort", part.sort.as_ref()),
         ("group", part.group.as_ref()),
@@ -448,6 +461,14 @@ fn own_query(part: &ScreenTable, is_lens: bool, per_page: Option<u64>) -> String
         }
     }
     query.finish()
+}
+
+// The page size of a table that the viewer pages on: the largest up to `asked` that the list offers, or its smallest.
+pub(super) fn page_size(schema: &ExposedSchema, asked: u64) -> u64 {
+    let offered = || schema.page_sizes.iter().copied();
+    let wanted = asked.clamp(1, MAX_PER_PAGE);
+    let within = offered().filter(|&size| size <= wanted).max();
+    within.or_else(|| offered().min()).unwrap_or(wanted)
 }
 
 // `asked`, the table's own query string as the viewer pages, sorts, searches and filters it, over `own`: a key that it
@@ -533,7 +554,7 @@ async fn record<U: PanelUser>(
         }
     };
     let key = key_text(&part.key);
-    match member_record_view(toolbox.panel, toolbox.user, &resource, &key).await {
+    match member_record_view(toolbox.panel, toolbox.user, &*resource, &key).await {
         Ok(view) => {
             let data = ScreenPartData::Record(schema::ScreenRecordData { record: Box::new(view) });
             Ok(Some(Resolved::Data {
@@ -552,7 +573,7 @@ async fn record<U: PanelUser>(
 }
 
 // A key as a client sends it, text or a number, as text.
-fn key_text(key: &Value) -> String {
+pub(super) fn key_text(key: &Value) -> String {
     match key {
         Value::String(key) => key.clone(),
         key => key.to_string(),
@@ -592,18 +613,12 @@ async fn named_by_related<U: PanelUser>(
     let mut shown = Vec::with_capacity(ranked.len() + 1);
     for (row, title) in ranked.into_iter().zip(titles) {
         match title {
-            Some(label) => shown.push(PartitionValue {
-                label,
-                aggregate: row.value,
-            }),
+            Some(label) => shown.push(PartitionValue::new(label, row.value)),
             None => rest.push(row),
         }
     }
     if let Some(aggregate) = other(function, &rest) {
-        shown.push(PartitionValue {
-            label: toolbox.panel.trans(OTHER, &[]),
-            aggregate,
-        });
+        shown.push(PartitionValue::new(toolbox.panel.trans(OTHER, &[]), aggregate));
     }
     Ok(Some(shown))
 }
@@ -640,23 +655,15 @@ async fn aggregate<U: PanelUser>(
         .and_then(|column| number_format(&*resource, column));
     match toolbox.records(&*resource).aggregate(read.query, aggregation).await {
         Ok(aggregated) => Ok(Some((aggregated, resource, format))),
-        Err(ResourceError::Invalid(invalid)) => {
-            for (field, messages) in invalid.errors() {
-                for message in messages {
-                    faults.add(format!("{at}.{field}"), message.clone());
-                }
-            }
-            Ok(None)
-        }
         Err(error) => {
-            faults.add(at, refused(error.into())?);
+            faults.refuse(at, error)?;
             Ok(None)
         }
     }
 }
 
 // The words that the model reads of a refusal, or the application's own failure.
-fn refused(refusal: Refusal) -> laravel::Result<String> {
+pub(super) fn refused(refusal: Refusal) -> laravel::Result<String> {
     match refusal {
         Refusal::Tool(error) => Ok(error.message),
         Refusal::StepUp(_) => Ok("These records need an access that this conversation doesn't hold.".to_owned()),
@@ -698,7 +705,7 @@ mod tests {
 
     fn part() -> ScreenTable {
         serde_json::from_value(json!({
-            "resource": "posts", "read": "needs_review", "search": "rust", "sort": "-submitted_at",
+            "resource": "posts", "tab": "needs_review", "search": "rust", "sort": "-submitted_at",
             "per_page": 10, "filters": { "stage": ["draft", "review"] }, "columns": ["title", "stage"]
         }))
         .unwrap()
@@ -707,15 +714,14 @@ mod tests {
     #[test]
     fn a_table_part_reads_as_its_lists_query_string() {
         assert_eq!(
-            own_query(&part(), false, Some(10)),
+            own_query(&part(), Some(10)),
             "tab=needs_review&search=rust&sort=-submitted_at&per_page=10&filter%5Bstage%5D%5B%5D=draft&filter%5Bstage%5D%5B%5D=review"
         );
-        assert!(!own_query(&part(), true, Some(10)).contains("tab="));
     }
 
     #[test]
     fn what_the_viewer_asks_takes_the_place_of_the_parts_own() {
-        let own = own_query(&part(), false, Some(10));
+        let own = own_query(&part(), Some(10));
         let paged = over(&own, "page=2&sort=title");
         assert!(paged.contains("tab=needs_review") && paged.contains("filter%5Bstage%5D"));
         assert!(paged.ends_with("page=2&sort=title") && !paged.contains("submitted_at"));

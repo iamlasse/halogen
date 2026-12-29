@@ -29,11 +29,13 @@ pub use self::sub_navigation::{NestedResource, SubNavigation, SubNavigationPage,
 pub use self::table::PageTable;
 pub(crate) use self::table::TABLE;
 use crate::PanelUser;
-use crate::activity_log::timeline::Narrowing;
+use crate::activity_log::timeline::{Narrowing, RunLabel};
 use crate::cluster::ClusterInfo;
+use crate::dashboard::AnyDashboard;
 use crate::form::{FileRules, FormSpec};
 use crate::i18n::Label;
 use crate::model_database::transaction_on;
+use crate::model_type::ModelType;
 use crate::navigation::{Badge, NavigationParent};
 use crate::panel::AbilityList;
 use crate::resource::BoxFuture;
@@ -82,8 +84,7 @@ pub trait PanelPage: Send + Sync + 'static {
     /// shows the cluster's sub-navigation rather than an item of the panel's navigation.
     const CLUSTER: Option<ClusterInfo> = None;
 
-    /// The page's heading and the title of its browser tab: words, or a key of a
-    /// [`Catalog`](crate::i18n::Catalog), which resolves in the request's locale. The panel refuses
+    /// The page's heading and the title of its browser tab, which resolves in the request's locale. The panel refuses
     /// to boot a page at a slug without one. The home dashboard's, unless set, is the panel's own
     /// "Dashboard", translated.
     fn title() -> Label {
@@ -198,16 +199,19 @@ pub(crate) trait AnyPage<U>: Send + Sync + 'static {
     }
 
     // Each header action's name and label.
-    fn action_labels(&self) -> Vec<(String, String)> {
+    fn action_labels(&self) -> Vec<(String, RunLabel)> {
         Vec::new()
     }
 
-    fn narrowing<'a>(&'a self, user: &'a U) -> BoxFuture<'a, Narrowing> {
+    fn narrowing<'a>(&'a self, user: &'a U) -> BoxFuture<'a, Narrowing<'a>> {
         let _ = user;
         Box::pin(async { Ok(Narrowing::of_actions(self.title(), self.action_labels())) })
     }
 
     fn header_actions(&self) -> &dyn Any;
+
+    // Reads the text of every label that the page declares, for `halogen:doctor`.
+    fn read_labels(&self) {}
 
     // The names of its header actions that run on the queue, which the panel's database notifications run.
     fn queued_actions(&self) -> Vec<String> {
@@ -226,7 +230,7 @@ pub(crate) trait AnyPage<U>: Send + Sync + 'static {
     // The user must be allowed to open the page, run the action and change the field: a `403` otherwise.
     fn upload_rules<'a>(&'a self, user: &'a U, action: Option<&'a str>, path: &'a str) -> BoxFuture<'a, FileRules>;
 
-    fn related_models(&self) -> Vec<(&'static str, TypeId)> {
+    fn related_models(&self) -> Vec<(&'static str, ModelType)> {
         Vec::new()
     }
 
@@ -247,6 +251,10 @@ pub(crate) trait AnyPage<U>: Send + Sync + 'static {
         None
     }
 
+    fn as_dashboard(&self) -> Option<&dyn AnyDashboard<U>> {
+        None
+    }
+
     fn requires_tenant_subscription(&self) -> Option<bool> {
         None
     }
@@ -256,17 +264,14 @@ pub(crate) trait AnyPage<U>: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::sync::LazyLock;
-
     use super::*;
     use crate::custom::{CustomPage, RegisteredPage};
     use crate::dashboard::{Dashboard, RegisteredDashboard};
     use crate::form::Form;
-    use crate::i18n::{Catalog, Messages};
     use crate::testing::FixtureUser as User;
     use crate::widgets::Widgets;
     use crate::{Admin, Cluster};
+    use std::future::Future;
 
     #[test]
     fn a_write_without_transactions_runs_alone_outside_any_application() {
@@ -426,25 +431,6 @@ mod tests {
         assert!(navigation::<Hidden>().is_none());
     }
 
-    #[derive(Clone, Copy)]
-    enum Forge {
-        Website,
-    }
-
-    impl Catalog for Forge {
-        const KEYS: &'static [Self] = &[Self::Website];
-        const LOCALES: &'static [(&'static str, &'static str)] = &[("en", r#"{ "website": "Website" }"#)];
-
-        fn key(self) -> &'static str {
-            "website"
-        }
-
-        fn messages() -> &'static Messages {
-            static MESSAGES: LazyLock<Messages> = LazyLock::new(|| Messages::new(Forge::LOCALES));
-            &MESSAGES
-        }
-    }
-
     struct Settings;
 
     impl PanelPage for Settings {
@@ -452,7 +438,7 @@ mod tests {
         const SLUG: &'static str = "settings";
 
         fn title() -> Label {
-            Forge::Website.into()
+            "Website".into()
         }
     }
 
@@ -462,7 +448,7 @@ mod tests {
         const SLUG: &'static str = "website";
 
         fn title() -> Label {
-            Forge::Website.into()
+            "Website".into()
         }
 
         fn breadcrumb() -> Label {

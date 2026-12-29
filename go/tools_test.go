@@ -198,7 +198,7 @@ func TestAFailureOfThePanelsPathsIsTheToolErrorThatItAnswers(t *testing.T) {
 		t.Errorf("invalid input answers %s: %v", answer, err)
 	}
 	for status, code := range map[int]string{
-		http.StatusForbidden: "forbidden", http.StatusNotAcceptable: "unsupported", http.StatusConflict: "stale", http.StatusGone: "expired_cursor",
+		http.StatusForbidden: "forbidden", http.StatusNotAcceptable: "unsupported", http.StatusConflict: "refused", http.StatusGone: "expired_cursor",
 		http.StatusUnprocessableEntity: "invalid", http.StatusLocked: "password_confirmation_required", http.StatusTooManyRequests: "rate_limited",
 	} {
 		refusal, ok := toolErrorOf(r, web.Errorf(status, "Sold out"))
@@ -241,7 +241,7 @@ func TestASelectionIsItsKeysOrWhatItMatches(t *testing.T) {
 		refused bool
 	}{
 		"keys":                      {selectionArgument{Keys: []recordKey{"1"}}, false},
-		"all of a tab":              {selectionArgument{All: true, Read: new("pending"), Except: []recordKey{"1"}}, false},
+		"all of a tab":              {selectionArgument{All: true, Tab: new("pending"), Except: []recordKey{"1"}}, false},
 		"nothing":                   {selectionArgument{}, true},
 		"keys and all":              {selectionArgument{Keys: []recordKey{"1"}, All: true}, true},
 		"keys narrowed by a search": {selectionArgument{Keys: []recordKey{"1"}, Search: new("spam")}, true},
@@ -254,16 +254,16 @@ func TestASelectionIsItsKeysOrWhatItMatches(t *testing.T) {
 
 func TestAStoresRecordsAreOutOfReachOnlyOutsideATenant(t *testing.T) {
 	ctx := laraveltest.New(t, laravel.Options{}).Context()
-	tools := &toolbox{panel: &panel{resources: []*resource{{}}}}
-	if found := tools.reachable(ctx); len(found) != 1 {
+	panel := &panel{resources: []*resource{{}}}
+	if found := panel.reachable(ctx); len(found) != 1 {
 		t.Errorf("a panel without tenants serves %d of its resources", len(found))
 	}
 
-	tools.panel.tenancy = &tenants[discussant]{}
-	if found := tools.reachable(ctx); len(found) != 0 {
+	panel.tenancy = &tenants[discussant]{}
+	if found := panel.reachable(ctx); len(found) != 0 {
 		t.Errorf("a panel with tenants serves %d resources outside them", len(found))
 	}
-	if found := tools.reachable(tenant.With(ctx, tenant.Current{Segment: "forge"}, tenant.Routing{})); len(found) != 1 {
+	if found := panel.reachable(tenant.With(ctx, tenant.Current{Segment: "forge"}, tenant.Routing{})); len(found) != 1 {
 		t.Errorf("a tenant has %d of its resources", len(found))
 	}
 }

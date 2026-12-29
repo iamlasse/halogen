@@ -28,16 +28,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
-	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/notification"
 	"go.laravel.com/pagination"
 	"go.laravel.com/str"
 
+	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/internal/registry"
 	"halogenhq.dev/halogen/internal/safeurl"
 	"halogenhq.dev/halogen/schema"
@@ -54,7 +55,9 @@ type Notifications struct {
 }
 
 // New returns the notifications kept in table, which each panel that shows them
-// takes with DatabaseNotifications.
+// takes with DatabaseNotifications. It keeps those of one type of user: the
+// bell is off in a panel whose users are of another type than those of the
+// first panel that takes the store, and nothing is stored for them.
 func New(table string) *Notifications {
 	return &Notifications{table: table}
 }
@@ -69,7 +72,14 @@ func (n *Notifications) Register(app *laravel.Registrar) error {
 	if err := registry.For(app).Keep("the application's Packages", n); err != nil {
 		return err
 	}
-	app.NotificationChannels(notification.NewChannel(Channel, route, n.Store))
+	panels := registry.For(app)
+	app.NotificationChannels(notification.NewChannel(Channel, func(user auth.Authenticatable) string {
+		// The row would show to the user of another type who has the key.
+		if !panels.Notifies(*n, reflect.TypeOf(user)) {
+			return ""
+		}
+		return user.AuthIdentifier()
+	}, n.Store))
 
 	return nil
 }
@@ -94,10 +104,6 @@ func (m Message) Validate() error {
 	return nil
 }
 
-func route(user auth.Authenticatable) string {
-	return user.AuthIdentifier()
-}
-
 // Store keeps message in the notifications of the user whose key is user,
 // unread, at once: what the channel does as it delivers a notification, and
 // a delivery that checked its user's access itself, as a discussion's does.
@@ -107,13 +113,8 @@ func (n *Notifications) Store(ctx context.Context, user string, message Message)
 		"user_id":    user,
 		"data":       db.NewJSON(schema.Notification(message)),
 		"read_at":    nil,
-		"created_at": n.now(ctx),
+		"created_at": dialect.Now(ctx),
 	})
-}
-
-// To the connection's precision.
-func (n *Notifications) now(ctx context.Context) time.Time {
-	return date.Now(ctx).UTC().Truncate(db.From(ctx).TimePrecision())
 }
 
 func (n *Notifications) mine(user string) *db.Query {
@@ -165,7 +166,7 @@ func (n *Notifications) Page(ctx context.Context, user string, page pagination.P
 // MarkRead marks user's notification id read, and reports whether they
 // have it.
 func (n *Notifications) MarkRead(ctx context.Context, user, id string) (bool, error) {
-	return n.update(ctx, user, id, n.now(ctx))
+	return n.update(ctx, user, id, dialect.Now(ctx))
 }
 
 // MarkUnread marks user's notification id unread, and reports whether they
@@ -189,7 +190,7 @@ func (n *Notifications) Delete(ctx context.Context, user, id string) (bool, erro
 
 // MarkAllRead marks every unread notification of user's read.
 func (n *Notifications) MarkAllRead(ctx context.Context, user string) error {
-	_, err := n.mine(user).WhereNull("read_at").Update(ctx, db.Values{"read_at": n.now(ctx)})
+	_, err := n.mine(user).WhereNull("read_at").Update(ctx, db.Values{"read_at": dialect.Now(ctx)})
 
 	return err
 }

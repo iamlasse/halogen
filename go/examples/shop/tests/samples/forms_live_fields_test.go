@@ -5,10 +5,11 @@ import (
 
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/halogentest"
+	"halogenhq.dev/halogen/table"
 
 	shop "shop/admin"
 	"shop/database/factories"
-	live "shop/docs/forms/live-fields/admin"
+	live "shop/docs/forms/expressions/live-fields/admin"
 	"shop/models"
 )
 
@@ -36,4 +37,23 @@ func TestALinesProductFillsItsPriceAlone(t *testing.T) {
 		Send(t, client.ActingAs(&staff).Client).
 		AssertSet("items.1.unit_price", product.Price).
 		AssertNotSet("items.0.unit_price")
+}
+
+func TestTheCustomersCountryFillsTheAddressesWithoutOne(t *testing.T) {
+	customers := panels.NewResource[models.Customer]().Policy(allowed[models.Customer]()).
+		Form(live.AddressesForm).
+		Table(func(c *models.Customer) *table.Table { return table.New(table.NewTextColumn(&c.Name)) })
+	client := serve(t, customers)
+	staff := client.Create(factories.User.State(factories.Staff))
+	addresses := []map[string]any{
+		{"label": "Home", "street": "Unter den Linden 1", "city": "Berlin", "country": "Austria"},
+		{"label": "Office", "street": "", "city": "", "country": ""},
+	}
+
+	halogentest.ResourceAt("/admin/customers").
+		FormState(map[string]any{"addresses": addresses}).
+		Set("country", "Germany").
+		Send(t, client.ActingAs(&staff).Client).
+		AssertSet("addresses.1.country", "Germany").
+		AssertNotSet("addresses.0.country")
 }

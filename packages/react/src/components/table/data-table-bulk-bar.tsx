@@ -1,4 +1,5 @@
 import {
+    builtinName,
     listUrl,
     type Action,
     type BulkActionNames,
@@ -7,27 +8,31 @@ import {
     type Resource,
     type TableQuery,
 } from '@halogenhq/core';
-import { offerContext } from '@halogenhq/core/assistant-context';
-import { actionsOf, linkedAction, optimisticRows, type RunOptions } from '@halogenhq/core/action-run';
+import { linkedOnNone } from '@halogenhq/core/action-items';
+import { actionsOf, linkedAction } from '@halogenhq/core/action-run';
+import { offerContext, sharedPlace } from '@halogenhq/core/assistant-context';
 import {
     bulkActionUrl,
+    bulkExport,
+    bulkRun,
     bulkSelection,
-    isInSelection,
-    isOfferedOnPage,
+    offeredBulkActions,
     recordsTotal,
     selectionCount,
+    selectionWords,
     type Selection,
 } from '@halogenhq/core/table';
 import { Fragment, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { ActionGroupMenu } from '@/components/actions/action-group-menu';
 import type { ActionRunner } from '@/components/actions/action-runner';
 import { ActionMenuItem, ActionTrigger } from '@/components/actions/action-trigger';
-import { actionLabel, builtinName } from '@/components/actions/builtin-actions';
-import { isDestructive, linkedOnNone, useResourceActions } from '@/components/actions/header-actions';
+import { useResourceActions } from '@/components/actions/header-actions';
 import { SelectionBar } from '@/components/patterns/selection-bar';
 import { Toolbar, type ToolbarItem } from '@/components/patterns/toolbar';
 import { DropdownMenuGroup, DropdownMenuLabel } from '@/components/ui/dropdown-menu';
 import { useActionLink } from '@/hooks/use-action-link';
+import type { Slot } from '@/hooks/use-slot';
 import { useSnapshot } from '@/hooks/use-snapshot';
 import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
@@ -48,14 +53,19 @@ type Props = {
     // The page prop of a table that another page embeds, such as a relation manager's, whose rows show an optimistic
     // bulk action's outcome. A list's rows are the page's own `records`.
     tableProp?: string;
-    // Moves the focus, since the selection bar, with its count and Clear, is gone.
+    // Where the selection bar shows: over the table's header, or in the row above the cards.
+    bar: Slot;
+    // Whether it offers the page's records, where no checkbox selects them.
+    offersPage?: boolean;
+    onClear: () => void;
+    // Moves the focus once an action's success clears the selection, since the bar that it ran from is gone.
     onDeselected: () => void;
 };
 
 const NO_STATE: RecordActionState = {};
 
-// The selection bar takes the toolbar's row, as tall as it is, so that selecting a row never moves the rows. A row
-// deselected once every matching record is selected goes in the run's `except`. A bulk action that requires versions
+// The toolbar's own actions, which stay in its row, and the bulk actions, which the selection bar shows. A row deselected
+// once every matching record is selected goes in the run's `except`. A bulk action that requires versions
 // sends each selected row's version as its page showed it, so that the server rejects a record changed since; every
 // matching record carries none, so such an action stays disabled while they are all selected.
 export function DataTableBulkBar({
@@ -68,46 +78,41 @@ export function DataTableBulkBar({
     states,
     allowed,
     tableProp,
+    bar,
+    offersPage,
+    onClear,
     onDeselected,
 }: Props) {
     const t = useTranslator();
     const panel = usePanel();
-    const plural = new Intl.PluralRules(panel.locale);
     const base = embeddedUrl ?? listUrl(panel.path, resource);
     const resourceActions = useResourceActions(resource, runner, embeddedUrl);
     const shown = useSnapshot(selection, (snapshot) => snapshot);
-    const { allMatching, except } = shown;
+    const { allMatching } = shown;
+    const place = useSnapshot(bar, (element) => element);
     const total = recordsTotal(records, resource.table.countLimit);
     const count = selectionCount(shown, total);
     // A list's selection is a chip of the assistant's, off until the user turns it on, which shares the selection as it
     // is when the message goes. Its words stay as the selection changes, so that the chip stays as the user set it.
     const isShared = count > 0 && tableProp === undefined;
-    const { slug, pluralModelLabel } = resource;
+    const { slug, openToAi, pluralModelLabel } = resource;
     useEffect(() => {
-        if (!isShared) return;
+        const place = sharedPlace({ slug, openToAi });
+        if (!isShared || !place) return;
         return offerContext({
             type: 'selection',
-            resource: slug,
+            resource: place.resource,
             label: t('assistant.context.selection', { label: pluralModelLabel }),
             read: () => ({
                 type: 'selection',
-                resource: slug,
+                ...place,
                 selection: bulkSelection(selection.getSnapshot()),
                 query: window.location.search.slice(1),
             }),
         });
-    }, [isShared, slug, pluralModelLabel, selection, t]);
-    // The model's labels are its singular and its plural, so a locale's other plural forms take the plural.
-    const label = (count: number) =>
-        t('table.records', {
-            count,
-            label: plural.select(count) === 'one' ? resource.modelLabel : resource.pluralModelLabel,
-        });
-
+    }, [isShared, slug, openToAi, pluralModelLabel, selection, t]);
     const url = (action: Action) => bulkActionUrl(base, action, query, allMatching);
     const run = (action: Action, trigger: HTMLElement | null, chosen = shown) => {
-        const { allMatching, except, keys } = chosen;
-        const count = selectionCount(chosen, total);
         if (action.resourceAction) {
             const denial = states[action.name]?.authorizationNotification;
             if (denial) return void toast({ status: 'danger', title: denial });
@@ -115,40 +120,18 @@ export function DataTableBulkBar({
         }
         // The bulk export opens the export's dialog, whose file holds the selection, or every matching record.
         if (builtinName(action) === 'export') {
-            return resourceActions.exportSelection(allMatching ? { except, count } : { keys: [...keys], count });
+            return resourceActions.exportSelection(bulkExport(action, chosen, total));
         }
-        const options: RunOptions = {
-            selection: bulkSelection(chosen, action.requiresVersion ? selection.versions() : undefined),
-            // A modal without a heading of its own names what the action runs on, and the built-in delete what goes.
-            heading: action.modalHeading
-                ? undefined
-                : t('actions.modal.heading_records', {
-                      label: actionLabel(action, t, true),
-                      records: label(count),
-                  }),
-            onSuccess: () => {
-                if (!action.deselectRecordsAfterCompletion) return;
-                selection.clear();
-                onDeselected();
-            },
-        };
-        if (action.optimistic) {
-            options.optimistic = optimisticRows(
-                resource.recordRouteKeyName,
-                (key) => isInSelection(chosen, key) && (allowed[key]?.includes(action.name) ?? false),
-                action.optimistic,
-                tableProp,
-            );
-        }
-        if (builtinName(action) === 'delete') {
-            options.heading = t('table.bulk_delete.heading', {
-                records: label(count),
-            });
-            options.description = t('table.bulk_delete.description', {
-                label: resource.pluralModelLabel,
-            });
-            options.submit = t('table.bulk_delete.submit', { records: label(count) });
-        }
+        const options = bulkRun(action, chosen, {
+            selection,
+            resource,
+            total,
+            allowed,
+            tableProp,
+            t,
+            locale: panel.locale,
+            onDeselected,
+        });
         runner.run(action, url(action), trigger, options);
     };
     // A list's address may name one of the toolbar's actions, with the keys of the records that a bulk action runs on.
@@ -175,30 +158,15 @@ export function DataTableBulkBar({
     };
     const selectedState = (action: Action) => (allMatching && action.requiresVersion ? rowsOnly : NO_STATE);
 
-    const pageCount = records.data.length;
-    // The bar offers every matching record only when a bulk action may run on that many.
-    const { selectCurrentPageOnly, maxSelectableRecords } = resource.table;
-    const canSelectAll =
-        !allMatching &&
-        !selectCurrentPageOnly &&
-        total !== null &&
-        total > pageCount &&
-        total <= maxSelectableRecords &&
-        shown.page === 'all';
-
-    // A toolbar's action is the row's height, and a bulk action the small one, which the selection bar pads. A bulk
-    // action is outlined, as a page's secondary actions are, and its confirmation is what fills the danger color.
+    // A toolbar's action is a button of the row's height, and a bulk action small text in the table's header, whose
+    // confirmation is what fills the danger color.
     const actionItem = (action: Action, state: RecordActionState, bulk: boolean): ToolbarItem => ({
         key: action.name,
         control: (
             <ActionTrigger
-                action={
-                    bulk
-                        ? { ...action, size: action.size ?? 'sm', outlined: true }
-                        : { ...action, size: action.size ?? 'md' }
-                }
+                action={{ ...action, size: action.size ?? (bulk ? 'sm' : 'md') }}
                 state={state}
-                view="button"
+                view={bulk ? 'link' : 'button'}
                 bulk={bulk}
                 running={isRunning(action)}
                 onRun={(element) => run(action, element)}
@@ -215,84 +183,62 @@ export function DataTableBulkBar({
         ),
     });
 
-    if (count === 0) {
-        // The actions that run on no record, alone or in groups of their own, show when the user may run them.
-        const own = (action: Action) => (action.resourceAction && states[action.name] ? [action] : []);
-        const items = resource.table.toolbarActions.flatMap((item, index): ToolbarItem[] => {
-            const actions = 'group' in item ? actionsOf(item.group) : [item];
-            const shown = actions.flatMap(own);
-            // A group of bulk actions too gives its bulk actions to the selection bar, and its others to the toolbar.
-            if (!('group' in item) || !actions.every((action) => action.resourceAction))
-                return shown.map((action) => actionItem(action, states[action.name], false));
-            if (!shown.length) return [];
-            return [
-                {
-                    key: `group-${index}`,
-                    control: (
-                        <ActionGroupMenu
-                            group={{ ...item, size: item.size ?? 'md' }}
-                            states={states}
-                            running={actions.find(isRunning)?.name}
-                            onRun={run}
-                        />
-                    ),
-                    menuItem: (
-                        <DropdownMenuGroup>
-                            {item.label && <DropdownMenuLabel>{item.label}</DropdownMenuLabel>}
-                            {shown.map((action) => (
-                                <Fragment key={action.name}>
-                                    {actionItem(action, states[action.name], false).menuItem}
-                                </Fragment>
-                            ))}
-                        </DropdownMenuGroup>
-                    ),
-                },
-            ];
-        });
-        return (
-            <>
-                {items.length > 0 && (
-                    <Toolbar items={items} label={t('table.actions.label')} className="flex-1 justify-end" />
-                )}
-                {resourceActions.dialog}
-            </>
-        );
-    }
-
-    const offered = actionsOf(resource.table.toolbarActions).filter(
-        (action) => !action.resourceAction && isOfferedOnPage(builtinName(action), action.name, allowed),
+    // The actions that run on no record, alone or in groups of their own, show when the user may run them.
+    const own = (action: Action) => (action.resourceAction && states[action.name] ? [action] : []);
+    const items = resource.table.toolbarActions.flatMap((item, index): ToolbarItem[] => {
+        const actions = 'group' in item ? actionsOf(item.group) : [item];
+        const shown = actions.flatMap(own);
+        // A group of bulk actions too gives its bulk actions to the selection bar, and its others to the toolbar.
+        if (!('group' in item) || !actions.every((action) => action.resourceAction))
+            return shown.map((action) => actionItem(action, states[action.name], false));
+        if (!shown.length) return [];
+        return [
+            {
+                key: `group-${index}`,
+                control: (
+                    <ActionGroupMenu
+                        group={{ ...item, size: item.size ?? 'md' }}
+                        states={states}
+                        running={actions.find(isRunning)?.name}
+                        onRun={run}
+                    />
+                ),
+                menuItem: (
+                    <DropdownMenuGroup>
+                        {item.label && <DropdownMenuLabel>{item.label}</DropdownMenuLabel>}
+                        {shown.map((action) => (
+                            <Fragment key={action.name}>
+                                {actionItem(action, states[action.name], false).menuItem}
+                            </Fragment>
+                        ))}
+                    </DropdownMenuGroup>
+                ),
+            },
+        ];
+    });
+    const words = selectionWords(selection, shown, { resource, records, offersPage, t, locale: panel.locale });
+    const selectionBar = count > 0 && (
+        <SelectionBar
+            className="flex-1"
+            label={t('table.selection.bar', { label: resource.pluralModelLabel })}
+            count={words.count}
+            selectAll={words.selectAll}
+            actions={offeredBulkActions(resource, allowed).map((action) =>
+                actionItem(action, selectedState(action), true),
+            )}
+            onClear={onClear}
+        />
     );
-    // The destructive actions come last, as in a page's header.
-    const bulkActions = [
-        ...offered.filter((action) => !isDestructive(action)),
-        ...offered.filter((action) => isDestructive(action)),
-    ];
     return (
         <>
-            <SelectionBar
-                className="flex-1"
-                label={t('table.selection.bar', { label: resource.pluralModelLabel })}
-                count={
-                    !allMatching
-                        ? t('table.selection.count', { count })
-                        : except.length && total !== null
-                          ? t('table.selection.all_matching_except', { count, records: label(total) })
-                          : t('table.selection.all_matching', { records: label(count) })
-                }
-                selectAll={
-                    canSelectAll
-                        ? {
-                              label: t('table.selection.select_all', { records: label(total ?? 0) }),
-                              onSelect: selection.selectAll,
-                          }
-                        : undefined
-                }
-                actions={bulkActions.map((action) => actionItem(action, selectedState(action), true))}
-                onClear={() => {
-                    selection.clear();
-                    onDeselected();
-                }}
-            />
+            {items.length > 0 && (
+                <Toolbar
+                    items={items}
+                    label={t('table.actions.label')}
+                    className="min-w-8 flex-1 justify-end pointer-coarse:min-w-11"
+                />
+            )}
+            {place && selectionBar && createPortal(selectionBar, place)}
             {resourceActions.dialog}
         </>
     );

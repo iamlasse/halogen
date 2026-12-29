@@ -55,7 +55,7 @@ func contested() *halogen.Panel[models.User] {
 					return "", err
 				}
 				if issue.Status == models.IssueStatusSent {
-					return "Số bản tin này đã được gửi, nên không thể thay đổi.", nil
+					return "Số bản tin này đã được gửi, nên không thể thay đổi", nil
 				}
 				return "", nil
 			}).
@@ -85,7 +85,7 @@ func TestASentIssueChangesNoMore(t *testing.T) {
 	// offers no save to press, nor its shortcut.
 	writer.Get(edit+"/edit").AssertOK().
 		AssertProp("resource.form.components.0.component", "Callout").
-		AssertProp("resource.form.components.0.heading", "Số bản tin này đã được gửi, nên không thể thay đổi.").
+		AssertProp("resource.form.components.0.heading", "Số bản tin này đã được gửi, nên không thể thay đổi").
 		AssertProp("resource.form.components.0.status", "warning").
 		AssertProp("resource.form.locked", true)
 	halogentest.ReadFormPage(t, writer.Get(edit+"/edit").AssertOK()).
@@ -97,7 +97,7 @@ func TestASentIssueChangesNoMore(t *testing.T) {
 	writer.WithoutRedirects().From(edit+"/edit").
 		PatchJSON(edit, map[string]any{"subject": "Changed", "status": "draft", "track_opens": false}).
 		AssertRedirect(edit + "/edit")
-	halogentest.AssertNotified(t, writer.Get(edit+"/edit"), schema.StatusDanger, "Số bản tin này đã được gửi, nên không thể thay đổi.")
+	halogentest.AssertNotified(t, writer.Get(edit+"/edit"), schema.StatusDanger, "Số bản tin này đã được gửi, nên không thể thay đổi")
 	if issue := client.Find[models.Issue](sent.ID); issue.Subject != "Sent" {
 		t.Errorf("the sent issue is %q", issue.Subject)
 	}
@@ -130,7 +130,7 @@ func TestASaveChecksTheLockAgainOnceItHoldsTheIssue(t *testing.T) {
 	edit := "/desk/forge/contested-issues/" + strconv.FormatInt(draft.ID, 10)
 	editor.From(edit+"/edit").
 		PatchJSON(edit, map[string]any{"subject": "Changed"}).
-		AssertFlash("toasts.0.title", "Số bản tin này đã được gửi, nên không thể thay đổi.")
+		AssertFlash("toasts.0.title", "Số bản tin này đã được gửi, nên không thể thay đổi")
 	issue := client.Find[models.Issue](draft.ID)
 	if issue.Subject != "Draft" || issue.Status != models.IssueStatusSent {
 		t.Errorf("the raced save left the issue %q and %s, not the draft's subject, sent", issue.Subject, issue.Status)
@@ -140,8 +140,15 @@ func TestASaveChecksTheLockAgainOnceItHoldsTheIssue(t *testing.T) {
 // An editor reads an issue as its readers will in their own inbox, its note
 // greeting them by their first name. An issue without a section has nothing
 // to send, and the writers, who read the newsletter, send no tests.
+// It runs in no transaction, so it locks no row.
 func TestATestSendMailsTheIssueToTheEditor(t *testing.T) {
-	client := tests.New(t)
+	client := tests.New(t, laraveltest.OptionFunc(func(_ testing.TB, options *laravel.Options) {
+		options.QueryListener = func(ctx context.Context, query db.ExecutedQuery) {
+			if strings.Contains(query.SQL, "for update") && !db.InTransaction(ctx) {
+				t.Errorf("a lock that ends with its statement: %s", query.SQL)
+			}
+		}
+	}))
 	ctx := client.Context()
 	forge := tests.Forge(t, ctx)
 	greeting := `<p>Hi <span data-type="mergeTag" data-id="first_name">{{ First name }}</span>, the release is here.</p>`
@@ -168,8 +175,7 @@ func TestATestSendMailsTheIssueToTheEditor(t *testing.T) {
 	sent := mailtest.New(client)
 
 	halogentest.ReadList(t, minh.Get(issues).AssertOK().
-		AssertProp("resource.table.recordActions.0.name", "send-test-issue").
-		AssertProp("resource.table.recordActions.0.view", "button")).
+		AssertProp("resource.table.recordActions.0.name", "send-test-issue")).
 		AssertRecordActionEnabled(ready.ID, "send-test-issue").
 		AssertRecordActionDisabled(empty.ID, "send-test-issue", "")
 	minh.Get(view).AssertOK().
@@ -181,12 +187,12 @@ func TestATestSendMailsTheIssueToTheEditor(t *testing.T) {
 
 	halogentest.CallAction(minh.From(view), view, "send-test-issue", nil).
 		AssertRedirect(view).
-		AssertFlash("toasts.0.title", "Test sent to "+editor.Email+".").
+		AssertFlash("toasts.0.title", "Đã gửi bản thử đến "+editor.Email).
 		AssertFlash("toasts.0.status", "success")
 	// The note greets the editor, as it will greet each reader.
 	firstName := strings.Fields(editor.Name)[0]
 	sent.AssertSent(func(_ admin.IssueEmail, email *mail.Email) bool {
-		return email.HasTo(editor.Email) && email.Subject == "[Test] Rust 1.92 lands" &&
+		return email.HasTo(editor.Email) && email.Subject == "[Thử] Rust 1.92 lands" &&
 			strings.Contains(email.HTML, "<p>Hi "+firstName+", the release is here.</p>") &&
 			strings.Contains(email.HTML, "<h2>This week</h2>") &&
 			strings.Contains(email.Text, "Rust 1.92")
@@ -196,6 +202,69 @@ func TestATestSendMailsTheIssueToTheEditor(t *testing.T) {
 	halogentest.ReadList(t, author.Get(issues).AssertOK()).AssertRecordActionHidden(ready.ID, "send-test-issue")
 	halogentest.CallAction(author, view, "send-test-issue", nil).AssertForbidden()
 	sent.AssertSentTimes[admin.IssueEmail](1)
+}
+
+func TestTheEditorPicksTheLeadArticleFromThePostsTable(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	if dialect := db.From(ctx).Dialect(); dialect == db.MySQL || dialect == db.MariaDB {
+		t.Skip("InnoDB's full-text index finds committed rows alone, and each test runs in a transaction that never commits")
+	}
+	forge := tests.Forge(t, ctx)
+	editor := tests.Staff(t, ctx, models.RoleEditor)
+	published := time.Now().Add(-time.Hour).UTC()
+	post := models.Post{
+		PublicationID: forge.ID, UserID: editor.ID, Title: "Ownership, by the numbers", Slug: "ownership-by-the-numbers",
+		Visibility: models.VisibilityPublic, Published: true, PublishedAt: &published,
+	}
+	issue := models.Issue{PublicationID: forge.ID, Number: 104, Subject: "This week", Sections: db.NewJSON([]models.IssueSection{
+		{Type: models.IssueSectionHeading, Data: map[string]any{"content": "More"}},
+	})}
+	if err := errors.Join(model.Create(ctx, &post), model.Create(ctx, &issue)); err != nil {
+		t.Fatal(err)
+	}
+	minh := tests.As(t, client, models.RoleEditor)
+
+	// The lead's record select opens the posts' table while its type is a
+	// post, and no table for a meetup.
+	form := minh.Get("/admin/forge/issues/" + strconv.FormatInt(issue.ID, 10) + "/edit").AssertOK().Prop[any]("resource.form")
+	lead, ok := componentNamed(form, "lead_id")
+	if !ok || !reflect.DeepEqual(lead["typeModals"], map[string]any{"post": map[string]any{"tableSelect": true}}) {
+		t.Errorf("the lead's record select is %v", lead)
+	}
+	table := minh.GetJSON("/admin/forge/issues/fields/lead_id/table?parent=post&search=Ownership").AssertOK().JSON[struct {
+		Resource struct {
+			Slug string `json:"slug"`
+		} `json:"resource"`
+		Options []map[string]string `json:"options"`
+	}]()
+	if table.Resource.Slug != "posts" || len(table.Options) != 1 || table.Options[0]["value"] != strconv.FormatInt(post.ID, 10) {
+		t.Errorf("the posts' table is %+v", table)
+	}
+	minh.GetJSON("/admin/forge/issues/fields/lead_id/table?parent=meetup").AssertForbidden()
+}
+
+// componentNamed is the component of form named name, wherever its layouts hold it.
+func componentNamed(form any, name string) (map[string]any, bool) {
+	switch value := form.(type) {
+	case map[string]any:
+		if value["name"] == name {
+			return value, true
+		}
+		for _, child := range value {
+			if found, ok := componentNamed(child, name); ok {
+				return found, true
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if found, ok := componentNamed(child, name); ok {
+				return found, true
+			}
+		}
+	}
+
+	return nil, false
 }
 
 func TestAnIssueOpensItsEmailWithWhatItLeadsWith(t *testing.T) {

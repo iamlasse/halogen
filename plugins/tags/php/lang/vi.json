@@ -1,0 +1,16 @@
+{
+    "`:language` isn't a language tag, such as `en` or `pt-BR`.": "`:language` không phải mã ngôn ngữ, như `en` hay `pt-BR`.",
+    "Another tag of this type is named :name in `:language`.": "Một thẻ khác cùng loại đã có tên :name trong `:language`.",
+    "Language": "Ngôn ngữ",
+    "Name": "Tên",
+    "Name it in each language that its readers use. A blank name keeps the one it has.": "Đặt tên cho thẻ bằng từng ngôn ngữ mà người đọc dùng. Để trống thì giữ tên hiện có.",
+    "Names": "Tên",
+    "Records": "Bản ghi",
+    "Rename": "Đổi tên",
+    "Rename the tag": "Đổi tên thẻ",
+    "tag": "thẻ",
+    "Tag renamed.": "Đã đổi tên thẻ.",
+    "tags": "thẻ",
+    "Tags": "Thẻ",
+    "vi": "vi"
+}

@@ -1,12 +1,13 @@
 use halogen::{Action, ActionDefinition, ActionResult};
 use halogen_translatable::spatie_translatable::{HasTranslations, Translatable};
 use laravel::auth::Access;
+use laravel::lang;
 use laravel::mail::{self, Message};
 use laravel::view::{data, view};
 
 use serde::Serialize;
 
-use crate::admin::resources::{IssueResource, meetup_time};
+use crate::admin::resources::meetup_time;
 use crate::http::handlers::posts;
 use crate::models::{Issue, IssuePolicy, Leadable, SubscriberTag, User};
 
@@ -15,13 +16,15 @@ use crate::models::{Issue, IssuePolicy, Leadable, SubscriberTag, User};
 #[derive(Action)]
 pub struct SendTestIssue;
 
-impl Action<IssueResource> for SendTestIssue {
+impl Action for SendTestIssue {
+    type Model = Issue;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Issue, ()>) -> ActionDefinition<Issue, ()> {
         definition
             .label("Send test")
-            .button()
+            .past_label("Sent a test")
             .disabled_with(|issue| issue.sections.0.is_empty())
             // The mail server may take seconds to answer, while the desk goes on with the issue.
             .without_database_transactions()
@@ -39,10 +42,12 @@ impl Action<IssueResource> for SendTestIssue {
             SubscriberTag::Email => &user.email,
         })
         .await?;
-        mail::to(user)
-            .send(message.subject(format!("[Test] {}", issue.subject)))
-            .await?;
-        Ok(ActionResult::success(format!("Test sent to {}.", user.email)))
+        let subject = lang::get!("[Test] :subject", subject = issue.subject);
+        mail::to(user).send(message.subject(subject)).await?;
+        Ok(ActionResult::success(lang::get!(
+            "Test sent to :email",
+            email = user.email
+        )))
     }
 }
 

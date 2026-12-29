@@ -50,11 +50,12 @@ pub(super) fn soft_deleting(args: &Args, context: &Context) -> SoftDeleting {
             };
 
             #untrashed
+
+            async fn put_in_trash(mut record: ResourceModel) -> ::laravel::Result<()> {
+                record.update().#column(::laravel::now()).await
+            }
         },
-        delete: quote!(async move {
-            let mut record = record;
-            record.update().#column(::laravel::now()).await
-        }),
+        delete: quote!(put_in_trash(record)),
         model_resource: quote! {
             const SOFT_DELETES: bool = true;
 
@@ -65,17 +66,18 @@ pub(super) fn soft_deleting(args: &Args, context: &Context) -> SoftDeleting {
         soft_deletes_impl: quote! {
             impl ::halogen::SoftDeletes for #resource {
                 async fn restore(user: &#user, record: &ResourceModel) -> ::laravel::Result<()> {
-                    let slug: &str = &(#labels).slug;
+                    let slug: &str = &::halogen::macro_support::bound_slug(&(#labels).slug);
                     let record = ::halogen::ErasedRecord::owned(slug, ::core::clone::Clone::clone(record));
-                    let deleting = ::halogen::macro_support::Deleting { slug, model: model_facts(), writes: write_facts() };
+                    let deleting = ::halogen::macro_support::Deleting { slug, model: model_facts(), writes: write_facts(), passwords: passwords(), title: reported_title(&record)? };
                     ::halogen::macro_support::restore(deleting, ::halogen::macro_support::written_by(user), record).await
                 }
 
                 async fn force_delete(user: &#user, record: &ResourceModel) -> ::laravel::Result<()> {
-                    let slug: &str = &(#labels).slug;
+                    let slug: &str = &::halogen::macro_support::bound_slug(&(#labels).slug);
                     let record = ::halogen::ErasedRecord::owned(slug, ::core::clone::Clone::clone(record));
-                    let deleting = ::halogen::macro_support::Deleting { slug, model: model_facts(), writes: write_facts() };
-                    ::halogen::macro_support::force_delete(deleting, ::halogen::macro_support::written_by(user), record).await
+                    let deleting = ::halogen::macro_support::Deleting { slug, model: model_facts(), writes: write_facts(), passwords: passwords(), title: reported_title(&record)? };
+                    let writer = ::halogen::macro_support::Writing::new(user, &[]);
+                    ::halogen::macro_support::force_delete(deleting, &writer, record).await
                 }
             }
         },
@@ -83,6 +85,9 @@ pub(super) fn soft_deleting(args: &Args, context: &Context) -> SoftDeleting {
             ::halogen::action::Actions::<#resource>::new().add::<::halogen::action::RestoreAction>(),
         )),
         trash: quote!(::core::option::Option::Some(::halogen::macro_support::Trash::new::<ResourceModel>(
+            |record: ResourceModel| -> ::halogen::macro_support::BoxFuture<'static, ()> {
+                ::std::boxed::Box::pin(put_in_trash(record))
+            },
             |mut record: ResourceModel| -> ::halogen::macro_support::BoxFuture<'static, ResourceModel> {
                 ::std::boxed::Box::pin(async move {
                     record.update().#column(::core::option::Option::None::<::laravel::time::Timestamp>).await?;

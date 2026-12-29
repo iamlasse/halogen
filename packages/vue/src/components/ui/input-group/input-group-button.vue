@@ -1,6 +1,6 @@
 <script lang="ts">
 import { cva, type VariantProps } from 'class-variance-authority';
-import type { buttonVariants } from '@/components/ui/button.vue';
+import type { buttonVariants } from '@/components/ui/button';
 
 const inputGroupButtonVariants = cva('flex items-center gap-2 text-sm shadow-none', {
     variants: {
@@ -22,7 +22,7 @@ type ButtonVariants = VariantProps<typeof buttonVariants>;
 
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue';
-import Button from '@/components/ui/button.vue';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 
 const {

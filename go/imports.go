@@ -26,6 +26,7 @@ import (
 	"go.laravel.com/web"
 	"go.laravel.com/workflow"
 
+	"halogenhq.dev/halogen/imports"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/csvfile"
 	"halogenhq.dev/halogen/internal/files"
@@ -43,11 +44,21 @@ var importLimit = rate.PerMinute(5)
 //
 // Without it, an import refuses a workbook as unreadable, and the
 // application builds without the workbook's library.
-func (p *Panel[U]) WorkbookImports(reader bind.WorkbookReader) *Panel[U] {
+func (p *Panel[U]) WorkbookImports(reader imports.WorkbookReader) *Panel[U] {
 	p.engine.checks.sets("WorkbookImports")
-	p.engine.workbooks = reader
+	if reader != nil {
+		p.engine.workbooks = workbookReader{reader: reader}
+	}
 
 	return p
+}
+
+type workbookReader struct {
+	reader imports.WorkbookReader
+}
+
+func (w workbookReader) ReadWorkbook(data []byte, limits bind.ImportLimits) ([][]string, error) {
+	return w.reader.ReadWorkbook(data, imports.Limits(limits))
 }
 
 type importBody struct {
@@ -61,6 +72,7 @@ type queuedImport struct {
 	ID        string         `json:"id"`
 	Origin    origin         `json:"origin"`
 	Slug      string         `json:"slug"`
+	LogName   string         `json:"logName,omitzero"`
 	Header    []string       `json:"header"`
 	Positions map[string]int `json:"positions"`
 	Rows      int            `json:"rows"`
@@ -78,7 +90,7 @@ func (r *resource) importerOf(ctx context.Context, run *queuedImport) (*bind.Imp
 	if run.with != nil {
 		return run.with, nil
 	}
-	with, err := importWith(r.imports, run.Options)
+	with, err := importWith(r.resolved.imports, run.Options)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +104,7 @@ func (r *resource) importerOf(ctx context.Context, run *queuedImport) (*bind.Imp
 func (r *resource) importsIn(ctx context.Context) *bind.Importer {
 	locales, _ := bind.ContentLocalesOf(ctx)
 
-	return r.imports.InLocales(locales.Available)
+	return r.resolved.imports.InLocales(locales.Available)
 }
 
 // importOptions returns the options of an import's request, whose body is a form, as chosenOptions does.
@@ -125,7 +137,7 @@ func importFailuresFile(at origin, id string) string {
 }
 
 func (r *resource) importExample(p *panel, req *web.Request) *web.Response {
-	if r.imports == nil {
+	if r.resolved.imports == nil {
 		return web.Abort(http.StatusNotFound)
 	}
 	if err := r.authorizeImport(req); err != nil {
@@ -146,13 +158,13 @@ func (r *resource) importExample(p *panel, req *web.Request) *web.Response {
 }
 
 func (r *resource) storeImport(p *panel, req *web.Request) *web.Response {
-	if r.imports == nil {
+	if r.resolved.imports == nil {
 		return web.Abort(http.StatusNotFound)
 	}
 	if err := r.authorizeImport(req); err != nil {
 		return web.Fail(err)
 	}
-	if asked := p.optionsAsked(req, r.imports.Options); asked != nil {
+	if asked := p.optionsAsked(req, r.resolved.imports.Options); asked != nil {
 		return asked
 	}
 	if _, err := rate.Attempt(req, "halogen.imports:"+files.Owner(auth.ID(req)), importLimit); err != nil {
@@ -162,7 +174,7 @@ func (r *resource) storeImport(p *panel, req *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	options, err := importOptions(req.Context(), r.imports.Options, body.Options)
+	options, err := importOptions(req.Context(), r.resolved.imports.Options, body.Options)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -179,18 +191,19 @@ func (r *resource) storeImport(p *panel, req *web.Request) *web.Response {
 		ID:        str.ULID(),
 		Origin:    r.originAt(req, p),
 		Slug:      slug,
+		LogName:   r.logName(),
 		Header:    rows[0],
 		Positions: positions,
 		Rows:      len(rows) - 1,
-		ChunkSize: r.imports.ChunkSize,
+		ChunkSize: r.resolved.imports.ChunkSize,
 		Disk:      r.importFiles(p).Disk,
 		Options:   options,
 	}
 	disk := run.storage().Use(req)
-	for chunk := range slices.Chunk(rows[1:], r.imports.ChunkSize) {
+	for chunk := range slices.Chunk(rows[1:], r.resolved.imports.ChunkSize) {
 		lines := make([]importLine, len(chunk))
 		for i, cells := range chunk {
-			lines[i] = importLine{Line: run.Chunks*r.imports.ChunkSize + i + 2 + r.imports.HeaderOffset, Cells: cells}
+			lines[i] = importLine{Line: run.Chunks*r.resolved.imports.ChunkSize + i + 2 + r.resolved.imports.HeaderOffset, Cells: cells}
 		}
 		encoded, err := json.Marshal(lines)
 		if err != nil {
@@ -204,11 +217,7 @@ func (r *resource) storeImport(p *panel, req *web.Request) *web.Response {
 	if err := startImport(req, p, run, r.labels.In(req).NavigationLabel); err != nil {
 		return web.Fail(err)
 	}
-	dispatch(req, ImportStarted{Panel: p.path, Resource: slug, Actor: auth.ID(req), Rows: run.Rows})
-	NewNotification(p.trans(req, "imports.queued.title", nil)).
-		Body(p.transChoice(req, "imports.queued.body", run.Rows)).
-		Status(schema.StatusInfo).
-		send(req)
+	dispatch(r.logged(req), ImportStarted{Panel: p.path, Resource: slug, Actor: auth.ID(req), Rows: run.Rows})
 
 	return web.Back()
 }
@@ -229,7 +238,7 @@ func (p *panel) writeImportRow(ctx context.Context, tenant, resource string, use
 		return false, "", fmt.Errorf("halogen: the %s panel's users are %s, not %T", p.id, p.users.Type(), user)
 	}
 	at := origin{Panel: p.id, Tenant: tenant, Resource: resource}
-	p, moves, ctx, err := resume(ctx, at, importer)
+	p, moves, ctx, err := resume(ctx, at, importer, bind.BuiltinImport)
 	if err != nil {
 		return false, "", err
 	}
@@ -246,7 +255,7 @@ func (p *panel) writeImportRow(ctx context.Context, tenant, resource string, use
 }
 
 func (r *resource) importOne(ctx context.Context, p *panel, at origin, headers, cells []string, mapping map[string]*string, options any) (bool, string, error) {
-	if r.imports == nil {
+	if r.resolved.imports == nil {
 		return false, "", web.Errorf(http.StatusNotFound, "Not Found")
 	}
 	if err := r.authorizeImport(ctx); err != nil {
@@ -264,7 +273,7 @@ func (r *resource) importOne(ctx context.Context, p *panel, at origin, headers, 
 		}
 		sent = string(encoded)
 	}
-	chosen, err := importOptions(ctx, r.imports.Options, sent)
+	chosen, err := importOptions(ctx, r.resolved.imports.Options, sent)
 	if err != nil {
 		return false, "", err
 	}
@@ -287,25 +296,25 @@ func (r *resource) readImport(ctx context.Context, p *panel, upload *web.Upload)
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, r.imports.MaxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, r.resolved.imports.MaxBytes+1))
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.imports.Read(data, p.workbooks)
+	rows, err := r.resolved.imports.Read(data, p.workbooks)
 	refused, ok := errors.AsType[*bind.ImportRefusal](err)
 	switch {
 	case ok:
 		replace := map[string]string{"row": strconv.Itoa(refused.Row)}
 		switch refused.Reason {
 		case "too_large":
-			replace["max"] = strconv.FormatInt(max(r.imports.MaxBytes>>20, 1), 10)
+			replace["max"] = strconv.FormatInt(max(r.resolved.imports.MaxBytes>>20, 1), 10)
 		case "too_large_unpacked":
-			replace["max"] = strconv.FormatInt(max(r.imports.MaxUnpackedBytes>>20, 1), 10)
+			replace["max"] = strconv.FormatInt(max(r.resolved.imports.MaxUnpackedBytes>>20, 1), 10)
 		case "too_many_rows":
-			replace["max"] = strconv.Itoa(r.imports.MaxRows)
+			replace["max"] = strconv.Itoa(r.resolved.imports.MaxRows)
 		case "too_many_columns":
 			replace["max"] = "200"
 		}
@@ -318,8 +327,8 @@ func (r *resource) readImport(ctx context.Context, p *panel, upload *web.Upload)
 }
 
 func (r *resource) importFiles(p *panel) files.Storage {
-	if r.imports != nil && r.imports.Disk != "" {
-		return files.Storage{Disk: r.imports.Disk}
+	if r.resolved.imports != nil && r.resolved.imports.Disk != "" {
+		return files.Storage{Disk: r.resolved.imports.Disk}
 	}
 
 	return p.files()
@@ -435,15 +444,16 @@ func (r *resource) importRow(ctx context.Context, p *panel, run *queuedImport, r
 			return false, "", err
 		}
 	}
-	resolve := r.imports.Resolve
+	resolve := r.resolved.imports.Resolve
 	if resolve == "" || len(input[resolve]) == 0 || input[resolve].Kind() == 'n' {
 		return r.writeImported(ctx, p, importer, input, nil, row)
 	}
 	value, err := r.writtenValue(ctx, resolve, input[resolve])
-	if err != nil {
-		// A value that the field can't take matches no record, and the
-		// create's validation says why.
-		value = nil
+	// A value that the field can't take matches no record, and the create's
+	// validation says why. Neither does one that the cleaning leaves nothing
+	// of: a query for it would find the first record without a value.
+	if err != nil || holdsNothing(value) {
+		return r.writeImported(ctx, p, importer, input, nil, row)
 	}
 	// Rows of chunks that run at once, and of imports that overlap, find
 	// and create their record one at a time, so that two rows of one record
@@ -452,7 +462,9 @@ func (r *resource) importRow(ctx context.Context, p *panel, run *queuedImport, r
 	var written bool
 	var reason string
 	locked := cache.Lock("halogen.imports.record:"+hex.EncodeToString(identity[:]), importRowLock).BlockRun(ctx, importRowLock, func(ctx context.Context) error {
-		found, err := r.scoped(ctx).Where(resolve, "=", value).Limit(1).Get(ctx)
+		reading, span := newTrace(r, "import").span(ctx, "query")
+		found, err := r.scoped(ctx).Where(resolve, "=", value).Limit(1).Get(reading)
+		span.End()
 		if err != nil {
 			return err
 		}
@@ -488,14 +500,11 @@ func (r *resource) writeImported(ctx context.Context, p *panel, importer *bind.I
 	}
 	imported := write{kind: writeImport, values: input}
 	save := func(ctx context.Context) error {
-		if record == nil {
-			if err := r.authorizeCreate(ctx); err != nil {
-				return err
-			}
-			_, err := r.store(ctx, imported)
+		if err := r.authorizeImported(ctx, record); err != nil {
 			return err
 		}
-		if err := r.authorize(ctx, schema.RecordAbilityUpdate, record); err != nil {
+		if record == nil {
+			_, err := r.store(ctx, imported)
 			return err
 		}
 		return r.update(ctx, record, imported)
@@ -524,6 +533,16 @@ func (r *resource) writeImported(ctx context.Context, p *panel, importer *bind.I
 	return false, "", err
 }
 
+func (r *resource) authorizeImported(ctx context.Context, record any) error {
+	ctx, span := newTrace(r, "import").span(ctx, "authorize")
+	defer span.End()
+	if record == nil {
+		return r.authorizeCreate(ctx)
+	}
+
+	return r.authorize(ctx, schema.RecordAbilityUpdate, record)
+}
+
 // The import finds its record by the value as the field stores it, such as an address lowercased.
 func (r *resource) writtenValue(ctx context.Context, column string, value jsontext.Value) (any, error) {
 	field, ok := r.input(column, schema.OperationCreate)
@@ -531,12 +550,15 @@ func (r *resource) writtenValue(ctx context.Context, column string, value jsonte
 	if err := json.Unmarshal(value, &state); err != nil || !ok {
 		return state, err
 	}
+	// The decoded value rounds an integer past 2^53, so only one that the field cleans is encoded again.
+	cleaned := value
 	if field.Clean != nil {
-		state = field.Clean(ctx, state)
-	}
-	cleaned, err := json.Marshal(state)
-	if err != nil {
-		return nil, err
+		if kept := field.Clean(ctx, state); !reflect.DeepEqual(kept, state) {
+			var err error
+			if cleaned, err = json.Marshal(kept); err != nil {
+				return nil, err
+			}
+		}
 	}
 	wire := reflect.New(field.WireType()).Elem()
 	if err := json.Unmarshal(cleaned, wire.Addr().Interface()); err != nil {
@@ -553,6 +575,12 @@ func (r *resource) writtenValue(ctx context.Context, column string, value jsonte
 	}
 
 	return written.Interface(), nil
+}
+
+func holdsNothing(value any) bool {
+	held := reflect.ValueOf(value)
+
+	return !held.IsValid() || held.Kind() == reflect.Pointer && held.IsNil() || held.Kind() == reflect.String && held.Len() == 0
 }
 
 func (r *resource) relatedKey(ctx context.Context, column bind.ImportColumn, value jsontext.Value) (jsontext.Value, bool, error) {
@@ -655,7 +683,7 @@ func (r *resource) finishImport(ctx context.Context, p *panel, run *queuedImport
 		body += " " + p.transChoice(ctx, "imports.completed.failed", failed)
 		notification.Status(schema.StatusWarning).Actions(NewNotificationAction(p.trans(ctx, "imports.completed.download_failures", nil)).URL(link).OpenURLInNewTab().MarkAsRead())
 	}
-	if err := p.notifyQueued(ctx, notification.Body(body)); err != nil {
+	if err := p.tellRun(ctx, run.Origin, run.ID, notification.Body(body)); err != nil {
 		return err
 	}
 	run.tellEnd(ctx, ImportEndFinished)
@@ -695,7 +723,7 @@ func (r *resource) failuresCSV(ctx context.Context, p *panel, run *queuedImport,
 // Another user's import, or one under another panel, tenant or list, is a 404, and of two clicks at once the store
 // retries the run once.
 func (r *resource) retryImport(p *panel, req *web.Request) *web.Response {
-	if r.imports == nil {
+	if r.resolved.imports == nil {
 		return web.Abort(http.StatusNotFound)
 	}
 	if err := r.authorizeImport(req); err != nil {
@@ -731,40 +759,23 @@ func (r *resource) retryImport(p *panel, req *web.Request) *web.Response {
 			Body(p.trans(req, "imports.not_resumed.body", nil)).
 			Status(schema.StatusWarning).
 			send(req)
-		return web.Back()
 	}
-	NewNotification(p.trans(req, "imports.retried.title", nil)).
-		Body(p.trans(req, "imports.retried.body", nil)).
-		Status(schema.StatusInfo).
-		send(req)
 
 	return web.Back()
 }
 
-// Another click that retried the run meanwhile resumed it too, and a run that the store purged can't be. One that waits
-// for another import into its list stays among the user's runs.
+// Another click that retried the run meanwhile resumed it too, and a run that the store purged can't be.
 func (p *panel) retryImportRun(req *web.Request, im queuedImport, run importRun, label string) (bool, error) {
 	var retried, waits bool
 	err := im.inTurn(req, func(ctx context.Context, going workflow.RunID) (err error) {
 		retried, waits = going == run.id, going != "" && going != run.id
-		if going == "" {
-			retried, err = workflow.Retry(ctx, run.id)
+		if going != "" {
+			return nil
 		}
+		retried, err = p.followImport(ctx, im, label, run.rows, func(ctx context.Context) (bool, error) {
+			return workflow.Retry(ctx, run.id)
+		})
 		return err
-	})
-	if err != nil || !retried && !waits {
-		return false, err
-	}
-	retry, err := p.importRetryURL(req, im.Origin, im.ID)
-	if err != nil {
-		return false, err
-	}
-	err = followRun(req, followedRun{
-		Import:  im.ID,
-		Run:     string(run.id),
-		Label:   p.trans(req, "imports.progress", map[string]string{"label": label}),
-		Records: run.rows,
-		Retry:   retry,
 	})
 	if err == nil && waits {
 		err = refuseFile(p.trans(req, "imports.file.running", nil))
@@ -774,7 +785,7 @@ func (p *panel) retryImportRun(req *web.Request, im queuedImport, run importRun,
 }
 
 func (r *resource) importFailures(p *panel, req *web.Request) *web.Response {
-	if r.imports == nil {
+	if r.resolved.imports == nil {
 		return web.Abort(http.StatusNotFound)
 	}
 	id := req.PathValue("import")

@@ -1,4 +1,4 @@
-//! The samples of docs/rust/getting-started/installation.md.
+//! The samples of docs/getting-started/installation.md.
 
 pub mod add_dependencies_command_provider {
     //#region getting-started/installation/2

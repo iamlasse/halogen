@@ -2,31 +2,34 @@ use laravel::crypt::Encrypted;
 use laravel::db;
 use laravel::hash::PasswordHash;
 use laravel::model::Column;
-use laravel::validation::Rule;
+use laravel::validation::{InvalidInput, Rule};
 use serde_json::{Map, Value};
 
 use super::ResourceEngine;
-use super::children::{ChildFact, item_keys};
+use super::children::{ChildFact, Untrashed};
 use super::deletes::Trash;
+use super::facts::RecordFacts;
 use super::finders::{find, find_locked};
 use super::join_rows::JoinRowValue;
 use super::links::LinkFact;
 use super::model::ModelFacts;
-use super::related::{Withheld, check_unique, names_another};
-use super::related_values::{PrecedingWrite, RelatedFiles, RelatedValue, RelatedWrite, TakenValues, replicate};
+use super::related_values::{Copied, PrecedingWrite, RelatedFiles, RelatedValue, RelatedWrite, TakenValues, replicate};
+use super::source::RecordSource;
 use super::writer::Writer;
-use crate::action::{Replica, version_text};
+use crate::action::version_text;
 use crate::events::{FieldChange, MASKED, RecordCreated, RecordUpdated};
 use crate::form::input::FormInput;
+use crate::form::item_passwords::ItemPasswords;
+use crate::form::passwords::Passwords;
 use crate::form::spec::FormSpec;
 use crate::form::translatable::Translating;
-use crate::form::{ItemKeys, Operation, StoredFiles};
+use crate::form::{FieldAccess, ItemKeys, Operation, StoredFiles, fields_of_page, with_attribute, word};
 use crate::http::precognition::Precognition;
 use crate::macro_support::{boxed, dispatch_write, pinned};
 use crate::model_database::{is_null, transaction_on};
 use crate::resource::writes::{SaveTransactions, takes_files};
 use crate::resource::{BoxFuture, ErasedRecord, Preview, SavedRecord, Update, Write, WriteKind, version_token};
-use crate::table::option_text;
+use crate::table::{is_backwards, option_text};
 use crate::trace::Trace;
 use crate::{Notification, RecordAbility, schema};
 
@@ -40,6 +43,8 @@ pub struct WriteFacts {
     pub has_tree: bool,
     /// Whether the resource's `form_locked` may lock a record's form.
     pub has_form_locked: bool,
+    /// Whether the resource's `mutate_before_fill` may change what the form shows of a record.
+    pub has_fill: bool,
     /// Whether the resource's `create_record` inserts its records.
     pub creates_itself: bool,
     /// Whether an update checks the version that its input carries (D24).
@@ -56,22 +61,46 @@ pub struct WriteFacts {
     pub children: Vec<ChildFact>,
     /// The writes of the resource's trash, when it soft-deletes its records.
     pub trash: Option<Trash>,
+    /// The representation of a resource without pages, whose fields' changes a write's event carries, as the
+    /// clients that read them see them.
+    pub representation: Option<fn(&ErasedRecord<'_>) -> laravel::Result<Value>>,
 }
 
 /// A resource's form as its pages show a record and its saves write one.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct EditForm<'a> {
     /// The form.
     pub form: &'a FormSpec,
     /// The attributes that the edit and View pages show, or `None` for a resource that shows them
     /// all.
     pub attributes: Option<&'a [&'static str]>,
-    /// What the engine knows of the model.
-    pub model: &'static ModelFacts,
+    /// How the records read.
+    pub record: &'a RecordFacts,
+    /// What the engine knows of the model, or `None` for records that a store holds.
+    pub model: Option<&'static ModelFacts>,
     /// What the engine knows of the writes.
     pub writes: &'static WriteFacts,
     /// The join row of a relation manager's record, which the manager's form edits beside it.
     pub join_row: Option<&'a JoinRowValue>,
+    /// The versions that the records keep themselves, as a store's may.
+    pub versions: Option<&'a dyn RecordVersions>,
+    /// What keeps the related records that the form edits out of the trash of their resource.
+    pub untrashed: Untrashed,
+}
+
+impl std::fmt::Debug for EditForm<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EditForm")
+            .field("record", &self.record)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The versions that a resource's records keep themselves (D24), such as a file's modification time in a store.
+pub trait RecordVersions: Send + Sync {
+    /// The version of `record`, or `None` when it keeps none, and the engine hashes its edit record.
+    fn version<'a>(&'a self, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, Option<String>>;
 }
 
 impl<'f> EditForm<'f> {
@@ -82,8 +111,8 @@ impl<'f> EditForm<'f> {
     /// Fails when the record isn't one of the model's, or doesn't serialize.
     pub fn edit_record(&self, record: &ErasedRecord<'_>) -> laravel::Result<Value> {
         let values = match self.attributes {
-            Some(names) => Value::Object(self.model.attributes(record, names, Map::new())?),
-            None => self.model.json(record)?,
+            Some(names) => Value::Object(self.record.attributes(record, names, Map::new())?),
+            None => self.record.json(record)?,
         };
         self.form.format_states(values)
     }
@@ -94,13 +123,32 @@ impl<'f> EditForm<'f> {
         Box::pin(async move {
             let mut values = self.edit_values(record, false).await?;
             if self.writes.version_check {
-                let version = self.version_of(record, &values)?;
+                let version = match self.own_version(record).await? {
+                    Some(version) => version,
+                    None => self.version_of(record, &values)?,
+                };
                 if let Value::Object(values) = &mut values {
                     values.insert("version".to_owned(), version);
                 }
             }
+            if let Value::Object(values) = &mut values {
+                self.hide_item_passwords(record, values).await?;
+            }
             Ok(values)
         })
+    }
+
+    // Leaves the passwords in the lists of `shown`, the values of `record`, out, once its version covers them.
+    async fn hide_item_passwords(
+        &self,
+        record: &ErasedRecord<'_>,
+        shown: &mut Map<String, Value>,
+    ) -> laravel::Result<()> {
+        if let Some(passwords) = ItemPasswords::of(self.form.fields())? {
+            let stored = record_object(self.record, self.stored_values(record).await?)?;
+            passwords.hide(shown, &stored);
+        }
+        Ok(())
     }
 
     /// The values that plugins' fields keep in rows of their own for `record`, by field, but those of the fields
@@ -133,7 +181,7 @@ impl<'f> EditForm<'f> {
     // The record as it is stored, with its related values, which an edit's conditions read for the fields that its
     // input leaves out.
     async fn stored_values(&self, record: &ErasedRecord<'_>) -> laravel::Result<Value> {
-        let mut values = self.model.json(record)?;
+        let mut values = self.record.json(record)?;
         self.add_related(record, &mut values, false, false).await?;
         Ok(values)
     }
@@ -171,9 +219,12 @@ impl<'f> EditForm<'f> {
     /// # Errors
     ///
     /// Fails as [`edit_record`](Self::edit_record) does.
-    pub fn current_version(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
+    pub async fn current_version(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
         if !self.writes.version_check {
             return Ok(None);
+        }
+        if let Some(version) = self.own_version(record).await? {
+            return Ok(Some(version));
         }
         if !self.hashes_unversioned()
             && let Some(version) = self.version_column(record)?
@@ -191,7 +242,7 @@ impl<'f> EditForm<'f> {
     /// Fails as [`edit_record`](Self::edit_record) does, or when the related records don't load.
     pub async fn page_version(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
         if !self.writes.version_check || !self.pages_version_covers_more() {
-            return self.current_version(record);
+            return self.current_version(record).await;
         }
         let values = self.edit_values(record, false).await?;
         self.version_of(record, &values).map(Some)
@@ -204,7 +255,7 @@ impl<'f> EditForm<'f> {
         record: &ErasedRecord<'_>,
         sent: Option<&str>,
     ) -> laravel::Result<Option<Value>> {
-        let own = self.current_version(record)?;
+        let own = self.current_version(record).await?;
         match (&own, sent) {
             (Some(version), Some(sent)) if self.pages_version_covers_more() && version_text(version) != sent => {
                 self.page_version(record).await
@@ -221,6 +272,34 @@ impl<'f> EditForm<'f> {
         let join_row = self.join_row.map(|join_row| join_row as &dyn RelatedValue);
         let plugins = self.form.fields().filter_map(|field| field.related_value());
         links.chain(children).chain(join_row).chain(plugins)
+    }
+
+    /// What the writer may do with the fields of the related values of `record`, or of a create without one, as each
+    /// value narrows it, such as a layout by the policy of its record's resource.
+    pub(crate) async fn related_access(
+        &self,
+        writer: &dyn Writer,
+        record: Option<&ErasedRecord<'_>>,
+    ) -> laravel::Result<FieldAccess> {
+        let mut access = FieldAccess::default();
+        for value in self.related_values() {
+            value.access(self, writer, record, &mut access).await?;
+        }
+        Ok(access)
+    }
+
+    // The keys of the related records that the items of `input` carry, which a value that pairs items with their
+    // records reads, before the validation drops them.
+    fn item_keys(&self, input: &Map<String, Value>) -> Option<ItemKeys> {
+        self.related_values()
+            .any(|value| value.pairs_items())
+            .then(|| ItemKeys::of(self.form, input))
+    }
+
+    // Whether `form` was entered over other rows than a related value of `stored` holds.
+    fn is_overtaken(&self, form: &FormInput, keys: &ItemKeys, stored: &Value) -> bool {
+        self.related_values()
+            .any(|value| value.is_overtaken(self, form, keys, stored))
     }
 
     // Whether a save changes a related value without moving the record's version column, as it does a has-many
@@ -246,7 +325,7 @@ impl<'f> EditForm<'f> {
 
     // Whether `input`, a save at `version`, writes nothing that only the page's version covers and `version` is still
     // `record`'s own, as an editable cell sends its row's and an undo the one that its run left.
-    fn is_own_version(
+    async fn is_own_version(
         &self,
         record: &ErasedRecord<'_>,
         version: &Value,
@@ -257,7 +336,7 @@ impl<'f> EditForm<'f> {
             .related_values()
             .filter(|value| hashes_all || !value.moves_version())
             .any(|value| input.contains_key(value.name()));
-        Ok(!writes_more && self.current_version(record)?.as_ref() == Some(version))
+        Ok(!writes_more && self.current_version(record).await?.as_ref() == Some(version))
     }
 
     // A has-many repeater's related records and a join row change without the record, whose version column stays as it
@@ -266,9 +345,11 @@ impl<'f> EditForm<'f> {
         let projected = self.versioned(projected);
         let mut column = self.version_column(record)?;
         if self.hashes_unversioned() {
-            column = column.map(|column| version_token(None, &Value::Array(vec![column, projected.clone()])));
+            column = column
+                .map(|column| version_token(None, &Value::Array(vec![column, projected.clone()])))
+                .transpose()?;
         }
-        Ok(version_token(column, &projected))
+        version_token(column, &projected)
     }
 
     // `projected` with what each related value versions, in place of what it loaded to show.
@@ -285,17 +366,42 @@ impl<'f> EditForm<'f> {
     }
 
     fn version_column(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
-        let Some(name) = self.writes.version_column else {
+        let (Some(name), Some(model)) = (self.writes.version_column, self.model) else {
             return Ok(None);
         };
-        Ok(self.model.column_value(record, name)?.and_then(token))
+        Ok(model.column_value(record, name)?.and_then(token))
+    }
+
+    // The version that `record` keeps itself, as a store's may.
+    async fn own_version(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
+        let Some(versions) = self.versions else {
+            return Ok(None);
+        };
+        Ok(versions.version(record).await?.map(Value::String))
+    }
+
+    /// What a write changed in the fields of the form from `before` to `after`, as [`changes`] tells it of a model's
+    /// columns. A store's record compares the values that it serializes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a record isn't one of the resource's, or doesn't serialize.
+    pub fn changes(
+        &self,
+        before: Option<&ErasedRecord<'_>>,
+        after: Option<&ErasedRecord<'_>>,
+    ) -> laravel::Result<Vec<FieldChange>> {
+        match (self.writes.representation, self.model) {
+            (Some(represent), _) => represented_changes(represent, before, after),
+            (None, Some(model)) => changes(model, self.writes, &Passwords::of_form(self.form), before, after),
+            (None, None) => field_changes(self.record, self.form, before, after),
+        }
     }
 
     fn transactions(&self, declared: &FormSpec, kind: &WriteKind) -> SaveTransactions {
         SaveTransactions {
             has_tree: self.writes.has_tree,
             has_related_values: self.related_values().next().is_some(),
-            has_children: !self.writes.children.is_empty(),
             has_form_locked: self.writes.has_form_locked,
             has_files: takes_files(declared, kind),
         }
@@ -347,11 +453,26 @@ pub trait RecordSave: Send + Sync {
     /// The resource's `before_save`.
     fn before_save<'a>(&'a self, record: &'a ErasedRecord<'a>) -> Option<BoxFuture<'a, ()>>;
 
-    /// Writes `form` to `record`, as [`insert`](Self::insert) inserts one.
-    fn update<'a>(&'a self, record: &'a mut ErasedRecord<'static>, form: FormInput) -> BoxFuture<'a, ()>;
+    /// Writes `form` to `record`, as [`insert`](Self::insert) inserts one, or leaves it when a store finds that another
+    /// save changed it since `version`, the one that the save carries.
+    fn update<'a>(
+        &'a self,
+        record: &'a mut ErasedRecord<'static>,
+        form: FormInput,
+        version: Option<&'a Value>,
+    ) -> BoxFuture<'a, Saved>;
 
     /// The resource's `after_save`.
     fn after_save<'a>(&'a self, record: &'a ErasedRecord<'a>) -> Option<BoxFuture<'a, ()>>;
+}
+
+/// What an update of a record did.
+#[derive(Debug)]
+pub enum Saved {
+    /// It wrote the record.
+    Written,
+    /// It wrote nothing, since another save changed the record, which it holds as that save left it.
+    Stale(ErasedRecord<'static>),
 }
 
 /// The translations of a create, which its insert sets on the record that it created through the
@@ -408,14 +529,13 @@ pub(crate) async fn store_record(
     store_copy(engine, writer, declared, write, None).await
 }
 
-/// Creates a record from `write`, as [`store_record`] does, as the copy of `source` that a replicate makes, which takes
-/// the related values of `source` that copy themselves and that its `Replica` doesn't leave out.
+/// Creates a record from `write`, as [`store_record`] does, as the copy of `source` that a replicate makes.
 pub(crate) async fn store_copy(
     engine: &dyn ResourceEngine,
     writer: &dyn Writer,
     declared: &FormSpec,
     write: Write,
-    source: Option<(&ErasedRecord<'_>, &Replica)>,
+    source: Option<Copied<'_>>,
 ) -> laravel::Result<SavedRecord> {
     store_or_preview(engine, writer, declared, write, source, None).await
 }
@@ -430,6 +550,7 @@ pub fn preview_store<'a>(
     write: Write,
 ) -> BoxFuture<'a, Preview> {
     Box::pin(async move {
+        refuse_untransacted(&*engine)?;
         let mut previewed = None;
         let created = store_or_preview(&*engine, &*writer, declared, write, None, Some(&mut previewed)).await;
         previewed.map(Preview::Changes).ok_or_else(|| {
@@ -446,7 +567,7 @@ async fn store_or_preview(
     writer: &dyn Writer,
     declared: &FormSpec,
     write: Write,
-    source: Option<(&ErasedRecord<'_>, &Replica)>,
+    source: Option<Copied<'_>>,
     previewed: Option<&mut Option<Vec<FieldChange>>>,
 ) -> laravel::Result<SavedRecord> {
     let mut write = write;
@@ -455,15 +576,14 @@ async fn store_or_preview(
     let replaceable = write.kind.is_replaceable() && previewed.is_none();
     engine.authorize_create(trace).await?;
     let edit = engine.edit_form();
-    for (field, _) in edit.withheld(writer, None).await? {
-        write.values.remove(field);
-    }
-    let item_keys = item_keys(&edit, &write.values);
+    let related = edit.related_access(writer, None).await?;
+    write.values.retain(|field, _| !related.is_locked(field));
+    let item_keys = edit.item_keys(&write.values).unwrap_or_default();
     let enabled = writer.database_transactions(edit.writes.database_transactions).await?;
     let transactions = edit.transactions(declared, &write.kind).create(enabled) || previewed.is_some();
     let mut files = StoredFiles::default();
     let related_files = RelatedFiles::of(engine.slug());
-    let created = transaction(edit.model, transactions, async || {
+    let created = transaction(engine.source(), transactions, async || {
         let validated = validate(engine, writer, declared, Operation::Create, None, write, &related_files);
         let mut form = trace.validate(validated).await?;
         let save = engine.save(&mut form, replaceable)?;
@@ -489,12 +609,15 @@ async fn store_or_preview(
         if let Some(translating) = &translating {
             form.extend(translating.empty());
         }
-        let translations = translating.as_ref().map(|translating| CreatedTranslations {
-            translating,
-            model: edit.model,
-        });
+        let translations = match &translating {
+            Some(translating) => Some(CreatedTranslations {
+                translating,
+                model: edit.model.ok_or_else(|| untranslated(engine.slug()))?,
+            }),
+            None => None,
+        };
         let record = trace.write(save.insert(form, translations)).await?;
-        let mut changes = changes(edit.model, edit.writes, None, Some(&record))?;
+        let mut changes = edit.changes(None, Some(&record))?;
         changes.extend(related);
         let write = RelatedWrite {
             edit: &edit,
@@ -505,8 +628,8 @@ async fn store_or_preview(
             files: &related_files,
         };
         changes.extend(related_values.write(write).await?);
-        if let Some((source, replica)) = source {
-            replicate(write, source, replica).await?;
+        if let Some(source) = &source {
+            replicate(write, source).await?;
         }
         if let Some(previewed) = previewed {
             *previewed = Some(changes);
@@ -516,15 +639,19 @@ async fn store_or_preview(
             hook.await?;
         }
         let (panel, actor, origin) = writer.written_by()?;
-        dispatch_write(RecordCreated {
-            panel,
-            resource: engine.slug().to_owned(),
-            key: edit.model.key_of(&record)?,
-            actor,
-            origin,
-            changes,
-        })
-        .await?;
+        writer
+            .written()
+            .of(edit.record.json(&record)?)
+            .during(dispatch_write(RecordCreated {
+                panel,
+                resource: engine.slug().to_owned(),
+                key: edit.record.key_of(&record)?,
+                title: engine.reported_title(&record)?,
+                actor,
+                origin,
+                changes,
+            }))
+            .await?;
         saved(engine, &record, true).await
     })
     .await;
@@ -561,6 +688,7 @@ pub fn preview_update<'a>(
     write: Write,
 ) -> BoxFuture<'a, Preview> {
     Box::pin(async move {
+        refuse_untransacted(&*engine)?;
         let mut previewed = None;
         let updated = update_or_preview(&*engine, &*writer, key, write, Some(&mut previewed)).await;
         if let Some(changes) = previewed {
@@ -593,43 +721,72 @@ async fn update_or_preview(
     let replaceable = write.kind.is_replaceable() && previewed.is_none();
     let mut record = trace.query(find(engine, key)).await?;
     authorize_update(engine, &record, trace).await?;
-    for (field, _) in edit.withheld(writer, Some(&record)).await? {
-        write.values.remove(field);
-    }
-    let item_keys = item_keys(&edit, &write.values);
+    let related = edit.related_access(writer, Some(&record)).await?;
+    write.values.retain(|field, _| !related.is_locked(field));
+    let item_keys = edit.item_keys(&write.values).unwrap_or_default();
     let enabled = writer.database_transactions(edit.writes.database_transactions).await?;
     let transactions = edit
         .transactions(edit.form, &write.kind)
         .update(enabled, version.is_some())
         || previewed.is_some();
+    // An import's row has just found its record under the import's own lock.
+    let reads_again = edit.writes.has_form_locked
+        || version.is_some()
+        || transactions && !matches!(write.kind, WriteKind::Import) && engine.source().connection()?.is_some();
     let mut files = StoredFiles::default();
     let related_files = RelatedFiles::of(engine.slug());
-    let updated = transaction(edit.model, transactions, async || {
+    let updated = transaction(engine.source(), transactions, async || {
         // Inside the write's transaction, the row stays locked until it ends, so that no other save comes between
         // the checks and the write. The locked row is authorized again, since a save that came first may have taken
         // it out of the user's reach.
-        if edit.writes.has_form_locked || version.is_some() {
+        if reads_again {
             record = find_locked(engine, key).await?.ok_or_else(|| laravel::abort(404))?;
             authorize_update(engine, &record, trace).await?;
         }
         let mut checked = None;
         if let Some(version) = &version
-            && !edit.is_own_version(&record, version, &write.values)?
+            && !edit.is_own_version(&record, version, &write.values).await?
         {
             let theirs = edit.edit_values(&record, true).await?;
-            if !edit.writes.children.is_empty()
-                && let Value::Object(theirs) = &theirs
-            {
-                checked = Some(ItemKeys::of(edit.form, theirs));
+            if let Value::Object(theirs) = &theirs {
+                checked = edit.item_keys(theirs);
             }
-            if edit.version_of(&record, &theirs)? != *version {
-                return conflict(&edit, writer, &record, theirs).await;
+            if edit.own_version(&record).await?.is_some() || edit.version_of(&record, &theirs)? != *version {
+                return conflict(engine, writer, &record, theirs).await;
             }
         }
         if let WriteKind::Cell(column) = &write.kind
             && engine.table().is_cell_disabled(column, &record)
         {
             return Err(laravel::abort(403));
+        }
+        if let WriteKind::Cell(column) = &write.kind
+            && let Some(board) = engine.table().board.as_deref().filter(|board| board.column() == column)
+            && let Some(to) = write.values.get(column)
+        {
+            let from = edit.record.attribute(&record, column)?;
+            board.access(&record, from, to, engine.viewer().user())?.authorize()?;
+        }
+        if let WriteKind::Cell(column) = &write.kind
+            && let Some((start, end)) = engine.table().calendar.and_then(|calendar| calendar.span_of(column))
+        {
+            // The form's own rules read the values of the request alone, and a resize sends no start.
+            let moment = |name: &str| match write.values.get(name) {
+                Some(value) => Ok(value.clone()),
+                None => edit.record.attribute(&record, name),
+            };
+            if let (Some(from), Some(until)) = (moment(start)?.as_str(), moment(end)?.as_str())
+                && is_backwards(from, until)
+            {
+                let label = |name: &str| {
+                    let field = edit.form.fields().find(|field| field.name() == name);
+                    field.map_or_else(|| name.to_owned(), |field| field.label().to_lowercase())
+                };
+                let message = with_attribute(&word("validation.after_or_equal").await, &label(end));
+                let mut errors = InvalidInput::new();
+                errors.add(end, message.replace(":date", &label(start)));
+                return Err(errors.into());
+            }
         }
         let stored = edit.stored_values(&record).await?;
         let validated = validate(
@@ -642,14 +799,17 @@ async fn update_or_preview(
             &related_files,
         );
         let mut form = trace.validate(validated).await?;
-        if names_another(&edit, &form, &item_keys, &stored) {
+        if edit.is_overtaken(&form, &item_keys, &stored) {
             let theirs = edit.edit_values(&record, false).await?;
-            return conflict(&edit, writer, &record, theirs).await;
+            return conflict(engine, writer, &record, theirs).await;
         }
         let save = engine.save(&mut form, replaceable)?;
-        let key = edit.model.key_of(&record)?;
+        let key = edit.record.key_of(&record)?;
         if previewed.is_none() {
             files = boxed(|| form.store_files(edit.form, engine.slug(), Some(&stored), Some(&key), &item_keys)).await?;
+            if let Some(holders) = writer.file_holders(edit).await? {
+                files.keep_held(holders);
+            }
         }
         let mut related_values = TakenValues::take(&edit, &mut form, &item_keys);
         if let Some(mutate) = save.mutate_before_save(&mut form, &record) {
@@ -658,9 +818,10 @@ async fn update_or_preview(
         if let Some(hook) = save.before_save(&record).filter(|_| previewed.is_none()) {
             hook.await?;
         }
-        let before = edit.model.copy(&record)?;
+        let before = edit.record.copy(&record)?;
         if let Some(translating) = Translating::take(edit.form, &mut form).await? {
-            form.extend(translating.values(edit.model, &record).await?);
+            let model = edit.model.ok_or_else(|| untranslated(engine.slug()))?;
+            form.extend(translating.values(model, &record).await?);
         }
         let preceding = PrecedingWrite {
             edit: &edit,
@@ -669,8 +830,13 @@ async fn update_or_preview(
             checked: checked.as_ref(),
         };
         let related = related_values.write_preceding(preceding, &mut form).await?;
-        trace.write(save.update(&mut record, form)).await?;
-        let mut changes = changes(edit.model, edit.writes, Some(&before), Some(&record))?;
+        if let Saved::Stale(theirs) = trace.write(save.update(&mut record, form, version.as_ref())).await? {
+            // A store that found the record changed since `version` wrote nothing, so the files go with the save.
+            std::mem::take(&mut files).discard().await;
+            let values = edit.edit_values(&theirs, false).await?;
+            return conflict(engine, writer, &theirs, values).await;
+        }
+        let mut changes = edit.changes(Some(&before), Some(&record))?;
         changes.extend(related);
         let write = RelatedWrite {
             edit: &edit,
@@ -683,8 +849,10 @@ async fn update_or_preview(
         let related = related_values.write(write).await?;
         // A save that changes links alone wrote no column, and the next save from the same version has to find that it's
         // old.
-        if related.iter().any(|change| edit.moves_version(&change.field)) {
-            edit.model.touch(&mut record, &before).await?;
+        if let Some(model) = edit.model
+            && related.iter().any(|change| edit.moves_version(&change.field))
+        {
+            model.touch(&mut record, &before).await?;
         }
         changes.extend(related);
         if let Some(previewed) = previewed {
@@ -696,15 +864,19 @@ async fn update_or_preview(
         }
         if !changes.is_empty() {
             let (panel, actor, origin) = writer.written_by()?;
-            dispatch_write(RecordUpdated {
-                panel,
-                resource: engine.slug().to_owned(),
-                key: edit.model.key_of(&record)?,
-                actor,
-                origin,
-                changes,
-            })
-            .await?;
+            writer
+                .written()
+                .of(edit.record.json(&record)?)
+                .during(dispatch_write(RecordUpdated {
+                    panel,
+                    resource: engine.slug().to_owned(),
+                    key: edit.record.key_of(&record)?,
+                    title: engine.reported_title(&record)?,
+                    actor,
+                    origin,
+                    changes,
+                }))
+                .await?;
         }
         Ok(Update::Saved(saved(engine, &record, false).await?))
     })
@@ -719,20 +891,69 @@ fn rolled_back() -> laravel::Error {
     laravel::Error::msg("a preview rolls back what it wrote")
 }
 
+// A preview rolls back what it wrote, which records outside a transaction, as a store's, can't.
+fn refuse_untransacted(engine: &dyn ResourceEngine) -> laravel::Result<()> {
+    match engine.source().connection()? {
+        Some(_) => Ok(()),
+        None => Err(laravel::abort(404)),
+    }
+}
+
+// A store's form writes no translations, which only a model's driver keeps.
+fn untranslated(slug: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the resource `{slug}` translates no field: its records come from no model"
+    ))
+}
+
+// What a write changed in the fields of `form` of a record that no model reads, by the values that it serializes.
+pub(crate) fn field_changes(
+    facts: &RecordFacts,
+    form: &FormSpec,
+    before: Option<&ErasedRecord<'_>>,
+    after: Option<&ErasedRecord<'_>>,
+) -> laravel::Result<Vec<FieldChange>> {
+    let json = |record: Option<&ErasedRecord<'_>>| record.map_or(Ok(Value::Null), |record| facts.json(record));
+    let (old, new) = (json(before)?, json(after)?);
+    let mut changes = Vec::new();
+    for field in form.fields().filter(|field| !field.is_extra_input()) {
+        let name = field.name();
+        let (old, new) = (old.get(name), new.get(name));
+        if (old.is_none() && new.is_none()) || (before.is_some() && after.is_some() && old == new) {
+            continue;
+        }
+        if changes.iter().any(|change: &FieldChange| change.field == name) {
+            continue;
+        }
+        changes.push(FieldChange {
+            field: name.into(),
+            label: None,
+            old: old.cloned().unwrap_or(Value::Null),
+            new: new.cloned().unwrap_or(Value::Null),
+            ..FieldChange::default()
+        });
+    }
+    Ok(Passwords::of(form.fields()).mask(changes))
+}
+
 // The save over `theirs`, the edit values of the record as another save left it, without what the user may not see.
 async fn conflict(
-    edit: &EditForm<'_>,
+    engine: &dyn ResourceEngine,
     writer: &dyn Writer,
     record: &ErasedRecord<'_>,
     theirs: Value,
 ) -> laravel::Result<Update> {
-    let version = edit.version_of(record, &theirs)?;
-    let mut theirs = record_object(edit.model, theirs)?;
-    for (field, how) in edit.withheld(writer, Some(record)).await? {
-        if how == Withheld::Hidden {
-            theirs.remove(field);
-        }
-    }
+    let edit = engine.edit_form();
+    let version = match edit.own_version(record).await? {
+        Some(version) => version,
+        None => edit.version_of(record, &theirs)?,
+    };
+    let mut theirs = record_object(edit.record, theirs)?;
+    // The form takes these values, so they are what the edit page fills it with.
+    edit.hide_item_passwords(record, &mut theirs).await?;
+    engine.fill_form(record, &mut theirs).await?;
+    let related = edit.related_access(writer, Some(record)).await?;
+    related.unseen().leave_out_of(&mut theirs);
     Ok(Update::Conflict(schema::Conflict { theirs, version }))
 }
 
@@ -746,17 +967,31 @@ async fn authorize_update(
         .authorize(engine.allows(record, RecordAbility::Update))
         .await?
         .authorize()?;
-    if engine.edit_form().writes.has_form_locked
-        && let Some(reason) = engine.form_locked(record).await?
-    {
-        return Err(laravel::abort_with(409, reason));
+    refuse_locked(engine, record).await
+}
+
+// Fails with the reason that the resource's `form_locked` gives for `record`.
+pub(super) async fn refuse_locked(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>) -> laravel::Result<()> {
+    match lock_reason(engine, record).await? {
+        Some(reason) => Err(laravel::abort_with(409, reason)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+pub(super) async fn lock_reason(
+    engine: &dyn ResourceEngine,
+    record: &ErasedRecord<'_>,
+) -> laravel::Result<Option<String>> {
+    if engine.edit_form().writes.has_form_locked {
+        engine.form_locked(record).await
+    } else {
+        Ok(None)
+    }
 }
 
 // Boxed, since on the `sync` queue an import's whole run nests inside the request that starts it.
 pub(crate) async fn transaction<T>(
-    model: &ModelFacts,
+    source: &dyn RecordSource,
     enabled: bool,
     write: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<T> {
@@ -764,7 +999,10 @@ pub(crate) async fn transaction<T>(
     if !enabled {
         return write.await;
     }
-    transaction_on(&model.connection()?, write).await
+    match source.connection()? {
+        Some(connection) => transaction_on(&connection, write).await,
+        None => write.await,
+    }
 }
 
 // An update's record comes with its JSON, which holds the items of its has-many repeaters.
@@ -778,15 +1016,29 @@ fn validate<'a>(
     files: &'a RelatedFiles,
 ) -> BoxFuture<'a, FormInput> {
     Box::pin(async move {
+        // A resource without pages has no form: its input checks itself, and the resource's rules check it too.
+        let checked = match engine.check_input(&write.values, record.map(|(record, _)| record)) {
+            Some(checked) => Some(checked.await?),
+            None => None,
+        };
+        if checked.is_some() {
+            let input = FormInput::whole_input(write);
+            writer.stop_precognition(&input, form, operation, &mut |_| {}).await?;
+            return Ok(input);
+        }
         let edit = engine.edit_form();
-        let model = edit.model;
+        let facts = edit.record;
         let (record, stored) = record.unzip();
         let rules = engine.rules(record)?;
-        let key = record.map(|record| model.key_value(record)).transpose()?;
+        let key = match (record, edit.model) {
+            (Some(record), Some(model)) => Some(model.key_value(record)?),
+            _ => None,
+        };
+        let page_fields = fields_of_page(form.fields(), operation);
         // The rule ignores the edited record, then the field's `unique_where` changes it. A field's `unique_in` names
         // another column, whose rule ignores the record when the column is its model's.
         let mut unique = |column: &'static str| -> Rule {
-            let field = form.fields().find(|field| field.name() == column);
+            let field = page_fields.iter().find(|field| field.name() == column);
             if let Some(rule) = field.and_then(|field| field.unique_in_rule(record.map(ErasedRecord::as_any))) {
                 return rule;
             }
@@ -794,7 +1046,7 @@ fn validate<'a>(
                 .unique_rule(column)
                 .expect("`new` checks that every unique field has a rule");
             let rule = match &key {
-                Some(key) => rule.ignore(key.clone()).ignore_column(model.key),
+                Some(key) => rule.ignore(key.clone()).ignore_column(facts.key),
                 None => rule,
             };
             match field {
@@ -804,29 +1056,43 @@ fn validate<'a>(
         };
         // An edit's conditions read the record's values, its related values among them, for the fields its input leaves
         // out.
-        let stored = stored.map(|stored| record_object(model, stored.clone())).transpose()?;
+        let stored = stored.map(|stored| record_object(facts, stored.clone())).transpose()?;
         // A relationship that ignores the record being edited may not choose it.
-        let except = record.map(|record| model.route_key_of(record)).transpose()?;
-        let required = if edit.writes.creates_itself {
-            Vec::new()
-        } else {
-            let gives = edit.writes.children.iter().filter(|fact| fact.is_required_by(model));
-            let gives: Vec<_> = gives.map(ChildFact::name).collect();
-            [model.required_columns(), gives].concat()
+        let except = record.map(|record| facts.route_key_of(record)).transpose()?;
+        let required = match edit.model {
+            Some(model) if !edit.writes.creates_itself => {
+                let gives = edit.related_values().filter(|value| value.is_required_by(model));
+                let gives: Vec<_> = gives.map(|value| value.name()).collect();
+                [model.required_columns(), gives].concat()
+            }
+            _ => Vec::new(),
         };
         let input = writer
             .validate(form, operation, write, stored.as_ref(), rules, &required, &mut unique)
             .await?;
-        // A Precognition request gets the errors of the fields that it asks about alone, as of the fields' rules.
-        let precognition = Precognition::current();
+        // Each value's errors join the others', and a check gets those of the fields that it asks about alone, as of the
+        // fields' rules.
+        let mut errors = InvalidInput::new();
         for value in edit.related_values() {
             let checked = value.check(form, writer, &input, record, stored.as_ref(), files).await;
-            Precognition::asked(precognition.as_ref(), checked)?;
+            let Err(error) = Precognition::asked(input.check(), checked) else {
+                continue;
+            };
+            let Some(invalid) = error.downcast_ref::<InvalidInput>() else {
+                return Err(error);
+            };
+            for (field, messages) in invalid.errors() {
+                for message in messages {
+                    errors.add(field, message);
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.into());
         }
         writer
-            .check_relationships(&input, form, stored.as_ref(), except.as_deref())
+            .check_relationships(&input, form, stored.as_ref(), except.as_deref(), operation)
             .await?;
-        check_unique(&edit, &input, record).await?;
         // A Precognition request decodes the values as the write takes them, and stops before it.
         let mut decode = |form: &mut FormInput| {
             engine.decode(form);
@@ -839,12 +1105,12 @@ fn validate<'a>(
     })
 }
 
-pub(super) fn record_object(model: &ModelFacts, json: Value) -> laravel::Result<Map<String, Value>> {
+pub(super) fn record_object(facts: &RecordFacts, json: Value) -> laravel::Result<Map<String, Value>> {
     match json {
         Value::Object(attributes) => Ok(attributes),
         _ => Err(laravel::Error::msg(format!(
             "a record of `{}` serializes as something other than an object of its attributes",
-            model.name
+            facts.name
         ))),
     }
 }
@@ -853,8 +1119,8 @@ pub(super) fn record_object(model: &ModelFacts, json: Value) -> laravel::Result<
 // user may now do to it, its title, the one that the resource's `record_title` gives the record as saved or else its
 // title attribute's value, and the page and the toast that the resource's hooks choose.
 async fn saved(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>, created: bool) -> laravel::Result<SavedRecord> {
-    let model = engine.model();
-    let attributes = model.json(record)?;
+    let facts = engine.source().record();
+    let attributes = facts.json(record)?;
     let SavedPage { redirect, notification } = engine.saved_page(record, created)?;
     let title = match engine.own_title(record)? {
         Some(title) => Some(title),
@@ -863,8 +1129,8 @@ async fn saved(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>, created: 
             .and_then(|title| option_text(&attributes[title])),
     };
     Ok(SavedRecord {
-        key: model.route_key_in(&attributes)?,
-        model_key: attributes[model.key].clone(),
+        key: facts.route_key_in(&attributes)?,
+        model_key: attributes[facts.key].clone(),
         can: engine.abilities(record).await?,
         title,
         redirect,
@@ -875,7 +1141,7 @@ async fn saved(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>, created: 
 /// What a write changed in the columns of the form's fields, from the record `before` to the
 /// record `after`: every column on a create or a delete, and those whose value changed on an
 /// update. A secret column's value is masked, as is the value of a column that the model doesn't
-/// serialize.
+/// serialize, of a password and of a list whose items hold one.
 ///
 /// # Errors
 ///
@@ -883,10 +1149,11 @@ async fn saved(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>, created: 
 pub fn changes(
     model: &ModelFacts,
     facts: &WriteFacts,
+    passwords: &Passwords,
     before: Option<&ErasedRecord<'_>>,
     after: Option<&ErasedRecord<'_>>,
 ) -> laravel::Result<Vec<FieldChange>> {
-    let json = |record: Option<&ErasedRecord<'_>>| record.map_or(Ok(Value::Null), |record| model.json(record));
+    let json = |record: Option<&ErasedRecord<'_>>| record.map_or(Ok(Value::Null), |record| model.record().json(record));
     let (old, new) = (json(before)?, json(after)?);
     let mut changes = Vec::new();
     for &(name, masked) in &facts.changed {
@@ -916,6 +1183,38 @@ pub fn changes(
             label: None,
             old: shown(&old, old_value),
             new: shown(&new, new_value),
+            ..FieldChange::default()
+        });
+    }
+    Ok(passwords.mask(changes))
+}
+
+// What a write changed in the fields of a record's representation, which hold nothing that a client may not read.
+fn represented_changes(
+    represent: fn(&ErasedRecord<'_>) -> laravel::Result<Value>,
+    before: Option<&ErasedRecord<'_>>,
+    after: Option<&ErasedRecord<'_>>,
+) -> laravel::Result<Vec<FieldChange>> {
+    let fields = |record: Option<&ErasedRecord<'_>>| -> laravel::Result<Map<String, Value>> {
+        match record.map(represent).transpose()? {
+            Some(Value::Object(fields)) => Ok(fields),
+            _ => Ok(Map::new()),
+        }
+    };
+    let (old, new) = (fields(before)?, fields(after)?);
+    let names = new.keys().chain(old.keys().filter(|name| !new.contains_key(*name)));
+    let mut changes = Vec::new();
+    for name in names {
+        let (old_value, new_value) = (old.get(name), new.get(name));
+        if before.is_some() && after.is_some() && old_value == new_value {
+            continue;
+        }
+        changes.push(FieldChange {
+            field: name.clone(),
+            label: None,
+            old: old_value.cloned().unwrap_or(Value::Null),
+            new: new_value.cloned().unwrap_or(Value::Null),
+            ..FieldChange::default()
         });
     }
     Ok(changes)

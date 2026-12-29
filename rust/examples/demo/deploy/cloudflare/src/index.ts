@@ -12,6 +12,13 @@ const FORWARDED_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "
 const GROQ_HOST = "api.groq.com";
 const GROQ_CHAT = "/openai/v1/chat/completions";
 const GROQ_MODEL = "openai/gpt-oss-120b";
+// The documents that describe the AI clients which connect to the panel, by client ID. The panel reads a client's own
+// before it asks the user to let the client in.
+const CLIENT_DOCUMENTS = [
+	"https://claude.ai/oauth/mcp-oauth-client-metadata",
+	"https://claude.ai/oauth/claude-code-client-metadata",
+	"https://vscode.dev/oauth/client-metadata.json",
+];
 
 interface Env {
 	APP_KEY: string;
@@ -25,7 +32,7 @@ interface GroqProps {
 	token: string;
 }
 
-// The container has no internet. Its assistant posts to Groq over HTTP, which reaches this entrypoint, and the Worker
+// The container has no internet of its own. Its assistant posts to Groq over HTTP, which reaches this entrypoint, and the Worker
 // sends the chat on over HTTPS with Groq's key, which the container never holds. Anything else is refused, and so is a
 // request without the token of the container's start, such as one that a visitor points a URL field at.
 export class Groq extends WorkerEntrypoint<Env, GroqProps> {
@@ -40,6 +47,24 @@ export class Groq extends WorkerEntrypoint<Env, GroqProps> {
 		chat.headers.set("authorization", `Bearer ${this.env.GROQ_API_KEY}`);
 		return fetch(chat, { redirect: "manual" });
 	}
+}
+
+// The container reads the documents above over HTTPS, and nothing else at their hosts.
+export class ClientDocuments extends WorkerEntrypoint<Env> {
+	fetch(request: Request): Promise<Response> | Response {
+		if (request.method !== "GET" || !CLIENT_DOCUMENTS.includes(request.url)) return new Response("Forbidden", { status: 403 });
+		return fetch(request, { redirect: "manual" });
+	}
+}
+
+// Visitors share the demo's accounts and read each other's logins in its activity log, so the application gets an
+// address of the documentation range in place of a visitor's own, the same each time for its rate limits.
+async function standInFor(address: string, secret: string): Promise<string> {
+	const encoder = new TextEncoder();
+	const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	const digest = await crypto.subtle.sign("HMAC", key, encoder.encode(address));
+	const groups = Array.from(new Uint16Array(digest, 0, 6), (group) => group.toString(16));
+	return `2001:db8:${groups.join(":")}`;
 }
 
 // The demo's disk as it fell asleep, which starts only on the image that it was taken from.
@@ -77,14 +102,14 @@ export class Forge extends DurableObject<Env> {
 		await this.starting;
 
 		// The request reaches the container over HTTP, so the Worker, the app's only trusted proxy, tells it the
-		// visitor's scheme and address, and drops any forwarded headers the visitor sent.
+		// visitor's scheme and a stand-in for the address, and drops any forwarded headers the visitor sent.
 		const url = new URL(request.url);
 		url.protocol = "http:";
 		const forwarded = new Request(url, request);
 		for (const header of FORWARDED_HEADERS) forwarded.headers.delete(header);
 		forwarded.headers.set("x-forwarded-proto", "https");
 		const visitor = request.headers.get("cf-connecting-ip");
-		if (visitor) forwarded.headers.set("x-forwarded-for", visitor);
+		if (visitor) forwarded.headers.set("x-forwarded-for", await standInFor(visitor, this.env.APP_KEY));
 		const response = await this.ctx.container!.getTcpPort(PORT).fetch(forwarded);
 		// The container runs this version's image, so the version's tag, its commit, says what answered.
 		const answer = new Response(response.body, response);
@@ -127,6 +152,9 @@ export class Forge extends DurableObject<Env> {
 			await storage.put("image", image);
 			await storage.setAlarm(Date.now() + SLEEP_AFTER_MS);
 			const assistant = await this.assistant(container);
+			for (const host of new Set(CLIENT_DOCUMENTS.map((document) => new URL(document).hostname))) {
+				await container.interceptOutboundHttps(host, this.ctx.exports.ClientDocuments);
+			}
 			container.start({
 				...(restored ? { containerSnapshot: restored.snapshot } : { image }),
 				instance: "basic",

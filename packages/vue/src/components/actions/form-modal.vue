@@ -1,139 +1,148 @@
 <script setup lang="ts">
-import { colorClass, modalWidth, shownFields } from '@halogenhq/core';
-import { computed, h, ref, useTemplateRef } from 'vue';
-import { usePage } from '@inertiajs/vue3';
-import ActionForm from '@/components/actions/action-form.vue';
-import { alignmentOf, ModalIcon, modalText } from '@/components/actions/action-modal-header';
-import type { ModalProps } from '@/components/actions/action-modal';
-import DiscardDialog from '@/components/actions/discard-dialog.vue';
-import { DIALOG_BODY, SHEET_BODY } from '@/components/patterns/responsive-dialog.vue';
-import ResponsiveDialog from '@/components/patterns/responsive-dialog.vue';
-import Sheet from '@/components/ui/sheet/sheet.vue';
-import SheetContent from '@/components/ui/sheet/sheet-content.vue';
-import SheetDescription from '@/components/ui/sheet/sheet-description.vue';
-import SheetFooter from '@/components/ui/sheet/sheet-footer.vue';
-import SheetHeader from '@/components/ui/sheet/sheet-header.vue';
-import SheetTitle from '@/components/ui/sheet/sheet-title.vue';
-import DialogDescription from '@/components/ui/dialog/dialog-description.vue';
-import DialogFooter from '@/components/ui/dialog/dialog-footer.vue';
-import DialogHeader from '@/components/ui/dialog/dialog-header.vue';
-import DialogTitle from '@/components/ui/dialog/dialog-title.vue';
-import DialogContent from '@/components/ui/dialog/dialog-content.vue';
+import { focusFirstEmpty, modalWidth, shownFields } from '@halogenhq/core';
+import { modalText, alignmentOf } from '@halogenhq/core/action-items';
+import { computed, ref, useTemplateRef } from 'vue';
+import type { ModalEmits, ModalProps } from '@/components/actions/action-modal';
+import { DescriptionSkeleton, ModalIcon } from '@/components/actions/action-modal-header';
+import {
+    ResponsiveDialog,
+    ResponsiveDialogContent,
+    DIALOG_BODY,
+    PHONE_FOOTER,
+    SHEET_BODY,
+} from '@/components/patterns/responsive-dialog';
+import SheetContent from '@/components/patterns/sheet.vue';
+import { DialogDescription, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { Sheet, SheetDescription, SheetHeader, SheetTitle, SheetFooter } from '@/components/ui/sheet';
+import { elementOf } from '@/lib/element-of';
+import { useTranslator } from '@/lib/i18n';
+import { usePanel } from '@/lib/panel-context';
 import { useIsBelow } from '@/lib/use-breakpoint';
 import { cn } from '@/lib/cn';
-import { useTranslator } from '@/lib/i18n';
+import DiscardDialog from './discard-dialog.vue';
+import FormModalForm from './form-modal-form.vue';
+
+defineOptions({ inheritAttrs: false });
 
 // The focus starts on the heading, so that the user reads what the modal is for before its first field, unless a field
 // asks for it; a modal without a field to fill confirms as a confirmation does.
 const props = defineProps<ModalProps>();
-
+const emit = defineEmits<ModalEmits>();
 const t = useTranslator();
-// The page asks before an unsaved form's modal closes, where the panel has the alerts on.
-const alerts = computed(
-    () => (usePage().props.panel as { unsavedChangesAlerts?: boolean } | undefined)?.unsavedChangesAlerts ?? false,
-);
+const panel = usePanel();
 const narrow = useIsBelow('sm');
+const form = useTemplateRef('form');
+const headingRef = useTemplateRef('headingRef');
 const asking = ref(false);
 const text = computed(() => modalText(props.action, props.options, t, props.loaded.modal));
+const waits = computed(() => props.action.recordModal === true && props.loaded.loading);
 const alignment = computed(() => alignmentOf(props.action));
+const fields = computed(() => shownFields(props.action.schema ?? [], 'create'));
+const confirms = computed(() => fields.value.length === 0 && props.action.color !== 'danger');
 
-const fields = shownFields(props.action.schema ?? [], 'create');
-const autofocus = fields.find((field) => field.autofocus)?.name;
-// A modal without a field to fill confirms: its button takes the focus once the form shows (ActionForm's `onShown`).
-const confirms = computed(() => fields.length === 0 && props.action.color !== 'danger');
-// The heading, and the form's submit button, which ActionForm hands back through the box it fills; a template ref on
-// a component holds the component, whose element is what the focus asks for.
-const headingBox: { el: HTMLElement | null } = { el: null };
-const submitBox: { el: HTMLButtonElement | null } = { el: null };
-const initialFocus = () =>
-    (autofocus ? document.getElementById(autofocus) : null) ?? (confirms.value ? submitBox.el : null) ?? headingBox.el;
+const heading = () => elementOf(headingRef.value);
+const submitButton = () => form.value?.submitButton() ?? null;
+const initialFocus = () => {
+    const autofocus = fields.value.find((field) => field.autofocus)?.name;
+    return (
+        (autofocus ? document.getElementById(autofocus) : null) ??
+        (confirms.value && !props.loaded.loading ? submitButton() : null) ??
+        heading()
+    );
+};
 
-const close = (next: boolean) => {
-    if (!next && alerts.value && form.value?.store.getSnapshot().isDirty) {
+// A modal that loads the record opens on its heading, and moves on once the record is there, unless the user did. The
+// form that arrives takes the place of the one that waited, with the button that held the focus.
+const waited = props.loaded.loading;
+function focusLoaded() {
+    if (!waited) return;
+    const { activeElement } = document;
+    if (activeElement !== heading() && activeElement !== document.body) return;
+    if (confirms.value) submitButton()?.focus();
+    else if (!focusFirstEmpty(form.value?.store ?? null)) heading()?.focus();
+}
+
+function close(next: boolean) {
+    if (!next && !panel.value.withoutUnsavedChangesAlerts && form.value?.store.getSnapshot().isDirty) {
         asking.value = true;
     } else {
-        onOpenChange(next);
+        emit('update:open', next);
     }
-};
-const { onOpenChange, finalFocus, onClosed } = props;
-const form = useTemplateRef<{ store: { getSnapshot: () => { isDirty: boolean } } } | null>('form');
+}
 
-// A modal that loads the record opens on its heading, and moves to its button once the button shows.
-const focusLoaded = () => {
-    if (confirms.value && document.activeElement === headingBox.el) submitBox.el?.focus();
-};
-const rtl = document.documentElement.dir === 'rtl';
-const side = (props.action.slideOverPosition === 'start') !== rtl ? 'left' : 'right';
+function discard() {
+    asking.value = false;
+    emit('update:open', false);
+}
 
-const footer = (buttons: unknown) => h(DialogFooter, null, () => buttons);
-const sheetFooter = (buttons: unknown) => h(SheetFooter, null, () => buttons);
+const root = computed(() => ({
+    open: props.open,
+    'onUpdate:open': close,
+    onOpenChangeComplete: (next: boolean) => {
+        if (!next) emit('closed');
+    },
+    closeOnOutsidePress: props.action.withoutClosingByClickingAway !== true,
+}));
+const content = computed(() => ({
+    ...props,
+    heading: text.value.heading,
+    submit: text.value.submit,
+    onShown: focusLoaded,
+    onClose: close,
+    'onUpdate:open': (next: boolean) => emit('update:open', next),
+}));
+const sideOf = () => (document.documentElement.dir === 'rtl' ? 'left' : 'right');
 </script>
 
 <template>
-    <!-- A slide-over keeps its sheet's side to the writing's start, wherever the document's direction runs. -->
-    <Sheet v-if="action.slideOver" :open="open" @update:open="(next) => close(next)">
+    <Sheet v-if="action.slideOver" v-bind="root">
         <SheetContent
-            data-halogen-modal=""
-            :side="side"
+            :side="sideOf()"
             :class="cn('@container', modalWidth(action.modalWidth, 'md'))"
             :initial-focus="initialFocus"
             :final-focus="finalFocus"
         >
             <SheetHeader :class="cn('pe-12', alignment.header)">
-                <SheetTitle
-                    :ref="(el) => (headingBox.el = (el as { $el?: HTMLElement } | null)?.$el ?? null)"
-                    tabindex="-1"
-                    class="leading-snug outline-none"
-                >
-                    <component :is="ModalIcon(action)" v-if="ModalIcon(action)" />
-                    {{ text.heading }}
+                <SheetTitle ref="headingRef" :tabindex="-1" class="leading-snug outline-none">
+                    <ModalIcon :action="action" />{{ text.heading }}
                 </SheetTitle>
                 <SheetDescription v-if="text.description">{{ text.description }}</SheetDescription>
+                <DescriptionSkeleton v-else-if="waits" />
             </SheetHeader>
-            <ActionForm
+            <!-- Its store starts from what the server answers. -->
+            <FormModalForm
                 ref="form"
-                v-bind="{ ...props, open }"
-                :submit="text.submit"
-                :on-shown="focusLoaded"
-                :class-name="SHEET_BODY"
-                :footer="sheetFooter"
-                stacks
-                :close="close"
-                :submit-box="submitBox"
+                :key="loaded.loading ? 'loading' : 'loaded'"
+                v-bind="content"
+                :body="SHEET_BODY"
+                :footer="SheetFooter"
             />
+            <DiscardDialog :open="asking" @keep="asking = false" @discard="discard" />
         </SheetContent>
     </Sheet>
-    <ResponsiveDialog v-else :open="open" @update:open="(next) => close(next)">
-        <DialogContent
-            data-halogen-modal=""
+    <ResponsiveDialog v-else v-bind="root">
+        <ResponsiveDialogContent
             :class="cn('@container', modalWidth(action.modalWidth, '2xl'))"
-            :data-body-scrolls="action.stickyModalHeader || action.stickyModalFooter ? '' : undefined"
             :initial-focus="initialFocus"
             :final-focus="finalFocus"
         >
             <DialogHeader :class="cn('pe-8', alignment.header)">
-                <DialogTitle
-                    :ref="(el) => (headingBox.el = (el as { $el?: HTMLElement } | null)?.$el ?? null)"
-                    tabindex="-1"
-                    class="leading-snug outline-none"
-                >
-                    <component :is="ModalIcon(action)" v-if="ModalIcon(action)" />
-                    {{ text.heading }}
+                <DialogTitle ref="headingRef" :tabindex="-1" class="leading-snug outline-none">
+                    <ModalIcon :action="action" />{{ text.heading }}
                 </DialogTitle>
                 <DialogDescription v-if="text.description">{{ text.description }}</DialogDescription>
+                <DescriptionSkeleton v-else-if="waits" />
             </DialogHeader>
-            <ActionForm
+            <FormModalForm
                 ref="form"
-                v-bind="{ ...props, open }"
-                :submit="text.submit"
-                :on-shown="focusLoaded"
-                :class-name="action.stickyModalHeader || action.stickyModalFooter ? DIALOG_BODY : ''"
-                :footer="footer"
+                :key="loaded.loading ? 'loading' : 'loaded'"
+                v-bind="content"
+                :body="DIALOG_BODY"
+                :footer="DialogFooter"
+                :footer-class="PHONE_FOOTER"
                 :stacks="narrow"
-                :close="close"
-                :submit-box="submitBox"
             />
-        </DialogContent>
+            <DiscardDialog :open="asking" @keep="asking = false" @discard="discard" />
+        </ResponsiveDialogContent>
     </ResponsiveDialog>
-    <DiscardDialog :open="asking" @keep="asking = false" @discard="((asking = false), onOpenChange(false))" />
 </template>

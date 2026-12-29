@@ -35,7 +35,7 @@ async fn the_sign_up_speaks_the_portals_words(app: Application) -> laravel::Resu
         .equals("form.components.0.heading", "Cộng tác viết bài")
         .equals("form.components.1.name", "name")
         .equals("form.components.1.label", "Họ và tên")
-        .equals("form.components.1.helperText", "Tên in dưới các bài viết của bạn.")
+        .equals("form.components.1.helperText", "Hiện dưới bài viết của bạn")
         .equals("form.components.2.name", "email")
         .equals("loginUrl", "http://localhost/write");
     Ok(())
@@ -93,8 +93,11 @@ async fn a_new_writer_writes_in_the_portal_once_verified_and_added_to_a_title(ap
     assert!(emails[0].has_to("lan@example.com"));
 
     // The link leads back to the portal, which she never asked for on her way from the sign-up to the prompt.
-    app.get(&emails[0].mailable().url)
-        .with_cookies_from(&asked)
+    let opened = app.get(&emails[0].mailable().url).with_cookies_from(&asked).await;
+    opened.assert_redirect();
+    let page = opened.header("location").unwrap_or_default().to_owned();
+    app.get(&page)
+        .with_cookies_from(&opened)
         .await
         .assert_redirect_to("/write");
     assert!(User::find_or_fail(lan.id).await?.email_verified_at.is_some());
@@ -103,7 +106,7 @@ async fn a_new_writer_writes_in_the_portal_once_verified_and_added_to_a_title(ap
     waiting.assert_forbidden();
     waiting.assert_halogen().component("Halogen/Error").equals(
         "error.message",
-        "Bạn chưa thuộc ấn phẩm nào. Khi một biên tập viên thêm bạn vào một ấn phẩm, bạn sẽ thấy ấn phẩm đó tại đây.",
+        "Bạn chưa thuộc ấn phẩm nào. Nhờ biên tập viên thêm bạn.",
     );
 
     let forge = forge().await?;

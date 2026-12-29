@@ -13,9 +13,10 @@ import (
 	"go.laravel.com/laraveltest"
 
 	"halogenhq.dev/halogen"
+	"halogenhq.dev/halogen/dashboardlayouts"
 	"halogenhq.dev/halogen/databasenotifications"
-	"halogenhq.dev/halogen/doctor"
 	"halogenhq.dev/halogen/halogentest"
+	"halogenhq.dev/halogen/internal/doctor"
 	"halogenhq.dev/halogen/savedviews"
 	"halogenhq.dev/halogen/schema"
 )
@@ -40,7 +41,12 @@ func checkup(t *testing.T, panel *halogen.Panel[user], local func(disk *config.L
 		t.Fatal(err)
 	}
 
-	return report.Findings
+	texts := []string{}
+	for _, finding := range report.Findings {
+		texts = append(texts, finding.Text)
+	}
+
+	return texts
 }
 
 func TestTheDoctorWritesToTheFilesDiskAndFindsAPublicOne(t *testing.T) {
@@ -64,10 +70,11 @@ func TestTheDoctorWritesToTheFilesDiskAndFindsAPublicOne(t *testing.T) {
 	}
 }
 
-func TestANilNotificationOrSavedViewStoreLeavesItsFeatureOff(t *testing.T) {
+func TestANilStoreLeavesItsFeatureOff(t *testing.T) {
 	var notifications *databasenotifications.Notifications
 	var views *savedviews.Views
-	panel := halogen.NewPanel("admin", everyone).FilesDisk("local").DatabaseNotifications(notifications).SavedViews(views)
+	var layouts *dashboardlayouts.Layouts
+	panel := halogen.NewPanel("admin", everyone).FilesDisk("local").DatabaseNotifications(notifications).SavedViews(views).DashboardLayouts(layouts)
 	if findings := checkup(t, panel, func(*config.LocalDisk) {}); len(findings) != 0 {
 		t.Errorf("a panel with nil stores is found with %q", findings)
 	}

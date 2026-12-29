@@ -23,6 +23,7 @@ import (
 	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/contract"
+	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/widgets"
@@ -59,6 +60,8 @@ type resolvedPart struct {
 	view   schema.ScreenPartView
 	data   func(r *web.Request) (schema.ScreenPartData, error)
 	faults validation.Errors
+	// page is the page of a card's record, "" for none.
+	page string
 }
 
 // screenToolbox is the toolbox through which a screen reads the panel: the assistant's reads, as the user on r.
@@ -75,12 +78,20 @@ func (b *toolbox) resolveScreen(r *web.Request, screen schema.Screen, base strin
 	if len(faults) > 0 {
 		return nil, faults
 	}
+
+	return resolvedParts(screen, base+"/", func(part schema.ScreenPart) resolvedPart { return b.resolvePart(r, part) })
+}
+
+// resolvedParts resolves each part of screen, whose data answers at prefix and the part's index, with every fault by its
+// path.
+func resolvedParts(screen schema.Screen, prefix string, resolve func(part schema.ScreenPart) resolvedPart) ([]resolvedPart, validation.Errors) {
+	var faults validation.Errors
 	parts := make([]resolvedPart, len(screen.Parts))
 	for i, part := range screen.Parts {
 		at := fmt.Sprintf("parts[%d]", i)
-		parts[i] = b.resolvePart(r, part)
+		parts[i] = resolve(part)
 		if parts[i].data != nil {
-			parts[i].view.DataURL = new(base + "/" + strconv.Itoa(i))
+			parts[i].view.DataURL = new(prefix + strconv.Itoa(i))
 		}
 		for _, fault := range parts[i].faults {
 			for _, message := range fault.Messages {
@@ -199,6 +210,18 @@ func joinPath(at, field string) string {
 	return at + "." + field
 }
 
+// partFault is what a part's fault says of err: a refusal's own words, which the model can act on, or else that the
+// part failed, which the log reports, since a host's function or the database may word an error with what nobody
+// should read.
+func partFault(r *web.Request, err error) string {
+	if refusal, ok := toolErrorOf(r, err); ok {
+		return refusal.message
+	}
+	r.Report(err)
+
+	return "This part couldn't be read."
+}
+
 // prefixed adds faults under at to invalid.
 func prefixed(invalid *validation.Errors, at string, faults validation.Errors) {
 	for _, fault := range faults {
@@ -247,7 +270,7 @@ func (b *toolbox) reached(r *web.Request, slug string, parent *schema.RecordKey,
 	if refusal, ok := errors.AsType[*toolError](err); ok && refusal.code == "invalid" {
 		faults.Add("parent", refusal.message)
 	} else {
-		faults.Add("resource", fmt.Sprintf("No resource `%s` is open to you.", slug))
+		faults.Add("resource", unknownResource(slug).message)
 	}
 
 	return e, faults
@@ -265,55 +288,17 @@ func (b *toolbox) relatedResource(r *web.Request, model reflect.Type) (exposed, 
 }
 
 // screenQuery is a part's query as list-records takes it.
-func screenQuery(read, search *string, filters map[string]jsontext.Value, sort, group *string, perPage *int) url.Values {
-	return listArguments{Read: read, Search: search, Filters: filters, Sort: sort, Group: group, PerPage: perPage}.query()
+func screenQuery(tab, lens, search *string, filters map[string]jsontext.Value, sort, group *string, perPage *int) url.Values {
+	return listArguments{Tab: tab, Lens: lens, Search: search, Filters: filters, Sort: sort, Group: group, PerPage: perPage}.query()
 }
 
 func (b *toolbox) resolveTable(r *web.Request, part schema.ScreenTable) resolvedPart {
-	resolved := resolvedPart{view: schema.ScreenPartView{Type: schema.ScreenPartKindTable, Heading: part.Heading, Width: part.Width}}
-	e, faults := b.reached(r, part.Resource, part.Parent, bind.OperationList)
-	if len(faults) > 0 {
-		resolved.faults = faults
-		return resolved
-	}
-	asked := screenQuery(part.Read, part.Search, part.Filters, part.Sort, part.Group, part.PerPage)
-	list, query := e.listFor(asked)
-	seen, err := list.resource.tableFor(e.within(r))
-	if err != nil {
-		resolved.faults.Add("resource", fmt.Sprintf("No resource `%s` is open to you.", part.Resource))
-		return resolved
-	}
-	if _, _, err := list.clientQuery(seen.list, query); err != nil {
-		if input, ok := errors.AsType[*web.InputError](err); ok {
-			resolved.faults = append(resolved.faults, input.Fields...)
-		}
-	}
-	if part.PerPage != nil {
-		// A size that the list doesn't offer comes as the largest that it offers below it, as a program's read does.
-		query.Set("per_page", strconv.Itoa(exposedPageSize(seen.list.PageSizes, strconv.Itoa(*part.PerPage))))
-	}
-	for j, name := range part.Columns {
-		if !shows(seen.settings.Columns, name) {
-			resolved.faults.Add(fmt.Sprintf("columns[%d]", j), unreadColumn(name))
-		}
-	}
+	resolved, asked := b.askedTable(r, part)
 	if len(resolved.faults) > 0 {
 		return resolved
 	}
-	if list.resource.nested == nil {
-		shown := url.Values{}
-		for key, values := range query {
-			if key != "per_page" && len(values) > 0 && values[0] != "" {
-				shown[key] = values
-			}
-		}
-		if read := query.Get("read"); read == "" && part.Read != nil {
-			shown.Set("tab", *part.Read)
-		}
-		resolved.view.ListURL = new(b.panel.base(r) + "/" + list.resource.listPath() + encodedQuery(shown))
-	}
 	resolved.data = func(r *web.Request) (schema.ScreenPartData, error) {
-		data, err := b.panel.tableOf(partRequest(e.within(r), query), list.resource, bind.TableDefaults{Columns: part.Columns})
+		data, err := b.panel.tableOf(partRequest(asked.of.within(r), asked.query), asked.list.resource, bind.TableDefaults{Columns: part.Columns})
 		if err != nil {
 			return schema.ScreenPartData{}, err
 		}
@@ -323,21 +308,68 @@ func (b *toolbox) resolveTable(r *web.Request, part schema.ScreenTable) resolved
 	return resolved
 }
 
+// askedTable is what a table part asks for: the resource of, its list or the one of a lens, and the part's query, as the
+// pages take it and as the list reads it.
+type askedTable struct {
+	of    exposed
+	list  exposed
+	query url.Values
+	read  schema.TableQuery
+}
+
+func (b *toolbox) askedTable(r *web.Request, part schema.ScreenTable) (resolvedPart, askedTable) {
+	resolved := resolvedPart{view: schema.ScreenPartView{Type: schema.ScreenPartKindTable, Heading: part.Heading, Width: part.Width}}
+	e, faults := b.reached(r, part.Resource, part.Parent, bind.OperationList)
+	if len(faults) > 0 {
+		resolved.faults = faults
+		return resolved, askedTable{}
+	}
+	asked := screenQuery(part.Tab, part.Lens, part.Search, part.Filters, part.Sort, part.Group, part.PerPage)
+	list, query := e.listFor(asked)
+	seen, err := list.resource.tableFor(e.within(r))
+	if err != nil {
+		resolved.faults.Add("resource", unknownResource(part.Resource).message)
+		return resolved, askedTable{}
+	}
+	read, _, err := list.clientQuery(e.within(r), seen.list, query)
+	if err != nil {
+		if input, ok := errors.AsType[*web.InputError](err); ok {
+			resolved.faults = append(resolved.faults, input.Fields...)
+		} else {
+			resolved.faults.Add("resource", partFault(r, err))
+		}
+	}
+	if part.PerPage != nil {
+		// A size that the list doesn't offer comes as the largest that it offers below it, as a program's read does.
+		query.Set("per_page", strconv.Itoa(exposedPageSize(seen.list.PageSizes, strconv.Itoa(*part.PerPage))))
+	}
+	for j, name := range part.Columns {
+		if !slices.ContainsFunc(seen.settings.Columns, func(column schema.Column) bool { return columnName(column) == name }) {
+			resolved.faults.Add(fmt.Sprintf("columns[%d]", j), unreadColumn(name, namesOf(seen.settings.Columns, columnName)))
+		}
+	}
+	if len(resolved.faults) > 0 {
+		return resolved, askedTable{}
+	}
+	if list.resource.nested == nil {
+		shown := url.Values{}
+		for key, values := range query {
+			if key != "per_page" && len(values) > 0 && values[0] != "" {
+				shown[key] = values
+			}
+		}
+		resolved.view.ListURL = new(b.panel.base(r) + "/" + list.resource.listPath() + encodedQuery(shown))
+	}
+
+	return resolved, askedTable{e, list, query, read}
+}
+
 func encodedQuery(query url.Values) string {
 	if len(query) == 0 {
 		return ""
 	}
 
 	return "?" + query.Encode()
-}
-
-// shows reports whether columns, a table's as its viewer sees it, hold one named name, which no field of the model may
-// hold.
-func shows(columns []schema.Column, name string) bool {
-	return slices.ContainsFunc(columns, func(column schema.Column) bool {
-		var named string
-		return json.Unmarshal(column.Props["name"], &named) == nil && named == name
-	})
 }
 
 // partRequest is r with the part's own query over what the browser asks for: the browser pages, sorts and searches
@@ -351,12 +383,6 @@ func partRequest(r *web.Request, own url.Values) *web.Request {
 		}
 	}
 	for key, values := range own {
-		if key == "read" {
-			if len(values) > 0 && values[0] != "" {
-				merged.Set("tab", values[0])
-			}
-			continue
-		}
 		if !merged.Has(key) || key == "search" || strings.HasPrefix(key, "filter[") {
 			merged[key] = values
 		}
@@ -375,16 +401,16 @@ func (b *toolbox) resolveStats(r *web.Request, part schema.ScreenStats) resolved
 			prefixed(&resolved.faults, at, faults)
 			continue
 		}
-		asked := aggregation{function: screenFunctions[stat.Aggregate], column: text(stat.Column), date: text(stat.Date)}
+		asked := aggregation{function: screenFunctions[stat.Aggregate], column: optional.Value(stat.Column), date: optional.Value(stat.Date)}
 		if stat.Days != nil {
 			asked.days = *stat.Days
 			if asked.date == "" {
 				resolved.faults.Add(at+".date", "`days` counts back from a date column: name it in `date`.")
 			}
 		}
-		compute, faults, err := e.aggregating(r, screenQuery(stat.Read, stat.Search, stat.Filters, nil, nil, nil), asked, b.relatedResource)
+		compute, faults, err := e.aggregating(r, screenQuery(stat.Tab, stat.Lens, stat.Search, stat.Filters, nil, nil, nil), asked, b.relatedResource)
 		if err != nil {
-			resolved.faults.Add(at+".resource", err.Error())
+			resolved.faults.Add(at+".resource", partFault(r, err))
 			continue
 		}
 		if len(faults) > 0 {
@@ -414,14 +440,6 @@ func (b *toolbox) resolveStats(r *web.Request, part schema.ScreenStats) resolved
 	return resolved
 }
 
-func text(value *string) string {
-	if value == nil {
-		return ""
-	}
-
-	return *value
-}
-
 func (b *toolbox) resolveChart(r *web.Request, part schema.ScreenChart) resolvedPart {
 	resolved := resolvedPart{view: schema.ScreenPartView{Type: schema.ScreenPartKindChart, Heading: part.Heading, Width: part.Width}}
 	e, faults := b.reached(r, part.Resource, part.Parent, bind.OperationList)
@@ -429,7 +447,7 @@ func (b *toolbox) resolveChart(r *web.Request, part schema.ScreenChart) resolved
 		resolved.faults = faults
 		return resolved
 	}
-	asked := aggregation{function: screenFunctions[part.Aggregate], column: text(part.Column), date: text(part.Date), by: text(part.By)}
+	asked := aggregation{function: screenFunctions[part.Aggregate], column: optional.Value(part.Column), date: optional.Value(part.Date), by: optional.Value(part.By)}
 	switch {
 	case asked.date != "" && asked.by != "":
 		resolved.faults.Add("by", "A chart goes over a date or by a column's values: name one of `date` and `by`.")
@@ -447,9 +465,9 @@ func (b *toolbox) resolveChart(r *web.Request, part schema.ScreenChart) resolved
 		}
 		asked.interval = interval
 	}
-	compute, faults, err := e.aggregating(r, screenQuery(part.Read, part.Search, part.Filters, nil, nil, nil), asked, b.relatedResource)
+	compute, faults, err := e.aggregating(r, screenQuery(part.Tab, part.Lens, part.Search, part.Filters, nil, nil, nil), asked, b.relatedResource)
 	if err != nil {
-		resolved.faults.Add("resource", err.Error())
+		resolved.faults.Add("resource", partFault(r, err))
 	}
 	resolved.faults = append(resolved.faults, faults...)
 	if len(resolved.faults) > 0 {
@@ -486,18 +504,8 @@ func (b *toolbox) resolveChart(r *web.Request, part schema.ScreenChart) resolved
 }
 
 func (b *toolbox) resolveRecord(r *web.Request, part schema.ScreenRecord) resolvedPart {
-	resolved := resolvedPart{view: schema.ScreenPartView{Type: schema.ScreenPartKindRecord, Heading: part.Heading, Width: part.Width}}
-	e, faults := b.reached(r, part.Resource, part.Parent, bind.OperationRead)
-	if len(faults) > 0 {
-		resolved.faults = faults
-		return resolved
-	}
-	if _, err := e.read(r, part.Key.String()); err != nil {
-		if status := web.StatusOf(err); status != http.StatusNotFound && status != http.StatusForbidden {
-			resolved.faults.Add("key", err.Error())
-		} else {
-			resolved.faults.Add("key", fmt.Sprintf("No record `%s` that you may read.", part.Key))
-		}
+	resolved, e, _ := b.askedRecord(r, part)
+	if len(resolved.faults) > 0 {
 		return resolved
 	}
 	resolved.data = func(r *web.Request) (schema.ScreenPartData, error) {
@@ -517,6 +525,27 @@ func (b *toolbox) resolveRecord(r *web.Request, part schema.ScreenRecord) resolv
 	}
 
 	return resolved
+}
+
+// askedRecord is the record that a record part names, as get-record reads it.
+func (b *toolbox) askedRecord(r *web.Request, part schema.ScreenRecord) (resolvedPart, exposed, exposedRecord) {
+	resolved := resolvedPart{view: schema.ScreenPartView{Type: schema.ScreenPartKindRecord, Heading: part.Heading, Width: part.Width}}
+	e, faults := b.reached(r, part.Resource, part.Parent, bind.OperationRead)
+	if len(faults) > 0 {
+		resolved.faults = faults
+		return resolved, e, exposedRecord{}
+	}
+	read, err := e.read(r, part.Key.String())
+	if err != nil {
+		if status := web.StatusOf(err); status != http.StatusNotFound && status != http.StatusForbidden {
+			resolved.faults.Add("key", partFault(r, err))
+		} else {
+			resolved.faults.Add("key", fmt.Sprintf("No record `%s` that you may read.", part.Key))
+		}
+		return resolved, e, exposedRecord{}
+	}
+
+	return resolved, e, read
 }
 
 // resolveWidget is a widget that the assistant offers, which the user sees, with the values of its own filters.
@@ -541,7 +570,7 @@ func (b *toolbox) resolveWidget(r *web.Request, part schema.ScreenWidget) resolv
 		resolved.faults.Add("filters", fault)
 		return resolved
 	}
-	run := bind.WidgetRun{Filters: filters, Query: url.Values{}, Scope: p.scopeWidgetQuery}
+	run := bind.WidgetRun{Filters: filters, Path: r.URL.Path, Query: url.Values{}, Scope: p.scopeWidgetQuery, CanList: p.canLists}
 	resolved.view.Component = new(widget.Component)
 	if resolved.view.Heading == nil {
 		if heading := widget.Heading(r, run); heading != "" {
@@ -551,7 +580,7 @@ func (b *toolbox) resolveWidget(r *web.Request, part schema.ScreenWidget) resolv
 	resolved.data = func(r *web.Request) (schema.ScreenPartData, error) {
 		run := run
 		run.Table = func(ctx context.Context, model reflect.Type, defaults bind.TableDefaults) (any, error) {
-			return p.tableData(r.WithContext(ctx), model, defaults)
+			return p.widgetTable(r.WithContext(ctx), model, defaults)
 		}
 		data, err := p.widgetData(r, widget, run)
 		if err != nil {

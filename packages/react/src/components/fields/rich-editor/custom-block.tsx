@@ -1,60 +1,21 @@
-import type { RichEditorBlock } from '@halogenhq/core';
 import { storedBlockPreview } from '@halogenhq/core/rich-content';
-import { mergeAttributes, Node } from '@tiptap/core';
+import { CustomBlock, type CustomBlockOptions } from '@halogenhq/core/rich-editor';
 import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from '@tiptap/react';
 import { PencilIcon, Trash2Icon } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Icon } from '@/components/icon';
-import { Button } from '@/components/ui/button';
+import { NameTip } from '@/components/patterns/tip';
+import { Button } from '@/components/patterns/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useTranslator } from '@/lib/i18n';
 
-// At `pos` when it edits one of the content's.
-export type BlockEdit = { block: RichEditorBlock; config?: Record<string, unknown>; pos?: number };
-
-type Options = {
-    // The server previews the blocks under it.
-    url: string;
-    blocks: RichEditorBlock[];
-    edit: (edit: BlockEdit) => void;
-};
-
-// A `<div data-type="customBlock" data-id data-config>`, as the server's sanitizer keeps it, which the editor shows as
-// the server previews it.
-export const CustomBlock = Node.create<Options>({
-    name: 'customBlock',
-    group: 'block',
-    atom: true,
-    draggable: true,
-    addOptions: () => ({ url: '', blocks: [], edit: () => {} }),
-    addAttributes: () => ({
-        id: {
-            default: null,
-            parseHTML: (element) => element.getAttribute('data-id'),
-            renderHTML: (attributes) => ({ 'data-id': attributes.id }),
-        },
-        config: {
-            default: {},
-            parseHTML: (element) => {
-                try {
-                    return JSON.parse(element.getAttribute('data-config') ?? '{}') as unknown;
-                } catch {
-                    return {};
-                }
-            },
-            renderHTML: (attributes) => ({ 'data-config': JSON.stringify(attributes.config ?? {}) }),
-        },
-    }),
-    parseHTML: () => [{ tag: 'div[data-type="customBlock"]' }],
-    renderHTML: ({ HTMLAttributes }) => ['div', mergeAttributes({ 'data-type': 'customBlock' }, HTMLAttributes)],
-    addNodeView() {
-        return ReactNodeViewRenderer(BlockView);
-    },
+export const CustomBlockView = CustomBlock.extend({
+    addNodeView: () => ReactNodeViewRenderer(BlockView),
 });
 
 function BlockView({ node, extension, getPos, deleteNode, editor }: ReactNodeViewProps) {
     const t = useTranslator();
-    const { url, blocks, edit } = extension.options as Options;
+    const { url, blocks, edit } = extension.options as CustomBlockOptions;
     const id = node.attrs.id as string;
     const config = node.attrs.config as Record<string, unknown>;
     const stored = JSON.stringify(config);
@@ -84,26 +45,20 @@ function BlockView({ node, extension, getPos, deleteNode, editor }: ReactNodeVie
                 <span className="min-w-0 flex-1 truncate">{block.label}</span>
                 {editor.isEditable && (
                     <>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={t('forms.fields.editor.edit_block', { label: block.label })}
-                            title={t('forms.fields.editor.edit_block', { label: block.label })}
+                        <NameTip
+                            name={t('forms.fields.editor.edit_block', { label: block.label })}
                             onClick={() => edit({ block, config, pos: getPos() })}
+                            render={<Button type="button" variant="ghost" size="icon-sm" />}
                         >
                             <PencilIcon aria-hidden="true" />
-                        </Button>
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            aria-label={t('forms.fields.editor.delete_block', { label: block.label })}
-                            title={t('forms.fields.editor.delete_block', { label: block.label })}
+                        </NameTip>
+                        <NameTip
+                            name={t('forms.fields.editor.delete_block', { label: block.label })}
                             onClick={deleteNode}
+                            render={<Button type="button" variant="ghost" size="icon-sm" />}
                         >
                             <Trash2Icon aria-hidden="true" />
-                        </Button>
+                        </NameTip>
                     </>
                 )}
             </div>

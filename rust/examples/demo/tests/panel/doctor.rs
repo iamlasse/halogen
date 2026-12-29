@@ -1,15 +1,20 @@
 //! `halogen:doctor` and the readiness route, which the deploy checks before a release takes
 //! traffic: The Forge's tables match its resources, each title's lists and checks read indexes after
-//! the title's column, a migration that drops the index of the posts' writer, the table of
-//! notifications or a table that the subscribers import writes through is caught, and
-//! the report lists the panel's plugins, for a person and as JSON, with what a plugin's bug report
-//! asks for.
+//! the title's column, a migration that drops the unique index of the tags, the table of
+//! notifications or a table that the subscribers import writes through is caught, and the report
+//! lists the panel's plugins, for a person and as JSON, with what a plugin's bug report asks for.
+//! What a table's growth makes slow is a note, which stops no release. The route holds traffic for a
+//! missing table alone, and counts no rows.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use app::admin::resources::PostResource;
-use app::models::User;
+use app::models::{Tag, User};
 use halogen::Plugin;
 use halogen_backup::Backup;
 use halogen_health::Health;
+use halogen_maps::Maps;
 use halogen_media_library::MediaLibraryPlugin;
 use halogen_operations::Operations;
 use halogen_permissions::Permissions;
@@ -18,9 +23,13 @@ use halogen_redirects::Redirects;
 use halogen_settings::Settings;
 use halogen_tags::TagsPlugin;
 use halogen_translatable::Translatable;
+use laravel::db;
 use laravel::http::client;
+use laravel::storage;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
+
+use crate::support::forge;
 
 #[laravel::test]
 async fn the_forges_tables_match_its_resources(app: Application) -> laravel::Result<()> {
@@ -100,7 +109,7 @@ async fn the_report_lists_each_plugin(app: Application) -> laravel::Result<()> {
                 "name": "TagsPlugin",
                 "version": <TagsPlugin as Plugin<User>>::VERSION,
                 "schema": 1,
-                "assetModules": [{ "module": "tags/halogen-tags.js", "renderer": null }],
+                "assetModules": [],
                 "configSection": "none",
             },
             {
@@ -109,6 +118,14 @@ async fn the_report_lists_each_plugin(app: Application) -> laravel::Result<()> {
                 "version": <MediaLibraryPlugin as Plugin<User>>::VERSION,
                 "schema": 1,
                 "assetModules": [{ "module": "media-library-panel/media-library.js", "renderer": null }],
+                "configSection": "none",
+            },
+            {
+                "id": "maps",
+                "name": "Maps",
+                "version": <Maps as Plugin<User>>::VERSION,
+                "schema": 1,
+                "assetModules": [{ "module": "maps-panel/maps.js", "renderer": null }],
                 "configSection": "none",
             },
             {
@@ -129,7 +146,7 @@ async fn the_report_lists_each_plugin(app: Application) -> laravel::Result<()> {
             },
         ])
     );
-    assert_eq!(admin["themes"], json!([{ "id": "forge-theme", "contract": 1 }]));
+    assert_eq!(admin["themes"], json!([{ "id": "forge-theme", "contract": 3 }]));
     assert!(
         admin["resources"]
             .as_array()
@@ -204,18 +221,15 @@ async fn advisories_that_cannot_be_fetched_fail_the_command(app: Application) ->
 }
 
 #[laravel::test]
-async fn a_writers_posts_without_an_index_are_flagged(app: Application) -> laravel::Result<()> {
-    // A migration that drops the index which the writer's posts and drafts read. MySQL keeps a
-    // foreign key's index, so the key goes too.
+async fn a_tag_that_two_saves_may_store_twice_is_flagged(app: Application) -> laravel::Result<()> {
     laravel::db::default_connection()?
         .schema()
-        .alter("posts", |table| {
-            table.drop_foreign(["user_id"]);
-            table.drop_index(["user_id", "published"]);
+        .alter("post_tags", |table| {
+            table.drop_unique(["publication_id", "name"]);
         })
         .await?;
 
-    let flagged = "`posts.user_id` is a relation's key with no index";
+    let flagged = "`post_tags.name` is `.unique()` with no unique index";
     app.command("halogen:doctor")
         .await
         .assert_successful()
@@ -224,7 +238,157 @@ async fn a_writers_posts_without_an_index_are_flagged(app: Application) -> larav
         .await
         .assert_exit_code(1)
         .assert_error_output_contains(flagged);
+    app.get("/admin/ready").await.assert_no_content();
+    Ok(())
+}
+
+// The archive's lists slow down only once it is large.
+#[laravel::test]
+async fn a_writers_posts_without_an_index_stop_no_release(app: Application) -> laravel::Result<()> {
+    // MySQL keeps a foreign key's index, so the key goes too.
+    laravel::db::default_connection()?
+        .schema()
+        .alter("posts", |table| {
+            table.drop_foreign(["user_id"]);
+            table.drop_index(["user_id", "published"]);
+        })
+        .await?;
+
+    app.command("halogen:doctor --strict")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No problems found.");
+    Ok(())
+}
+
+// The tags' list counts and searches its rows, so its table's growth is worth a note, which stops no release.
+#[laravel::test]
+async fn a_table_that_grew_stops_no_release(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?.id;
+    let now = laravel::now();
+    let row = |name: String| {
+        db::values! { publication_id: forge, handle: name.clone(), name: name, created_at: now.clone(), updated_at: now.clone() }
+    };
+    let stored = Tag::query().count().await?;
+    let names: Vec<_> = (stored..99_999).map(|at| format!("bulk{at}")).collect();
+    for names in names.chunks(1_000) {
+        let rows: Vec<_> = names.iter().cloned().map(row).collect();
+        db::table("post_tags").insert(rows).await?;
+    }
+    let counted = "`post_tags` holds 100,000 rows or more, which each page of the list counts";
+    app.command("halogen:doctor --strict")
+        .await
+        .assert_successful()
+        .assert_output_missing(counted);
+
+    db::table("post_tags").insert(row("last".to_owned())).await?;
+    app.command("halogen:doctor --strict")
+        .await
+        .assert_successful()
+        .assert_output_contains(counted)
+        .assert_output_contains("`post_tags.name` is searched in 100,000 rows or more")
+        .assert_error_output_contains("No problems found.");
+    Ok(())
+}
+
+#[laravel::test]
+async fn readiness_counts_no_rows(app: Application) -> laravel::Result<()> {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let ran = Arc::clone(&queries);
+    db::listen(move |query| ran.lock().expect("the queries").push(query.sql.clone()));
+    app.get("/admin/ready").await.assert_no_content();
+    let queries = queries.lock().expect("the queries");
+    assert!(!queries.is_empty());
+    // The queries on the catalog bind a table's name, so SQL that names one reads its rows.
+    let read: Vec<_> = queries
+        .iter()
+        .filter(|sql| {
+            ["posts", "post_tags", "access_tokens"]
+                .iter()
+                .any(|table| sql.contains(table))
+        })
+        .collect();
+    assert!(read.is_empty(), "{read:#?}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_server_keeps_what_it_told_a_probe_for_ten_seconds(app: Application) -> laravel::Result<()> {
+    let queries = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::clone(&queries);
+    db::listen(move |_| {
+        ran.fetch_add(1, Ordering::Relaxed);
+    });
+    let probe = || async {
+        app.get("/admin/ready").await.assert_no_content();
+    };
+    tokio::join!(probe(), probe(), probe(), probe(), probe(), probe(), probe(), probe());
+    let once = queries.swap(0, Ordering::Relaxed);
+    app.travel(11.seconds());
+    probe().await;
+    assert!(once > 0);
+    assert_eq!(queries.load(Ordering::Relaxed), once);
+
+    laravel::db::default_connection()?
+        .schema()
+        .drop("notifications")
+        .await?;
+    probe().await;
+    app.travel(11.seconds());
     app.get("/admin/ready").await.assert_status(503);
+    Ok(())
+}
+
+// `refresh_database` refuses any environment but `testing`, and the settings need no table.
+fn in_production(envs: [(&'static str, &'static str); 5]) -> Application {
+    app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("APP_ENV", "production"), ("OTEL_SDK_DISABLED", "true")])
+        .with_envs(envs)
+        .create()
+}
+
+fn with_settings_that_break_it() -> Application {
+    in_production([
+        ("APP_DEBUG", "true"),
+        ("CACHE_STORE", "discard"),
+        ("MAIL_MAILER", "log"),
+        ("APP_URL", "http://forge.example.com"),
+        ("RESEND_API_KEY", "key"),
+    ])
+}
+
+#[laravel::test(app = with_settings_that_break_it)]
+async fn the_settings_that_break_a_production_panel_are_flagged(app: Application) -> laravel::Result<()> {
+    storage::fake("local")?;
+    app.command("halogen:doctor")
+        .await
+        .assert_error_output_contains("`APP_DEBUG` is on")
+        .assert_error_output_contains("The default cache store `discard` keeps nothing")
+        .assert_error_output_contains("The default mailer `log` sends nothing")
+        .assert_error_output_contains("`APP_URL` is `http://forge.example.com`");
+    Ok(())
+}
+
+fn ready_for_production() -> Application {
+    in_production([
+        ("APP_DEBUG", "false"),
+        ("CACHE_STORE", "database"),
+        ("MAIL_MAILER", "resend"),
+        ("APP_URL", "https://forge.example.com"),
+        ("RESEND_API_KEY", "key"),
+    ])
+}
+
+#[laravel::test(app = ready_for_production)]
+async fn settings_that_serve_a_production_panel_are_not(app: Application) -> laravel::Result<()> {
+    storage::fake("local")?;
+    app.command("halogen:doctor")
+        .await
+        .assert_error_output_missing("APP_DEBUG")
+        .assert_error_output_missing("keeps nothing")
+        .assert_error_output_missing("sends nothing")
+        .assert_error_output_missing("APP_URL");
     Ok(())
 }
 
@@ -239,6 +403,7 @@ async fn a_missing_table_of_notifications_is_flagged(app: Application) -> larave
         .await
         .assert_successful()
         .assert_error_output_contains("The database has no table of notifications");
+    app.get("/admin/ready").await.assert_status(503);
     Ok(())
 }
 

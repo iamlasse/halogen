@@ -12,8 +12,15 @@ use crate::model_column::ModelColumn;
 use crate::resource::attributes::attributes_of;
 use crate::resource::{Abilities, ErasedRecord, TableQuery, UserTable, index_attributes};
 use crate::schema;
+use crate::schema::props::TableSummaries;
 
 /// A row of a table that a [`TableSource`] fills, which `#[derive(halogen::Row)]` implements.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a row of a table",
+    label = "derive `halogen::Row` for it",
+    note = "add `#[derive(halogen::Row, serde::Serialize)]` to `{Self}` and `#[row(key)]` to the field that tells its \
+            rows apart"
+)]
 pub trait Row: Serialize + Send + Sync + 'static {
     /// The row type's declared name, its identifier, from which a schema page's table derives its
     /// labels by the contract's naming rule: `CrawlError` rows are "crawl errors".
@@ -68,6 +75,11 @@ impl<R, T: 'static> ModelColumn<R> for RowField<R, T> {
 /// The constants say what the source can do, and the panel fails to boot when the table claims
 /// more: a sortable column that [`SORTABLE`](Self::SORTABLE) doesn't name, a search without
 /// [`SEARCHABLE`](Self::SEARCHABLE), or a filter that [`FILTERABLE`](Self::FILTERABLE) doesn't name.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a source of a table's rows for a `{U}`",
+    label = "no `impl halogen::table::TableSource<{U}>` for this type",
+    note = "implement `halogen::table::TableSource<{U}>` for `{Self}` with its `Row` and the page of rows that it reads"
+)]
 pub trait TableSource<U>: Send + Sync + 'static {
     /// The rows that the source reads.
     type Row: Row;
@@ -93,6 +105,7 @@ pub trait TableSource<U>: Send + Sync + 'static {
 
 /// What a [`TableSource`] reads: the list's query, of which the table keeps only what it offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SourceQuery {
     /// The search, trimmed, when the table searches.
     pub search: Option<String>,
@@ -106,6 +119,19 @@ pub struct SourceQuery {
     pub page: u64,
     /// How many rows a page holds, one of those that the table offers.
     pub per_page: u64,
+}
+
+impl Default for SourceQuery {
+    /// The first page of the table as it opens, of ten rows.
+    fn default() -> Self {
+        Self {
+            search: None,
+            sort: Vec::new(),
+            filters: BTreeMap::new(),
+            page: 1,
+            per_page: 10,
+        }
+    }
 }
 
 impl SourceQuery {
@@ -174,12 +200,60 @@ impl SourceQuery {
 /// A page of a [`TableSource`]'s rows, with the number of rows of every page when the source knows
 /// it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SourcePage<R> {
     /// The page's rows, in the query's order.
     pub rows: Vec<R>,
     /// The number of rows on every page, which the pagination counts its pages from. Without it, the
     /// pagination offers the next page while this one is full.
     pub total: Option<u64>,
+}
+
+impl<R> SourcePage<R> {
+    /// The page of `rows`, of a source that doesn't count its rows.
+    pub const fn new(rows: Vec<R>) -> Self {
+        Self { rows, total: None }
+    }
+
+    /// Sets the [`total`](Self::total).
+    pub fn total(mut self, total: impl Into<Option<u64>>) -> Self {
+        self.total = total.into();
+        self
+    }
+}
+
+impl<R: Row> SourcePage<R> {
+    // Whether the page, which `asked` read, holds every row of its query: the first page of a table without pages, or
+    // of one whose count or short page tells that no other follows.
+    pub(crate) fn holds_every(&self, table: &TableSpec, asked: &SourceQuery) -> bool {
+        asked.page == 1
+            && (!table.is_paginated()
+                || self.total.map_or((self.rows.len() as u64) < asked.per_page, |total| {
+                    total <= asked.per_page
+                }))
+    }
+
+    // The summaries of the page's rows, as `table` shows them: of every row of the query when the page holds them
+    // all, or else of the page's alone. The source computes no aggregate of its own.
+    pub(crate) fn summaries(&self, table: &TableSpec, asked: &SourceQuery) -> laravel::Result<TableSummaries> {
+        let rows = self
+            .rows
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        let summed = table.summarize_rows(&rows)?;
+        Ok(if self.holds_every(table, asked) {
+            TableSummaries {
+                page: None,
+                all: Some(summed),
+            }
+        } else {
+            TableSummaries {
+                page: Some(summed),
+                all: None,
+            }
+        })
+    }
 }
 
 /// The page of `page`'s rows that `asked` read, as `table`, the one that the user sees of the table
@@ -207,33 +281,87 @@ pub(crate) async fn records_of<R: Row>(
         }
         rows.push(values);
     }
-    let mut records = match page.total {
-        Some(total) => serde_json::to_value(Paginator::new(rows, total, asked.per_page, asked.page))?,
+    let mut records = source_page(rows, page.total, asked.page, asked.per_page, page_name)?;
+    resolve_image_urls(table, &mut records, R::KEY, can, false).await?;
+    table.render_values(&mut records);
+    Ok(records)
+}
+
+/// The paginated JSON of `rows`, the page `page` of `per_page` rows that a source read, with the number of rows of every
+/// page when the source knows it, under the query parameter `page_name`.
+pub(crate) fn source_page<T: Serialize>(
+    rows: Vec<T>,
+    total: Option<u64>,
+    page: u64,
+    per_page: u64,
+    page_name: &str,
+) -> laravel::Result<Value> {
+    Ok(match total {
+        Some(total) => serde_json::to_value(Paginator::new(rows, total, per_page, page))?,
         // laravel-rust's `SimplePaginator` has no public constructor, so its JSON is written here.
         None => {
-            let full = rows.len() as u64 >= asked.per_page;
-            let from = (!rows.is_empty()).then(|| asked.offset() + 1);
+            let full = rows.len() as u64 >= per_page;
+            let offset = (page - 1).saturating_mul(per_page);
+            let from = (!rows.is_empty()).then(|| offset + 1);
             let to = from.map(|from| from + rows.len() as u64 - 1);
             json!({
-                "current_page": asked.page,
+                "current_page": page,
                 "data": rows,
                 "from": from,
                 "to": to,
-                "per_page": asked.per_page,
-                "next_page_url": full.then(|| format!("?{page_name}={}", asked.page + 1)),
-                "prev_page_url": (asked.page > 1).then(|| format!("?{page_name}={}", asked.page - 1)),
+                "per_page": per_page,
+                "next_page_url": full.then(|| format!("?{page_name}={}", page + 1)),
+                "prev_page_url": (page > 1).then(|| format!("?{page_name}={}", page - 1)),
             })
         }
-    };
-    resolve_image_urls(table, &mut records, R::KEY, can).await?;
-    table.render_values(&mut records);
-    Ok(records)
+    })
 }
 
 /// What `table`, a table of `owner` filled by the source `S`, claims that `S` can't do, each as a
 /// sentence that names the column or the filter. The panel refuses to boot with any.
 pub fn source_problems<U, S: TableSource<U>>(owner: &str, table: &Table<S::Row>) -> Vec<String> {
-    SourceOffer::of::<U, S>().problems(owner, &table.spec)
+    SourceOffer::of::<U, S>().source_table_problems(owner, &table.spec)
+}
+
+impl TableSpec {
+    /// What this table of `owner` has that only a model's query can list, where its `lister`, a store or a source,
+    /// lists the records itself.
+    pub(crate) fn model_only_problems(&self, owner: &str, lister: &str) -> Vec<String> {
+        let model_only = [
+            (!self.to_schema().tabs.is_empty(), "tabs, which narrow a model's query"),
+            (self.has_groups(), "groups, which order a model's query"),
+            (self.board.is_some(), "a board, which groups a model's query"),
+            (self.calendar.is_some(), "a calendar, which narrows a model's query"),
+            (
+                self.is_reorderable(),
+                "`reorderable(..)`, which writes the positions through a model's query",
+            ),
+            (self.tree.is_some(), "a tree, which reads the key of a model's record"),
+            (
+                self.pagination_mode().is_cursor(),
+                "cursor pagination, which reads a model's query after a cursor",
+            ),
+            (
+                !self.query_filters().is_empty() || self.has_query_callbacks(),
+                "a filter whose `scope` or `query_with` narrows a model's query",
+            ),
+            (
+                self.has_search_callback(),
+                "a `search_with` that narrows a model's query",
+            ),
+            (
+                !self.named_sorts().is_empty(),
+                "a named sort, whose `order_with` orders a model's query",
+            ),
+        ];
+        model_only
+            .into_iter()
+            .filter(|(has, _)| *has)
+            .map(|(_, what)| {
+                format!("{owner}'s table has {what}: its {lister} lists the records itself, from the list's query")
+            })
+            .collect()
+    }
 }
 
 /// What a [`TableSource`] can do, which its table may claim no more than.
@@ -254,6 +382,12 @@ impl SourceOffer {
             searchable: S::SEARCHABLE,
             filterable: S::FILTERABLE,
         }
+    }
+
+    pub(crate) fn source_table_problems(&self, owner: &str, table: &TableSpec) -> Vec<String> {
+        let mut problems = self.problems(owner, table);
+        problems.extend(table.model_only_problems(owner, "source"));
+        problems
     }
 
     pub(crate) fn problems(&self, owner: &str, table: &TableSpec) -> Vec<String> {
@@ -286,18 +420,9 @@ impl SourceOffer {
                 .filter(|name| !self.filterable.contains(name))
                 .map(|name| format!("{owner} has the filter `{name}`, which its source `{source}` doesn't apply")),
         );
-        problems.extend(
-            table
-                .columns
-                .iter()
-                .filter(|column| !column.summaries().is_empty())
-                .map(|column| {
-                    format!(
-                        "{owner} summarizes the `{}` column, which its source `{source}` doesn't",
-                        column.column().name()
-                    )
-                }),
-        );
+        problems.extend(table.custom_summaries().map(|name| {
+            format!("{owner} has the custom summary `{name}`, whose aggregate its source `{source}` has no query for")
+        }));
         problems
     }
 }
@@ -308,7 +433,7 @@ mod tests {
 
     use super::*;
     use crate::schema::props::SortLevel;
-    use crate::table::{SelectFilter, TextColumn};
+    use crate::table::{Group, SelectFilter, Tab, TextColumn};
 
     #[derive(Debug, Clone, PartialEq, Serialize)]
     struct CrawlError {
@@ -381,19 +506,62 @@ mod tests {
     }
 
     #[test]
-    fn a_source_refuses_a_summary_which_it_has_no_query_for() {
-        use crate::table::Sum;
+    fn a_source_s_page_sums_up_every_row_when_it_holds_them_all_and_else_its_own() {
+        use crate::table::{Average, CustomSummary, Range, Sum};
 
-        let table = Table::new().columns((
-            TextColumn::new(CrawlError::url),
-            TextColumn::new(CrawlError::clicks).summarize(Sum::new()),
-        ));
-        let problems = source_problems::<(), Report>("The crawl errors table", &table);
+        let table = Table::new()
+            .columns((
+                TextColumn::new(CrawlError::url).summarize(Range::new()),
+                TextColumn::new(CrawlError::clicks).summarize((Sum::new(), Average::new())),
+            ))
+            .paginated([2]);
+        assert!(source_problems::<(), Report>("The crawl errors table", &table).is_empty());
+        let custom = Table::new().columns(
+            (TextColumn::new(CrawlError::clicks).summarize(CustomSummary::<i64>::new(
+                "pages",
+                laravel::db::col("url").count_distinct(),
+            )),),
+        );
+        let problems = source_problems::<(), Report>("The crawl errors table", &custom);
         assert!(
             problems.iter().any(|problem| problem
-                .starts_with("The crawl errors table summarizes the `clicks` column, which its source `")),
+                .starts_with("The crawl errors table has the custom summary `pages`, whose aggregate its source `")),
             "{problems:?}"
         );
+        let rows = vec![
+            CrawlError {
+                url: "/b".into(),
+                clicks: 3,
+            },
+            CrawlError {
+                url: "/a".into(),
+                clicks: 4,
+            },
+        ];
+        let asked = |page| SourceQuery {
+            search: None,
+            sort: Vec::new(),
+            filters: BTreeMap::new(),
+            page,
+            per_page: 2,
+        };
+        let whole = SourcePage {
+            rows: rows.clone(),
+            total: Some(2),
+        };
+        let summaries = whole.summaries(&table.spec, &asked(1)).unwrap();
+        assert_eq!(summaries.page, None);
+        assert_eq!(
+            serde_json::to_value(summaries.all).unwrap(),
+            json!({
+                "url": { "range": { "min": "/a", "max": "/b" } },
+                "clicks": { "sum": 7, "average": 3.5 },
+            })
+        );
+        let first = SourcePage { rows, total: Some(5) };
+        let summaries = first.summaries(&table.spec, &asked(1)).unwrap();
+        assert_eq!(summaries.all, None);
+        assert_eq!(serde_json::to_value(summaries.page).unwrap()["clicks"]["sum"], 7);
     }
 
     #[laravel::test]
@@ -539,6 +707,25 @@ mod tests {
             .columns((TextColumn::new(CrawlError::url),))
             .without_pagination();
         assert!(source_problems::<(), Unsorted>("The Search Console page", &one_page).is_empty());
+
+        let model_only = table()
+            .tabs([Tab::new("clicked")])
+            .default_group(Group::new(CrawlError::url))
+            .reorderable(CrawlError::clicks)
+            .cursor_paginate();
+        let problems = source_problems::<(), Report>("The Search Console page", &model_only);
+        assert_eq!(
+            problems,
+            [
+                "tabs, which narrow a model's query",
+                "groups, which order a model's query",
+                "`reorderable(..)`, which writes the positions through a model's query",
+                "cursor pagination, which reads a model's query after a cursor",
+            ]
+            .map(|what| format!(
+                "The Search Console page's table has {what}: its source lists the records itself, from the list's query"
+            ))
+        );
 
         let problems = source_problems::<(), WithoutKey>("The Search Console page", &table());
         assert_eq!(problems.len(), 1, "{problems:?}");

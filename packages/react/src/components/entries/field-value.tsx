@@ -1,19 +1,9 @@
-import { chosenOptions } from '@halogenhq/core';
-import type {
-    CodeEntry,
-    ColorEntry,
-    EntryComponent,
-    KeyValueEntry,
-    OptionLabel,
-    PresentedField,
-    TextEntry,
-} from '@halogenhq/core';
+import type { OptionLabel, PresentedField } from '@halogenhq/core';
+import { editorUrl } from '@halogenhq/core/rich-content';
+import { entryOf } from '@halogenhq/core/value-look';
 import { BrowserSuspense } from '@/components/suspense';
-import { isBlank } from '@/components/columns/placeholder';
 import { EntryView } from '@/components/entries/entry';
-import { ENTRY_LABEL } from '@/components/entries/entry-label';
 import { Skeleton } from '@/components/ui/skeleton';
-import { cn } from '@/lib/cn';
 import { lazyExport } from '@/lib/lazy';
 
 // Loaded on the first View page that shows Markdown or rich text, since it brings marked and DOMPurify.
@@ -25,122 +15,32 @@ export function FieldValue({
     component,
     value,
     optionLabel,
+    resourceUrl,
+    recordKey,
 }: {
     component: PresentedField;
     value: unknown;
     optionLabel?: OptionLabel;
+    // Of the resource whose form holds the field, which previews an editor's custom blocks.
+    resourceUrl?: string;
+    recordKey?: string;
 }) {
-    const { name, label, hiddenLabel, inlineLabel } = component;
-    const base = { name, label, hiddenLabel, inlineLabel };
-    const text = (props: Partial<TextEntry>, shown: unknown = value) => (
-        <EntryView component={{ component: 'TextEntry', ...base, ...props } as EntryComponent} value={shown} />
-    );
-    switch (component.component) {
-        case 'TextInput':
-        case 'Textarea':
-            return <ReadOnlyText component={component} value={value} />;
-        case 'Select':
-        case 'Radio':
-        case 'ToggleButtons':
-        case 'CheckboxList':
-            return text({ list: Array.isArray(value) }, chosenOptions(component, value, optionLabel));
-        // A tree's records come from the server, which names the chosen one.
-        case 'TreeSelect':
-            return text({}, chosenOptions({}, value, optionLabel));
-        case 'Toggle':
-        case 'Checkbox':
-            return text({});
-        case 'TagsInput':
-            return text({ badge: true });
-        case 'DateTimePicker':
-            return text({ format: component.withoutTime ? 'date' : 'dateTime', timezone: component.timezone });
-        case 'TimePicker':
-            return text({});
-        case 'ColorPicker':
-            return (
-                <EntryView
-                    component={{ component: 'ColorEntry', ...base } as ColorEntry & EntryComponent}
-                    value={value}
-                />
-            );
-        case 'KeyValue':
-            return (
-                <EntryView
-                    component={
-                        {
-                            component: 'KeyValueEntry',
-                            ...base,
-                            keyLabel: component.keyLabel,
-                            valueLabel: component.valueLabel,
-                        } as KeyValueEntry & EntryComponent
-                    }
-                    value={value}
-                />
-            );
-        case 'CodeEditor':
-            return (
-                <EntryView
-                    component={
-                        { component: 'CodeEntry', ...base, language: component.language } as CodeEntry & EntryComponent
-                    }
-                    value={value}
-                />
-            );
-        case 'MarkdownEditor':
-        case 'RichEditor': {
-            const source = typeof value === 'string' ? value : '';
-            const markdown = component.component === 'MarkdownEditor';
-            return (
-                <BrowserSuspense fallback={<Skeleton aria-hidden className="h-16 w-full" />}>
-                    <RichText source={source} markdown={markdown}>
-                        {(html) => text({ html: true }, html || null)}
-                    </RichText>
-                </BrowserSuspense>
-            );
-        }
-        default:
-            return text({});
-    }
-}
-
-// Keeps the text box's role, which names it by its label and says that it is read-only, and takes the focus as a
-// read-only input does.
-function ReadOnlyText({
-    component,
-    value,
-}: {
-    component: Extract<PresentedField, { component: 'TextInput' | 'Textarea' }>;
-    value: unknown;
-}) {
-    const labelId = `${component.name}-label`;
-    const blank = isBlank(value);
-    const prefix = component.component === 'TextInput' ? component.prefix : undefined;
-    const suffix = component.component === 'TextInput' ? component.suffix : undefined;
+    const shown = entryOf(component, value, optionLabel);
+    if (component.component !== 'MarkdownEditor' && component.component !== 'RichEditor')
+        return <EntryView {...shown} />;
+    const blocksUrl =
+        resourceUrl && 'customBlocks' in component && component.customBlocks?.length
+            ? editorUrl(resourceUrl, component.name, recordKey)
+            : undefined;
     return (
-        <div className={cn('flex min-w-0', component.inlineLabel ? 'flex-row items-start gap-4' : 'flex-col gap-2')}>
-            <span
-                id={labelId}
-                className={cn(
-                    ENTRY_LABEL,
-                    component.hiddenLabel && 'sr-only',
-                    component.inlineLabel && 'w-32 shrink-0 pt-0.5 sm:w-40',
-                )}
+        <BrowserSuspense fallback={<Skeleton aria-hidden className="h-16 w-full" />}>
+            <RichText
+                source={typeof value === 'string' ? value : ''}
+                markdown={component.component === 'MarkdownEditor'}
+                blocksUrl={blocksUrl}
             >
-                {component.label}
-            </span>
-            <div
-                role="textbox"
-                tabIndex={0}
-                aria-readonly
-                aria-labelledby={labelId}
-                aria-multiline={component.component === 'Textarea' || undefined}
-                className={cn(
-                    'min-w-0 rounded-sm text-sm break-words whitespace-pre-line',
-                    blank ? 'text-muted-foreground' : 'text-foreground',
-                )}
-            >
-                {blank ? '—' : [prefix, String(value), suffix].filter(Boolean).join('')}
-            </div>
-        </div>
+                {(html) => <EntryView component={shown.component} value={html || null} />}
+            </RichText>
+        </BrowserSuspense>
     );
 }

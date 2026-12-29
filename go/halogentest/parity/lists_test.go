@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/db"
+
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/entries"
 	"halogenhq.dev/halogen/form"
@@ -17,14 +19,19 @@ func init() {
 	maps.Copy(declarations, conformance.Declarations{
 		"v1/filter-layouts.json": filterLayouts,
 		"v1/filter-forms.json":   filterForms,
+		"v1/date-ranges.json":    dateRanges,
 		"v1/table-layout.json":   tableLayout,
 		"v1/table-chrome.json":   tableChrome,
 		"v1/table-cards.json":    tableCards,
 		"v1/table-options.json":  tableOptions,
 		"v1/saved-views.json":    savedViews,
 		"v1/reordering.json":     reordering,
+		"v1/tree.json":           tree,
+		"v1/board.json":          board,
+		"v1/calendar.json":       calendar,
 		"v1/table-query.json":    tableQuery,
 		"v1/summaries.json":      summaries,
+		"v1/icon-counts.json":    iconCounts,
 	})
 }
 
@@ -51,6 +58,19 @@ func filterLayouts(t testing.TB) []conformance.Parts {
 type readingTime struct {
 	Min *int64 `json:"min"`
 	Max *int64 `json:"max"`
+}
+
+func dateRanges(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title)).
+				Filters(
+					table.NewDateFilter(&p.PublishedAt).Default(schema.DateRangeLast7Days),
+					table.NewQueryBuilder().Label("Segment").Constraints(table.NewDateConstraint(&p.PublishedAt)),
+				).
+				FiltersLayout(schema.FiltersLayoutAboveContent)
+		}))},
+	}
 }
 
 func filterForms(t testing.TB) []conformance.Parts {
@@ -89,7 +109,7 @@ func filterForms(t testing.TB) []conformance.Parts {
 		}))},
 		{Resource: new(listOf(t, func(p *post) *table.Table {
 			return table.New(table.NewTextColumn(&p.Title)).
-				Filters(status(p), table.NewTernaryFilter(&p.Featured)).
+				Filters(status(p), table.NewTernaryFilter(&p.Featured).Promoted()).
 				FiltersLayout(schema.FiltersLayoutModal).
 				FiltersFormWidth(schema.WidthXL).
 				FiltersFormMaxHeight("24rem")
@@ -107,7 +127,7 @@ func tableLayout(t testing.TB) []conformance.Parts {
 			return toggled(p).Selectable().Density(schema.TableDensityComfortable).WithoutQueryPersistence()
 		}))},
 		{Resource: new(listOf(t, func(p *post) *table.Table {
-			return toggled(p).ColumnManagerLayout(schema.ColumnManagerLayoutModal).ColumnManagerColumns(2)
+			return toggled(p)
 		}))},
 		{Resource: new(listOf(t, func(p *post) *table.Table { return table.New(table.NewTextColumn(&p.Title)) }))},
 	}
@@ -193,7 +213,7 @@ func savedViews(t testing.TB) []conformance.Parts {
 
 func reordering(t testing.TB) []conformance.Parts {
 	build := func(p *post) *table.Table {
-		return table.New(table.NewTextColumn(&p.Title)).WithoutPagination().DefaultSort(&p.Position, table.SortDirectionAsc).Reorderable(&p.Position)
+		return table.New(table.NewTextColumn(&p.Title)).Reorderable(&p.Position)
 	}
 	return []conformance.Parts{
 		{Resource: new(listOf(t, build))},
@@ -201,19 +221,61 @@ func reordering(t testing.TB) []conformance.Parts {
 	}
 }
 
-func tableQuery(t testing.TB) []conformance.Parts {
-	grouped := func(p *post) *table.Table {
-		return table.New(table.NewTextColumn(&p.Title).Sortable(), table.NewTextColumn(&p.Status).Sortable()).Groups(table.NewGroup(&p.Status).Label("Status").Collapsible())
+func tree(t testing.TB) []conformance.Parts {
+	build := func(p *post) *table.Table {
+		return table.New(table.NewTextColumn(&p.Title)).DefaultSort(&p.Position, table.SortDirectionAsc).Tree(&p.Parent)
 	}
-	sorted := conformance.Parts{Resource: new(listOf(t, grouped))}
-	collapsed := conformance.Parts{Resource: new(listOf(t, grouped))}
+	return []conformance.Parts{
+		{Resource: new(listOf(t, build))},
+		{Resource: new(listOf(t, build))},
+		{Resource: new(listOf(t, func(p *post) *table.Table { return build(p).Reorderable(&p.Position).MaxDepth(2) }))},
+	}
+}
+
+func board(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title)).Board(table.NewBoard(&p.Stage).
+				Columns(stageDraft, stageReady).
+				Colors(table.ValueColor(stageDraft, schema.ColorGray), table.ValueColor(stageReady, schema.ColorSuccess)).
+				Icons(table.ValueIcon(stageDraft, schema.IconPencilLine), table.ValueIcon(stageReady, schema.IconCircleCheck)))
+		}))},
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title)).Board(table.NewBoard(&p.AuthorID).Relationship(&p.Author, &p.Author.Name))
+		}))},
+	}
+}
+
+func calendar(t testing.TB) []conformance.Parts {
+	return []conformance.Parts{
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title)).Calendar(table.NewCalendar(&p.PublishedAt).Title(&p.Title))
+		}))},
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title)).
+				Calendar(table.NewCalendar(&p.EmbargoOn).DefaultView(schema.CalendarViewAgenda).WithoutMoves())
+		}))},
+		{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title)).
+				Calendar(table.NewCalendar(&p.PublishedAt).Title(&p.Title).Color(schema.ColorSuccess))
+		}))},
+	}
+}
+
+func tableQuery(t testing.TB) []conformance.Parts {
+	grouped := func(by func(*table.Group) *table.Group) conformance.Parts {
+		return conformance.Parts{Resource: new(listOf(t, func(p *post) *table.Table {
+			return table.New(table.NewTextColumn(&p.Title).Sortable(), table.NewTextColumn(&p.Status).Sortable()).Groups(by(table.NewGroup(&p.Status).Label("Status")))
+		}))}
+	}
 	tabs := conformance.Parts{Resource: new(listOf(t, func(p *post) *table.Table {
 		return table.New(table.NewTextColumn(&p.Title)).Tabs(table.NewTab("all").Label("All"),
 			table.NewTab("drafts").Label("Drafts").Filter(&p.Status, "draft").BadgeCount().BadgeColor(schema.ColorWarning)).DefaultTab("drafts")
 	}))}
 	return []conformance.Parts{
-		sorted,
-		collapsed,
+		grouped((*table.Group).Collapsible),
+		grouped((*table.Group).Collapsible),
+		grouped((*table.Group).Collapsed),
 		tabs,
 		{Resource: new(listOf(t, func(p *post) *table.Table {
 			return table.New(table.NewTextColumn(&p.Title).Searchable(), table.NewTextColumn(&p.Status).SearchableIndividually()).SearchDebounce(250 * time.Millisecond)
@@ -230,8 +292,33 @@ func summaries(t testing.TB) []conformance.Parts {
 	grouped := conformance.Parts{Resource: new(listOf(t, func(p *post) *table.Table {
 		return table.New(table.NewTextColumn(&p.Title), table.NewTextColumn(&p.Fee).Money("USD").Summarize(table.NewSum())).Groups(table.NewGroup(&p.Status).Label("Status"))
 	}))}
+	custom := conformance.Parts{Resource: new(listOf(t, func(p *post) *table.Table {
+		return table.New(
+			table.NewTextColumn(&p.Title).Summarize(table.NewCustomSummary[string]("first_title", db.Raw("min(title)")).Label("First title")),
+			table.NewTextColumn(&p.Fee).Money("USD").Summarize(table.NewCustomSummary[float64]("unpaid", db.Raw("sum(fee)")).Label("Unpaid")))
+	}))}
 	return []conformance.Parts{
 		footer,
 		grouped,
+		custom,
 	}
+}
+
+func iconCounts(t testing.TB) []conformance.Parts {
+	footer := conformance.Parts{Resource: new(listOf(t, func(p *post) *table.Table {
+		return table.New(table.NewTextColumn(&p.Title),
+			table.NewIconColumn(&p.Published).Boolean().
+				Labels(table.ValueLabel(true, "Live"), table.ValueLabel(false, "Not live")).
+				Summarize(table.NewCount().Icons()))
+	}))}
+	grouped := conformance.Parts{Resource: new(listOf(t, func(p *post) *table.Table {
+		return table.New(table.NewTextColumn(&p.Title),
+			table.NewIconColumn(&p.Status).
+				Icons(table.ValueIcon("draft", "pencil"), table.ValueIcon("published", "check")).
+				Labels(table.ValueLabel("draft", "Draft"), table.ValueLabel("published", "Published")).
+				IconOnly().
+				Summarize(table.NewCount().Icons().Label("Posts"))).
+			Groups(table.NewGroup(&p.Status).Label("Status"))
+	}))}
+	return []conformance.Parts{footer, grouped}
 }

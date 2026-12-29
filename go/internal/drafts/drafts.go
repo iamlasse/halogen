@@ -54,13 +54,29 @@ func Settle(ctx context.Context, store Store, panel, slug string, attached *uplo
 			}
 		}
 	}
+	var taken []upload.File
 	for token, waiting := range attached.Waiting {
 		if !unsettled[token] {
-			upload.DeleteAll(ctx, []upload.File{waiting})
+			taken = append(taken, waiting)
 		}
 	}
+	upload.DeleteAll(ctx, taken)
 
 	return settled
+}
+
+// Find returns the document's draft, or nil without one. A draft that isn't
+// bounded, which an earlier release may have stored, is an error.
+func Find(ctx context.Context, store Store, document collaboration.Document) (*collaboration.Draft, error) {
+	draft, err := store.Find(ctx, document)
+	if err != nil || draft == nil {
+		return nil, err
+	}
+	if !IsBounded(draft.State) {
+		return nil, InvalidUpdate()
+	}
+
+	return draft, nil
 }
 
 // Merge merges update into the document's draft, again over a draft
@@ -68,12 +84,12 @@ func Settle(ctx context.Context, store Store, panel, slug string, attached *uplo
 // draft took it: not when it is gone, as a prune leaves it.
 func Merge(ctx context.Context, store Store, document collaboration.Document, update []byte) (bool, error) {
 	for range mergeAttempts {
-		draft, err := store.Find(ctx, document)
+		draft, err := Find(ctx, store, document)
 		if err != nil || draft == nil {
 			return false, err
 		}
 		merged, err := crdt.MergeUpdatesV1(draft.State, update)
-		if err != nil {
+		if err != nil || !IsBounded(merged) {
 			return false, InvalidUpdate()
 		}
 		replaced, err := store.Replace(ctx, document, draft.Version, merged)
@@ -97,7 +113,7 @@ func InvalidUpdate() error {
 // It settles again when another update changed the draft since it was read.
 func settle(ctx context.Context, store Store, document collaboration.Document, attachments map[string]upload.Attachment) ([]byte, error) {
 	for range mergeAttempts {
-		draft, err := store.Find(ctx, document)
+		draft, err := Find(ctx, store, document)
 		if err != nil || draft == nil {
 			return nil, err
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"maps"
 	"net/http"
 	"testing"
 
@@ -37,7 +38,7 @@ func TestALiveFieldsHookReadsAndChangesOnlyWhatTheUserMaySeeAndChange(t *testing
 	})
 	state := map[string]jsontext.Value{"title": jsontext.Value(`"Rust"`), "published_at": jsontext.Value(`"2026-01-01"`), "unknown": jsontext.Value(`1`)}
 
-	patch, err := updateState(t.Context(), resource.inputs, schema.OperationCreate, "title", state)
+	patch, err := updateState(t.Context(), resource.resolved.inputs, schema.OperationCreate, "title", state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestALiveFieldThatThePageDoesntShowOrThatTheUserMayNotChangeIsRefused(t *te
 		{"missing", schema.OperationCreate, http.StatusNotFound},
 		{"note", schema.OperationCreate, http.StatusForbidden},
 	} {
-		_, err := updateState(t.Context(), resource.inputs, refused.operation, refused.field, nil)
+		_, err := updateState(t.Context(), resource.resolved.inputs, refused.operation, refused.field, nil)
 		if status, ok := errors.AsType[*web.Error](err); !ok || status.Status != refused.status {
 			t.Errorf("the %s field on %s answers %v, not %d", refused.field, refused.operation, err, refused.status)
 		}
@@ -113,5 +114,128 @@ func TestALiveFieldOfABlockRunsOverItsItemByItsPath(t *testing.T) {
 		if status, ok := errors.AsType[*web.Error](err); !ok || status.Status != http.StatusNotFound {
 			t.Errorf("%s answers %v, not a 404", field, err)
 		}
+	}
+}
+
+func TestTheHookOfAListSetsTheFieldsOfItsItemsThatTheUserMayChange(t *testing.T) {
+	both := []schema.Operation{schema.OperationCreate, schema.OperationEdit}
+	set := jsontext.Value(`1`)
+	item := []bind.Input{
+		{Field: bind.Field{Column: "price"}},
+		{Field: bind.Field{Column: "cost"}, VisibleFor: deny},
+		{Field: bind.Field{Column: "discount"}, EditableFor: deny},
+		{Field: bind.Field{Column: "note"}, HiddenOn: both, Unwritten: both},
+		{Field: bind.Field{Column: "total"}, Unwritten: both, ReadOnlyOn: both},
+	}
+	inputs := []bind.Input{{
+		Field: bind.Field{Column: "items"}, Items: &bind.Items{Kinds: []bind.ItemKind{{Inputs: item}}},
+		StateUpdated: func(context.Context, schema.Operation, map[string]jsontext.Value) (schema.FormStatePatch, error) {
+			patch := schema.FormStatePatch{State: map[string]jsontext.Value{}, Fields: map[string]schema.FieldPatch{}}
+			for _, name := range []string{"price", "cost", "discount", "note", "total", "id"} {
+				patch.State["items.0."+name] = set
+				patch.Fields["items.0."+name] = schema.FieldPatch{Disabled: new(true)}
+			}
+			return patch, nil
+		},
+	}}
+	state := map[string]jsontext.Value{"items": jsontext.Value(`[{"price":3}]`)}
+
+	patch, err := updateState(t.Context(), inputs, schema.OperationCreate, "items", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(patch, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"fields":{"items.0.discount":{"disabled":true},"items.0.price":{"disabled":true},"items.0.total":{"disabled":true}},"state":{"items.0.price":1,"items.0.total":1}}`; string(got) != want {
+		t.Errorf("the patch is\n%s\nnot\n%s", got, want)
+	}
+}
+
+func TestAHookAnswersNoFieldOfAnItemThatTheUserMayNotSee(t *testing.T) {
+	set := func(state map[string]jsontext.Value) func(context.Context, schema.Operation, map[string]jsontext.Value) (schema.FormStatePatch, error) {
+		return func(context.Context, schema.Operation, map[string]jsontext.Value) (schema.FormStatePatch, error) {
+			return schema.FormStatePatch{State: maps.Clone(state), Fields: map[string]schema.FieldPatch{"cost": {Hidden: new(true)}}}, nil
+		}
+	}
+	inputs := []bind.Input{
+		{Field: bind.Field{Column: "title"}, StateUpdated: set(map[string]jsontext.Value{
+			"items": jsontext.Value(`[{"price":10,"cost":5}]`), "cost": jsontext.Value(`5`),
+			"items.0.parts": jsontext.Value(`[{"name":"Lens","cost":5}]`),
+		})},
+		{Field: bind.Field{Column: "cost"}, VisibleFor: deny, ReadOnlyOn: []schema.Operation{schema.OperationCreate}},
+		{Field: bind.Field{Column: "items"}, Items: &bind.Items{Kinds: []bind.ItemKind{{Inputs: []bind.Input{
+			{Field: bind.Field{Column: "product"}, StateUpdated: set(map[string]jsontext.Value{
+				"price": jsontext.Value(`10`), "cost": jsontext.Value(`5`),
+			})},
+			{Field: bind.Field{Column: "price"}},
+			{Field: bind.Field{Column: "cost"}, VisibleFor: deny},
+			{Field: bind.Field{Column: "parts"}, Items: &bind.Items{Kinds: []bind.ItemKind{{Inputs: []bind.Input{
+				{Field: bind.Field{Column: "name"}},
+				{Field: bind.Field{Column: "cost"}, VisibleFor: deny},
+			}}}}},
+		}}}}},
+	}
+	state := map[string]jsontext.Value{"items": jsontext.Value(`[{"product":1}]`)}
+	for field, want := range map[string]string{
+		"title":           `{"state":{"items":[{"price":10}],"items.0.parts":[{"name":"Lens"}]}}`,
+		"items.0.product": `{"state":{"items.0.price":10}}`,
+	} {
+		patch, err := updateState(t.Context(), inputs, schema.OperationCreate, field, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(patch, json.Deterministic(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("the patch of %s is %s, not %s", field, got, want)
+		}
+	}
+}
+
+func TestTheHookOfAListRunsAfterThatOfAFieldInItsItems(t *testing.T) {
+	var read map[string]jsontext.Value
+	set := func(column string, value jsontext.Value) func(context.Context, schema.Operation, map[string]jsontext.Value) (schema.FormStatePatch, error) {
+		return func(_ context.Context, _ schema.Operation, values map[string]jsontext.Value) (schema.FormStatePatch, error) {
+			read = values
+			return schema.FormStatePatch{State: map[string]jsontext.Value{column: value}}, nil
+		}
+	}
+	both := []schema.Operation{schema.OperationCreate, schema.OperationEdit}
+	inputs := []bind.Input{
+		{Field: bind.Field{Column: "items"}, StateUpdated: set("total", jsontext.Value(`30`)), Items: &bind.Items{Kinds: []bind.ItemKind{{Inputs: []bind.Input{
+			{Field: bind.Field{Column: "product"}, StateUpdated: set("price", jsontext.Value(`10`))},
+			{Field: bind.Field{Column: "price"}},
+			{Field: bind.Field{Column: "cost"}, VisibleFor: deny},
+		}}}}},
+		{Field: bind.Field{Column: "total"}, Unwritten: both, ReadOnlyOn: both},
+	}
+	state := map[string]jsontext.Value{"items": jsontext.Value(`[{"product":1,"price":""},{"product":2,"price":20,"cost":5}]`)}
+
+	patch, err := updateState(t.Context(), inputs, schema.OperationCreate, "items.0.product", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `[{"price":10,"product":1},{"price":20,"product":2}]`; string(read["items"]) != want {
+		t.Errorf("the list's hook reads %s, not %s", read["items"], want)
+	}
+	got, err := json.Marshal(patch, json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"state":{"items.0.price":10,"total":30}}`; string(got) != want {
+		t.Errorf("the patch is %s, not %s", got, want)
+	}
+
+	inputs[1].EditableFor = deny
+	patch, err = updateState(t.Context(), inputs, schema.OperationCreate, "items", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patch.State) != 0 {
+		t.Errorf("the hook sets %v, a field that the user may not change", patch.State)
 	}
 }

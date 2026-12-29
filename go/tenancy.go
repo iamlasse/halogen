@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"go.laravel.com/auth"
@@ -25,6 +26,24 @@ func tenantOf(ctx context.Context) (tenant.Current, bool) {
 	return tenant.Of(ctx)
 }
 
+func tenantKeyOf(ctx context.Context) string {
+	if current, ok := tenantOf(ctx); ok {
+		return fmt.Sprint(current.Key)
+	}
+
+	return ""
+}
+
+// Outside a tenant, a resource whose records belong to tenants is left out, since its scope reaches none of them there.
+func (p *panel) reachable(ctx context.Context) []*resource {
+	_, hasTenant := tenantOf(ctx)
+	if p.tenancy == nil || hasTenant {
+		return p.resources
+	}
+
+	return slices.DeleteFunc(slices.Clone(p.resources), func(resource *resource) bool { return !resource.shared })
+}
+
 type members interface {
 	model() reflect.Type
 	keyType() reflect.Type
@@ -37,6 +56,7 @@ type members interface {
 	membership(ctx context.Context, user auth.Authenticatable, key string) (tenant.Current, bool, error)
 	// record is a pointer to a tenant, and one of another model gives false.
 	currentOf(record any) (tenant.Current, bool, error)
+	isMember(ctx context.Context, user auth.Authenticatable, record any) (bool, error)
 }
 
 // Tenant gives the panel tenants of the model T, such as publications, as
@@ -66,10 +86,9 @@ func (p *Panel[U]) Tenant[T any]() *Panel[U] {
 func (p *Panel[U]) TenantSlugAttribute[T, V any](field func(t *T) *V) *Panel[U] {
 	p.engine.checks.sets("TenantSlugAttribute")
 	p.engine.tenantOptions.attribute = func() (reflect.Type, string, error) {
-		probe, t := bind.NewProbe[T]()
-		resolved, err := probe.Resolve(field(t))
+		column, err := bind.ColumnBy(field)
 
-		return reflect.TypeFor[T](), resolved.Column, err
+		return reflect.TypeFor[T](), column, err
 	}
 
 	return p
@@ -93,6 +112,7 @@ func (p *Panel[U]) TenantRoutePrefix(prefix string) *Panel[U] {
 // TenantMiddleware adds middleware to the routes under a tenant, which runs
 // once the panel found the tenant and checked that the user belongs to it,
 // as Filament's tenantMiddleware: it may read the tenant with tenancy.Key.
+// The HTTP API and the MCP server don't run it.
 func (p *Panel[U]) TenantMiddleware(middleware ...web.Middleware) *Panel[U] {
 	p.engine.tenantOptions.middleware = append(p.engine.tenantOptions.middleware, middleware...)
 
@@ -102,7 +122,7 @@ func (p *Panel[U]) TenantMiddleware(middleware ...web.Middleware) *Panel[U] {
 // TenantDomain answers each tenant on a host of its own, as Filament's
 // tenantDomain: with TenantDomain("{tenant}.example.com"), The Forge's
 // posts are at forge.example.com{panel}/posts rather than
-// {panel}/forge/posts, through Laravel for Go's domain routes. The host's
+// {panel}/forge/posts, through Laravel Go's domain routes. The host's
 // {tenant} label is the tenant's route key, which the model's RouteKeyName
 // sets.
 //
@@ -279,6 +299,15 @@ func (t *tenants[T]) membership(ctx context.Context, user auth.Authenticatable, 
 	return tenant.Current{}, false, nil
 }
 
+func (t *tenants[T]) isMember(ctx context.Context, user auth.Authenticatable, record any) (bool, error) {
+	typed, ok := record.(*T)
+	if !ok {
+		return false, nil
+	}
+
+	return user.(tenancy.HasTenants[T]).CanAccessTenant(ctx, typed)
+}
+
 func (t *tenants[T]) currentOf(record any) (tenant.Current, bool, error) {
 	typed, ok := record.(*T)
 	if !ok {
@@ -375,7 +404,7 @@ func (p *panel) identifyTenant(r *web.Request, next web.Next) *web.Response {
 	if user == nil {
 		return web.Fail(web.Errorf(http.StatusNotFound, "Not Found"))
 	}
-	current, err := p.tenancy.identify(r, user)
+	current, err := p.openTenant(r, user)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -403,7 +432,7 @@ func (p *panel) defaultTenant(r *web.Request) *web.Response {
 			return web.Fail(err)
 		}
 		if allowed {
-			return web.Redirect(p.ownURL(r, p.path+"/"+registration.path()))
+			return web.Redirect(p.ownURL(r, p.basePath()+"/"+registration.path()))
 		}
 	}
 

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use laravel::console::{Console, clap};
+use laravel::str::Str;
 
 use super::edit;
 use super::model::Crate;
@@ -17,6 +18,48 @@ use super::stub::use_path;
 pub(super) const PANEL: &str = "src/admin/mod.rs";
 const LIB: &str = "src/lib.rs";
 const APP: &str = "src/app.rs";
+
+/// The module of the panel that a generator writes into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PanelModule {
+    /// The panel's ID type, such as `Write`, unless it is the admin panel.
+    pub(super) id: Option<String>,
+    pub(super) name: String,
+}
+
+impl PanelModule {
+    /// The module of the panel whose ID type is `panel`, or else of the admin panel.
+    pub(crate) fn of(panel: Option<&str>) -> Self {
+        let id = panel.map(Str::studly).filter(|panel| panel != "Admin");
+        let name = id.as_deref().map_or_else(|| "admin".to_owned(), Str::snake);
+        Self { id, name }
+    }
+
+    /// The file or directory at `path` under the module, such as `src/write/widgets/mod.rs`.
+    pub(super) fn file(&self, path: &str) -> String {
+        format!("src/{}/{path}", self.name)
+    }
+
+    /// Whether the panel has a resource of `model`, whose query scope and policy a relationship select, its filter and a
+    /// relation manager follow: one that its module declares, or that the command writes, as it does for each of
+    /// `adding`. The panel doesn't boot with one of another model.
+    pub(super) fn has_resource(&self, krate: &Crate, adding: &[String], model: &str) -> bool {
+        adding.iter().any(|added| added == model) || krate.resource_under(&self.file(""), model).is_some()
+    }
+
+    /// The generator `make:{command}` for this panel, to print.
+    pub(super) fn command(&self, command: &str) -> String {
+        match &self.id {
+            None => format!("laravel make:{command}"),
+            Some(id) => format!("laravel make:{command} --panel {id}"),
+        }
+    }
+
+    /// The path of its `module` in the crate, such as `crate::write::widgets`.
+    pub(super) fn path(&self, module: &str) -> String {
+        format!("crate::{}::{module}", self.name)
+    }
+}
 
 /// What a generator did, or what it leaves to the user.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,8 +90,9 @@ pub(super) fn report(console: &mut Console, made: Result<Vec<Note>, String>) -> 
     }
 }
 
-/// The flags that every `make:halogen-*` command takes, each meaning the same in all of them. A
-/// command that writes no model's code refuses the model flags rather than ignoring them.
+/// The flags that the `make:halogen-*` commands take, each meaning the same in all of them.
+/// `make:halogen-widget` alone repeats `--model`, so it declares its own. A command that writes no
+/// model's code refuses the model flags rather than ignoring them.
 #[derive(Debug, Default, Clone, clap::Args)]
 pub(crate) struct Flags {
     /// The model that the generated code is for, such as `Post`.
@@ -57,21 +101,17 @@ pub(crate) struct Flags {
     /// The model's file, relative to the application, when the modules of `src/lib.rs` don't lead to it.
     #[arg(long, value_name = "FILE")]
     pub(crate) path: Option<PathBuf>,
-    /// Fill the generated code in from the model's fields.
-    #[arg(short = 'G', long)]
-    pub(crate) generate: bool,
     /// Overwrite what the command writes, when it exists.
     #[arg(short = 'F', long)]
     pub(crate) force: bool,
 }
 
 impl Flags {
-    /// `--generate` and `--force` as given, for a generator's tests.
+    /// `--force` alone, for a generator's tests.
     #[cfg(test)]
-    pub(crate) fn with(generate: bool, force: bool) -> Self {
+    pub(crate) fn forced() -> Self {
         Self {
-            generate,
-            force,
+            force: true,
             ..Self::default()
         }
     }
@@ -94,14 +134,10 @@ impl Flags {
 
     /// Fails for a command that reads no model, when the flags name or read one.
     pub(super) fn without_model(&self, command: &str) -> Result<(), String> {
-        let given: Vec<&str> = [
-            (self.model.is_some(), "--model"),
-            (self.path.is_some(), "--path"),
-            (self.generate, "--generate"),
-        ]
-        .into_iter()
-        .filter_map(|(given, flag)| given.then_some(flag))
-        .collect();
+        let given: Vec<&str> = [(self.model.is_some(), "--model"), (self.path.is_some(), "--path")]
+            .into_iter()
+            .filter_map(|(given, flag)| given.then_some(flag))
+            .collect();
         match given.as_slice() {
             [] => Ok(()),
             flags => Err(format!(

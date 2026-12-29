@@ -3,8 +3,11 @@ use std::any::Any;
 use schemars::Schema;
 use serde_json::{Map, Value};
 
+use super::expr::fields_read;
 use super::field::FieldAbility;
+use super::save_button::SaveButtonSpec;
 use super::{Field, FieldAccess, StepSpec, format_items, json_schema};
+use crate::accounts::current_password::takes_password;
 use crate::action::form_action::FormActionEntry;
 #[cfg(feature = "dev-mcp")]
 use crate::dev_mcp::{ComponentAbility, Decides};
@@ -38,13 +41,18 @@ pub trait FormComponentSpec: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// When the component shows, and each one that a layout holds, of those that aren't fields.
+    fn visibilities(&self) -> Vec<&Visibility> {
+        Vec::new()
+    }
+
     /// The form actions the component shows: a field's, a row's of [`FormActions`](super::FormActions), or a layout's.
     fn form_actions(&self) -> Vec<&FormActionEntry> {
         Vec::new()
     }
 
     /// The `visible_for` of each layout in the component, the component itself included, with the
-    /// fields that it hides from the users it denies.
+    /// fields and the entries that it hides from the users it denies.
     fn restrictions(&self) -> Vec<Restriction<'_>> {
         Vec::new()
     }
@@ -55,11 +63,12 @@ pub trait FormComponentSpec: Send + Sync + 'static {
     }
 }
 
-/// A layout's `visible_for`, with the fields that it hides from the users it denies, which
-/// [`FormComponentSpec::restrictions`] gives.
+/// A layout's `visible_for`, with the fields and the entries that it hides from the users it denies,
+/// which [`FormComponentSpec::restrictions`] gives.
 pub struct Restriction<'a> {
     pub(crate) ability: &'a FieldAbility,
     pub(crate) fields: Vec<&'a Field>,
+    pub(crate) entries: Vec<&'a dyn EntrySpec>,
 }
 
 impl std::fmt::Debug for Restriction<'_> {
@@ -76,6 +85,7 @@ pub struct FormSpec {
     pub(super) table_of_contents: bool,
     pub(super) components: Vec<Box<dyn FormComponentSpec>>,
     pub(super) disabled_when: Option<schema::Expr>,
+    pub(super) save_buttons: Vec<SaveButtonSpec>,
 }
 
 impl std::fmt::Debug for FormSpec {
@@ -114,12 +124,31 @@ impl FormSpec {
         self.components.iter().flat_map(|component| component.form_actions())
     }
 
+    /// Every name that the form's fields and other components read, each with the field that reads it.
+    pub(crate) fn names_read(&self) -> impl Iterator<Item = (Option<&'static str>, &str)> {
+        let fields = self
+            .fields()
+            .flat_map(|field| field.names_read().into_iter().map(|name| (Some(field.name()), name)));
+        let others = self.components.iter().flat_map(|component| component.visibilities());
+        fields.chain(others.flat_map(|visibility| {
+            let mut names = Vec::new();
+            for expr in [&visibility.visible_when, &visibility.hidden_when]
+                .into_iter()
+                .flatten()
+            {
+                fields_read(expr, &mut names);
+            }
+            names.into_iter().map(|name| (None, name))
+        }))
+    }
+
     pub(crate) fn steps(&self) -> impl Iterator<Item = &StepSpec> {
         self.components.iter().flat_map(|component| component.steps())
     }
 
     /// What the entries shown on `operation`'s page show of `record`: their values, which the page
-    /// receives in the record, and their URLs. `attributes` is the record as its model serializes it.
+    /// receives in the record, and their URLs, without those of the layouts that `access` denies.
+    /// `attributes` is the record as its model serializes it.
     ///
     /// # Errors
     ///
@@ -129,9 +158,26 @@ impl FormSpec {
         operation: Operation,
         record: &ErasedRecord<'_>,
         attributes: &Map<String, Value>,
+        access: &FieldAccess,
     ) -> laravel::Result<schema::EntryStates> {
         let entries = self.components.iter().flat_map(|component| component.entries());
-        entry_states(entries, operation, record, attributes, &InfolistAccess::default())
+        let access = InfolistAccess::hiding(access.entries.clone());
+        entry_states(entries, operation, record, attributes, &access)
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &dyn EntrySpec> {
+        self.components.iter().flat_map(|component| component.entries())
+    }
+
+    /// Whether the `visible_for` of a layout of the field or the entry `name` keeps it from some users.
+    pub(crate) fn is_restricted(&self, name: &str) -> bool {
+        self.components
+            .iter()
+            .flat_map(|component| component.restrictions())
+            .any(|layout| {
+                layout.fields.iter().any(|field| field.name() == name)
+                    || layout.entries.iter().any(|entry| entry.base().name() == name)
+            })
     }
 
     pub(crate) fn entry_names(&self) -> impl Iterator<Item = &'static str> {
@@ -204,27 +250,91 @@ impl FormSpec {
 
     /// What `user` may do with the fields, by the policy methods of their `visible_for` and
     /// `editable_for` called with `user`, and the values their `default_with` starts `user`'s create
-    /// page with.
+    /// page with. A field that asks for a password which the panel doesn't take of `user` is hidden from
+    /// them, and a write that requires it asks for a confirmation.
     pub async fn access<U: Send + Sync + 'static>(&self, user: &U) -> laravel::Result<FieldAccess> {
-        self.access_of(user).await
+        let mut access = self.field_access(user).await?;
+        self.start_for(user, &mut access).await?;
+        Ok(access)
+    }
+
+    /// [`access`](Self::access) without the values that the create page starts with, for a request that neither shows
+    /// the form nor creates a record: a default may ask the database.
+    pub(crate) async fn field_access<U: Send + Sync + 'static>(&self, user: &U) -> laravel::Result<FieldAccess> {
+        let mut access = self.access_of(Some(user)).await?;
+        let asked: Vec<&'static str> = self
+            .fields()
+            .filter(|field| field.is_current_password() && !access.is_hidden(field.name()))
+            .map(|field| field.name())
+            .collect();
+        if !asked.is_empty() && !takes_password(user).await {
+            for field in asked {
+                access.confirm(field);
+            }
+        }
+        Ok(access)
+    }
+
+    /// What a guest may see of the fields on a View page, by the policy methods of their `visible_for` called with no
+    /// user: a guest edits nothing, so no field takes a default or disables an option.
+    pub async fn guest_access(&self) -> laravel::Result<FieldAccess> {
+        self.access_of(None).await
+    }
+
+    /// Gives `access` the values that the create page starts with for `user`, in the fields that it shows them.
+    // Boxed, since an item's form starts its own items too.
+    pub(crate) fn start_for<'a>(
+        &'a self,
+        user: &'a (dyn Any + Send + Sync),
+        access: &'a mut FieldAccess,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for field in self.fields() {
+                if access.is_hidden(field.name()) {
+                    continue;
+                }
+                if let Some(default) = field.hydrated_default(user).await? {
+                    access.defaults.insert(field.name(), default);
+                }
+                if let Some(items) = field.items() {
+                    items.start_for(field, user, access).await?;
+                }
+            }
+            Ok(())
+        })
     }
 
     // Boxed, since an item's form asks for its own items' access.
-    pub(crate) fn access_of<'a>(&'a self, user: &'a (dyn Any + Send + Sync)) -> BoxFuture<'a, FieldAccess> {
-        Box::pin(self.field_access(user))
+    pub(crate) fn access_of<'a>(&'a self, user: Option<&'a (dyn Any + Send + Sync)>) -> BoxFuture<'a, FieldAccess> {
+        Box::pin(self.asked_access(user))
     }
 
-    async fn field_access(&self, user: &(dyn Any + Send + Sync)) -> laravel::Result<FieldAccess> {
+    async fn asked_access(&self, user: Option<&(dyn Any + Send + Sync)>) -> laravel::Result<FieldAccess> {
         let mut access = FieldAccess::default();
+        let buttons: Vec<Restriction<'_>> = self
+            .save_buttons
+            .iter()
+            .filter_map(|button| button.visible_ability())
+            .map(|ability| Restriction {
+                ability,
+                fields: Vec::new(),
+                entries: Vec::new(),
+            })
+            .collect();
         let restrictions = self.components.iter().flat_map(|component| component.restrictions());
-        for (position, restriction) in restrictions.enumerate() {
-            if restriction.ability.allows(Some(user)).await? {
+        for (position, restriction) in restrictions.chain(buttons).enumerate() {
+            if restriction.ability.allows(user).await? {
                 continue;
             }
             access.denied.push((position, restriction.ability.clone()));
             for field in restriction.fields {
-                if !access.hidden.contains(&field.name()) {
-                    access.hidden.push(field.name());
+                access.hide(field.name());
+            }
+            for entry in restriction.entries {
+                let name = entry.base().name();
+                access.entries.hide(name);
+                if !self.fields().any(|field| field.name() == name) {
+                    access.entry_values.push(name);
                 }
             }
         }
@@ -233,20 +343,31 @@ impl FormSpec {
                 continue;
             }
             if !field.is_visible_for(user).await? {
-                access.hidden.push(field.name());
+                access.hide(field.name());
                 continue;
             }
             if !field.is_editable_by(user).await? {
                 access.read_only.push(field.name());
             }
-            if let Some(default) = field.hydrated_default(user)? {
-                access.defaults.insert(field.name(), default);
+            if !field.takes_new_tags_of(user).await? {
+                access.refuse_new_tags(field.name());
             }
-            if let Some(disabled) = field.disabled_options_for(user) {
-                access.disable_options(field.name(), disabled);
+            if let Some(user) = user {
+                if let Some(disabled) = field.disabled_options_for(user) {
+                    access.disable_options(field.name(), disabled);
+                }
+                if let Some(props) = field.request_props().await? {
+                    access.give_props(field.name(), props);
+                }
             }
             if let Some(items) = field.items() {
                 items.access(field, user, &mut access).await?;
+            }
+        }
+        let entries = self.components.iter().flat_map(|component| component.entries());
+        for entry in entries {
+            if entry.max_column().is_some_and(|column| access.is_hidden(column)) {
+                access.hide_max_value(entry.base().name());
             }
         }
         Ok(access)
@@ -265,6 +386,9 @@ impl FormSpec {
             for action in component.form_actions() {
                 list.record(action.ability(), action.decider());
             }
+        }
+        for button in &self.save_buttons {
+            list.field(button.visible_ability());
         }
         for field in self.fields() {
             for ability in field.own_abilities() {
@@ -327,6 +451,11 @@ impl FormSpec {
             table_of_contents: self.table_of_contents,
             locked: false,
             locales: self.has_translatable().then(super::translatable::current).flatten(),
+            save_buttons: self
+                .save_buttons
+                .iter()
+                .filter_map(|button| button.to_schema(self, access))
+                .collect(),
             components: self
                 .components
                 .iter()
@@ -353,6 +482,32 @@ pub(crate) fn format_states<'a>(
         }
     }
     Ok(())
+}
+
+/// `fields` with one for each column: of two that write it, each on a page of its own, the one that `operation`'s page
+/// shows.
+pub(crate) fn fields_of_page<'a>(fields: impl IntoIterator<Item = &'a Field>, operation: Operation) -> Vec<&'a Field> {
+    let mut chosen: Vec<&Field> = Vec::new();
+    for field in fields {
+        match chosen.iter_mut().find(|other| other.name() == field.name()) {
+            Some(other) if other.is_hidden_on(operation) => *other = field,
+            Some(_) => {}
+            None => chosen.push(field),
+        }
+    }
+    chosen
+}
+
+/// The first field of `fields` on the column `name`: of two, the one that `operation`'s page shows.
+pub(crate) fn field_of_page<'a>(
+    fields: impl IntoIterator<Item = &'a Field>,
+    name: &str,
+    operation: Operation,
+) -> Option<&'a Field> {
+    fields
+        .into_iter()
+        .filter(|field| field.name() == name)
+        .min_by_key(|field| field.is_hidden_on(operation))
 }
 
 pub(crate) fn fields_json_schema<'a>(

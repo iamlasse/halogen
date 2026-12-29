@@ -1,34 +1,35 @@
 use halogen::action::{self, EditAction};
-use halogen::custom::{CustomColumn, CustomEntry, CustomField};
-use halogen::entries::{ImageEntry, Infolist, KeyValueEntry, RepeatableEntry, TextEntry};
+use halogen::ai::AiAccess;
+use halogen::entries::{ImageEntry, Infolist, KeyValueEntry, RepeatableEntry, SparklineEntry, TextEntry};
 use halogen::form::{
     Autocapitalize, Autocomplete, Fieldset, FileUpload, FileVisibility, Form, FormActions, FusedGroup, KeyValue,
-    PanelLayout, TextInput, ToggleButtons,
+    PanelLayout, PhoneFormat, PhoneInput, Select, TextInput, ToggleButtons,
 };
 use halogen::relation_manager::{RelationManager, RelationManagers};
-use halogen::schema::Alignment;
 use halogen::table::{
-    CollapsiblePanel, ContainerSize, FontWeight, ImageColumn, Responsive, Split, Stack, Table, TextColumn,
+    CollapsiblePanel, ContainerSize, FontWeight, ImageColumn, Responsive, Split, Stack, Sum, Table, TextColumn,
 };
-use halogen::widgets::{WidgetPage, Widgets};
-use halogen::{HasIcon, HasOptions, Icon, ability};
+use halogen::widgets::{Interval, WidgetPage, Widgets};
+use halogen::{HasOptions, Icon, ability};
+use halogen_maps::Coordinates;
 
 use crate::admin::actions::{LocateOnMap, ScheduleMeetup, meetups_nearby};
-use crate::admin::components::{LocationColumn, LocationEntry, LocationProps, MapPicker, MapPickerProps};
 use crate::admin::navigation::Desk;
-use crate::admin::newsroom::Newsroom;
 use crate::admin::relation_managers::MeetupsRelationManager;
 use crate::admin::widgets::VenueActivity;
 use crate::models::{Amenity, Meetup, User, Venue, VenuePolicy};
+
+/// The countries where the magazine runs its meetups.
+const COUNTRIES: [&str; 3] = ["VN", "SG", "TH"];
 
 /// The places where the magazine holds its meetups, whose View page tells organisers the logistics
 /// of the night.
 #[halogen::resource(
     model = Venue,
     policy = VenuePolicy,
-    model_label = Newsroom::VenuesModel,
-    plural_model_label = Newsroom::VenuesPlural,
-    navigation_label = Newsroom::VenuesNavigation,
+    model_label = "venue",
+    plural_model_label = "venues",
+    navigation_label = "Venues",
     without_tenant_scope,
     navigation_icon = Icon::MapPin,
     navigation_group = Desk::Events,
@@ -39,24 +40,25 @@ use crate::models::{Amenity, Meetup, User, Venue, VenuePolicy};
 impl halogen::ResourceHooks for VenueResource {
     fn form(form: Form<Venue>) -> Form<Venue> {
         form.columns(2).components((
-            TextInput::new(Venue::name).required().max_length(255),
+            TextInput::new(Venue::name).required().max_length(255).column_span(1),
             TextInput::new(Venue::capacity)
                 .required()
                 .min_value(1)
-                .suffix(Newsroom::VenuesSeats),
+                .suffix("seats")
+                .column_span(1),
             // A heading over the address rather than a second box in the form's card.
-            Fieldset::new(Newsroom::VenuesAddress)
+            Fieldset::new("Address")
                 .without_border()
                 .columns(2)
                 .column_span_full()
                 .schema((
                     TextInput::new(Venue::address)
-                        .label(Newsroom::VenuesStreet)
+                        .label("Street")
                         .required()
                         .max_length(255)
                         .column_span_full(),
                     // Read together on an envelope, so they share one control: the postcode, then the city.
-                    FusedGroup::new(Newsroom::VenuesPostalCodeAndCity).columns(3).schema((
+                    FusedGroup::new("Postal code and city").columns(3).schema((
                         // Vietnamese and Singaporean postcodes are six digits, and Thai ones five. The token lets
                         // the browser's contact AutoFill fill the postcode itself.
                         TextInput::new(Venue::postal_code)
@@ -73,39 +75,41 @@ impl halogen::ResourceHooks for VenueResource {
                             .autocomplete(Autocomplete::AddressLevel2)
                             .column_span(2),
                     )),
-                    // The Forge runs meetups in three countries.
-                    TextInput::new(Venue::country_code)
-                        .label(Newsroom::VenuesCountry)
-                        .required()
-                        .alpha()
-                        .length(2)
-                        .one_of(["VN", "SG", "TH"])
-                        .helper_text(Newsroom::VenuesCountryHelp),
+                    Select::country(Venue::country_code)
+                        .label("Country")
+                        .only(COUNTRIES)
+                        .required(),
                     // Fills the map's pin below from the address, which organisers then adjust by hand.
                     FormActions::new().add::<LocateOnMap>(),
                 )),
-            // Organisers paste the venue's number into their phones on the night.
-            TextInput::new(Venue::phone).tel().max_length(30).copyable(),
+            // The venue's own number, which the browser would fill with the organiser's.
+            PhoneInput::new(Venue::phone)
+                .default_country("VN")
+                .only(COUNTRIES)
+                .autocomplete(Autocomplete::Off)
+                .column_span(1),
             TextInput::new(Venue::website)
                 .url()
                 .prefix_icon(Icon::Globe)
-                .max_length(255),
+                .max_length(255)
+                .column_span(1),
             // The organisers know the amenities by their icons, and each one names itself on hover.
             ToggleButtons::new(Venue::amenities)
-                .options(Amenity::options())
-                .icons(Amenity::icons())
+                .enum_options()
+                .enum_icons()
                 .tooltips(Amenity::options())
                 .hidden_button_labels()
                 .multiple()
                 .column_span_full(),
-            // The door code and the Wi-Fi are the community team's, who open the venue on the night.
+            // The door code and the Wi-Fi are the community team's, who open the venue on the night and read the
+            // details in the order that they set, the door code first.
             KeyValue::new(Venue::details)
                 .visible_for(ability!(VenuePolicy::view_details))
-                .key_label(Newsroom::VenuesDetail)
-                .value_label(Newsroom::VenuesValue)
-                .key_placeholder(Newsroom::VenuesDoorCode)
+                .key_label("Detail")
+                .value_label("Value")
+                .key_placeholder("Door code")
                 .value_placeholder("2468#")
-                .helper_text(Newsroom::VenuesDetailsHelp)
+                .helper_text("For example, door code, Wi-Fi, contact")
                 .column_span_full(),
             // The first photo leads on the website, whose gallery shows ten at most.
             FileUpload::new(Venue::photos)
@@ -117,63 +121,65 @@ impl halogen::ResourceHooks for VenueResource {
                 .panel_layout(PanelLayout::Grid)
                 .append_files()
                 .column_span_full(),
-            MapPicker::new(Venue::location, MapPickerProps::at([21.0285, 105.8542], 12)).column_span_full(),
+            // Most of the venues are in Hanoi.
+            Coordinates::new(Venue::latitude, Venue::longitude)
+                .center(21.0285, 105.8542)
+                .picker()
+                .column_span_full(),
         ))
     }
 
     fn infolist(infolist: Infolist<Venue>) -> Infolist<Venue> {
-        // The address beside the capacity, and the city beside the phone: an entry spans both columns
+        // The address beside the capacity, and the city beside its country: an entry spans both columns
         // unless it takes one.
         infolist.columns(2).components((
-            TextEntry::new(Venue::address)
-                .inline_label()
-                .icon(Icon::MapPin)
-                .column_span(1),
-            TextEntry::new(Venue::capacity)
-                .inline_label()
-                .numeric(0)
-                .suffix(Newsroom::VenuesSeatsSuffix)
-                .alignment(Alignment::End)
-                .column_span(1),
-            TextEntry::new(Venue::city).column_span(1),
+            TextEntry::new(Venue::address).icon(Icon::MapPin),
+            TextEntry::new(Venue::capacity).numeric(0).suffix(" seats"),
+            TextEntry::new(Venue::city),
+            TextEntry::new(Venue::country_code).label("Country").country_name(),
+            // Organisers call the venue from their phones on the night, or paste its number into a message.
             TextEntry::new(Venue::phone)
-                .placeholder(Newsroom::VenuesNoPhone)
-                .column_span(1),
+                .phone(PhoneFormat::International)
+                .copyable()
+                .placeholder("No phone"),
             ImageEntry::new(Venue::photos)
-                .alt(Newsroom::VenuesPhoto)
+                .alt("Photo of the venue")
                 .disk("public")
+                .openable()
                 .stacked()
                 .limit(4)
                 .size(96)
-                .placeholder(Newsroom::VenuesNoPhotos)
+                .placeholder("No photos")
                 .column_span_full(),
             KeyValueEntry::new(Venue::details)
                 .visible_for(ability!(VenuePolicy::view_details))
-                .key_label(Newsroom::VenuesDetail)
-                .value_label(Newsroom::VenuesValue)
+                .key_label("Detail")
+                .value_label("Value")
                 .column_span_full(),
-            LocationEntry::new(Venue::location, LocationProps::at(16)).column_span_full(),
-            TextEntry::count(Venue::meetups)
-                .label(Newsroom::VenuesMeetupsBooked)
-                .numeric(0)
-                .column_span(1),
+            Coordinates::new(Venue::latitude, Venue::longitude)
+                .entry("place")
+                .column_span_full(),
+            TextEntry::count(Venue::meetups).label("Meetups booked").numeric(0),
+            // The months when it is busy, which an organizer plans around.
+            SparklineEntry::trend(Venue::meetups, Meetup::starts_at)
+                .per(Interval::Month)
+                .last(12)
+                .label("Meetups per month"),
             RepeatableEntry::relationship(Venue::meetups)
-                .label(Newsroom::VenuesMeetups)
-                .placeholder(Newsroom::VenuesNoMeetups)
+                .label("Meetups")
+                .placeholder("No meetups yet")
                 .grid(2)
                 .schema((
                     TextEntry::new(Meetup::title).hidden_label(),
-                    TextEntry::new(Meetup::starts_at)
-                        .label(Newsroom::VenuesStarts)
-                        .date_time(),
+                    TextEntry::new(Meetup::starts_at).label("Starts").date_time(),
                     TextEntry::new(Meetup::ends_at)
-                        .label(Newsroom::VenuesEnds)
+                        .label("Ends")
                         .time()
-                        .placeholder(Newsroom::VenuesOpenEnd),
+                        .placeholder("Open end"),
                     TextEntry::new(Meetup::price)
-                        .label(Newsroom::VenuesEntry)
+                        .label("Entry")
                         .money("VND")
-                        .placeholder(Newsroom::VenuesFree),
+                        .placeholder("Free"),
                 ))
                 .column_span_full(),
         ))
@@ -182,8 +188,10 @@ impl halogen::ResourceHooks for VenueResource {
     fn table(table: Table<Venue>) -> Table<Venue> {
         table
             .columns_layout((
+                // An organiser looks around the rooms of several venues without leaving the list.
                 ImageColumn::new(Venue::photos)
-                    .decorative()
+                    .alt("Photo of the venue")
+                    .openable()
                     .disk("public")
                     .visibility(FileVisibility::Public)
                     .stacked()
@@ -196,13 +204,16 @@ impl halogen::ResourceHooks for VenueResource {
                             .searchable(),
                         TextColumn::new(Venue::city).sortable().searchable(),
                     )),
+                    // An organiser who searches a city reads how many seats its venues hold together.
                     TextColumn::new(Venue::capacity)
                         .numeric(0)
-                        .suffix(Newsroom::VenuesSeatsSuffix)
-                        .sortable(),
+                        .suffix(" seats")
+                        .sortable()
+                        .summarize(Sum::new()),
                 ))
                 .from(ContainerSize::Xs),
-                CollapsiblePanel::new((LocationColumn::new(Venue::location, LocationProps::at(15)),)).collapsed(),
+                CollapsiblePanel::new([Coordinates::new(Venue::latitude, Venue::longitude).column("place")])
+                    .collapsed(),
             ))
             .content_grid(
                 Responsive::new(1)
@@ -231,27 +242,31 @@ impl halogen::ResourceHooks for VenueResource {
     fn relation_managers(managers: RelationManagers<Self>) -> RelationManagers<Self> {
         managers.add_with::<MeetupsRelationManager>(RelationManager::eager)
     }
+
+    fn ai() -> AiAccess<Self> {
+        AiAccess::read()
+    }
 }
 
 /// The form that books a venue from a meetup's venue select: what the night needs, its name, seats
 /// and address. Its photos, amenities and door code wait for the venue's own page.
 pub(super) fn booking_form(form: Form<Venue>) -> Form<Venue> {
     form.columns(2).components((
-        TextInput::new(Venue::name).required().max_length(255),
+        TextInput::new(Venue::name).required().max_length(255).column_span(1),
         TextInput::new(Venue::capacity)
             .required()
             .min_value(1)
-            .suffix(Newsroom::VenuesSeats),
+            .suffix("seats")
+            .column_span(1),
         TextInput::new(Venue::address)
             .required()
             .max_length(255)
             .column_span_full(),
-        TextInput::new(Venue::city).required().max_length(100),
-        TextInput::new(Venue::country_code)
-            .label(Newsroom::VenuesCountry)
+        TextInput::new(Venue::city).required().max_length(100).column_span(1),
+        Select::country(Venue::country_code)
+            .label("Country")
+            .only(COUNTRIES)
             .required()
-            .alpha()
-            .length(2)
-            .one_of(["VN", "SG", "TH"]),
+            .column_span(1),
     ))
 }

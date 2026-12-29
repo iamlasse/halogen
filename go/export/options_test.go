@@ -8,6 +8,7 @@ import (
 
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/langtest"
 )
 
 type article struct {
@@ -22,6 +23,10 @@ type loudness struct {
 
 type length struct {
 	Words int `json:"words"`
+}
+
+type signature struct {
+	Password string `json:"password"`
 }
 
 func (l loudness) of(text string) string {
@@ -69,6 +74,26 @@ func TestAColumnReadsTheOptionsThatTheUserChose(t *testing.T) {
 	}
 }
 
+func TestAColumnsAffixesReadInTheExportsLocale(t *testing.T) {
+	words := langtest.Words{"by ": "của "}
+	exporter, err := exporterOf(t, func(a *article) *Exporter {
+		return New(NewColumn(&a.Title).Prefix("by ").Suffix("."))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for locale, want := range map[string]string{"en": "by Hello.", "vi": "của Hello."} {
+		ctx := words.In(t, locale)
+		cells, err := exporter.Sheet(nil, []string{""}, nil).Reader(ctx, &bind.Table{}, nil, nil).Cells(ctx, &article{Title: "Hello"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cells[0].Text != want {
+			t.Errorf("the %s file holds %q, not %q", locale, cells[0].Text, want)
+		}
+	}
+}
+
 func TestAnExportRefusesAColumnWhoseOptionsItDoesntAskFor(t *testing.T) {
 	reads := func(a *article) *Exporter {
 		return New(NewColumn(&a.Title).FormatOptionsFunc(func(_ context.Context, title any, options loudness) string { return options.of(title.(string)) }))
@@ -77,6 +102,11 @@ func TestAnExportRefusesAColumnWhoseOptionsItDoesntAskFor(t *testing.T) {
 		"the export's title column reads export.loudness, which the dialog doesn't ask for: add its fields with Options": reads,
 		"the export's title column reads export.loudness, but the dialog's Options ask for export.length": func(a *article) *Exporter {
 			return reads(a).Options(func(in *length) []form.Component { return []form.Component{form.NewTextInput(&in.Words)} })
+		},
+		"its options' password field takes the current password, which a queue doesn't keep": func(a *article) *Exporter {
+			return New(NewColumn(&a.Title)).Options(func(in *signature) []form.Component {
+				return []form.Component{form.NewTextInput(&in.Password).Password().CurrentPassword()}
+			})
 		},
 	} {
 		if _, err := exporterOf(t, build); err == nil || !strings.Contains(err.Error(), want) {

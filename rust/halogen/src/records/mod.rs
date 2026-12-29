@@ -14,6 +14,7 @@
 //!
 //! A refusal is a [`ResourceError`], which `?` turns into the response that a page gives.
 
+mod card;
 mod error;
 mod query;
 pub(crate) mod schema;
@@ -30,33 +31,38 @@ use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub(crate) use self::card::{CARD_ROWS, told_record};
 pub use self::error::{ResourceError, StaleRecord};
 pub use self::query::ListQuery;
-pub(crate) use self::query::page_size;
-use self::query::table_query;
+use self::query::{is_blank, refuse_value, table_query};
 pub use self::schema::{ActionTarget, ExposedAction, ExposedField, ExposedSchema};
 pub(crate) use self::schema::{DescribedRecords, ExposedActions, exposed_schema};
 use self::shape::{
-    KeptOut, column_labels, entry_labels, field_labels, shaped, shows_relation, text, with_every_column, withheld_title,
+    column_labels, entry_labels, field_labels, labelled, shaped, text, with_every_column, withheld_title,
 };
+use crate::action::run::RunInput;
 use crate::action::{
     ActionName, ActionResult, BulkCheck, BulkOutcome, DeleteAction, MAX_QUEUED_RECORDS, QueuedRun, Selection,
     version_text,
 };
 use crate::broadcast::gathered;
 use crate::entries::infolist::InfolistSpec;
+use crate::entries::reading_paths;
 use crate::events::FieldChange;
+use crate::form::item_passwords::ItemPasswords;
 use crate::http::precognition::{self, Precognition};
+use crate::offered;
 use crate::panel::AnyPanel;
+use crate::resource::decisions::ReadRecord;
 use crate::resource::engine::aggregates::{Aggregated, Aggregation};
 use crate::resource::pages::refuse_read_only;
-use crate::resource::withheld::Withheld;
+use crate::resource::unseen::{Unseen, shows_relation};
 use crate::resource::{
-    Exposure, Narrowing, Preview, RecordAbility, RunsOn, SchemaAnswer, TableQuery, Update, Write, WriteKind,
+    Exposure, Narrowing, PageReader, Preview, ProgramReader, RecordAbility, RunsOn, SavedRecord, SchemaAnswer, Seen,
+    TableQuery, UnreadQuery, Update, Write, WriteKind,
 };
 use crate::schema::props::{ColumnSummaries, RecordGroup, TableSummaries};
-use crate::schema::{CardRole, EditSuggestion, EditSuggestions, RECORD_TITLE};
-use crate::table::PaginationMode;
+use crate::schema::{CardRole, EditSuggestion, EditSuggestions, PEEKS, ProposalInput, RECORD_TITLE};
 use crate::table::spec::TableSpec;
 use crate::{PanelUser, Resource, ResourcePage};
 
@@ -82,9 +88,8 @@ pub(crate) enum Interface {
 
 impl Interface {
     pub(crate) fn exposure<U>(self, resource: &dyn Resource<U>) -> &Exposure {
-        static WHOLE: Exposure = Exposure::whole();
         match self {
-            Self::Program => &WHOLE,
+            Self::Program => resource.schema().program_access(),
             Self::Ai => resource.schema().ai_access(),
             Self::Api => resource.schema().api_access(),
         }
@@ -132,9 +137,10 @@ impl<U: PanelUser> fmt::Debug for UserRecords<'_, U> {
 pub struct RecordList {
     /// The page's records, in the list's order.
     pub records: Vec<ListedRecord>,
-    /// How many records match, of a list that counts them.
+    /// How many records match, however the list pages them. None for a store that doesn't count its records.
     pub count: Option<u64>,
-    /// Whether more records match than `count`, the most that the list counts up to.
+    /// Whether more records match than `count`: the most that the list counts up to, or 10,000 where its pages
+    /// count none.
     pub is_count_capped: bool,
     /// The [`cursor`](ListQuery::cursor) of the next page, which lasts an hour, or none on the last.
     pub next: Option<String>,
@@ -201,6 +207,7 @@ pub struct WrittenRecord {
 
 /// What [`UserRecords::run`] runs an action on.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum RunTarget {
     /// One record.
     Record {
@@ -222,13 +229,16 @@ pub enum RunTarget {
 
 /// The records of a bulk action's run.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum RecordSelection {
     /// Those of these route keys.
     Keys(Vec<String>),
     /// Every record that the list matches, as a [`ListQuery`] narrows it.
     All {
-        /// A tab of the list, or one of its lenses, by name.
-        read: Option<String>,
+        /// A tab of the list, by name.
+        tab: Option<String>,
+        /// A lens of the resource, by name, in place of a tab.
+        lens: Option<String>,
         /// Words that each record matches.
         search: Option<String>,
         /// The filters' values, by name.
@@ -264,6 +274,17 @@ pub(crate) struct PaginatedRecords {
     pub(crate) page: Value,
     pub(crate) groups: Option<Vec<RecordGroup>>,
     pub(crate) summaries: Option<TableSummaries>,
+}
+
+// What a list offers, with the query that a client asks of it.
+struct Asked {
+    schema: ExposedSchema,
+    query: TableQuery,
+}
+
+pub(crate) struct DescribedRecord {
+    pub(crate) title: String,
+    pub(crate) description: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,17 +349,39 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
             .exposed_schema(self.user, self.exposure())
             .await?;
         for action in &mut described.actions {
-            if let Some(key) = crate::action::builtin_label_key(&action.name) {
+            if let Some(key) = crate::action::builtin_label_key(&action.name, &action.label) {
                 action.label = self.panel.trans(key, &[]);
             }
         }
         Ok(described)
     }
 
-    // Takes the name of a lens out of `read`, since none of the resource's tabs are the lens's.
-    fn lens(&self, read: &mut Option<String>) -> Option<Arc<dyn Resource<U>>> {
-        let lens = read.as_deref().and_then(|name| self.resource().lens(name))?;
-        *read = None;
+    // The lens that `request` reads, if any, what its list or else the resource's offers, and the query. What that list
+    // doesn't offer is invalid.
+    async fn asked(&self, mut request: ListQuery) -> laravel::Result<(Option<Arc<dyn Resource<U>>>, Asked)> {
+        let lens = self.lens(&mut request);
+        let list = self.over(lens.as_ref());
+        let schema = list.described().await?;
+        let resource = list.resource();
+        let lenses: Vec<&str> = resource.navigation().lenses().iter().map(|lens| lens.name()).collect();
+        let (query, mut invalid) = table_query(&schema, &resource.schema().declared().table.tabs, &lenses, request);
+        if !query.filters.is_empty() {
+            for name in resource.reads().unread_filters(self.user, &query).await? {
+                refuse_value(&mut invalid, &schema, &name);
+            }
+        }
+        if !invalid.is_empty() {
+            return Err(invalid.into());
+        }
+        Ok((lens, Asked { schema, query }))
+    }
+
+    // The lens that `request` names, taken out of it. One that the resource lacks, or that comes with a tab, stays for
+    // `table_query` to refuse.
+    fn lens(&self, request: &mut ListQuery) -> Option<Arc<dyn Resource<U>>> {
+        let named = request.lens.as_deref().filter(|_| request.tab.is_none());
+        let lens = named.and_then(|name| self.resource().lens(name))?;
+        request.lens = None;
         Some(lens)
     }
 
@@ -359,14 +402,13 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
 
     async fn listed(&self, mut request: ListQuery) -> laravel::Result<RecordList> {
         let Some(cursor) = request.cursor.take() else {
-            let lens = self.lens(&mut request.read);
-            let list = self.over(lens.as_ref());
-            let (schema, summaries) = (list.described().await?, request.summaries);
-            let query = table_query(&schema, &list.resource().schema().declared().table, request)?;
-            return list.read_page(schema, query, summaries).await;
+            let summaries = request.summaries;
+            let (lens, asked) = self.asked(request).await?;
+            return self.over(lens.as_ref()).read_page(asked, summaries).await;
         };
         let asks = request.search.is_some()
-            || request.read.is_some()
+            || request.tab.is_some()
+            || request.lens.is_some()
             || !request.filters.is_empty()
             || request.sort.is_some()
             || request.group.is_some()
@@ -376,27 +418,28 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                 .with("cursor", "A cursor reads on the list it came from: send it alone.")
                 .into());
         }
-        let mut cursor = self.read_cursor(&cursor)?;
-        let lens = self.lens(&mut cursor.lens);
+        let cursor = self.read_cursor(&cursor)?;
+        let lens = cursor.lens.as_deref().and_then(|name| self.resource().lens(name));
         let list = self.over(lens.as_ref());
-        list.read_page(list.described().await?, cursor.query, request.summaries)
-            .await
+        let asked = Asked {
+            schema: list.described().await?,
+            query: cursor.query,
+        };
+        list.read_page(asked, request.summaries).await
     }
 
-    async fn read_page(
-        &self,
-        schema: ExposedSchema,
-        query: TableQuery,
-        summaries: bool,
-    ) -> laravel::Result<RecordList> {
+    async fn read_page(&self, asked: Asked, summaries: bool) -> laravel::Result<RecordList> {
+        let Asked { schema, query } = asked;
         let kept_out = self.kept_out();
-        let narrowing = Narrowing::of_client(self.interface, kept_out.fields.to_vec(), MAX_PER_PAGE);
+        let withheld = self.exposure().excluded_fields().to_vec();
+        let narrowing = Narrowing::of_client(self.interface, withheld, MAX_PER_PAGE).counting();
         let narrowing = if summaries { narrowing.summarizing() } else { narrowing };
         let index = self
             .resource()
             .reads()
             .index(Some(self.user), query.clone(), narrowing)
             .await?;
+        let (count, is_count_capped) = index.matching(schema.count_limit);
         let summaries = if summaries {
             self.summaries(query.clone(), index.page_summaries).await?
         } else {
@@ -433,13 +476,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                 }
             })
             .collect();
-        let total = index.records.get("total").and_then(Value::as_u64);
-        let (count, is_count_capped) = match (schema.pagination, total, schema.count_limit) {
-            // Past its limit, the count tells only that more records match than the limit (D42).
-            (PaginationMode::Default, Some(total), Some(limit)) if total > limit => (Some(limit), true),
-            (PaginationMode::Default, total, _) => (total, false),
-            _ => (None, false),
-        };
+        let records = self.represented_rows(records).await?;
         let next = self
             .next_query(&index.records, query)
             .map(|query| self.cursor(query))
@@ -454,17 +491,14 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         })
     }
 
-    // What the list that `request` reads offers the user, with its lens when `read` names one. A query that the list
+    // What the list that `request` reads offers the user, or its lens. A query that the list
     // doesn't offer is invalid, as in `list`.
     pub(crate) async fn checked(
         &self,
-        mut request: ListQuery,
+        request: ListQuery,
     ) -> Result<(Option<Arc<dyn Resource<U>>>, ExposedSchema), ResourceError> {
-        let lens = self.lens(&mut request.read);
-        let list = self.over(lens.as_ref());
-        let schema = list.described().await?;
-        table_query(&schema, &list.resource().schema().declared().table, request)?;
-        Ok((lens, schema))
+        let (lens, asked) = self.asked(request).await?;
+        Ok((lens, asked.schema))
     }
 
     // What `aggregation` computes over the records that `request` matches, by the names of the columns that the list
@@ -472,35 +506,31 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
     // invalid, as in `list`.
     pub(crate) async fn aggregate(
         &self,
-        mut request: ListQuery,
+        request: ListQuery,
         aggregation: Aggregation,
     ) -> Result<Aggregated, ResourceError> {
-        let lens = self.lens(&mut request.read);
+        let (lens, asked) = self.asked(request).await?;
         let list = self.over(lens.as_ref());
-        let schema = list.described().await?;
-        let query = table_query(&schema, &list.resource().schema().declared().table, request)?;
-        let withheld = self.kept_out().fields.to_vec();
+        let withheld = self.exposure().excluded_fields().to_vec();
         Ok(list
             .resource()
             .reads()
-            .aggregate(self.user, query, aggregation, withheld)
+            .aggregate(self.user, asked.query, aggregation, withheld)
             .await?)
     }
 
     pub(crate) async fn paginated(
         &self,
-        mut request: ListQuery,
+        request: ListQuery,
         page: Option<u64>,
     ) -> Result<PaginatedRecords, ResourceError> {
-        let lens = self.lens(&mut request.read);
-        let list = self.over(lens.as_ref());
-        let schema = list.described().await?;
         let (summaries, cursor) = (request.summaries, request.cursor.clone());
+        let (lens, Asked { mut query, .. }) = self.asked(request).await?;
+        let list = self.over(lens.as_ref());
         let declared = list.resource().schema().declared();
-        let mut query = table_query(&schema, &declared.table, request)?;
         (query.page, query.cursor) = (page, cursor);
         let kept_out = self.kept_out();
-        let narrowing = Narrowing::of_client(self.interface, kept_out.fields.to_vec(), MAX_PER_PAGE);
+        let narrowing = Narrowing::of_client(self.interface, self.exposure().excluded_fields().to_vec(), MAX_PER_PAGE);
         let narrowing = if summaries { narrowing.summarizing() } else { narrowing };
         let index = list
             .resource()
@@ -559,14 +589,35 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
             .reads()
             .summaries(Some(self.user), query, withheld)
             .await?;
-        Ok(all.map(|all| TableSummaries { page, all }))
+        Ok((all.is_some() || page.is_some()).then_some(TableSummaries { page, all }))
+    }
+
+    // The rows of a list whose records read as a representation, each as it reads, without those that the user may list
+    // but not view.
+    async fn represented_rows(&self, records: Vec<ListedRecord>) -> laravel::Result<Vec<ListedRecord>> {
+        if self.exposure().representation.is_none() {
+            return Ok(records);
+        }
+        let keys: Vec<String> = records.iter().map(|record| record.key.clone()).collect();
+        let mut represented = self.represented(&keys, &self.withheld().await?).await?;
+        let kept_out = self.kept_out();
+        Ok(records
+            .into_iter()
+            .filter_map(|record| {
+                let attributes = represented.remove(&record.key)?;
+                Some(ListedRecord {
+                    attributes: shaped(attributes, &kept_out, &Map::new()),
+                    ..record
+                })
+            })
+            .collect())
     }
 
     // The page's records are read in one query, by their keys, rather than one each.
     async fn represented(
         &self,
         keys: &[String],
-        withheld: &Withheld,
+        withheld: &Unseen,
     ) -> laravel::Result<BTreeMap<String, Map<String, Value>>> {
         let records = self.resource().authorization().viewable(self.user, keys).await?;
         // A `visible_with` may read what the View page loads with its record, which the host's type never sees here.
@@ -596,7 +647,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         &self,
         record: &crate::ErasedRecord<'_>,
         viewed: Option<&crate::ErasedRecord<'_>>,
-        withheld: &Withheld,
+        withheld: &Unseen,
     ) -> laravel::Result<Option<Map<String, Value>>> {
         let Some(represented) = self.exposure().represent(record).transpose()? else {
             return Ok(None);
@@ -622,8 +673,8 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         Ok(Some(withheld.left_out_of(Value::Object(represented))))
     }
 
-    async fn withheld(&self) -> laravel::Result<Withheld> {
-        Withheld::of(self.panel, self.resource(), self.user).await
+    async fn withheld(&self) -> laravel::Result<Unseen> {
+        Unseen::of(self.panel, self.resource(), self.user).await
     }
 
     fn next_query(&self, records: &Value, mut query: TableQuery) -> Option<TableQuery> {
@@ -685,13 +736,8 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
             return self.read_represented(key).await;
         }
         let entries = self.panel.entry_resources(self.resource());
-        let record = self
-            .resource()
-            .reads()
-            .view_record(Some(self.user), key, &entries)
-            .await?;
-        let owner = record.model.record();
-        let labels = match (self.interface.labels_values(), &record.infolist) {
+        let seen = reading_paths(self.resource().reads().view_record(Some(self.user), key, &entries)).await?;
+        let labels = match (self.interface.labels_values(), seen.infolist()) {
             (false, _) => Map::new(),
             (true, Some(infolist)) => {
                 let schema = self.resource().schema();
@@ -706,25 +752,22 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
             }
             (true, None) => field_labels(&self.described().await?.fields),
         };
-        let mut drawn = match record.record {
+        let read = self.for_program(seen).await?;
+        self.answer(key, read, &labels).await
+    }
+
+    // The View page left out what its infolist, or else its form on the record, hides from the user.
+    async fn for_program(&self, mut seen: Seen<PageReader>) -> laravel::Result<Seen<ProgramReader>> {
+        let drawn = match seen.take_values() {
             Value::Object(attributes) => attributes,
             _ => Map::new(),
         };
-        // The View page shows the form then, whose hidden fields its handler takes out too, with those that the
-        // policies of the related records hide of this record.
-        if record.infolist.is_none() {
-            match &record.locked_form {
-                Some((_, access)) => access.hide_in(&mut drawn),
-                None => self
-                    .resource()
-                    .schema()
-                    .form_access(self.user)
-                    .await?
-                    .hide_in(&mut drawn),
-            }
-        }
-        let attributes = self.uncomputed(owner, drawn).await?;
-        self.answer(key, owner, attributes, &labels).await
+        let attributes = self.uncomputed(seen.record(), drawn).await?;
+        Ok(Seen::program(
+            seen.into_read(),
+            Value::Object(attributes),
+            &self.kept_out(),
+        ))
     }
 
     // The host's type reads the record with what the View page loads for it. The page itself isn't drawn, since it fails
@@ -746,31 +789,34 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         let represented = self.representation_of(&record, is_complete.then_some(&record), &withheld)?;
         let mut attributes = represented.unwrap_or_default();
         let access = self.resource().schema().record_form_access(self.user, &record).await?;
-        access.hide_in(&mut attributes);
-        self.answer(key, &record, attributes, &Map::new()).await
+        access.unseen().leave_out_of(&mut attributes);
+        let read = Seen::program(ReadRecord::new(record), Value::Object(attributes), &self.kept_out());
+        self.answer(key, read, &Map::new()).await
     }
 
     async fn answer(
         &self,
         key: &str,
-        record: &crate::ErasedRecord<'_>,
-        mut attributes: Map<String, Value>,
+        read: Seen<ProgramReader>,
         labels: &Map<String, Value>,
     ) -> laravel::Result<RecordValues> {
+        let record = read.record();
         let version = self.resource().reads().page_version(record).await?;
+        let title = self.title_of(record).ok();
+        let related = self.related(record).await?;
+        let mut attributes = read.into_values();
         attributes.remove(RECORD_TITLE);
+        attributes.remove(PEEKS);
         // The edit page's record, which the View page shows without an infolist, carries the version,
         // which the client reads beside the attributes.
         if version.is_some() {
             attributes.remove("version");
         }
-        let title = self.title_of(record).ok();
         let key = attributes
             .get(self.resource().identity().record_route_key_name())
             .and_then(text)
             .unwrap_or_else(|| key.to_owned());
-        let attributes = shaped(attributes, &self.kept_out(), labels);
-        let related = self.related(record).await?;
+        let attributes = labelled(attributes, labels);
         Ok(RecordValues {
             key,
             title,
@@ -797,8 +843,17 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         let names: Vec<&str> = names.filter(|name| schema.attribute_schema(name).is_some()).collect();
         let own = self.resource().reads().record_attributes(record, &names)?;
         let mut kept = own.clone();
-        if let Some(infolist) = schema.infolist() {
-            infolist.leave_out_rejected(record, &own, &mut kept)?;
+        if let Some(passwords) = ItemPasswords::of(schema.form_fields())? {
+            passwords.hide(&mut kept, &own);
+        }
+        match schema.infolist() {
+            Some(infolist) => infolist.leave_out_rejected(record, &own, &mut kept)?,
+            // The fill hook may mask what it changes.
+            None => {
+                for name in self.resource().reads().changed_by_fill(record, &values).await? {
+                    kept.remove(&name);
+                }
+            }
         }
         let mut withheld = self.withheld().await?;
         withheld.add_paths(&schema.computed_entries());
@@ -812,8 +867,8 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         Ok(own)
     }
 
-    fn kept_out(&self) -> KeptOut<'_> {
-        KeptOut::of(self.resource(), self.exposure().excluded_fields())
+    fn kept_out(&self) -> Unseen {
+        Unseen::excluding(self.resource(), self.exposure().excluded_fields())
     }
 
     fn title_of(&self, record: &crate::ErasedRecord<'_>) -> laravel::Result<String> {
@@ -848,7 +903,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                 && field
                     .record_options_in(&values)
                     .and_then(crate::resource::RecordOptions::model)
-                    != Some(resource.identity().model())
+                    .is_none_or(|model| model != resource.identity().model())
             {
                 continue;
             }
@@ -881,6 +936,53 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
     /// [`Invalid`](ResourceError::Invalid) for a value that the form's rules refuse, for a field that the
     /// user can't write, and for a form that requires a file, which only the panel's pages take.
     pub async fn create(&self, values: Map<String, Value>) -> Result<WrittenRecord, ResourceError> {
+        let values = self.create_values(values).await?;
+        let related = self.panel.related_resources(self.resource());
+        let write = Write::new(WriteKind::Program, values, None);
+        let saved = self.writes()?.store(self.user, write, &related).await?;
+        self.written(saved).await
+    }
+
+    // The save's own title may come from a field that the exposure keeps out. None for a record that the save moved out of
+    // what the user may read.
+    async fn written(&self, saved: SavedRecord) -> Result<WrittenRecord, ResourceError> {
+        let title = match self.exposure().excluded_fields() {
+            [] => saved.title,
+            _ => match self.titles(std::slice::from_ref(&saved.key), 1).await {
+                Ok(titles) => titles.into_iter().next(),
+                Err(ResourceError::NotFound | ResourceError::Forbidden(_)) => None,
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(WrittenRecord { key: saved.key, title })
+    }
+
+    /// The version of the record of `key` that a write sends back. None for a resource without a version check, and for a
+    /// record that left what the user may read.
+    pub(crate) async fn version(&self, key: &str) -> Result<Option<Value>, ResourceError> {
+        let authorization = self.resource().authorization();
+        match authorization.owner(self.user, ResourcePage::View(key)).await {
+            Ok(record) => Ok(self.resource().reads().page_version(&record).await?),
+            Err(error) if matches!(error.status().as_u16(), 403 | 404) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// What [`create`](Self::create) answers of `values`, without creating the record: the policy, the
+    /// form's rules and the records that its relationships choose.
+    ///
+    /// # Errors
+    ///
+    /// As [`create`](Self::create).
+    pub async fn check_create(&self, values: Map<String, Value>) -> Result<(), ResourceError> {
+        let values = self.create_values(values).await?;
+        let related = self.panel.related_resources(self.resource());
+        let write = Write::checking(WriteKind::Program, values, None);
+        stopped(self.writes()?.store(self.user, write, &related).await.map(drop))
+    }
+
+    // The values of a create, by the name of each field of the form, which a form that requires a file refuses.
+    async fn create_values(&self, values: Map<String, Value>) -> Result<Map<String, Value>, ResourceError> {
         let schema = self.described().await?;
         if !schema.create_requires.is_empty() {
             return Err(InvalidInput::new()
@@ -893,14 +995,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                 )
                 .into());
         }
-        let values = self.input(values, &schema.create)?;
-        let related = self.panel.related_resources(self.resource());
-        let write = Write::new(WriteKind::Program, values, None);
-        let saved = self.writes()?.store(self.user, write, &related).await?;
-        Ok(WrittenRecord {
-            key: saved.key,
-            title: saved.title,
-        })
+        Ok(self.input(values, &schema.create)?)
     }
 
     /// Saves the fields of `values` on the record of `key`, and leaves the others as they are. Without a
@@ -925,19 +1020,39 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         match updated {
             Update::Saved(saved) => {
                 crate::collaboration::sync::settle_attachments(self.panel, self.resource(), &saved).await;
-                Ok(WrittenRecord {
-                    key: saved.key,
-                    title: saved.title,
-                })
+                self.written(saved).await
             }
             Update::Conflict(conflict) => Err(self.stale(conflict).await?),
         }
     }
 
+    /// What [`update`](Self::update) answers of `values` on the record of `key`, without saving them: the
+    /// policy, the form's lock, its rules and the records that its relationships choose. A save since
+    /// `version` is no conflict until the update runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`update`](Self::update).
+    pub async fn check_update(
+        &self,
+        key: &str,
+        version: Option<Value>,
+        values: Map<String, Value>,
+    ) -> Result<(), ResourceError> {
+        let schema = self.described().await?;
+        let values = self.input(values, &schema.update)?;
+        let write = Write::checking(WriteKind::Program, values, version);
+        let related = self.panel.related_resources(self.resource());
+        match self.writes()?.update(self.user, key, write, &related).await {
+            Ok(Update::Conflict(conflict)) => Err(self.stale(conflict).await?),
+            checked => stopped(checked.map(drop)),
+        }
+    }
+
     // A save that overtook the version of an update, with what the record holds now of what the user may read.
     async fn stale(&self, mut conflict: crate::schema::Conflict) -> Result<ResourceError, ResourceError> {
-        let access = self.resource().schema().form_access(self.user).await?;
-        access.hide_in(&mut conflict.theirs);
+        let access = self.resource().schema().field_access(self.user).await?;
+        access.unseen().leave_out_of(&mut conflict.theirs);
         let kept_out = self.kept_out();
         conflict.theirs.retain(|name, _| !kept_out.holds(name));
         let label = self.resource().identity().model_label();
@@ -986,6 +1101,30 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         }
     }
 
+    /// Those of `values` that the form takes without a field of the record's, under their labels.
+    pub(crate) async fn extra_inputs(&self, values: &Map<String, Value>) -> Result<Vec<ProposalInput>, ResourceError> {
+        let extra = self.resource().schema().extra_inputs();
+        if !values.keys().any(|name| extra.contains(&name.as_str())) {
+            return Ok(Vec::new());
+        }
+        let fields = self.described().await?.fields;
+        Ok(extra
+            .into_iter()
+            .filter_map(|name| {
+                let label = fields
+                    .iter()
+                    .find(|field| field.name == name)
+                    .map(|field| field.label.clone());
+                Some(ProposalInput {
+                    field: name.to_owned(),
+                    label: label.unwrap_or_else(|| name.to_owned()),
+                    value: values.get(name)?.clone(),
+                    component: None,
+                })
+            })
+            .collect())
+    }
+
     /// The values of the user's form of the record of `key`, or of a create without one, that the model
     /// may read: those of the fields that the write takes from the user through AI, but secrets.
     ///
@@ -1003,10 +1142,10 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         let properties = takes.get("properties").and_then(Value::as_object).unwrap_or(&empty);
         Ok(values
             .into_iter()
-            .filter(|(name, _)| {
-                properties
-                    .get(name)
-                    .is_some_and(|property| property.get("writeOnly") != Some(&Value::Bool(true)))
+            .filter(|(name, _)| properties.get(name).is_some_and(|property| !is_write_only(property)))
+            .map(|(name, mut value)| {
+                leave_out_secrets(&mut value, &properties[&name]);
+                (name, value)
             })
             .collect())
     }
@@ -1071,18 +1210,12 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
             Some(key) => self.writes()?.update(self.user, key, write, &related).await.map(drop),
             None => self.writes()?.store(self.user, write, &related).await.map(drop),
         };
-        match checked {
-            Err(error) if error.status() == StatusCode::NO_CONTENT => Ok(EditSuggestions {
-                resource: self.resource().identity().slug().to_owned(),
-                key: key.map(|key| Value::String(key.to_owned())),
-                suggestions,
-            }),
-            Err(error) => Err(error.into()),
-            Ok(()) => Err(laravel::Error::msg(
-                "a check of suggestions saved: the write path must stop a Precognition write",
-            )
-            .into()),
-        }
+        stopped(checked)?;
+        Ok(EditSuggestions {
+            resource: self.resource().identity().slug().to_owned(),
+            key: key.map(|key| Value::String(key.to_owned())),
+            suggestions,
+        })
     }
 
     /// Deletes the record of `key`, as the resource's `DeleteAction` does. Without a `version`, it deletes
@@ -1093,7 +1226,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
     /// [`Stale`](ResourceError::Stale) when the record isn't at `version`, and
     /// [`Forbidden`](ResourceError::Forbidden) when the policy's `delete` refuses the user.
     pub async fn delete(&self, key: &str, version: Option<&Value>) -> Result<(), ResourceError> {
-        Ok(self.deleted(key, version).await?)
+        Ok(self.deleted(key, version, RunInput::default()).await?)
     }
 
     /// What [`delete`](Self::delete) answers, without deleting the record.
@@ -1102,23 +1235,17 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
     ///
     /// As [`delete`](Self::delete).
     pub async fn check_delete(&self, key: &str, version: Option<&Value>) -> Result<(), ResourceError> {
-        Ok(precognition::check(self.deleted(key, version)).await?)
+        Ok(precognition::check(self.deleted(key, version, RunInput::checking(Map::new()))).await?)
     }
 
-    async fn deleted(&self, key: &str, version: Option<&Value>) -> laravel::Result<()> {
+    // `input` checks the delete alone when it is a check.
+    async fn deleted(&self, key: &str, version: Option<&Value>, input: RunInput) -> laravel::Result<()> {
         let version = version.map(version_text);
         refuse_read_only(self.resource(), self.user, DeleteAction::NAME, RunsOn::Record(key)).await?;
         let related = self.panel.related_resources(self.resource());
         self.resource()
             .actions()
-            .run_action(
-                self.user,
-                key,
-                DeleteAction::NAME,
-                Map::new(),
-                version.as_deref(),
-                &related,
-            )
+            .run_action(self.user, key, DeleteAction::NAME, input, version.as_deref(), &related)
             .await?;
         Ok(())
     }
@@ -1140,7 +1267,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
     ) -> Result<RunResult, ResourceError> {
         let action = self.action(name, &target).await?;
         let keys = self.keys(&action, &target).await?;
-        self.run_action(&action, target, keys, input).await
+        self.run_action(&action, target, keys, input, true).await
     }
 
     /// What [`run`](Self::run) answers of the call itself, without running the action, and the action as
@@ -1193,26 +1320,28 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                     .into());
             }
             RecordSelection::All {
-                read,
+                tab,
+                lens: named,
                 search,
                 filters,
                 except,
             } => {
-                let mut read = read.clone();
-                lens = self.lens(&mut read);
+                // A page reads a blank filter as none, which would widen the selection.
+                let blank = filters.iter().filter(|(_, value)| is_blank(value));
+                let names: Vec<String> = blank.map(|(name, _)| format!("filters.{name}")).collect();
+                if !names.is_empty() {
+                    return Err(unread_selection(&UnreadQuery { names }).into());
+                }
                 let request = ListQuery {
-                    read,
+                    tab: tab.clone(),
+                    lens: named.clone(),
                     search: search.clone(),
                     filters: filters.clone(),
                     ..ListQuery::default()
                 };
-                let list = self.over(lens.as_ref());
-                let query = table_query(
-                    &list.described().await?,
-                    &list.resource().schema().declared().table,
-                    request,
-                )?;
-                (Selection::All { except: except.clone() }, query)
+                let (read, asked) = self.asked(request).await?;
+                lens = read;
+                (Selection::All { except: except.clone() }, asked.query)
             }
         };
         let list = self.over(lens.as_ref());
@@ -1222,7 +1351,14 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         } else {
             list.schema().declared().table.max_selectable_records
         };
-        selection.resolve(list, self.user, query, max).await?.ok_or_else(|| {
+        let keys = match selection.resolve(list, self.user, query, max).await {
+            Err(error) => match error.downcast_ref::<UnreadQuery>() {
+                Some(unread) => return Err(unread_selection(unread).into()),
+                None => return Err(error.into()),
+            },
+            Ok(keys) => keys,
+        };
+        keys.ok_or_else(|| {
             InvalidInput::new()
                 .with("selection", format!("The selection holds more than {max} records."))
                 .into()
@@ -1254,10 +1390,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
 
     // The title of each record of `keys`, with the first line of what the list's card shows under it: a column of the
     // record's own, which the user sees wherever it shows and the interface doesn't keep out.
-    pub(crate) async fn described_titles(
-        &self,
-        keys: &[String],
-    ) -> Result<Vec<(String, Option<String>)>, ResourceError> {
+    pub(crate) async fn described_titles(&self, keys: &[String]) -> Result<Vec<DescribedRecord>, ResourceError> {
         let column = self.card_description().await?;
         let mut described = Vec::new();
         for key in keys {
@@ -1276,7 +1409,10 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                     .and_then(first_line),
                 None => None,
             };
-            described.push((self.title_of(&owner)?, description));
+            described.push(DescribedRecord {
+                title: self.title_of(&owner)?,
+                description,
+            });
         }
         Ok(described)
     }
@@ -1319,6 +1455,7 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         self.refuse_run(action, run).await?;
         let related = self.panel.related_resources(self.resource());
         let actions = self.resource().actions();
+        let input = RunInput::checking(input);
         precognition::check(async {
             match run {
                 RunTarget::Record { key, version } => {
@@ -1345,12 +1482,14 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         Ok(())
     }
 
+    // The outcome names records only where the caller `reads` them.
     pub(crate) async fn run_action(
         &self,
         action: &ExposedAction,
         run: RunTarget,
         keys: Vec<String>,
         input: Map<String, Value>,
+        reads: bool,
     ) -> Result<RunResult, ResourceError> {
         self.refuse_run(action, &run).await?;
         let slug = self.resource().identity().slug().to_owned();
@@ -1360,7 +1499,14 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
             RunTarget::Record { key, version } => {
                 let version = version.as_ref().map(version_text);
                 let mut result = actions
-                    .run_action(self.user, &key, &action.name, input, version.as_deref(), &related)
+                    .run_action(
+                        self.user,
+                        &key,
+                        &action.name,
+                        RunInput::new(input),
+                        version.as_deref(),
+                        &related,
+                    )
                     .await?;
                 if let Some(pending) = result.take_pending_queue() {
                     let label = pending.label;
@@ -1376,7 +1522,9 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                 Ok(RunResult::Ran(result))
             }
             RunTarget::Resource => {
-                let mut result = actions.run_record_less_action(self.user, &action.name, input).await?;
+                let mut result = actions
+                    .run_record_less_action(self.user, &action.name, RunInput::new(input))
+                    .await?;
                 if let Some(pending) = result.take_pending_queue() {
                     let label = pending.label;
                     let run = QueuedRun::record_less(self.user, (&slug, &action.name, &label), pending.input)
@@ -1396,16 +1544,24 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                 // is still skipped as stale.
                 let versions = version_texts(&versions);
                 self.stale_versions(&keys, &versions).await?;
+                let withholds_titles = !reads || !self.exposure().excluded_fields().is_empty();
                 if action.is_queued {
                     // A run on no record checks the input and counts the run against the rate limit;
                     // the queue's jobs then run it on the selected records.
                     actions
-                        .run_bulk_action(self.user, &action.name, &[], BTreeMap::new(), input.clone())
+                        .run_bulk_action(
+                            self.user,
+                            &action.name,
+                            &[],
+                            BTreeMap::new(),
+                            RunInput::new(input.clone()),
+                        )
                         .await?;
                     let records = keys.len();
                     let mut run =
-                        QueuedRun::bulk(self.user, (&slug, &action.name, &action.label), keys, versions, input);
-                    if !self.exposure().excluded_fields().is_empty() {
+                        QueuedRun::bulk(self.user, (&slug, &action.name, &action.label), keys, versions, input)
+                            .naming_viewed();
+                    if withholds_titles {
                         run = run.withholding_titles();
                     }
                     let batch = actions.queue_run(self.user, run).await?;
@@ -1415,9 +1571,10 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
                         records,
                     });
                 }
+                let input = RunInput::new(input).naming_viewed(true);
                 let run = actions.run_bulk_action(self.user, &action.name, &keys, versions, input);
                 let mut outcome = gathered(run).await?;
-                if !self.exposure().excluded_fields().is_empty() {
+                if withholds_titles {
                     outcome.without_titles();
                 }
                 Ok(RunResult::Outcome(outcome))
@@ -1497,7 +1654,11 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         let mut invalid = InvalidInput::new();
         for name in values.keys() {
             if !properties.is_some_and(|properties| properties.contains_key(name)) {
-                invalid.add(name.clone(), format!("`{name}` isn't a field that this write takes."));
+                let fields = offered::names("fields", properties.into_iter().flat_map(Map::keys));
+                invalid.add(
+                    name.clone(),
+                    format!("`{name}` isn't a field that this write takes.{fields}"),
+                );
             }
         }
         if invalid.is_empty() {
@@ -1505,6 +1666,27 @@ impl<'a, U: PanelUser> UserRecords<'a, U> {
         } else {
             Err(invalid.into())
         }
+    }
+}
+
+// A selection of every match refuses what a page of the list would ignore, which would widen it.
+fn unread_selection(unread: &UnreadQuery) -> InvalidInput {
+    let mut invalid = InvalidInput::new();
+    for name in &unread.names {
+        invalid.add(
+            name.clone(),
+            "The list can't read this, and the selection would hold more records without it.",
+        );
+    }
+    invalid
+}
+
+// A check stops its write with a `204` once the input is valid, so anything else is what the write would answer.
+fn stopped(checked: laravel::Result<()>) -> Result<(), ResourceError> {
+    match checked {
+        Err(error) if error.status() == StatusCode::NO_CONTENT => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(()) => Err(laravel::Error::msg("a check wrote: the write path must stop a write that checks").into()),
     }
 }
 
@@ -1567,6 +1749,51 @@ fn first_line(text: &str) -> Option<String> {
     })
 }
 
+fn is_write_only(schema: &Value) -> bool {
+    schema.get("writeOnly") == Some(&Value::Bool(true))
+}
+
+// Takes the secrets of a list's items, a block's data and a related record out of `value`, which `schema` describes.
+fn leave_out_secrets(value: &mut Value, schema: &Value) {
+    for branches in ["anyOf", "oneOf"].iter().filter_map(|key| schema.get(key)?.as_array()) {
+        for branch in branches {
+            if is_of(value, branch) {
+                leave_out_secrets(value, branch);
+            }
+        }
+    }
+    match value {
+        Value::Array(items) => {
+            if let Some(schema) = schema.get("items") {
+                items.iter_mut().for_each(|item| leave_out_secrets(item, schema));
+            }
+        }
+        Value::Object(members) => {
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                return;
+            };
+            members.retain(|name, _| !properties.get(name).is_some_and(is_write_only));
+            for (name, member) in members {
+                if let Some(schema) = properties.get(name) {
+                    leave_out_secrets(member, schema);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Whether `branch` may describe `value`: a block's names its type.
+fn is_of(value: &Value, branch: &Value) -> bool {
+    let properties = branch.get("properties").and_then(Value::as_object);
+    properties.is_none_or(|properties| {
+        properties
+            .iter()
+            .filter_map(|(name, property)| Some((name, property.get("const")?)))
+            .all(|(name, constant)| value.get(name) == Some(constant))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1588,6 +1815,32 @@ mod tests {
         assert_eq!(
             first_line(&long[..long.len() - 2]),
             Some("é".repeat(DESCRIPTION_CHARACTERS))
+        );
+    }
+
+    #[test]
+    fn a_shared_form_leaves_out_the_secrets_of_its_items_and_blocks() {
+        let secret = json!({ "type": "string", "writeOnly": true });
+        let item = json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" }, "token": secret },
+        });
+        let block = |name: &str, data: Value| json!({ "type": "object", "properties": { "type": { "const": name }, "data": data } });
+        let list = json!({ "anyOf": [{ "type": "array", "items": item }, { "type": "null" }] });
+        let mut value = json!([{ "id": 1, "name": "Staging", "token": "s3cret" }]);
+        leave_out_secrets(&mut value, &list);
+        assert_eq!(value, json!([{ "id": 1, "name": "Staging" }]));
+
+        let open = json!({ "type": "object", "properties": { "token": { "type": "string" } } });
+        let blocks = json!({ "type": "array", "items": { "oneOf": [block("hook", item), block("quote", open)] } });
+        let mut value = json!([
+            { "type": "hook", "data": { "name": "Deploy", "token": "s3cret" } },
+            { "type": "quote", "data": { "token": "of thanks" } },
+        ]);
+        leave_out_secrets(&mut value, &blocks);
+        assert_eq!(
+            value,
+            json!([{ "type": "hook", "data": { "name": "Deploy" } }, { "type": "quote", "data": { "token": "of thanks" } }])
         );
     }
 

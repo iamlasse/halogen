@@ -8,9 +8,11 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"go.laravel.com/date"
 	"go.laravel.com/numeric"
 
 	"halogenhq.dev/halogen/form"
@@ -37,6 +39,9 @@ func (s writeSchema) document() map[string]any {
 // writeSchema is the form's fields that operation writes for the user, in the request's words, as the resource's
 // description gives them. It answers too the fields that a create requires and that a program can't fill.
 func (e exposed) writeSchema(ctx context.Context, operation schema.Operation) (writeSchema, []string, error) {
+	if !e.resource.hasPages() {
+		return e.resource.inputWriteSchema(), nil, nil
+	}
 	access, err := e.resource.fieldAccess(ctx)
 	if err != nil {
 		return writeSchema{}, nil, err
@@ -45,7 +50,7 @@ func (e exposed) writeSchema(ctx context.Context, operation schema.Operation) (w
 	if err != nil {
 		return writeSchema{}, nil, err
 	}
-	write, requires := writeSchemaOf(e.resource.inputs, fieldProps(shown.Form.Components), access, e.exposure().KeptOut, operation)
+	write, requires := writeSchemaOf(e.resource.resolved.inputs, fieldProps(shown.Form.Components), access, e.exposure().KeptOut, operation)
 
 	return write, requires, nil
 }
@@ -65,7 +70,7 @@ func inputSchema(ctx context.Context, action *bind.Action, shown schema.Action) 
 // writesOf is the form's fields that operation writes under access, the zero Access for every field, in the words that
 // the resource declares, as the API's document, which every user shares, gives them.
 func (r *resource) writesOf(access bind.Access, exposure bind.Exposure, operation schema.Operation) (writeSchema, []string) {
-	return writeSchemaOf(r.inputs, fieldProps(r.declared.Form.Components), access, exposure.KeptOut, operation)
+	return writeSchemaOf(r.resolved.inputs, fieldProps(r.resolved.declared.Form.Components), access, exposure.KeptOut, operation)
 }
 
 // writeSchemaOf describes inputs by their props, without those that kept holds, the current password, the uploads, which
@@ -86,7 +91,7 @@ func writeSchemaOf(inputs []bind.Input, props map[string]map[string]jsontext.Val
 			}
 			continue
 		}
-		write.properties[column] = fieldSchema(input, props[column])
+		write.properties[column] = fieldSchema(input, props[column], access)
 		if required {
 			write.required = append(write.required, column)
 		}
@@ -96,12 +101,12 @@ func writeSchemaOf(inputs []bind.Input, props map[string]map[string]jsontext.Val
 }
 
 func (r *resource) inputFor(column string) (bind.Input, bool) {
-	index := slices.IndexFunc(r.inputs, func(input bind.Input) bool { return input.Field.Column == column })
+	index := slices.IndexFunc(r.resolved.inputs, func(input bind.Input) bool { return input.Field.Column == column })
 	if index < 0 {
 		return bind.Input{}, false
 	}
 
-	return r.inputs[index], true
+	return r.resolved.inputs[index], true
 }
 
 // The props of each field of a form by its name, through its layouts. A field's own children, such as a repeater's,
@@ -126,9 +131,13 @@ func fieldProps(components []schema.Component) map[string]map[string]jsontext.Va
 
 // fieldSchema describes the JSON that a field takes: its type, from the Go type that it decodes into, with the label,
 // the helper text, the default, the bounds and the options that its props show. A rule that no prop shows isn't
-// described, and the form's rules check every value whatever the schema says.
-func fieldSchema(input bind.Input, props map[string]jsontext.Value) map[string]any {
+// described, and the form's rules check every value whatever the schema says. A list's items leave out the fields that
+// access hides.
+func fieldSchema(input bind.Input, props map[string]jsontext.Value, access bind.Access) map[string]any {
 	described := typeSchema(input.WireType())
+	if column := input.Field.Type; column != nil && column.Kind() != reflect.Pointer {
+		withoutNull(described)
+	}
 	text := func(name string) string {
 		var value string
 		if raw, ok := props[name]; ok {
@@ -148,8 +157,22 @@ func fieldSchema(input bind.Input, props map[string]jsontext.Value) map[string]a
 	} else if input.Label != "" {
 		described["title"] = input.Label
 	}
+	descriptions := []string{}
 	if helper := text("helperText"); helper != "" {
-		described["description"] = helper
+		descriptions = append(descriptions, helper)
+	}
+	if input.Codes != nil {
+		descriptions = append(descriptions, input.Codes.Description())
+		offerCodes(described, input.Codes.Only)
+	}
+	if input.Describes != "" {
+		descriptions = append(descriptions, input.Describes)
+	}
+	if len(descriptions) > 0 {
+		described["description"] = strings.Join(descriptions, " ")
+	}
+	if input.Password {
+		described["writeOnly"] = true
 	}
 	if raw, ok := props["default"]; ok && string(raw) != "null" {
 		described["default"] = raw
@@ -170,7 +193,7 @@ func fieldSchema(input bind.Input, props map[string]jsontext.Value) map[string]a
 		if raw, ok := props["multiple"]; ok {
 			_ = json.Unmarshal(raw, &multiple)
 		}
-		if multiple || described["type"] == "array" {
+		if multiple || kindOf(described) == "array" {
 			described["items"] = map[string]any{"oneOf": choices}
 		} else {
 			if nullable(described) {
@@ -184,7 +207,7 @@ func fieldSchema(input bind.Input, props map[string]jsontext.Value) map[string]a
 		if raw, ok := props["children"]; ok {
 			_ = json.Unmarshal(raw, &children)
 		}
-		item := itemSchema(items, fieldProps(children))
+		item := itemSchema(input, fieldProps(children), access)
 		if items.One {
 			maps.Copy(described, item)
 		} else {
@@ -193,6 +216,25 @@ func fieldSchema(input bind.Input, props map[string]jsontext.Value) map[string]a
 	}
 
 	return described
+}
+
+// A select of every code of a standard says which it is in words, since a list of them all would fill a program's tool.
+func offerCodes(described map[string]any, only []string) {
+	if len(only) == 0 {
+		return
+	}
+	enum := make([]any, len(only))
+	for i, code := range only {
+		enum[i] = code
+	}
+	if kindOf(described) == "array" {
+		described["items"] = map[string]any{"type": "string", "enum": enum}
+		return
+	}
+	if nullable(described) {
+		enum = append(enum, nil)
+	}
+	described["enum"] = enum
 }
 
 func derefOr(value *float64) float64 {
@@ -204,12 +246,15 @@ func derefOr(value *float64) float64 {
 }
 
 // An item of a repeater holds the fields of its form, and a builder's block its type and the fields of the type's form.
-func itemSchema(items *bind.Items, props map[string]map[string]jsontext.Value) map[string]any {
-	object := func(inputs []bind.Input) map[string]any {
+func itemSchema(list bind.Input, props map[string]map[string]jsontext.Value, access bind.Access) map[string]any {
+	items := list.Items
+	object := func(kind bind.ItemKind) map[string]any {
 		properties := map[string]any{}
-		for _, input := range inputs {
-			if input.Upload == nil && !input.CurrentPassword {
-				properties[input.Field.Column] = fieldSchema(input, props[input.Field.Column])
+		within := access.Items(list.Field.Column, kind.Block)
+		for _, input := range kind.Inputs {
+			column := input.Field.Column
+			if input.Upload == nil && !input.CurrentPassword && !within.IsHidden(column) {
+				properties[column] = fieldSchema(input, props[column], within)
 			}
 		}
 		return map[string]any{"type": "object", "properties": properties}
@@ -218,13 +263,13 @@ func itemSchema(items *bind.Items, props map[string]map[string]jsontext.Value) m
 		if len(items.Kinds) == 0 {
 			return map[string]any{"type": "object"}
 		}
-		return object(items.Kinds[0].Inputs)
+		return object(items.Kinds[0])
 	}
 	blocks := []any{}
 	for _, kind := range items.Kinds {
 		blocks = append(blocks, map[string]any{
 			"type":       "object",
-			"properties": map[string]any{"type": map[string]any{"const": kind.Block}, "data": object(kind.Inputs)},
+			"properties": map[string]any{"type": map[string]any{"const": kind.Block}, "data": object(kind)},
 			"required":   []string{"type", "data"},
 		})
 	}
@@ -290,6 +335,13 @@ func kindOf(described map[string]any) string {
 	return ""
 }
 
+// Go reads null as an empty list or map, which a column that isn't nullable doesn't hold.
+func withoutNull(described map[string]any) {
+	if kind := kindOf(described); kind == "array" || kind == "object" {
+		described["type"] = kind
+	}
+}
+
 func nullable(described map[string]any) bool {
 	types, _ := described["type"].([]any)
 
@@ -334,19 +386,19 @@ func (r *resource) describedRecords(exposure bind.Exposure) (row, record map[str
 	}
 	row, record = map[string]any{}, map[string]any{}
 	// A lens's rows hold the attributes of its own columns.
-	for _, list := range append([]*resource{r}, r.lensLists...) {
-		for _, name := range list.indexColumns {
+	for _, list := range append([]*resource{r}, r.resolved.lensLists...) {
+		for _, name := range list.resolved.indexColumns {
 			describe(row, name, list.columnSchema(name))
 		}
 	}
 	for _, name := range r.namingColumns() {
 		describe(record, name, r.columnSchema(name))
 	}
-	entries := r.entries.form
-	if r.entries.infolist != nil {
-		entries = r.entries.infolist.Entries
+	entries := r.resolved.entries.form
+	if r.resolved.entries.infolist != nil {
+		entries = r.resolved.entries.infolist.Entries
 	} else {
-		for _, input := range recordInputs(r.inputs) {
+		for _, input := range recordInputs(r.resolved.inputs) {
 			if input.Password || input.CurrentPassword {
 				continue
 			}
@@ -371,15 +423,18 @@ func (r *resource) describedRecords(exposure bind.Exposure) (row, record map[str
 
 // columnSchema is the JSON Schema of what a list's row holds under name, nil for a value that a function computes.
 func (r *resource) columnSchema(name string) map[string]any {
-	if slices.ContainsFunc(r.list.Computed, func(computed bind.Computed) bool { return computed.Name == name }) {
+	if slices.ContainsFunc(r.resolved.list.Computed, func(computed bind.Computed) bool { return computed.Name == name }) {
 		return nil
 	}
-	for _, aggregate := range r.list.Aggregates {
+	for _, aggregate := range r.resolved.list.Aggregates {
 		if aggregate.Field.Column == name {
-			return aggregateSchema(aggregate.Fn)
+			return aggregateSchema(aggregate)
 		}
 	}
-	if related, ok := r.list.RelatedTypes[name]; ok {
+	if slices.ContainsFunc(r.resolved.list.Trends, func(trend bind.Trend) bool { return trend.Field.Column == name }) {
+		return readSchema(reflect.TypeFor[[]float64]())
+	}
+	if related, ok := r.resolved.list.RelatedTypes[name]; ok {
 		return relatedSchema(related)
 	}
 	if field, ok := bind.ColumnField(r.model.Type(), name); ok {
@@ -392,7 +447,7 @@ func (r *resource) columnSchema(name string) map[string]any {
 func entrySchema(entry bind.Entry) map[string]any {
 	switch {
 	case entry.Aggregate != nil:
-		return aggregateSchema(entry.Aggregate.Fn)
+		return aggregateSchema(*entry.Aggregate)
 	case entry.Type != nil && len(entry.Relations) > 0:
 		return relatedSchema(entry.Type)
 	case entry.Type != nil:
@@ -404,12 +459,14 @@ func entrySchema(entry bind.Entry) map[string]any {
 	return nil
 }
 
-func aggregateSchema(fn string) map[string]any {
-	switch fn {
+func aggregateSchema(aggregate bind.Aggregate) map[string]any {
+	switch aggregate.Fn {
 	case "count":
 		return map[string]any{"type": "integer", "minimum": 0}
 	case "exists":
 		return map[string]any{"type": "boolean"}
+	case "max", "min":
+		return relatedSchema(aggregate.Field.Type)
 	}
 
 	// A decimal's is text, and one of no records null.
@@ -474,10 +531,19 @@ func writesOwnJSON(t reflect.Type, own map[reflect.Type]*jsonschema.Schema, seen
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	if seen[t] || t == reflect.TypeFor[time.Time]() {
+	if seen[t] {
 		return
 	}
 	seen[t] = true
+	// RFC 3339 with an offset, and a calendar date alone, as a picker sends them.
+	switch t {
+	case reflect.TypeFor[time.Time]():
+		own[t] = &jsonschema.Schema{Type: "string", Format: "date-time"}
+		return
+	case reflect.TypeFor[date.Date]():
+		own[t] = &jsonschema.Schema{Type: "string", Format: "date"}
+		return
+	}
 	if t == reflect.TypeFor[numeric.Decimal]() {
 		own[t] = &jsonschema.Schema{Type: "string"}
 		return

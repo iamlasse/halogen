@@ -6,9 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[lints]
-workspace = true
-
 # Keep `app` as the library name: `main.rs` and the tests import it.
 [lib]
 name = "app"
@@ -26,30 +23,28 @@ system-allocator = []
 # Quotes the lines of a writer's fee statement, which a staff action streams.
 csv = "1.4.0"
 halogen = { path = "../../halogen" }
-# The Backup plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`. It dumps
-# the database with the engine's own feature.
-halogen-backup = { git = "https://github.com/halogenhq/halogen-backup", branch = "main" }
+# The official plugins. Backup dumps the database with the engine's own feature.
+halogen-backup = { path = "../../../plugins/backup/rust" }
 # The house style of both panels, a crate of the workspace, as an application adds a published theme.
 halogen-forge-theme = { path = "themes/forge" }
-# The Health plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-health = { git = "https://github.com/halogenhq/halogen-health", branch = "main" }
-# The Media library plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-media-library = { git = "https://github.com/halogenhq/halogen-media-library", branch = "main" }
-# The Translatable plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-translatable = { git = "https://github.com/halogenhq/halogen-translatable", branch = "main" }
-# The Operations plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-operations = { git = "https://github.com/halogenhq/halogen-operations", branch = "main" }
-# The Permissions plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-permissions = { git = "https://github.com/halogenhq/halogen-permissions", branch = "main" }
-halogen-react = { path = "../../halogen-react" }
-# The Settings plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-settings = { git = "https://github.com/halogenhq/halogen-settings", branch = "main" }
-# The Tags plugin, from its own repository, on this repository's Halogen through the workspace's `[patch]`.
-halogen-tags = { git = "https://github.com/halogenhq/halogen-tags", branch = "main" }
+halogen-health = { path = "../../../plugins/health/rust" }
+halogen-maps = { path = "../../../plugins/maps/rust" }
+halogen-media-library = { path = "../../../plugins/media-library/rust" }
+halogen-translatable = { path = "../../../plugins/translatable/rust" }
+halogen-operations = { path = "../../../plugins/operations/rust" }
+halogen-permissions = { path = "../../../plugins/permissions/rust" }
+halogen-react = { path = "../../halogen-react", features = ["ssr"] }
+halogen-settings = { path = "../../../plugins/settings/rust" }
+halogen-tags = { path = "../../../plugins/tags/rust" }
+halogen-svelte = { path = "../../halogen-svelte", features = ["ssr"] }
+halogen-vue = { path = "../../halogen-vue", features = ["ssr"] }
 # The Redirects plugin, a crate of the workspace, as an application adds a published plugin.
 halogen-redirects = { path = "plugins/redirects" }
 laravel-rust = { workspace = true, features = ["reverb"] }
 mimalloc = "0.1"
+# The shape that a script reads of an issue's delivery (`src/admin/resources/deliveries.rs`), and that a venue's screen
+# reads of a meetup (`tests/events/hidden_fields.rs`).
+schemars = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 # The seeded rows' keys, each of the moment that its row was made at.
@@ -58,7 +53,7 @@ ulid = { version = "3", default-features = false }
 [dev-dependencies]
 # The feature tests validate every page, flash and JSON response against Halogen's contract, and sign in through the
 # kit's fake authenticator and identity provider.
-halogen = { path = "../../halogen", features = ["contract-checks", "dev-mcp", "testing"] }
+halogen = { path = "../../halogen", features = ["dev-mcp", "testing"] }
 # The post's collaborative draft, whose tests send its updates in base64 as a browser does (`tests/posts/collaboration.rs`).
 base64.workspace = true
 flate2 = "1"
@@ -66,10 +61,6 @@ flate2 = "1"
 rustix = { version = "1", features = ["time"] }
 # The meetups' Excel sign-up sheets that the audience's import tests write (`tests/audience/import.rs`).
 rust_xlsxwriter.workspace = true
-# The shape that a venue's screen reads of a meetup (`tests/events/hidden_fields.rs`).
-schemars.workspace = true
-# The lock of a moderator's runs, whose key hashes their ID (`tests/audience/import.rs`).
-sha2.workspace = true
 # The benchmark's runtime, the OAuth tests' refresh token replayed while it rotates (`tests/staff/oauth.rs`), and the
 # attach that waits for another (`tests/posts/relation_managers.rs`).
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }

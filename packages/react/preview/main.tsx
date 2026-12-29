@@ -1,15 +1,17 @@
 import '@halogenhq/core/fonts.css';
 import '@/css/app.css';
-import { followPage, trackVisits } from '@halogenhq/core';
+import { scenePage } from '@halogenhq/conformance/scene';
+import { followPage, keepIconNodes, trackVisits } from '@halogenhq/core';
 import { createInertiaApp, http, router } from '@inertiajs/react';
 import { useEffect, type ReactNode } from 'react';
 import { previewClient, type DocsPreview } from './client';
+import { drawingsIn } from './drawings';
 import { atRest } from './rest';
-import { scenePage, SceneView } from './scene';
+import { SceneView } from './scene';
 
 /*
  * The docs' preview frame: it draws the frozen scene of a docs sample's region (`conformance/previews/<region>.json`,
- * which both editions' samples are compared with), named by the frame's `?scene=forms/text-input/3`, in the panel's
+ * which both implementations' samples are compared with), named by the frame's `?scene=forms/text-input/3`, in the panel's
  * stylesheet and fonts, light or dark as `?appearance=` says. Beside the
  * scene, the file holds the options that its selects load from their `fields/{field}/options` endpoint, which the
  * frame's HTTP client answers. Every preview of a page loads the same frame, so the browser fetches its scripts and
@@ -23,7 +25,9 @@ import { scenePage, SceneView } from './scene';
  * history of the frame's document, so the frame runs in an `<iframe>`, apart from the page's own router and styles.
  */
 
-const scenes = import.meta.glob<DocsPreview>('../../../conformance/previews/**/*.json', { import: 'default' });
+const scenes = import.meta.glob<DocsPreview>('../../../conformance/previews/**/*.json', {
+    import: 'default',
+});
 
 type Message = { halogenPreview?: { appearance?: 'light' | 'dark' } };
 
@@ -41,6 +45,7 @@ window.addEventListener('message', ({ source, data }: MessageEvent<Message>) => 
 });
 
 const scene = await load();
+keepIconNodes({ iconNodes: await drawingsIn(scene) });
 
 router.on('before', () => false);
 http.setClient(previewClient(scene));

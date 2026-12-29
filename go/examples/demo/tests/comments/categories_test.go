@@ -1,12 +1,14 @@
 package comments
 
 import (
+	"slices"
 	"testing"
 
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/halogentest"
+	"halogenhq.dev/halogen/table"
 
 	"demo/models"
 	"demo/tests"
@@ -18,7 +20,7 @@ func TestANameIsUniqueAmongTheTopLevelSections(t *testing.T) {
 
 	editor.PostJSON("/admin/forge/categories", map[string]any{"name": "News", "slug": "more-news"}).
 		AssertUnprocessable().
-		AssertInvalidMessage("name", "Một chuyên mục cấp cao nhất đã có tên này.")
+		AssertInvalidMessage("name", "Chuyên mục khác đã dùng tên này")
 
 	// Releases is a subsection of News, whose name a top-level section may take.
 	editor.PostJSON("/admin/forge/categories", map[string]any{"name": "Releases", "slug": "all-releases"}).AssertFound()
@@ -92,33 +94,31 @@ func TestTheParentIsAnotherSectionInTheTreeWithoutTheOneBeingEdited(t *testing.T
 	}
 }
 
-func TestASectionNeverNestsUnderASectionOfItsOwn(t *testing.T) {
+func TestASectionNestsUnderAnyAtTheTopButItsOwnBranch(t *testing.T) {
 	client := tests.New(t)
 	editor := tests.As(t, client, models.RoleEditor).WithoutRedirects()
-	releases, opinion := category(t, client, "releases"), category(t, client, "opinion")
-	editor.PatchJSON("/admin/forge/categories/industry", map[string]any{"name": "Industry", "slug": "industry", "parent_id": releases.ID}).AssertFound()
-	industry := category(t, client, "industry")
+	releases, tutorials, news := category(t, client, "releases"), category(t, client, "tutorials"), category(t, client, "news")
 
-	// The server refuses a crafted save that names a section under the one
-	// it moves, however deep, which would close a loop out of the tree.
-	for _, below := range []int64{releases.ID, industry.ID} {
-		editor.PatchJSON("/admin/forge/categories/news", map[string]any{"name": "News", "slug": "news", "parent_id": below}).
+	// News has sections of its own, which under another would be a third level.
+	for _, parent := range []int64{releases.ID, tutorials.ID} {
+		editor.PatchJSON("/admin/forge/categories/news", map[string]any{"name": "News", "slug": "news", "parent_id": parent}).
 			AssertUnprocessable().
 			AssertInvalid("parent_id")
 	}
-	if news := category(t, client, "news"); news.ParentID != nil {
-		t.Errorf("News moved under %d", *news.ParentID)
-	}
+	editor.PatchJSON("/admin/forge/categories/opinion", map[string]any{"name": "Opinion", "slug": "opinion", "parent_id": releases.ID}).
+		AssertUnprocessable().
+		AssertInvalid("parent_id")
+	editor.PostJSON("/admin/forge/categories", map[string]any{"name": "Betas", "slug": "betas", "parent_id": releases.ID}).
+		AssertUnprocessable().
+		AssertInvalid("parent_id")
 
-	// A section moves under any other, and one under it moves out from
-	// under it.
-	editor.PatchJSON("/admin/forge/categories/news", map[string]any{"name": "News", "slug": "news", "parent_id": opinion.ID}).AssertFound()
-	editor.PatchJSON("/admin/forge/categories/industry", map[string]any{"name": "Industry", "slug": "industry", "parent_id": nil}).AssertFound()
-	if news := category(t, client, "news"); news.ParentID == nil || *news.ParentID != opinion.ID {
-		t.Errorf("News sits under %v, not Opinion", news.ParentID)
+	editor.PatchJSON("/admin/forge/categories/opinion", map[string]any{"name": "Opinion", "slug": "opinion", "parent_id": news.ID}).AssertFound()
+	if opinion := category(t, client, "opinion"); opinion.ParentID == nil || *opinion.ParentID != news.ID {
+		t.Errorf("Opinion sits under %v, not News", opinion.ParentID)
 	}
-	if industry := category(t, client, "industry"); industry.ParentID != nil {
-		t.Errorf("Industry sits under %d, not at the top", *industry.ParentID)
+	editor.PatchJSON("/admin/forge/categories/opinion", map[string]any{"name": "Opinion", "slug": "opinion", "parent_id": nil}).AssertFound()
+	if opinion := category(t, client, "opinion"); opinion.ParentID != nil {
+		t.Errorf("Opinion sits under %d, not at the top", *opinion.ParentID)
 	}
 }
 
@@ -135,18 +135,38 @@ func TestTheSectionsListSendsEverySectionForTheBrowserToSortAndSearch(t *testing
 		t.Fatal(err)
 	}
 
-	list := editor.Get("/admin/forge/categories?per_page=10").AssertOK().
+	list := editor.Get("/admin/forge/categories?per_page=10&search=Opinion").AssertOK().
 		AssertProp("resource.table.clientSide", true).
 		AssertProp("query.perPage", float64(1000))
 	halogentest.ReadList(t, list).AssertCountTableRecords(sections)
+}
+
+func TestAColumnsOwnSearchOfAClientSideTableIsTheBrowsers(t *testing.T) {
+	client := fixture(t, forgeSections(panels.NewResource[models.Category]()).WithoutCreatePage().
+		Table(func(c *models.Category) *table.Table {
+			return table.New(table.NewTextColumn(&c.Name).SearchableIndividually()).ClientSide()
+		}))
+	editor := tests.As(t, client, models.RoleEditor)
+
+	all := editor.Get("/fixture/categories").AssertOK().Prop[[]map[string]any]("records.data")
+	searched := editor.Get("/fixture/categories?search_columns[name]=Opinion").AssertOK().
+		AssertProp("query.searchColumns.name", "Opinion").Prop[[]map[string]any]("records.data")
+	if len(searched) < 2 || len(searched) != len(all) {
+		t.Errorf("the page brings %d of the %d sections", len(searched), len(all))
+	}
 }
 
 func TestTheSectionsAccentIsASwatchThatADesignerCopies(t *testing.T) {
 	client := tests.New(t)
 	page := tests.As(t, client, models.RoleEditor).Get("/admin/forge/categories").AssertOK()
 
-	accent := page.Prop[map[string]any]("resource.table.columns.2")
-	if accent["component"] != "ColorColumn" || accent["name"] != "color" || accent["label"] != "Màu nhấn" || accent["copyable"] != true {
+	columns := page.Prop[[]map[string]any]("resource.table.columns")
+	at := slices.IndexFunc(columns, func(column map[string]any) bool { return column["name"] == "color" })
+	if at < 0 {
+		t.Fatal("the list has no accent column")
+	}
+	accent := columns[at]
+	if accent["component"] != "ColorColumn" || accent["label"] != "Màu nhấn" || accent["copyable"] != true {
 		t.Errorf("the accent's column is %v", accent)
 	}
 }
@@ -155,7 +175,7 @@ func TestARenamedSectionTakesASlugOfItsNewNameInTheBrowser(t *testing.T) {
 	client := tests.New(t)
 	page := tests.As(t, client, models.RoleEditor).Get("/admin/forge/categories").AssertOK()
 
-	page.AssertProp("resource.form.components.1.hint", "Theo tên cho đến khi bạn sửa").
+	page.AssertProp("resource.form.components.1.hint", "Tạo từ tên").
 		AssertProp("resource.form.components.1.hintActions.0.label", "Tạo từ tên").
 		AssertProp("resource.form.components.1.hintActions.0.transform", map[string]any{"type": "set", "field": "slug", "from": "name", "using": "slug"})
 }

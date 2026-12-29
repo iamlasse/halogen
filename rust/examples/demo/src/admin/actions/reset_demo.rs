@@ -25,12 +25,11 @@ impl PanelAction<User> for ResetDemo {
     fn definition(definition: ActionDefinition<(), ()>) -> ActionDefinition<(), ()> {
         definition
             .label("Reset the demo")
+            .past_label("Reset the demo's data")
             .icon(Icon::RotateCcw)
             .color(Color::Danger)
             .requires_confirmation()
-            .modal_description(
-                "Every visitor's changes and uploads are deleted, the sample data comes back, and everyone signs in again.",
-            )
+            .modal_description("Everyone's changes and uploads are deleted, and everyone is logged out")
             .rate_limit(Limit::per_minute(1))
     }
 

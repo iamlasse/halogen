@@ -1,31 +1,42 @@
 // A user who turned a second factor on confirms with it, since they protect their account with what they hold rather
 // than what they know.
 
-use laravel::cache;
 use laravel::hash::Password;
-use laravel::inertia::{self, Page, props};
+use laravel::http::{StatusCode, header};
+use laravel::inertia;
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::Session;
-use laravel::validation::{InvalidInput, Rule, Rules};
+use laravel::validation::{InvalidInput, Rule, Rules, Sometimes};
 
 use crate::PanelId;
-use crate::auth::confirmation::{self, PATH};
-use crate::auth::multi_factor_authentication as mfa;
-use crate::auth::{Challenge, ChallengeInput, MultiFactorAuthenticationProvider, Prepared};
+use crate::accounts::confirmation::{self, PATH};
+use crate::accounts::multi_factor_authentication as mfa;
+use crate::accounts::{Challenge, ChallengeInput, MultiFactorAuthenticationProvider, Prepared};
+use crate::cache_lock::locked;
 use crate::events::{PasswordConfirmationFailed, PasswordConfirmed, dispatch_security};
 use crate::form::Wording;
 use crate::http::handlers::auth::{TURN_SECONDS, throttled};
 use crate::http::handlers::multi_factor_challenge::code_sent;
+use crate::http::middleware::WriteSession;
 use crate::panel::AnyPanel;
 use crate::schema::PageComponent;
-use crate::schema::props::{MultiFactorChallengeInput, MultiFactorChallengeProvider};
+use crate::schema::props::{
+    MultiFactorChallengeInput, MultiFactorChallengeProvider, PasswordConfirmation, PasswordConfirmationStatus,
+};
 use crate::{Panel, PanelUser};
 
 const CONFIRMATION_LIMIT: Limit = Limit::per_minute(5);
 
+// Across networks, so that a session's thief can't guess a code from many of them. Each answer counts until a right one.
+const USER_CONFIRMATIONS: u32 = 20;
+const USER_CONFIRMATION_MINUTES: i64 = 10;
+
 pub(crate) fn routes<U: PanelUser, I: PanelId>(route: &mut Router) {
     route.get(PATH, show::<U, I>);
+    route
+        .get(&format!("{PATH}/status"), status::<U, I>)
+        .without_middleware::<WriteSession>();
     route.post(PATH, store::<U, I>);
     route.post(&format!("{PATH}/codes"), codes::store::<U, I>);
 }
@@ -41,7 +52,7 @@ pub(crate) struct ConfirmAnswer {
     password: Option<Password>,
     provider: Option<String>,
     code: Option<String>,
-    recovery_code: Option<String>,
+    recovery_code: Sometimes<Option<String>>,
 }
 
 #[laravel::input]
@@ -62,7 +73,7 @@ pub(crate) async fn show<U: PanelUser, I: PanelId>(
     Authenticated(user): Authenticated<U>,
     Query(query): Query<ConfirmQuery>,
     request: Request,
-) -> laravel::Result<Page> {
+) -> laravel::Result<Response> {
     let session = request.session()?;
     let cancel_url = session
         .get::<String>(confirmation::RETURN)
@@ -115,62 +126,84 @@ pub(crate) async fn show<U: PanelUser, I: PanelId>(
     let resend_url = provider
         .filter(|provider| mfa::prepared(session, provider.id()) == Some(true))
         .map(|_| panel.url(&format!("{PATH}/codes")));
-    Ok(inertia::render(
-        PageComponent::AuthConfirmPassword,
-        props! {
-            url => panel.url(PATH),
-            providers => providers,
-            provider => provider.map(|provider| provider.id()),
-            resendUrl => resend_url,
-            passkeyOptions => passkey_options,
-            cancelUrl => cancel_url,
-            hasPassword => user.auth_password().is_some(),
-            hasRecovery => has_recovery,
-        },
-    )
-    .without_ssr())
+    let confirmation = PasswordConfirmation {
+        url: panel.url(PATH),
+        providers,
+        provider: Some(provider.map(|provider| provider.id().to_owned())),
+        resend_url: Some(resend_url),
+        passkey_options,
+        cancel_url,
+        has_password: confirmation::password_of(&panel, &user).is_some(),
+        has_recovery,
+    };
+    // The dialog over an action asks for the page's props alone.
+    if is_fetch(&request) {
+        return Ok(([(header::CACHE_CONTROL, "no-store")], Json(confirmation)).into_response());
+    }
+    Ok(inertia::render(PageComponent::AuthConfirmPassword, confirmation)
+        .without_ssr()
+        .into_response())
+}
+
+fn is_fetch(request: &Request) -> bool {
+    request.expects_json() && request.header("x-inertia").is_none()
+}
+
+async fn status<U: PanelUser, I: PanelId>(
+    panel: Inject<Panel<U, I>>,
+    Authenticated(user): Authenticated<U>,
+    session: Session,
+) -> laravel::Result<Response> {
+    let confirmed = confirmation::is_recent(&panel, &session, &user).await?;
+    let status = PasswordConfirmationStatus { confirmed };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response())
 }
 
 pub(crate) async fn store<U: PanelUser, I: PanelId>(
     panel: Inject<Panel<U, I>>,
     Authenticated(user): Authenticated<U>,
     mut request: Request,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
     request.load_input().await?;
     let answer: ConfirmAnswer = request.validate().await?;
     let session = request.session()?;
     let enabled = second_factors(&panel, &user);
-    let recovery_code = answer.recovery_code.as_deref().map(str::trim).unwrap_or_default();
-    let field = match (enabled.is_empty(), recovery_code) {
+    // The framework reads an empty recovery code as null: a wrong one, whose error shows where the user types it.
+    let field = match (enabled.is_empty(), &answer.recovery_code) {
         (true, _) => "password",
-        (false, "") => "code",
-        (false, _) => "recovery_code",
+        (false, Sometimes::Missing) => "code",
+        (false, Sometimes::Present(_)) => "recovery_code",
     };
 
     let ip = request.ip().to_string();
+    let network = request.ip_network();
     let actor = serde_json::to_value(user.auth_id())?;
-    // An answer counts against the user's limit before it's verified, and an address's answers take turns, since only
+    // An answer counts against the user's limit before it's verified, and a network's answers take turns, since only
     // a wrong one counts against its limit, so that answers sent at once outrun neither.
-    let own_key = format!("halogen.password_confirmation:{}|{actor}|{ip}", panel.path);
+    let own_key = format!("halogen.password_confirmation:{}|{actor}|{network}", panel.path);
     if let Err(too_many) = rate_limit::attempt(&own_key, CONFIRMATION_LIMIT).await? {
         return Err(throttled(&panel, field, &too_many));
     }
-    let ip_key = format!("halogen.password_confirmation.ip:{ip}");
-    let confirmed = cache::lock(
-        &format!("halogen.password_confirmation.turn:{ip}"),
-        TURN_SECONDS.seconds(),
-    )?
-    .block(TURN_SECONDS.seconds())
-    .get(async || {
-        if let Err(too_many) = rate_limit::check(&ip_key, panel.auth.login_rate_limit).await? {
-            return Err(throttled(&panel, field, &too_many));
-        }
-        let confirmed = verify(&panel, &user, &enabled, &session.id(), &answer).await?;
-        if !confirmed {
-            rate_limit::hit(&ip_key, panel.auth.login_rate_limit).await?;
-        }
-        Ok(confirmed)
-    })
+    let user_key = format!("halogen.password_confirmation.user:{}|{actor}", panel.path);
+    let user_limit = Limit::per(USER_CONFIRMATIONS, USER_CONFIRMATION_MINUTES.minutes());
+    if let Err(too_many) = rate_limit::attempt(&user_key, user_limit).await? {
+        return Err(throttled(&panel, field, &too_many));
+    }
+    let network_key = format!("halogen.password_confirmation.ip:{network}");
+    let confirmed = locked(
+        &format!("halogen.password_confirmation.turn:{network}"),
+        TURN_SECONDS,
+        async || {
+            if let Err(too_many) = rate_limit::check(&network_key, panel.auth.login_rate_limit).await? {
+                return Err(throttled(&panel, field, &too_many));
+            }
+            let confirmed = verify(&panel, &user, &enabled, &session.id(), &answer).await?;
+            if !confirmed {
+                rate_limit::hit(&network_key, panel.auth.login_rate_limit).await?;
+            }
+            Ok(confirmed)
+        },
+    )
     .await?;
     if !confirmed {
         dispatch_security(PasswordConfirmationFailed {
@@ -188,6 +221,7 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
     }
 
     rate_limit::clear(&own_key).await?;
+    rate_limit::clear(&user_key).await?;
     confirmation::confirm(session, &user)?;
     mfa::forget(session);
     dispatch_security(PasswordConfirmed {
@@ -196,11 +230,12 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
         ip,
     })
     .await;
-    Ok(Redirect::to(
-        session
-            .pull::<String>(confirmation::RETURN)
-            .unwrap_or_else(|| panel.url("")),
-    ))
+    // The page to return to stays for a visit that waits on the confirm page, in another tab.
+    if is_fetch(&request) {
+        return Ok(StatusCode::CREATED.into_response());
+    }
+    let page = session.pull::<String>(confirmation::RETURN);
+    Ok(Redirect::to(page.unwrap_or_else(|| panel.url(""))).into_response())
 }
 
 async fn verify<U: PanelUser>(
@@ -212,14 +247,13 @@ async fn verify<U: PanelUser>(
 ) -> laravel::Result<bool> {
     if enabled.is_empty() {
         let password = answer.password.as_ref().map_or("", Password::as_str);
-        return Ok(match user.auth_password() {
+        return Ok(match confirmation::password_of(panel, user) {
             Some(hash) if !password.is_empty() => laravel::hash::check(password, hash).await,
             _ => false,
         });
     }
-    let recovery_code = answer.recovery_code.as_deref().map(str::trim).unwrap_or_default();
     if let Some(mfa) = &panel.auth.multi_factor_authentication
-        && !recovery_code.is_empty()
+        && let Sometimes::Present(Some(recovery_code)) = &answer.recovery_code
     {
         return mfa.verify_recovery_code(user, recovery_code).await;
     }
@@ -244,7 +278,7 @@ pub(crate) mod codes {
         panel: Inject<Panel<U, I>>,
         Authenticated(user): Authenticated<U>,
         mut request: Request,
-    ) -> laravel::Result<Redirect> {
+    ) -> laravel::Result<Response> {
         request.load_input().await?;
         let resend: ResendCode = request.validate().await?;
         let session: &Session = request.session()?;
@@ -258,9 +292,16 @@ pub(crate) mod codes {
         let prepared = provider
             .prepare(Challenge::new(&user, &panel.path, &session_id))
             .await?;
-        code_sent(&panel, &prepared)?;
+        // The dialog tells it itself, where a flashed toast would wait for the next page.
+        let tells = is_fetch(&request) && matches!(prepared, Prepared::CodeSent);
+        if !tells {
+            code_sent(&panel, &prepared)?;
+        }
         mfa::note_prepared(session, provider.id(), true);
-        Ok(Redirect::back())
+        if tells {
+            return Ok(StatusCode::ACCEPTED.into_response());
+        }
+        Ok(Redirect::back().into_response())
     }
 }
 

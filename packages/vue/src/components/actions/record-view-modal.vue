@@ -1,58 +1,81 @@
 <script setup lang="ts">
 import { modalWidth, recordTitle, type RecordView as View } from '@halogenhq/core';
-import { LoaderCircleIcon } from '@lucide/vue';
-import { computed } from 'vue';
-import { DIALOG_BODY } from '@/components/patterns/responsive-dialog.vue';
-import ResponsiveDialog from '@/components/patterns/responsive-dialog.vue';
-import RecordView from '@/components/record-view.vue';
-import DialogContent from '@/components/ui/dialog/dialog-content.vue';
-import DialogHeader from '@/components/ui/dialog/dialog-header.vue';
-import DialogTitle from '@/components/ui/dialog/dialog-title.vue';
+import { recordHeading } from '@halogenhq/core/action-items';
+import { computed, useTemplateRef } from 'vue';
+import type { ViewModalProps } from '@/components/actions/view-modal.vue';
+import {
+    DIALOG_BODY,
+    ResponsiveDialog,
+    ResponsiveDialogContent,
+    SHEET_BODY,
+} from '@/components/patterns/responsive-dialog';
+import SheetContent from '@/components/patterns/sheet.vue';
+import { DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Sheet, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/cn';
+import { elementOf } from '@/lib/element-of';
 import { useTranslator } from '@/lib/i18n';
+import RecordViewBody from './record-view-body.vue';
 
-// Without it, the record is still loading.
-const { view, open, finalFocus, onClosed } = defineProps<{
+// A dialog from `sm` up and a bottom sheet below it, or the action's slide-over.
+const { view, record, action, open, finalFocus } = defineProps<{
+    // Without it, the record is still loading.
     view?: View;
+    record?: ViewModalProps['record'];
+    action?: ViewModalProps['action'];
     open: boolean;
-    // Where the focus returns when the modal closes, or `null` for UI SDK's own return.
-    finalFocus?: () => HTMLElement | null;
-    // Runs once the modal has closed and its animation has ended.
-    onClosed: () => void;
+    finalFocus: ViewModalProps['finalFocus'];
 }>();
-
-const emit = defineEmits<{ 'update:open': [open: boolean] }>();
-
+const emit = defineEmits<{ 'update:open': [open: boolean]; closed: [] }>();
 const t = useTranslator();
-const width = computed(() => cn('@container', modalWidth(null, '2xl')));
-const title = computed(() =>
-    view ? t('resources.pages.view.title', { title: recordTitle(view.resource, view.record) }) : undefined,
-);
+
+const root = computed(() => ({
+    open,
+    'onUpdate:open': (next: boolean) => emit('update:open', next),
+    onOpenChangeComplete: (next: boolean) => {
+        if (!next) emit('closed');
+    },
+}));
+const headingRef = useTemplateRef('headingRef');
+const initialFocus = () => elementOf(headingRef.value);
+const heading = computed(() => {
+    const title = view ? recordTitle(view.resource, view.record) : record;
+    return (
+        (action && recordHeading(action, t, title)) ??
+        (title === undefined ? t('resources.pages.view.breadcrumb') : t('resources.pages.view.title', { title }))
+    );
+});
+const sideOf = () => (document.documentElement.dir === 'rtl' ? 'left' : 'right');
 </script>
 
-<!-- A dialog from `sm` up and a bottom sheet below it. The record's page holds every entry in a card, and the modal
-     holds them itself. -->
 <template>
-    <ResponsiveDialog
-        :open
-        @update:open="(next) => emit('update:open', next)"
-        @open-change-complete="(next: boolean) => !next && onClosed()"
-    >
-        <DialogContent :class="width" :final-focus="finalFocus">
-            <DialogHeader v-if="!view || !title">
-                <DialogTitle class="flex items-center gap-2">
-                    <LoaderCircleIcon class="animate-spin" />
-                    {{ t('resources.pages.view.breadcrumb') }}
+    <Sheet v-if="action?.slideOver" v-bind="root">
+        <SheetContent
+            :side="sideOf()"
+            :class="cn('@container', modalWidth(action.modalWidth, 'md'))"
+            :initial-focus="initialFocus"
+            :final-focus="finalFocus"
+        >
+            <SheetHeader class="pe-12">
+                <SheetTitle ref="headingRef" :tabindex="-1" class="outline-none">{{ heading }}</SheetTitle>
+                <SheetDescription v-if="action.modalDescription">{{ action.modalDescription }}</SheetDescription>
+            </SheetHeader>
+            <RecordViewBody :view="view" :heading="heading" :class="SHEET_BODY" />
+        </SheetContent>
+    </Sheet>
+    <ResponsiveDialog v-else v-bind="root">
+        <ResponsiveDialogContent
+            :class="cn('@container', modalWidth(action?.modalWidth, '2xl'))"
+            :initial-focus="initialFocus"
+            :final-focus="finalFocus"
+        >
+            <DialogHeader class="pe-8">
+                <DialogTitle ref="headingRef" :tabindex="-1" class="leading-snug outline-none">
+                    {{ heading }}
                 </DialogTitle>
+                <DialogDescription v-if="action?.modalDescription">{{ action.modalDescription }}</DialogDescription>
             </DialogHeader>
-            <template v-else>
-                <DialogHeader class="pe-8">
-                    <DialogTitle>{{ title }}</DialogTitle>
-                </DialogHeader>
-                <div :class="DIALOG_BODY">
-                    <RecordView v-bind="view" :fills-page="false" />
-                </div>
-            </template>
-        </DialogContent>
+            <RecordViewBody :view="view" :heading="heading" :class="DIALOG_BODY" />
+        </ResponsiveDialogContent>
     </ResponsiveDialog>
 </template>

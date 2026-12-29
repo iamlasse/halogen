@@ -12,6 +12,8 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/icons"
 	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/internal/names"
@@ -29,22 +31,26 @@ import (
 //
 // A member's path is the cluster's slug, then its own, as website/settings.
 type Cluster struct {
+	clusterItem
+
+	site callsite.Site
+
 	title      string
 	slug       string
 	label      string
 	breadcrumb string
-	// The catalog's labels of the title, the label and the breadcrumb, which a request reads in its locale.
+	// The labels of the title, the label and the breadcrumb, which a request reads in its locale.
 	titleKey, labelKey, breadcrumbKey *i18n.Label
 	icon                              schema.Icon
 	group                             i18n.Label
 	sort                              *int64
 }
 
-// NewCluster returns the cluster titled title, words or a catalog's label,
-// which reads in the request's locale, at the slug that the naming rule
-// gives the title's words.
+// NewCluster returns the cluster titled title, at the slug that the naming
+// rule gives the title's words.
 func NewCluster[T i18n.Words](title T) *Cluster {
-	c := &Cluster{}
+	c := &Cluster{site: callsite.Here()}
+	c.clusterItem = bind.ClusterItemOf(c)
 	c.title, c.titleKey = messages.WordsOf(title)
 	c.slug = names.Kebab(c.title)
 
@@ -59,8 +65,8 @@ func (c *Cluster) Slug(slug string) *Cluster {
 	return c
 }
 
-// NavigationLabel sets the text of the cluster's item in the sidebar, in
-// place of its title: words, or a catalog's label.
+// NavigationLabel sets the text of the cluster's item in the sidebar, in place
+// of its title.
 func (c *Cluster) NavigationLabel[T i18n.Words](label T) *Cluster {
 	c.label, c.labelKey = messages.WordsOf(label)
 
@@ -75,7 +81,7 @@ func (c *Cluster) NavigationIcon(icon schema.Icon) *Cluster {
 }
 
 // NavigationGroup puts the cluster's item in the sidebar's group labeled
-// label: words, or a catalog's label, matched by its key.
+// label, matched by its English.
 func (c *Cluster) NavigationGroup[T i18n.Words](label T) *Cluster {
 	c.group = i18n.LabelOf(label)
 
@@ -97,8 +103,8 @@ func (c *Cluster) NavigationSort(sort int) *Cluster {
 	return c
 }
 
-// Breadcrumb sets the breadcrumb that its members' pages start with, in
-// place of its title: words, or a catalog's label.
+// Breadcrumb sets the breadcrumb that its members' pages start with, in place
+// of its title.
 func (c *Cluster) Breadcrumb[T i18n.Words](label T) *Cluster {
 	c.breadcrumb, c.breadcrumbKey = messages.WordsOf(label)
 
@@ -256,7 +262,7 @@ func (p *panel) clusterProps(r *web.Request, c *Cluster, path string) ([]schema.
 		return shown, nil, nil
 	}
 	badges := inertia.Defer(func(ctx context.Context) (map[string]schema.NavigationBadge, error) {
-		return subNavigationBadges(ctx, items)
+		return subNavigationBadges(ctx, items), nil
 	})
 	if len(listeners) > 0 {
 		badges = live(badges, listeners)
@@ -265,22 +271,18 @@ func (p *panel) clusterProps(r *web.Request, c *Cluster, path string) ([]schema.
 	return shown, badges, nil
 }
 
-func subNavigationBadges(ctx context.Context, items []subNavigationItem) (map[string]schema.NavigationBadge, error) {
+func subNavigationBadges(ctx context.Context, items []subNavigationItem) map[string]schema.NavigationBadge {
 	badges := map[string]schema.NavigationBadge{}
 	for _, item := range items {
 		if item.badge == nil {
 			continue
 		}
-		badge, err := item.badge(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if badge != nil {
+		if badge := shownBadge(ctx, item.badge); badge != nil {
 			badges[item.item.URL] = *badge
 		}
 	}
 
-	return badges, nil
+	return badges
 }
 
 func (p *panel) clusterRoutes(route *routing.Router) {
@@ -312,6 +314,7 @@ func (p *panel) clusterTarget(c *Cluster, base string) navigationTarget {
 			ActivePattern: url + "*",
 			Icon:          c.icon,
 			Sort:          c.sort,
+			IsCluster:     new(true),
 		}}, true, nil
 	}}
 }
@@ -321,13 +324,13 @@ func (p *panel) clusterProblems() []error {
 	clusters := p.clusters()
 	for i, c := range clusters {
 		if c.navigationLabel(context.Background()) == "" {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel's cluster at %q has an empty label: give NewCluster a title", p.id, c.slug))
+			problems = append(problems, c.site.At(fmt.Errorf("halogen: the %s panel's cluster at %q has an empty label: give NewCluster a title", p.id, c.slug)))
 		}
 		if !names.IsKebab(c.slug) {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel's cluster %q has the slug %q, which isn't in kebab case: set one with Slug, such as %q", p.id, c.title, c.slug, names.Kebab(c.slug)))
+			problems = append(problems, c.site.At(fmt.Errorf("halogen: the %s panel's cluster %q has the slug %q, which isn't in kebab case: set one with Slug, such as %q", p.id, c.title, c.slug, names.Kebab(c.slug))))
 		}
 		if other := slices.IndexFunc(clusters[:i], func(o *Cluster) bool { return o.slug == c.slug }); other >= 0 {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel's clusters %q and %q share the slug %q: give one another", p.id, clusters[other].title, c.title, c.slug))
+			problems = append(problems, c.site.At(fmt.Errorf("halogen: the %s panel's clusters %q and %q share the slug %q: give one another", p.id, clusters[other].title, c.title, c.slug)))
 		}
 	}
 	for _, resource := range p.resources {
@@ -336,14 +339,14 @@ func (p *panel) clusterProblems() []error {
 			continue
 		}
 		if resource.isNested() {
-			problems = append(problems, fmt.Errorf("halogen: the %s panel's %s resource is nested under a parent's records and joins the cluster %q: its pages live under its parent record, so let its parent join the cluster instead", p.id, resource.Labels().Slug, c.title))
+			problems = append(problems, resource.site.At(fmt.Errorf("halogen: the %s panel's %s resource is nested under a parent's records and joins the cluster %q: its pages live under its parent record, so let its parent join the cluster instead", p.id, resource.Labels().Slug, c.title)))
 		}
 		name := "the " + resource.Labels().Slug + " resource"
 		if parent := resource.navigation.parent; parent != nil {
-			problems = append(problems, fmt.Errorf("halogen: %s joins the %s panel's cluster %q, whose sub-navigation doesn't nest: drop its parent, %s", name, p.id, c.title, targetName(parent)))
+			problems = append(problems, resource.site.At(fmt.Errorf("halogen: %s joins the %s panel's cluster %q, whose sub-navigation doesn't nest: drop its parent, %s", name, p.id, c.title, targetName(parent))))
 		}
 		if resource.navigation.active != "" {
-			problems = append(problems, fmt.Errorf("halogen: %s joins the %s panel's cluster %q, whose sub-navigation keeps its items' icons: drop its NavigationActiveIcon", name, p.id, c.title))
+			problems = append(problems, resource.site.At(fmt.Errorf("halogen: %s joins the %s panel's cluster %q, whose sub-navigation keeps its items' icons: drop its NavigationActiveIcon", name, p.id, c.title)))
 		}
 	}
 	for _, member := range p.clusterMembers() {
@@ -359,8 +362,8 @@ func (p *panel) clusterProblems() []error {
 		case navigationPage:
 			name, group = member.sidebarPlace()
 		}
-		if group.Key() != "" {
-			problems = append(problems, fmt.Errorf("halogen: %s joins the %s panel's cluster %q and the navigation group %q: a member of a cluster shows in the cluster's sub-navigation, and the cluster's item takes the group, so give the group to the cluster instead", name, p.id, c.title, group.Key()))
+		if group.English() != "" {
+			problems = append(problems, fmt.Errorf("halogen: %s joins the %s panel's cluster %q and the navigation group %q: a member of a cluster shows in the cluster's sub-navigation, and the cluster's item takes the group, so give the group to the cluster instead", name, p.id, c.title, group.English()))
 		}
 	}
 

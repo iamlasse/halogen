@@ -5,6 +5,7 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"math"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/crypt"
@@ -42,7 +44,24 @@ const TemporaryDirectory = "halogen-tmp"
 // this is stale, and the prune deletes its file.
 const UploadLifetime = 24 * time.Hour
 
-const linkLifetime = 30 * time.Minute
+// Links end on a multiple of linkStep. A page that loads again then gets the
+// links that it has, and the browser keeps their images.
+const (
+	linkLifetime = 30 * time.Minute
+	linkStep     = 5 * time.Minute
+)
+
+func linkEnd(now time.Time) time.Time {
+	return now.Add(linkLifetime + linkStep).Truncate(linkStep)
+}
+
+func untilLinkEnd(ctx context.Context) time.Duration {
+	now := date.Now(ctx)
+
+	return linkEnd(now).Sub(now)
+}
+
+const storedNameLength = 40
 
 // Storage is the disk that holds a field's, a column's or an entry's files,
 // and whether their URLs are public.
@@ -63,6 +82,38 @@ func (s Storage) IsPublic() bool {
 	return s.Disk == "public"
 }
 
+type viewerKey struct{}
+
+// ForViewer returns a context on which the entries of a record show its private
+// files only when canView, asked once for them all, says that the user may view
+// the record. On any other context, the caller has asked the policy.
+func ForViewer(ctx context.Context, canView func() (bool, error)) context.Context {
+	return context.WithValue(ctx, viewerKey{}, sync.OnceValues(canView))
+}
+
+// IsShown reports whether an entry on ctx shows the files.
+func (s Storage) IsShown(ctx context.Context) (bool, error) {
+	canView, ok := ctx.Value(viewerKey{}).(func() (bool, error))
+	if !ok || s.IsPublic() {
+		return true, nil
+	}
+
+	return canView()
+}
+
+type pathsKey struct{}
+
+// ReadingPaths returns a context on which the entries of a record show the path
+// of a private file in place of a link, as a program reads it.
+func ReadingPaths(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pathsKey{}, true)
+}
+
+// IsPath reports whether an entry on ctx shows the path of the files.
+func (s Storage) IsPath(ctx context.Context) bool {
+	return ctx.Value(pathsKey{}) != nil && !s.IsPublic()
+}
+
 // Use returns the disk, in the application on each method's context.
 func (s Storage) Use(ctx context.Context) *storage.Disk {
 	if s.Disk == "" {
@@ -72,21 +123,50 @@ func (s Storage) Use(ctx context.Context) *storage.Disk {
 	return storage.Use(s.Disk)
 }
 
+// Delete deletes the files at paths, and returns those that are left, each as
+// paths names it.
+func (s Storage) Delete(ctx context.Context, paths []string) []storage.DeleteFailure {
+	disk := s.Use(ctx)
+	var left []storage.DeleteFailure
+	keep := func(path string, err error) {
+		left = append(left, storage.DeleteFailure{Path: path, Err: fmt.Errorf("halogen: the file %s couldn't be deleted: %w", path, err)})
+	}
+	err := disk.DeleteMany(ctx, paths)
+	if failed, ok := errors.AsType[*storage.DeleteError](err); ok {
+		given := make(map[string]string, len(paths))
+		for _, name := range paths {
+			given[path.Clean(name)] = name
+		}
+		for _, failure := range failed.Failures {
+			keep(cmp.Or(given[failure.Path], failure.Path), failure.Err)
+		}
+	} else if err != nil {
+		// The disk refuses every path when one is invalid.
+		for _, path := range paths {
+			if err := disk.Delete(ctx, path); err != nil {
+				keep(path, err)
+			}
+		}
+	}
+
+	return left
+}
+
 // URL returns the URL of the file at path: its public URL, or for a private
-// file, a signed URL that lasts 30 minutes.
+// file, a signed URL that lasts at least 30 minutes.
 func (s Storage) URL(ctx context.Context, path string) (string, error) {
 	disk := s.Use(ctx)
 	if s.IsPublic() {
 		return disk.URL(ctx, path)
 	}
 
-	return disk.TemporaryURL(ctx, path, linkLifetime)
+	return disk.TemporaryURL(ctx, path, untilLinkEnd(ctx))
 }
 
-// DownloadURL returns a signed URL that lasts 30 minutes and downloads the
-// file at path under name, or under its own name when name is empty.
+// DownloadURL returns a signed URL that lasts at least 30 minutes and downloads
+// the file at path under name, or under its own name when name is empty.
 func (s Storage) DownloadURL(ctx context.Context, path, name string) (string, error) {
-	return s.Use(ctx).TemporaryURL(ctx, path, linkLifetime, storage.DownloadAs(name))
+	return s.Use(ctx).TemporaryURL(ctx, path, untilLinkEnd(ctx), storage.DownloadAs(name))
 }
 
 // Upload is what a file field uploads, and where its saves store the files.
@@ -103,9 +183,14 @@ type Upload struct {
 	Names string
 	// Downloadable is whether the field offers its files as downloads.
 	Downloadable bool
+	// Openable is whether the field opens its files over the page.
+	Openable bool
 	// FileName, when set, names a stored file after the name it had on the
 	// user's computer, in a random directory of its own.
 	FileName func(name string) string
+	// KeptWithoutRecord is whether the files stay when their record is
+	// deleted for good.
+	KeptWithoutRecord bool
 }
 
 // Destination returns where a save stores the upload named name on the
@@ -115,7 +200,7 @@ type Upload struct {
 // takes an upload stores its own copy, so that two saves of one token never
 // share a file.
 func (u Upload) Destination(name, temporary string) string {
-	file := str.Random(40)
+	file := str.Random(storedNameLength)
 	if u.FileName != nil {
 		file += "/" + safeName(u.FileName(safeName(name)))
 	} else if extension := path.Ext(temporary); len(extension) > 1 {
@@ -126,6 +211,34 @@ func (u Upload) Destination(name, temporary string) string {
 	}
 
 	return u.Directory + "/" + file
+}
+
+// StoredName returns the random part of path, when [Upload.Destination] gave
+// it. Any other path, such as a default image's that the host put there, or
+// one that reached the column past the field, names a file that isn't the
+// field's.
+func (u Upload) StoredName(path string) (string, bool) {
+	file := path
+	if u.Directory != "" {
+		var ok bool
+		if file, ok = strings.CutPrefix(path, u.Directory+"/"); !ok {
+			return "", false
+		}
+	}
+	end := strings.IndexFunc(file, func(char rune) bool {
+		return (char < '0' || char > '9') && (char < 'A' || char > 'Z') && (char < 'a' || char > 'z')
+	})
+	if end < 0 {
+		end = len(file)
+	}
+	name, rest := file[:end], file[end:]
+	if len(name) != storedNameLength {
+		return "", false
+	}
+	given, hasGiven := strings.CutPrefix(rest, "/")
+	extension, hasExtension := strings.CutPrefix(rest, ".")
+
+	return name, rest == "" || hasGiven && given != "" && safeName(given) == given || hasExtension && !strings.ContainsAny(extension, `/\`)
 }
 
 func safeName(name string) string {
@@ -390,7 +503,7 @@ func Prune(ctx context.Context, files Storage) (int, error) {
 // PruneOlder deletes the files in directory of the files disk, at any
 // depth, last written more than lifetime ago, and returns how many it
 // deleted. A file that went since the listing, as a finished import's do, is
-// passed over.
+// passed over, and one that can't be deleted leaves the others to go.
 func PruneOlder(ctx context.Context, files Storage, directory string, lifetime time.Duration) (int, error) {
 	disk := files.Use(ctx)
 	cutoff := date.Now(ctx).Add(-lifetime)
@@ -410,11 +523,11 @@ func PruneOlder(ctx context.Context, files Storage, directory string, lifetime t
 			stale = append(stale, path)
 		}
 	}
-	for _, path := range stale {
-		if err := disk.Delete(ctx, path); err != nil {
-			return 0, err
-		}
+	left := files.Delete(ctx, stale)
+	failed := make([]error, len(left))
+	for i, failure := range left {
+		failed[i] = failure.Err
 	}
 
-	return len(stale), nil
+	return len(stale) - len(left), errors.Join(failed...)
 }

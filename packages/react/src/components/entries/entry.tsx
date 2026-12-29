@@ -1,6 +1,9 @@
 import {
+    inCurrency,
     isCustomEntry,
     isSafeUrl,
+    ownCurrency,
+    peekUrl,
     unreachable,
     type Alignment,
     type CustomEntry,
@@ -9,17 +12,21 @@ import {
     type EntryComponent,
     isPanelUrl,
 } from '@halogenhq/core';
+import { ENTRY_LABEL } from '@halogenhq/core/value-look';
 import { Link } from '@inertiajs/react';
-import { type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { BrowserSuspense } from '@/components/suspense';
 import { ColorEntryContent } from '@/components/entries/color-entry';
+import { FileEntryContent } from '@/components/entries/file-entry';
 import { IconEntryContent } from '@/components/entries/icon-entry';
 import { ImageEntryContent } from '@/components/entries/image-entry';
 import { KeyValueEntryContent } from '@/components/entries/key-value-entry';
+import { ProgressEntryContent } from '@/components/entries/progress-entry';
+import { SparklineEntryContent } from '@/components/entries/sparkline-entry';
 import { RepeatableEntryContent, type RenderSchema } from '@/components/entries/repeatable-entry';
-import { ENTRY_LABEL } from '@/components/entries/entry-label';
 import { CopyButton, TextEntryContent } from '@/components/entries/text-entry';
 import { HostComponent } from '@/components/host-component';
+import { Peek } from '@/components/peek';
 import { FallbackLocale } from '@/components/patterns/fallback-locale';
 import { Field, FieldDescription, FieldTitle } from '@/components/ui/field';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -46,13 +53,13 @@ type Props = {
     value: unknown;
     // As the server gave the entry on this record.
     url?: string;
+    // What holds the entry's value, as the record or an item, where a progress entry finds its own maximum.
+    values?: Readonly<Record<string, unknown>>;
     // Only an infolist renders a repeatable entry's children.
     renderSchema?: RenderSchema;
     renderSuffixAction?: RenderSuffixAction;
     // Whether the entry sits inside a card, where a repeatable entry's items are rows rather than cards of their own.
     nested?: boolean;
-    // Whether the entry sits among the fields of a form that isn't a View page, whose labels its own matches.
-    inForm?: boolean;
     // The locale that a translatable entry's value came from, where the page's content locale has none.
     fallback?: string;
 };
@@ -63,26 +70,37 @@ export function EntryView({
     component,
     value,
     url,
+    values,
     renderSchema,
     renderSuffixAction,
     nested,
-    inForm,
     fallback,
 }: Props) {
     const panel = usePanel();
     const { name, label, hiddenLabel, inlineLabel, helperText, tooltip, alignment } = component;
     const labelId = `${name}-label`;
-    const shown = <EntryContent component={component} value={value} renderSchema={renderSchema} nested={nested} />;
     const href = url && isSafeUrl(url) ? url : undefined;
+    const shown = (
+        <EntryContent
+            component={component}
+            value={value}
+            values={values}
+            renderSchema={renderSchema}
+            nested={nested}
+            linked={!!href || !!tooltip}
+        />
+    );
     const newTab = !!component.openUrlInNewTab;
     let content: ReactNode = href ? link(href, newTab, panel.path, shown) : shown;
+    const opensFiles = component.component === 'FileEntry' || ('openable' in component && component.openable === true);
     if (tooltip) {
         // A tooltip shows on hover and on focus of its trigger, which it describes: the value's link, or a button.
         content = (
             <Tooltip>
                 <TooltipTrigger
-                    render={href ? link(href, newTab, panel.path) : undefined}
-                    className={href ? undefined : 'block min-w-0 cursor-default text-start'}
+                    // A button can't hold the files' own.
+                    render={href ? link(href, newTab, panel.path) : opensFiles ? <div /> : undefined}
+                    className={href ? undefined : 'relative block min-w-0 hit-area cursor-default text-start'}
                 >
                     {shown}
                 </TooltipTrigger>
@@ -90,13 +108,24 @@ export function EntryView({
             </Tooltip>
         );
     }
+    const holdsControl =
+        !!href ||
+        !!tooltip ||
+        opensFiles ||
+        ('html' in component && !!component.html) ||
+        ('phone' in component && !!component.phone);
+    content = (
+        <Peek url={values && peekUrl(values, name)} label={label} beside={holdsControl}>
+            {content}
+        </Peek>
+    );
     const copyable = !isCustomEntry(component) && 'copyable' in component && !!component.copyable;
     const suffix =
         !isCustomEntry(component) && component.suffixAction?.state && renderSuffixAction?.(component.suffixAction);
     if (copyable || suffix || fallback) {
         content = (
             <div className="flex min-w-0 items-start gap-1">
-                <div className="min-w-0">{content}</div>
+                <div className={cn('min-w-0', component.component === 'CodeEntry' && 'flex-1')}>{content}</div>
                 {fallback && <FallbackLocale locale={fallback} />}
                 {copyable && <CopyButton label={label} value={value} />}
                 {suffix}
@@ -104,25 +133,26 @@ export function EntryView({
         );
     }
     return (
-        // An inline label keeps its column, which the registry's horizontal field would grow, level with the value's
-        // first line.
-        <Field
-            role="group"
-            aria-labelledby={labelId}
-            orientation={inlineLabel ? 'horizontal' : 'vertical'}
-            className={cn(inlineLabel && 'items-start')}
-        >
+        // An inline label sits beside the value once their grid is `sm` wide, as one of a form does. It keeps its column,
+        // level with the value's first line.
+        <Field role="group" aria-labelledby={labelId} className={cn('gap-1', inlineLabel && '@sm:flex-row @sm:gap-2')}>
             <FieldTitle
                 id={labelId}
                 className={cn(
-                    inForm ? 'min-h-5 leading-snug' : ENTRY_LABEL,
+                    ENTRY_LABEL,
                     hiddenLabel && 'sr-only',
-                    inlineLabel && 'w-32 flex-none! pt-0.5 sm:w-40',
+                    inlineLabel && '@sm:w-1/3! @sm:max-w-40 @sm:flex-none @sm:pt-0.5',
                 )}
             >
                 {label}
             </FieldTitle>
-            <div className={cn('flex min-w-0 flex-1 flex-col gap-1', alignment && alignments[alignment])}>
+            <div
+                className={cn(
+                    'flex min-w-0 flex-1 flex-col gap-1',
+                    (component.component === 'ImageEntry' || component.component === 'ColorEntry') && '@container',
+                    alignment && alignments[alignment],
+                )}
+            >
                 {content}
                 {helperText && <FieldDescription>{helperText}</FieldDescription>}
             </div>
@@ -130,21 +160,45 @@ export function EntryView({
     );
 }
 
-function EntryContent({ component, value, renderSchema, nested }: Omit<Props, 'url' | 'renderSuffixAction'>) {
+function EntryContent({
+    component,
+    value,
+    values,
+    renderSchema,
+    nested,
+    linked,
+}: Omit<Props, 'url' | 'renderSuffixAction'> & { linked: boolean }) {
     if (isCustomEntry(component)) {
-        return <HostComponent<CustomEntryProps> name={component.component} props={{ component, value }} />;
+        return (
+            <HostComponent<CustomEntryProps>
+                name={component.component}
+                props={{ component, props: component.props, value }}
+            />
+        );
     }
     switch (component.component) {
         case 'TextEntry':
-            return <TextEntryContent component={component} value={value} />;
+            return (
+                <TextEntryContent
+                    component={inCurrency(component, ownCurrency(values, component.name))}
+                    value={value}
+                    linked={linked}
+                />
+            );
         case 'IconEntry':
             return <IconEntryContent component={component} value={value} />;
         case 'KeyValueEntry':
             return <KeyValueEntryContent component={component} value={value} />;
+        case 'FileEntry':
+            return <FileEntryContent component={component} value={value} />;
         case 'ImageEntry':
             return <ImageEntryContent component={component} value={value} />;
         case 'ColorEntry':
             return <ColorEntryContent component={component} value={value} />;
+        case 'ProgressEntry':
+            return <ProgressEntryContent component={component} value={value} values={values} />;
+        case 'SparklineEntry':
+            return <SparklineEntryContent component={component} value={value} />;
         case 'CodeEntry':
             return (
                 <BrowserSuspense fallback={<Skeleton aria-hidden className="h-16 w-full" />}>
@@ -169,7 +223,7 @@ function EntryContent({ component, value, renderSchema, nested }: Omit<Props, 'u
 
 // A page of the panel opens with an Inertia visit.
 function link(url: string, newTab: boolean, panelPath: string, content?: ReactNode) {
-    const className = 'block min-w-0 link-underline [&_p]:text-primary-text';
+    const className = 'block min-w-0 underline underline-offset-4 [&_p]:text-primary-text';
     if (newTab) {
         return (
             <a href={url} target="_blank" rel="noopener noreferrer" className={className}>

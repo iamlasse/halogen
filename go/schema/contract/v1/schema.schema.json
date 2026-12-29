@@ -50,7 +50,7 @@
                     "type": "string"
                 },
                 "label": {
-                    "description": "The trigger's text, and the modal's heading unless `modalHeading` sets another.",
+                    "description": "The trigger's text, and the modal's heading unless `modalHeading` sets another. The default\nof a built-in action, such as `Delete`, or `New post` for a create, shows in the panel's own words.",
                     "type": "string"
                 },
                 "labeledFrom": {
@@ -64,10 +64,6 @@
                 "markAsUnread": {
                     "description": "Whether a notification's action marks the notification as unread.",
                     "type": "boolean"
-                },
-                "modalAlignment": {
-                    "$ref": "#/$defs/Alignment",
-                    "description": "How the modal aligns its heading, description and content: at the start, or for a modal of\n`sm` width or less, in its center."
                 },
                 "modalContent": {
                     "$ref": "#/$defs/Infolist",
@@ -127,7 +123,7 @@
                     "type": "boolean"
                 },
                 "requiresPasswordConfirmation": {
-                    "description": "Whether a run needs the user's password, or their second factor, confirmed within the panel's\ntimeout: a run without it leads to the confirm page first.",
+                    "description": "Whether a run needs the user's password, or their second factor, confirmed within the panel's\ntimeout: the renderer asks for it before it sends the run, and a run without it leads to the\nconfirm page.",
                     "type": "boolean"
                 },
                 "requiresVersion": {
@@ -159,18 +155,6 @@
                 },
                 "slideOver": {
                     "description": "Whether the modal slides over from the side of the page, rather than opening in its middle.",
-                    "type": "boolean"
-                },
-                "slideOverPosition": {
-                    "$ref": "#/$defs/SlideOverPosition",
-                    "description": "The side of the page that a slide-over enters from, which defaults to its end."
-                },
-                "stickyModalFooter": {
-                    "description": "Whether the modal's buttons stay in view while its content scrolls, as a slide-over's do.",
-                    "type": "boolean"
-                },
-                "stickyModalHeader": {
-                    "description": "Whether the modal's heading stays in view while its content scrolls, as a slide-over's does.",
                     "type": "boolean"
                 },
                 "tooltip": {
@@ -215,10 +199,6 @@
                 "dropdownPlacement": {
                     "$ref": "#/$defs/DropdownPlacement",
                     "description": "Where the menu opens beside its trigger, which defaults to below it, up to its end."
-                },
-                "dropdownWidth": {
-                    "$ref": "#/$defs/Width",
-                    "description": "How wide the menu is, which defaults to its longest label."
                 },
                 "group": {
                     "description": "The actions in the menu, and its sections, in order.",
@@ -532,6 +512,54 @@
             ],
             "type": "string"
         },
+        "Board": {
+            "additionalProperties": false,
+            "description": "A layout that groups a table's records into the columns of a board, by the value of a column. A move of a card writes the column through `PATCH {panel}/{resource}/{key}/columns/{column}`, as a select column's cell does, and the page's `boardColumns` counts the records of each column.",
+            "properties": {
+                "column": {
+                    "description": "The model's column that a move writes, whose value each record carries.",
+                    "type": "string"
+                },
+                "columns": {
+                    "description": "The columns of a board by an enum, in order. A board by a relation has none: its columns are related records, which the page's `boardColumns` labels.",
+                    "items": {
+                        "$ref": "#/$defs/BoardColumn"
+                    },
+                    "type": "array"
+                }
+            },
+            "required": [
+                "column"
+            ],
+            "type": "object"
+        },
+        "BoardColumn": {
+            "additionalProperties": false,
+            "description": "A column of a board: a value of the board's column.",
+            "properties": {
+                "color": {
+                    "$ref": "#/$defs/Color",
+                    "description": "The value's color."
+                },
+                "icon": {
+                    "$ref": "./icons.schema.json#/$defs/Icon",
+                    "description": "The value's icon."
+                },
+                "label": {
+                    "description": "The value's label.",
+                    "type": "string"
+                },
+                "value": {
+                    "description": "The value, as text.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "value",
+                "label"
+            ],
+            "type": "object"
+        },
         "Breadcrumb": {
             "description": "A link of a page's breadcrumbs: the page above it that it names, such as a record's list.",
             "properties": {
@@ -560,10 +588,6 @@
                 {
                     "type": "object",
                     "properties": {
-                        "addActionAlignment": {
-                            "$ref": "#/$defs/Alignment",
-                            "description": "Where the button that adds a block sits under the list: at its start unless set."
-                        },
                         "addActionLabel": {
                             "description": "The label of the button that adds a block. The renderer's default is the catalog's.",
                             "type": "string"
@@ -575,14 +599,6 @@
                         "blockIcons": {
                             "description": "Whether each block's heading carries its type's icon, which the picker shows anyway.",
                             "type": "boolean"
-                        },
-                        "blockPickerColumns": {
-                            "$ref": "#/$defs/ResponsiveCount",
-                            "description": "The columns that the picker of the types of block lays them out in, one when unset."
-                        },
-                        "blockPickerWidth": {
-                            "$ref": "#/$defs/Width",
-                            "description": "How wide the picker of the types of block is at most."
                         },
                         "blockPreviews": {
                             "description": "Whether each block shows its values as a View page would, and its form only once the user\nedits it.",
@@ -617,10 +633,6 @@
                             "minimum": 0,
                             "type": "integer"
                         },
-                        "reorderableWithButtons": {
-                            "description": "Whether each block also has buttons that move it up and down.",
-                            "type": "boolean"
-                        },
                         "requiresDeleteConfirmation": {
                             "description": "Whether deleting a block asks the user to confirm first.",
                             "type": "boolean"
@@ -633,20 +645,16 @@
                             "description": "Prevents adding to the list.",
                             "type": "boolean"
                         },
-                        "withoutBlockLabelTruncation": {
-                            "description": "Lets long block headings wrap.",
-                            "type": "boolean"
-                        },
-                        "withoutBlockNumbers": {
-                            "description": "Omits the block number from each heading.",
-                            "type": "boolean"
-                        },
                         "withoutDeleting": {
                             "description": "Prevents deleting from the list.",
                             "type": "boolean"
                         },
                         "withoutReordering": {
                             "description": "Keeps the list in its original order.",
+                            "type": "boolean"
+                        },
+                        "withoutReorderingButtons": {
+                            "description": "Whether the handle alone moves a block, without the buttons that move it up and down.",
                             "type": "boolean"
                         }
                     },
@@ -924,6 +932,48 @@
                         }
                     ],
                     "unevaluatedProperties": false
+                },
+                {
+                    "description": "A `ProgressColumn`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "ProgressColumn"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/ProgressColumn"
+                        }
+                    ],
+                    "unevaluatedProperties": false
+                },
+                {
+                    "description": "A `SparklineColumn`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "SparklineColumn"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/SparklineColumn"
+                        }
+                    ],
+                    "unevaluatedProperties": false
                 }
             ]
         },
@@ -936,7 +986,9 @@
                 "ToggleColumn",
                 "CheckboxColumn",
                 "SelectColumn",
-                "TextInputColumn"
+                "TextInputColumn",
+                "ProgressColumn",
+                "SparklineColumn"
             ]
         },
         "BuiltinComponent": {
@@ -1253,6 +1305,48 @@
                         },
                         {
                             "$ref": "#/$defs/ColorPicker"
+                        }
+                    ],
+                    "unevaluatedProperties": false
+                },
+                {
+                    "description": "An `IconPicker`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "IconPicker"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/IconPicker"
+                        }
+                    ],
+                    "unevaluatedProperties": false
+                },
+                {
+                    "description": "A `PhoneInput`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "PhoneInput"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/PhoneInput"
                         }
                     ],
                     "unevaluatedProperties": false
@@ -1970,6 +2064,69 @@
                         }
                     ],
                     "unevaluatedProperties": false
+                },
+                {
+                    "description": "A `ProgressEntry`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "ProgressEntry"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/ProgressEntry"
+                        }
+                    ],
+                    "unevaluatedProperties": false
+                },
+                {
+                    "description": "A `SparklineEntry`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "SparklineEntry"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/SparklineEntry"
+                        }
+                    ],
+                    "unevaluatedProperties": false
+                },
+                {
+                    "description": "A `FileEntry`.",
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "const": "FileEntry"
+                                }
+                            },
+                            "required": [
+                                "component"
+                            ]
+                        },
+                        {
+                            "$ref": "#/$defs/FileEntry"
+                        }
+                    ],
+                    "unevaluatedProperties": false
                 }
             ]
         },
@@ -1990,6 +2147,8 @@
                 "TagsInput",
                 "KeyValue",
                 "ColorPicker",
+                "IconPicker",
+                "PhoneInput",
                 "TimePicker",
                 "CheckboxList",
                 "Fieldset",
@@ -2023,7 +2182,10 @@
                 "TreeSelect",
                 "ColorEntry",
                 "CodeEntry",
-                "OneTimeCodeInput"
+                "OneTimeCodeInput",
+                "ProgressEntry",
+                "SparklineEntry",
+                "FileEntry"
             ]
         },
         "BuiltinFilter": {
@@ -2167,6 +2329,48 @@
                 "DateFilter"
             ]
         },
+        "Calendar": {
+            "additionalProperties": false,
+            "description": "A layout that shows a table's records on a calendar, from the moment that a column of theirs holds. A record that the user moves writes its columns through `PATCH {panel}/{resource}/{key}/columns/{start}`, with its new end beside the `value`, and one that they resize through `PATCH {panel}/{resource}/{key}/columns/{end}`.",
+            "properties": {
+                "color": {
+                    "$ref": "#/$defs/Color",
+                    "description": "The color of the records on the days, `primary` unless set."
+                },
+                "defaultView": {
+                    "$ref": "./query.schema.json#/$defs/CalendarView",
+                    "description": "The view that opens when the query names none, the month unless set."
+                },
+                "end": {
+                    "description": "The model's column that holds when a record ends, which may be null: the moment itself, or the last day for a column of dates.",
+                    "type": "string"
+                },
+                "start": {
+                    "description": "The model's column that holds when a record starts, whose value each record carries.",
+                    "type": "string"
+                },
+                "title": {
+                    "description": "The model's column that names a record, in place of the resource's record title.",
+                    "type": "string"
+                },
+                "withoutMoves": {
+                    "description": "Whether the records keep their place.",
+                    "type": "boolean"
+                },
+                "withoutTime": {
+                    "description": "Whether the columns hold dates, which take whole days.",
+                    "type": "boolean"
+                },
+                "withoutTimezone": {
+                    "description": "Whether the columns hold wall times, which no time zone shifts.",
+                    "type": "boolean"
+                }
+            },
+            "required": [
+                "start"
+            ],
+            "type": "object"
+        },
         "Callout": {
             "description": "A notice among a form's components, such as a warning about what saving does, with actions of\nits own. It writes nothing.",
             "type": "object",
@@ -2243,7 +2447,7 @@
                 },
                 {
                     "const": "badge",
-                    "description": "A badge at the card's end, beside the title."
+                    "description": "A badge at the card's end, beside the title. Of several, the first with a value, and the others join the\nfacts at the foot."
                 },
                 {
                     "const": "meta",
@@ -2262,6 +2466,10 @@
                     "$ref": "#/$defs/Color",
                     "description": "The color of the cell's value."
                 },
+                "currency": {
+                    "description": "The ISO 4217 code of the currency of the record's own amount, as in `\"JPY\"`, which wins over\nthe column's.",
+                    "type": "string"
+                },
                 "description": {
                     "description": "The text shown, smaller, below the value.",
                     "type": "string"
@@ -2276,6 +2484,10 @@
                 },
                 "label": {
                     "description": "The words of the cell's value where the column's own options don't hold them, as the title\nof the related record that a relationship select column's value keys.",
+                    "type": "string"
+                },
+                "peek": {
+                    "description": "The URL that answers the `RecordPeek` of the cell's related record, which a card beside the value\nshows. Absent where the user may not view the record.",
                     "type": "string"
                 },
                 "tooltip": {
@@ -2391,6 +2603,16 @@
                     "description": "The points of a scatter or bubble chart.",
                     "items": {
                         "$ref": "#/$defs/ChartPoint"
+                    },
+                    "type": "array"
+                },
+                "urls": {
+                    "description": "The list of the records behind each value or point, in their order, `null` for one without a\nlist. Absent when none has one that the user may open.",
+                    "items": {
+                        "type": [
+                            "string",
+                            "null"
+                        ]
                     },
                     "type": "array"
                 }
@@ -2553,7 +2775,11 @@
                     "type": "object",
                     "properties": {
                         "bulkToggleable": {
-                            "description": "Whether the list offers to check or uncheck every option at once.",
+                            "description": "Whether the list offers to check or uncheck every option at once, and those of each group.",
+                            "type": "boolean"
+                        },
+                        "cards": {
+                            "description": "Whether each option is drawn as a card, with its icon beside its label and its description under it.",
                             "type": "boolean"
                         },
                         "columns": {
@@ -2578,13 +2804,20 @@
                             "$ref": "#/$defs/GridDirection",
                             "description": "The order the options fill the columns in. It defaults to across, row by row."
                         },
+                        "icons": {
+                            "additionalProperties": {
+                                "$ref": "./icons.schema.json#/$defs/Icon"
+                            },
+                            "description": "The icon on an option's card, keyed by the option's value.",
+                            "type": "object"
+                        },
                         "maxItems": {
                             "description": "The most options that may be checked. The renderer stops offering more once they are.",
                             "minimum": 0,
                             "type": "integer"
                         },
                         "minItems": {
-                            "description": "The fewest options that may be checked, when any is.",
+                            "description": "The fewest options to check. An empty list falls short of it too.",
                             "minimum": 0,
                             "type": "integer"
                         },
@@ -2611,7 +2844,7 @@
                             "description": "The relationship whose related records are the options, when the field edits one."
                         },
                         "searchable": {
-                            "description": "Whether a search box above the options shows only those whose label holds what is typed.",
+                            "description": "Whether a search box above the options shows only those whose label, description or heading holds\neach word that is typed.",
                             "type": "boolean"
                         }
                     }
@@ -2687,6 +2920,27 @@
                             "description": "The language that the code is highlighted as, or none for plain text."
                         }
                     }
+                }
+            ]
+        },
+        "CodeKind": {
+            "description": "The standard that a code comes from. The renderer writes the code's name in the viewer's language.",
+            "oneOf": [
+                {
+                    "const": "timeZone",
+                    "description": "A name of the IANA time zone database, such as `Asia/Ho_Chi_Minh`, shown with its offset from UTC."
+                },
+                {
+                    "const": "country",
+                    "description": "A two-letter country code of ISO 3166-1, such as `VN`."
+                },
+                {
+                    "const": "currency",
+                    "description": "A three-letter currency code of ISO 4217, such as `VND`."
+                },
+                {
+                    "const": "language",
+                    "description": "A BCP 47 language tag, such as `vi` or `pt-BR`."
                 }
             ]
         },
@@ -3045,19 +3299,6 @@
                 }
             ]
         },
-        "ColumnManagerLayout": {
-            "description": "Where a table's column manager opens.",
-            "oneOf": [
-                {
-                    "const": "dropdown",
-                    "description": "A dropdown under its button."
-                },
-                {
-                    "const": "modal",
-                    "description": "A modal, for a table with many columns."
-                }
-            ]
-        },
         "ColumnSpan": {
             "description": "How many grid columns a component spans: a number, or `\"full\"` for every column.",
             "anyOf": [
@@ -3387,6 +3628,10 @@
                     "description": "The filter's key in `filter[name]`.",
                     "type": "string"
                 },
+                "promoted": {
+                    "description": "Whether the list shows the filter as a button of its own beside its search, which applies as it changes. A table has at most three.",
+                    "type": "boolean"
+                },
                 "props": {
                     "description": "The host's own props, as the component's `<name>.schema.json` describes them: an extension point that the plugin conformance check validates.",
                     "tsType": "unknown"
@@ -3478,11 +3723,15 @@
                     "type": "boolean"
                 },
                 "headerActions": {
-                    "description": "The actions in the dashboard's header, which run on no record.",
+                    "description": "The actions in the dashboard's header that the user sees, which run on no record.",
                     "items": {
                         "$ref": "#/$defs/ActionItem"
                     },
                     "type": "array"
+                },
+                "layout": {
+                    "$ref": "#/$defs/DashboardLayout",
+                    "description": "How the user arranges the widgets, in a panel that keeps dashboard layouts, unless the dashboard\nopts out or nobody is logged in."
                 },
                 "persistFilters": {
                     "description": "Whether the browser remembers the filters that the user applied last, which a visit without\nfilters in its query string returns to.",
@@ -3501,7 +3750,7 @@
                     "description": "The schema version, always `VERSION`."
                 },
                 "widgets": {
-                    "description": "The widgets, in order.",
+                    "description": "The widgets, in order. With a `layout`, those that the user shows, in the user's order and widths.",
                     "items": {
                         "$ref": "#/$defs/Widget"
                     },
@@ -3518,8 +3767,79 @@
             "type": "object",
             "additionalProperties": false
         },
+        "DashboardLayout": {
+            "description": "How a user arranges a dashboard: the widgets that they may add to it, and where a change goes.",
+            "properties": {
+                "hidden": {
+                    "description": "The widgets that the dashboard offers and doesn't show, in their declared order.",
+                    "items": {
+                        "$ref": "#/$defs/Widget"
+                    },
+                    "type": "array"
+                },
+                "customized": {
+                    "description": "Whether the user has a layout of their own, which `DELETE {url}` drops.",
+                    "type": "boolean"
+                },
+                "url": {
+                    "description": "The URL that takes a `DashboardLayoutWrite` by `PUT`, and `DELETE` to go back to the declared\nlayout. Both answer with a redirect to the page that sent them.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "url",
+                "hidden"
+            ],
+            "type": "object",
+            "additionalProperties": false
+        },
+        "DashboardLayoutWidget": {
+            "description": "A widget that a dashboard layout shows.",
+            "properties": {
+                "columnSpan": {
+                    "$ref": "#/$defs/ColumnSpan",
+                    "description": "The width that the user chose, or none to keep the one that the widget has."
+                },
+                "name": {
+                    "description": "The widget's `name`.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "name"
+            ],
+            "type": "object",
+            "additionalProperties": false
+        },
+        "DashboardLayoutWrite": {
+            "description": "The JSON body that arranges a dashboard for its user. A name that the dashboard doesn't have, or\nthat the user may not see, is left out without a word. A name in it twice is refused.",
+            "properties": {
+                "hidden": {
+                    "description": "The names of the widgets that it doesn't show.",
+                    "items": {
+                        "type": "string"
+                    },
+                    "maxItems": 200,
+                    "type": "array"
+                },
+                "widgets": {
+                    "description": "The widgets that it shows, in their order.",
+                    "items": {
+                        "$ref": "#/$defs/DashboardLayoutWidget"
+                    },
+                    "maxItems": 200,
+                    "type": "array"
+                }
+            },
+            "required": [
+                "widgets",
+                "hidden"
+            ],
+            "type": "object",
+            "additionalProperties": false
+        },
         "DateFilter": {
-            "description": "A filter of the records whose date or instant column falls in a range of days,\n`filter[name]=from..until`, either end of which may be open, or with `time`, of minutes.",
+            "description": "A filter of the records whose date or instant column falls in a range of days,\n`filter[name]=from..until`, either end of which may be open, or with `time`, of minutes. The name\nof a `DateRange` stands for its days, `filter[name]=last_7_days`.",
             "type": "object",
             "allOf": [
                 {
@@ -3528,6 +3848,10 @@
                 {
                     "type": "object",
                     "properties": {
+                        "default": {
+                            "$ref": "#/$defs/DateRange",
+                            "description": "The range that the list keeps while its query string sets none of the table's filters."
+                        },
                         "time": {
                             "description": "Whether either end takes a time of day, to the minute, beside its day.",
                             "type": "boolean"
@@ -3553,7 +3877,72 @@
                 },
                 {
                     "const": "since",
-                    "description": "How long ago the moment was, or how far ahead it is, as in \"3 days ago\"."
+                    "description": "How long ago the moment was, or how far ahead it is, as in \"3 days ago\". More than 30 days away, it is the day, as in \"Mar 4\", with its year when it isn't this one."
+                }
+            ]
+        },
+        "DateRange": {
+            "description": "A range of days by its name, which moves with the calendar: the server works out its days on\neach request, in the time zone that the page shows its dates in.",
+            "oneOf": [
+                {
+                    "const": "today",
+                    "description": "Today."
+                },
+                {
+                    "const": "yesterday",
+                    "description": "Yesterday."
+                },
+                {
+                    "const": "last_7_days",
+                    "description": "Seven days, of which today is the last."
+                },
+                {
+                    "const": "last_30_days",
+                    "description": "Thirty days, of which today is the last."
+                },
+                {
+                    "const": "next_7_days",
+                    "description": "Seven days, of which today is the first."
+                },
+                {
+                    "const": "next_30_days",
+                    "description": "Thirty days, of which today is the first."
+                },
+                {
+                    "const": "this_week",
+                    "description": "The whole week that holds today, which starts on the day that the panel's calendars start it on, by its\nformatting locale."
+                },
+                {
+                    "const": "last_week",
+                    "description": "The whole week before this one."
+                },
+                {
+                    "const": "this_month",
+                    "description": "The whole month that holds today."
+                },
+                {
+                    "const": "last_month",
+                    "description": "The whole month before this one."
+                },
+                {
+                    "const": "this_quarter",
+                    "description": "The whole quarter that holds today, the first of which starts in January."
+                },
+                {
+                    "const": "last_quarter",
+                    "description": "The whole quarter before this one."
+                },
+                {
+                    "const": "this_year",
+                    "description": "The whole year that holds today."
+                },
+                {
+                    "const": "before_today",
+                    "description": "Every day before today."
+                },
+                {
+                    "const": "after_today",
+                    "description": "Every day after today."
                 }
             ]
         },
@@ -3589,6 +3978,10 @@
                         "helperText": {
                             "description": "Text shown under the inputs.",
                             "type": "string"
+                        },
+                        "hiddenLabel": {
+                            "description": "Whether the label is only read out to screen readers.",
+                            "type": "boolean"
                         },
                         "label": {
                             "description": "The label of the range, which names its group of inputs.",
@@ -3633,10 +4026,6 @@
                 {
                     "type": "object",
                     "properties": {
-                        "defaultFocusedDate": {
-                            "description": "The date the calendar opens on while the input is empty, as `YYYY-MM-DD`, rather than today.",
-                            "type": "string"
-                        },
                         "disabledDates": {
                             "description": "The dates that can't be picked, as `YYYY-MM-DD`.",
                             "items": {
@@ -3648,12 +4037,6 @@
                             "description": "The day the calendar's weeks start on, from 0 for Sunday to 6 for Saturday, or the locale's.",
                             "maximum": 6,
                             "minimum": 0,
-                            "type": "integer"
-                        },
-                        "hoursStep": {
-                            "description": "The step of the hours: the time's hour is a multiple of it.",
-                            "maximum": 23,
-                            "minimum": 1,
                             "type": "integer"
                         },
                         "inputWidth": {
@@ -3682,12 +4065,6 @@
                             "$ref": "./icons.schema.json#/$defs/Icon",
                             "description": "The icon before the input."
                         },
-                        "secondsStep": {
-                            "description": "The step of the seconds: the time's second is a multiple of it.",
-                            "maximum": 59,
-                            "minimum": 1,
-                            "type": "integer"
-                        },
                         "suffixIcon": {
                             "$ref": "./icons.schema.json#/$defs/Icon",
                             "description": "The icon after the input."
@@ -3695,10 +4072,6 @@
                         "timezone": {
                             "description": "The IANA time zone, such as `Asia/Ho_Chi_Minh`, that the input shows an instant in, rather\nthan the browser's. The wire still carries the instant in UTC.",
                             "type": "string"
-                        },
-                        "withoutClosingOnDateSelection": {
-                            "description": "Keeps the calendar open after the user picks a date.",
-                            "type": "boolean"
                         },
                         "withoutSeconds": {
                             "description": "Whether the input picks hours and minutes only, without seconds.",
@@ -3917,7 +4290,7 @@
                 },
                 "state": {
                     "$ref": "#/$defs/RecordActionState",
-                    "description": "What the action is on the record. None when the record hides it."
+                    "description": "What the action is on the record. None where no record is, as in the resource's schema."
                 }
             },
             "required": [
@@ -3982,7 +4355,7 @@
                 },
                 "suffixAction": {
                     "$ref": "#/$defs/EntryAction",
-                    "description": "The action whose button follows the value."
+                    "description": "The action whose button follows the value. Absent on a record that doesn't offer it to the user."
                 },
                 "tooltip": {
                     "description": "Text shown on hover or focus of the value.",
@@ -3998,6 +4371,10 @@
         "EntryStates": {
             "description": "What a record's entries show: their values, and the URLs that those with one link to, by entry\nname. A lazy section of an infolist loads its entries' states as one prop.",
             "properties": {
+                "iconNodes": {
+                    "$ref": "./icons.schema.json#/$defs/IconNodes",
+                    "description": "The drawings of the icons that the values of the icon entries name. Absent without one, and in the items of a repeated entry."
+                },
                 "urls": {
                     "additionalProperties": {
                         "type": "string"
@@ -4007,7 +4384,7 @@
                 },
                 "values": {
                     "additionalProperties": true,
-                    "description": "The entries' values, by entry name, and under `$locales` the content locale that gave each\ntranslatable entry's value where the shown locale had none, as a record's `$locales`.",
+                    "description": "The entries' values, by entry name, under `$locales` the content locale that gave each translatable\nentry's value where the shown locale had none, under `$maxValues` the maximum of each progress\nentry that has the record's own, under `$currencies` the currency of each amount that has the record's own,\nand under `$peeks` the peek of each entry that has one, as a record's `$locales`, `$maxValues`,\n`$currencies` and `$peeks`.",
                     "type": "object"
                 }
             },
@@ -4086,7 +4463,7 @@
             "additionalProperties": false
         },
         "Expr": {
-            "description": "A condition on a form's live values, for the `visibleWhen`, `hiddenWhen`, `requiredWhen` and\n`disabledWhen` props of a field. The browser evaluates it as the user edits the form, and the\nserver evaluates it again on the submitted values.\n\nThe values are the ones the form submits, so a field that submits nothing, because it is hidden\nor disabled, reads as `null`, and so does a name that is not a field. Every evaluator must agree\nwith the cases in `fixtures/expr-cases.json`.",
+            "description": "A condition on a form's live values, for the `visibleWhen`, `hiddenWhen`, `requiredWhen` and\n`disabledWhen` props of a field. The browser evaluates it as the user edits the form, and the\nserver evaluates it again on the submitted values.\n\nThe values are the ones the form submits, so a field that submits nothing, because it is hidden\nor disabled, reads as `null`, and so does a name that is not a field. Every evaluator must agree\nwith the cases in `conformance/vectors/expr-cases.json`.",
             "oneOf": [
                 {
                     "description": "The value is `true`.",
@@ -4429,7 +4806,7 @@
                     "description": "The column of its grid that the component starts at."
                 },
                 "default": {
-                    "description": "The value the create page starts with.",
+                    "description": "The value the create page starts with. A field that chooses among options starts with the value of one,\nwhich is text on a column of numbers too, or with a list of them. A yes or no choice starts with a boolean.",
                     "tsType": "unknown"
                 },
                 "dehydratedWhenHidden": {
@@ -4725,6 +5102,15 @@
                 }
             ]
         },
+        "FileEntry": {
+            "description": "An entry that lists the files whose paths its value holds, each with its name, type and size. The value is a list of `FileDetails`. A file with a `viewer` opens over the page, and any other downloads.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/EntryBase"
+                }
+            ]
+        },
         "FileUpload": {
             "description": "A drop zone that uploads files as they are chosen. Each upload answers an opaque token, which the\nfield submits in the file's place; a file the record already holds is submitted as its stored\npath. The value is a path or a token, or `null`, or with `multiple`, a list of them.\n\nAn image may pass through the browser before it uploads: turned upright by its EXIF orientation,\ncropped by the user in the image editor or to `automaticallyCropTo`, and scaled down to\n`automaticallyResizeToWidth`.",
             "type": "object",
@@ -4824,7 +5210,7 @@
                             "type": "boolean"
                         },
                         "openable": {
-                            "description": "Whether each stored file offers a link that opens it in a new tab.",
+                            "description": "Whether each stored file offers a button that opens it over the page, or downloads one that has no `viewer` in the page's `fileDetails`.",
                             "type": "boolean"
                         },
                         "panelLayout": {
@@ -4833,10 +5219,6 @@
                         },
                         "reorderable": {
                             "description": "Whether the user may reorder the files of a list, by dragging them or with the keyboard.",
-                            "type": "boolean"
-                        },
-                        "reorderableWithButtons": {
-                            "description": "Whether each file of a reorderable list also has buttons that move it up and down.",
                             "type": "boolean"
                         },
                         "withoutDeleting": {
@@ -4849,6 +5231,10 @@
                         },
                         "withoutPreviews": {
                             "description": "Whether the field shows its files by name alone, without an image's preview.",
+                            "type": "boolean"
+                        },
+                        "withoutReorderingButtons": {
+                            "description": "Whether the handle alone moves a file, without the buttons that move it up and down.",
                             "type": "boolean"
                         }
                     }
@@ -4883,11 +5269,35 @@
                 "name": {
                     "description": "The filter's key in `filter[name]`.",
                     "type": "string"
+                },
+                "promoted": {
+                    "description": "Whether the list shows the filter as a button of its own beside its search, which applies as it changes. A table has at most three.",
+                    "type": "boolean"
                 }
             },
             "required": [
                 "name",
                 "label"
+            ],
+            "type": "object"
+        },
+        "FilterForm": {
+            "additionalProperties": false,
+            "description": "What a filter's form holds for the value that the query gives it.",
+            "properties": {
+                "optionLabels": {
+                    "$ref": "#/$defs/OptionLabels",
+                    "description": "The labels of the records that the form's relationship selects hold, by field."
+                },
+                "values": {
+                    "additionalProperties": true,
+                    "description": "The values as the form's fields write them, by field: a number for a number field, whose\ntext the query string carries. A field that the query leaves out has none.",
+                    "type": "object"
+                }
+            },
+            "required": [
+                "values",
+                "optionLabels"
             ],
             "type": "object"
         },
@@ -5177,7 +5587,7 @@
             "properties": {
                 "columns": {
                     "$ref": "#/$defs/ResponsiveCount",
-                    "description": "The columns that the form lays its components out in. Each spans all of them unless it sets\nits `columnSpan`."
+                    "description": "The columns that the form lays its components out in, as many of two as its container fits\nunless it sets them. Each component spans all of them unless it sets its `columnSpan`."
                 },
                 "components": {
                     "description": "The form's fields, entries and layouts, in order.",
@@ -5197,6 +5607,13 @@
                 "maxWidth": {
                     "$ref": "#/$defs/Width",
                     "description": "How wide the form is at most. Without it, the form fills the page's content width."
+                },
+                "saveButtons": {
+                    "description": "The buttons beside the form's own save that the user may use, in order. Absent without one.",
+                    "items": {
+                        "$ref": "#/$defs/SaveButton"
+                    },
+                    "type": "array"
                 },
                 "tableOfContents": {
                     "description": "Whether the form lists the headings of its sections that show above them, as links that\njump to each one.",
@@ -5540,7 +5957,7 @@
             ]
         },
         "IconColumn": {
-            "description": "A column that shows its value as an icon: a check or a cross for a `bool`, or the icon that\n`icons` names for the value.",
+            "description": "A column that shows its value as an icon: a check or a cross for a `bool`, the icon that\n`icons` names for the value, or without `icons`, the icon that the value itself names.",
             "type": "object",
             "allOf": [
                 {
@@ -5594,6 +6011,13 @@
                             "$ref": "#/$defs/IconSize",
                             "description": "The size of each icon. It defaults to large."
                         },
+                        "summarizers": {
+                            "description": "The summaries of the column that the table's footer and its group rows show, in order: a\n`count`, which may count each icon apart.",
+                            "items": {
+                                "$ref": "#/$defs/Summarizer"
+                            },
+                            "type": "array"
+                        },
                         "trueColor": {
                             "$ref": "#/$defs/Color",
                             "description": "The color of `true`. It defaults to success."
@@ -5611,7 +6035,7 @@
             ]
         },
         "IconEntry": {
-            "description": "An entry that shows its value as an icon, as an `IconColumn` does: a check\nor a cross for a `bool`, or the icon that `icons` names for the value.",
+            "description": "An entry that shows its value as an icon, as an `IconColumn` does: a check\nor a cross for a `bool`, the icon that `icons` names for the value, or without `icons`, the icon that\nthe value itself names.",
             "type": "object",
             "allOf": [
                 {
@@ -5671,6 +6095,52 @@
                         },
                         "wrap": {
                             "description": "Whether the icons of a list wrap onto more lines, rather than staying on one.",
+                            "type": "boolean"
+                        }
+                    }
+                }
+            ]
+        },
+        "IconOptions": {
+            "description": "The icons that an `IconPicker` finds for a search, which the field-options endpoint answers a page\nat a time.",
+            "type": "object",
+            "properties": {
+                "iconNodes": {
+                    "$ref": "./icons.schema.json#/$defs/IconNodes",
+                    "description": "The drawings of the icons."
+                },
+                "icons": {
+                    "description": "The icons, the closest matches first.",
+                    "items": {
+                        "$ref": "./icons.schema.json#/$defs/Icon"
+                    },
+                    "type": "array"
+                },
+                "total": {
+                    "description": "How many icons the search finds over every page.",
+                    "type": "integer",
+                    "minimum": 0
+                }
+            },
+            "required": [
+                "icons",
+                "iconNodes",
+                "total"
+            ],
+            "additionalProperties": false
+        },
+        "IconPicker": {
+            "description": "An input that picks one of the panel's icons by its drawing. The wire carries the icon's name, as\n`Icon` spells it, and the field-options endpoint finds the icons.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/FieldBase"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "nullable": {
+                            "description": "Whether the column takes `null`, which a button clears the icon to.",
                             "type": "boolean"
                         }
                     }
@@ -5761,7 +6231,7 @@
             ]
         },
         "ImageColumn": {
-            "description": "A column that shows the image at its value's URL, or a stack of the images of a list of URLs.\nEach image has `alt` as its text alternative, or is `decorative` and has none.",
+            "description": "A column that shows the image at its value's URL, or a stack of the images of a list of URLs.\nEach image has `alt` as its text alternative, or is `decorative` and has none. The value may be a list of `NamedImage`s, whose own names describe them.",
             "type": "object",
             "allOf": [
                 {
@@ -5792,10 +6262,18 @@
                             "minimum": 0,
                             "type": "integer"
                         },
+                        "lazy": {
+                            "description": "Whether the images are ones that the server loads apart from the record, which the cell shows a\nplaceholder for until the page's `lazyStates` holds them.",
+                            "type": "boolean"
+                        },
                         "limit": {
                             "description": "How many images of a list show, followed by how many more there are.",
                             "minimum": 0,
                             "type": "integer"
+                        },
+                        "openable": {
+                            "description": "Whether an image opens over the page, where the user zooms it and goes on to the others. Each image that the server checked is a `FileDetails` in the value in place of its URL.",
+                            "type": "boolean"
                         },
                         "overlap": {
                             "description": "How far each stacked image overlaps the one before it, in CSS pixels. It defaults to 8.",
@@ -5859,7 +6337,7 @@
             "additionalProperties": false
         },
         "ImageEntry": {
-            "description": "An entry that shows the image at its value's URL, or the images of a list of URLs, as an\n`ImageColumn` does. Each image has `alt` as its text alternative, or is\n`decorative` and has none.",
+            "description": "An entry that shows the image at its value's URL, or the images of a list of URLs, as an\n`ImageColumn` does. Each image has `alt` as its text alternative, or is\n`decorative` and has none. The value may be a list of `NamedImage`s, whose own names describe them.",
             "type": "object",
             "allOf": [
                 {
@@ -5894,6 +6372,10 @@
                             "description": "How many images of a list show, followed by how many more there are.",
                             "minimum": 0,
                             "type": "integer"
+                        },
+                        "openable": {
+                            "description": "Whether an image opens over the page, where the user zooms it and goes on to the others. Each image that the server checked is a `FileDetails` in the value in place of its URL.",
+                            "type": "boolean"
                         },
                         "overlap": {
                             "description": "How far each stacked image overlaps the one before it, in CSS pixels.",
@@ -6048,14 +6530,14 @@
             "additionalProperties": false
         },
         "Infolist": {
-            "description": "What the View page shows of a record: entries, and layouts that hold them.",
+            "description": "What the View page shows of a record: entries, the layouts that hold them, and content between them.",
             "properties": {
                 "columns": {
                     "$ref": "#/$defs/ResponsiveCount",
-                    "description": "The columns that the infolist lays its components out in. Each spans all of them unless it\nsets its `columnSpan`."
+                    "description": "The columns that the infolist lays its components out in, its sections and tabs without columns of\ntheir own included. Unless it sets its `columnSpan`, a `TextEntry`, an `IconEntry`, a `ColorEntry`,\nan `ImageEntry`, a `ProgressEntry` and a `SparklineEntry` span one of them, and every other component\nall of them. So does a `TextEntry` with `html`, `list`, `bulleted` or `lineClamp`, whose text is long."
                 },
                 "components": {
-                    "description": "The infolist's entries and layouts, in order.",
+                    "description": "The infolist's entries, layouts and content, such as a callout, in order. A condition of theirs reads the\nrecord, so the backend answers it and leaves out what it hides.",
                     "items": {
                         "$ref": "#/$defs/Component"
                     },
@@ -6124,7 +6606,7 @@
             ]
         },
         "KeyValue": {
-            "description": "An editor of pairs of text, one row per key. The wire carries them as a JSON object of strings.",
+            "description": "An editor of pairs of text, one row per key. The wire carries them as a JSON object of strings, or as a\nlist of `[key, value]` pairs in their order where the field is `reorderable`.",
             "type": "object",
             "allOf": [
                 {
@@ -6140,6 +6622,10 @@
                         "keyPlaceholder": {
                             "description": "Text shown in an empty key input.",
                             "type": "string"
+                        },
+                        "reorderable": {
+                            "description": "Whether the pairs keep the order that the user gives them, by dragging a row's handle or with the\nkeyboard, as a column that holds a list of pairs does. The value is then a list of `[key, value]`\npairs rather than an object.",
+                            "type": "boolean"
                         },
                         "valueLabel": {
                             "description": "The heading of the values' column. The renderer's default is the catalog's.",
@@ -6164,13 +6650,17 @@
                         "withoutEditingValues": {
                             "description": "Locks row values.",
                             "type": "boolean"
+                        },
+                        "withoutReorderingButtons": {
+                            "description": "Whether the handle alone moves a row, without the buttons that move it up and down.",
+                            "type": "boolean"
                         }
                     }
                 }
             ]
         },
         "KeyValueEntry": {
-            "description": "An entry that shows a JSON object of text as a table, one row per key.",
+            "description": "An entry that shows a JSON object of text, or a list of `[key, value]` pairs in their order, as a table,\none row per pair.",
             "type": "object",
             "allOf": [
                 {
@@ -6469,7 +6959,7 @@
             "additionalProperties": false
         },
         "Notification": {
-            "description": "A message shown to the user as a toast, such as \"Saved.\", or kept in their notifications.",
+            "description": "A message shown to the user as a toast, such as \"Saved\", or kept in their notifications.",
             "properties": {
                 "actions": {
                     "description": "The links under the body, such as \"View\" for the record that the notification is about.",
@@ -6505,6 +6995,10 @@
                 "iconNodes": {
                     "$ref": "./icons.schema.json#/$defs/IconNodes",
                     "description": "The drawings of the icons that the notification names, when it arrives on its own rather than in\na list, which carries its notifications'."
+                },
+                "requestId": {
+                    "description": "The ID of the request that failed on the server, which each line that it wrote to the server's log has.",
+                    "type": "string"
                 },
                 "status": {
                     "$ref": "#/$defs/Status",
@@ -6545,7 +7039,7 @@
                     "type": "boolean"
                 },
                 "currency": {
-                    "description": "The ISO 4217 code of the currency of an amount of money, as in `\"EUR\"`.",
+                    "description": "The ISO 4217 code of the currency of an amount of money, as in `\"EUR\"`. A currency of the record's\nown arrives in its cell's state, or for an entry in the record's `$currencies`, and wins.",
                     "type": "string"
                 },
                 "decimalPlaces": {
@@ -6562,6 +7056,10 @@
                 "locale": {
                     "description": "The BCP 47 locale that writes the number, as in `\"vi-VN\"`, rather than the panel's.",
                     "type": "string"
+                },
+                "minorUnits": {
+                    "description": "Whether the value counts the minor unit of its currency, as an amount stored in cents: it is divided by what ISO 4217 gives that currency, 100 for `USD`, 1 for `JPY` and 1000 for `KWD`, and shows with as many digits unless `decimalPlaces` says otherwise. A value without a currency shows as it is. It takes no `divideBy`.",
+                    "type": "boolean"
                 }
             },
             "type": "object",
@@ -6722,6 +7220,10 @@
                 "name": {
                     "description": "The filter's key in `filter[name]`.",
                     "type": "string"
+                },
+                "promoted": {
+                    "description": "Whether the list shows the filter as a button of its own beside its search, which applies as it changes. A table has at most three.",
+                    "type": "boolean"
                 }
             },
             "required": [
@@ -6784,6 +7286,10 @@
                     "$ref": "./records.schema.json#/$defs/FileUrls",
                     "description": "The signed URLs that download the files of the edited record's `downloadable` fields, under their original names where the field keeps them."
                 },
+                "fileDetails": {
+                    "$ref": "./records.schema.json#/$defs/FileDetailsByPath",
+                    "description": "The files of the edited record's `openable` fields that the user may open, for the renderer to show over the page. Absent where no field is `openable`."
+                },
                 "fileUrls": {
                     "$ref": "./records.schema.json#/$defs/FileUrls",
                     "description": "The URLs of the files that the edited record's file fields hold."
@@ -6802,7 +7308,7 @@
                 },
                 "optionLabels": {
                     "$ref": "#/$defs/OptionLabels",
-                    "description": "The labels of the records that the edited record's relationship fields have chosen."
+                    "description": "The labels of the choices that the form starts with: the edited record's, or a create's defaults."
                 },
                 "record": {
                     "type": [
@@ -6870,15 +7376,38 @@
                         "$ref": "#/$defs/SelectOption"
                     },
                     "type": "array"
+                },
+                {
+                    "$ref": "./icons.schema.json#/$defs/IconNodes",
+                    "description": "The drawings of the icons that an `IconPicker` holds, in a list's items across the items."
                 }
             ],
-            "description": "What a relationship field has chosen: a record's label, or as options, a `belongs_to_many`\nfield's records, or the records that a select in a list's items chose across the items."
+            "description": "What a relationship field has chosen: a record's label, or as options, a `belongs_to_many`\nfield's records, or the records that a select in a list's items chose across the items, those of a\npolymorphic relation with their type as `parent`. An icon picker's is its icon's drawing."
         },
         "OptionLabels": {
             "additionalProperties": {
                 "$ref": "#/$defs/OptionLabel"
             },
             "description": "The labels of the records that a record's relationship fields have chosen, by field, or for a\nselect in a list's items, by its path, as `sections.story.post_id`, which the edit and View pages\npreload.",
+            "type": "object"
+        },
+        "OptionModals": {
+            "additionalProperties": false,
+            "description": "The modals that a select opens for one type of a polymorphic relation, as `Select`'s own\n`createOptionForm`, `editOptionForm` and `tableSelect` do for its one related model.",
+            "properties": {
+                "createOptionForm": {
+                    "description": "Whether the user may create a record of the type in a modal, through its resource's form,\nand choose it.",
+                    "type": "boolean"
+                },
+                "editOptionForm": {
+                    "description": "Whether the user may edit the chosen record of the type in a modal, through its resource's\nform.",
+                    "type": "boolean"
+                },
+                "tableSelect": {
+                    "description": "Whether the user may choose from the type's resource's table in a modal.",
+                    "type": "boolean"
+                }
+            },
             "type": "object"
         },
         "OptionsFrom": {
@@ -6897,6 +7426,35 @@
             ],
             "description": "The fields whose values the options of a `Select` depend on: one field, sent to the\nfield-options endpoint as `?parent=3`, or several, sent as `?parent[]=3&parent[]=en` in their\norder."
         },
+        "OptionsSource": {
+            "description": "The codes of a standard that a `Select` offers. The renderer names each in the viewer's language\nand sorts them by name.",
+            "properties": {
+                "codes": {
+                    "description": "The codes that the select offers. The value may be another that the server takes, such as a\ntime zone's former name, which the renderer names too.",
+                    "items": {
+                        "type": "string"
+                    },
+                    "type": "array"
+                },
+                "kind": {
+                    "$ref": "#/$defs/CodeKind",
+                    "description": "The standard that the codes come from."
+                },
+                "preferred": {
+                    "description": "Those of `codes` that show first, in this order.",
+                    "items": {
+                        "type": "string"
+                    },
+                    "type": "array"
+                }
+            },
+            "required": [
+                "kind",
+                "codes"
+            ],
+            "type": "object",
+            "additionalProperties": false
+        },
         "Page": {
             "description": "A page of the panel besides the resources', such as its settings: a form of fields, entries and\nlayouts, which it submits when it has a submit handler, and the actions in its header.",
             "properties": {
@@ -6905,7 +7463,7 @@
                     "description": "The page's form, of fields, entries and layouts."
                 },
                 "headerActions": {
-                    "description": "The actions in the page's header, which run on no record.",
+                    "description": "The actions in the page's header that the user sees, which run on no record.",
                     "items": {
                         "$ref": "#/$defs/ActionItem"
                     },
@@ -7073,6 +7631,141 @@
                     "description": "Large thumbnails side by side, for photos."
                 }
             ]
+        },
+        "PhoneFormat": {
+            "description": "How a phone number is written. The value itself stays in E.164, as in `+842438260199`.",
+            "oneOf": [
+                {
+                    "const": "international",
+                    "description": "With the country's calling code, as in `+84 24 3826 0199`."
+                },
+                {
+                    "const": "national",
+                    "description": "As its own country dials it, as in `024 3826 0199`."
+                }
+            ]
+        },
+        "PhoneInput": {
+            "description": "A phone number input. The wire carries the number in E.164, as in `+842438260199`, and the text as typed\nwhere it isn't a number, which the server refuses.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/FieldBase"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "autocomplete": {
+                            "$ref": "#/$defs/Autocomplete",
+                            "description": "What the browser may fill the input with. It defaults to `tel`."
+                        },
+                        "countries": {
+                            "description": "The ISO 3166-1 alpha-2 codes of the countries whose numbers the input takes, in the order that it offers\nthem. Without it, the input takes any country's.",
+                            "items": {
+                                "type": "string"
+                            },
+                            "minItems": 1,
+                            "type": "array"
+                        },
+                        "defaultCountry": {
+                            "description": "The ISO 3166-1 alpha-2 code of the country that a number without a calling code belongs to.",
+                            "type": "string"
+                        },
+                        "format": {
+                            "$ref": "#/$defs/PhoneFormat",
+                            "description": "How the input shows a number. It defaults to `international`."
+                        },
+                        "nullable": {
+                            "description": "Whether the column takes `null`, which an empty input then sends.",
+                            "type": "boolean"
+                        }
+                    }
+                }
+            ]
+        },
+        "ProgressColumn": {
+            "description": "A column that shows a number as a bar that fills as the value nears its maximum, beside both as text, as \"6 of 80\".\nA value above the maximum fills the bar and one below zero leaves it empty, and the text keeps the value\nas it is.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/ColumnBase"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "color": {
+                            "$ref": "#/$defs/Color",
+                            "description": "The color of the bar, or with `thresholds`, of the bar below the lowest. Without either, the bar\nis `primary`, and `success` once it is full."
+                        },
+                        "maxValue": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "The value that fills the bar, when every record has the same. A maximum of the record's own arrives in its\n`$maxValues`, which wins. Without a maximum above zero, the column shows its value and no bar."
+                        },
+                        "placeholder": {
+                            "description": "The text shown for a blank value.",
+                            "type": "string"
+                        },
+                        "thresholds": {
+                            "description": "The colors of the bar from a share of its maximum up, where the highest that the value reaches\nwins.",
+                            "items": {
+                                "$ref": "#/$defs/ProgressThreshold"
+                            },
+                            "type": "array"
+                        }
+                    }
+                }
+            ]
+        },
+        "ProgressEntry": {
+            "description": "An entry that shows a number as a `ProgressColumn` does.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/EntryBase"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "color": {
+                            "$ref": "#/$defs/Color",
+                            "description": "The color of the bar, or with `thresholds`, of the bar below the lowest. Without either, the bar\nis `primary`, and `success` once it is full."
+                        },
+                        "maxValue": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "The value that fills the bar, when every record has the same. A maximum of the record's own arrives in its\n`$maxValues`, which wins. Without a maximum above zero, the entry shows its value and no bar."
+                        },
+                        "thresholds": {
+                            "description": "The colors of the bar from a share of its maximum up, where the highest that the value reaches\nwins.",
+                            "items": {
+                                "$ref": "#/$defs/ProgressThreshold"
+                            },
+                            "type": "array"
+                        }
+                    }
+                }
+            ]
+        },
+        "ProgressThreshold": {
+            "description": "The color of a progress bar from a share of its maximum up.",
+            "properties": {
+                "color": {
+                    "$ref": "#/$defs/Color",
+                    "description": "The color of the bar."
+                },
+                "from": {
+                    "description": "The share of the maximum, in percent, from which the bar takes the color.",
+                    "minimum": 0,
+                    "type": "integer"
+                }
+            },
+            "required": [
+                "from",
+                "color"
+            ],
+            "type": "object",
+            "additionalProperties": false
         },
         "QueryBuilder": {
             "description": "A filter of the records that a tree of rules keeps, each over one of its constraints.",
@@ -7256,6 +7949,10 @@
                     "description": "The date is in the rule's year."
                 },
                 {
+                    "const": "is_range",
+                    "description": "The date is in the days that the rule's `DateRange` names."
+                },
+                {
                     "const": "is_true",
                     "description": "The boolean is true."
                 },
@@ -7283,6 +7980,10 @@
                             "description": "Whether the options are `true` and `false`, which the renderer sends as booleans rather than\nas the text of their values.",
                             "type": "boolean"
                         },
+                        "cards": {
+                            "description": "Whether each option is drawn as a card, with its icon beside its label and its description under it.",
+                            "type": "boolean"
+                        },
                         "columns": {
                             "$ref": "#/$defs/ResponsiveCount",
                             "description": "How many columns the options are laid out in at each size of their container. One below the first."
@@ -7304,6 +8005,13 @@
                         "gridDirection": {
                             "$ref": "#/$defs/GridDirection",
                             "description": "The order the options fill the columns in. It defaults to across, row by row."
+                        },
+                        "icons": {
+                            "additionalProperties": {
+                                "$ref": "./icons.schema.json#/$defs/Icon"
+                            },
+                            "description": "The icon on an option's card, keyed by the option's value.",
+                            "type": "object"
                         },
                         "inline": {
                             "description": "Whether the options are laid out in a row rather than stacked.",
@@ -7426,6 +8134,10 @@
                 "downloadUrls": {
                     "$ref": "./records.schema.json#/$defs/FileUrls",
                     "description": "The signed URLs that download the files of the record's `downloadable` fields, under their original names where the field keeps them."
+                },
+                "fileDetails": {
+                    "$ref": "./records.schema.json#/$defs/FileDetailsByPath",
+                    "description": "The files of the record's `openable` fields that the user may open, for the renderer to show over the page. Absent where no field is `openable`."
                 },
                 "fileUrls": {
                     "$ref": "./records.schema.json#/$defs/FileUrls",
@@ -7558,10 +8270,6 @@
                 {
                     "type": "object",
                     "properties": {
-                        "addActionAlignment": {
-                            "$ref": "#/$defs/Alignment",
-                            "description": "Where the button that adds an item sits under the list: at its start unless set."
-                        },
                         "addActionLabel": {
                             "description": "The label of the button that adds an item. The renderer's default is the catalog's.",
                             "type": "string"
@@ -7622,7 +8330,7 @@
                             "type": "boolean"
                         },
                         "maxItems": {
-                            "description": "The most items the list takes, past which it can't add one.",
+                            "description": "The most items the list takes, past which it can't add one. As every limit of a list, zero takes none.",
                             "minimum": 0,
                             "type": "integer"
                         },
@@ -7630,10 +8338,6 @@
                             "description": "The fewest items the list takes, which a form without a value starts with.",
                             "minimum": 0,
                             "type": "integer"
-                        },
-                        "reorderableWithButtons": {
-                            "description": "Whether each item also has buttons that move it up and down.",
-                            "type": "boolean"
                         },
                         "requiresDeleteConfirmation": {
                             "description": "Whether deleting an item asks the user to confirm first.",
@@ -7658,12 +8362,12 @@
                             "description": "Prevents deleting from the list.",
                             "type": "boolean"
                         },
-                        "withoutItemLabelTruncation": {
-                            "description": "Lets long item headings wrap.",
-                            "type": "boolean"
-                        },
                         "withoutReordering": {
                             "description": "Keeps the list in its original order.",
+                            "type": "boolean"
+                        },
+                        "withoutReorderingButtons": {
+                            "description": "Whether the handle alone moves an item, without the buttons that move it up and down.",
                             "type": "boolean"
                         }
                     },
@@ -7755,6 +8459,10 @@
                     "description": "The label of the resource's link in the sidebar, such as \"Blog Posts\".",
                     "type": "string"
                 },
+                "openToAi": {
+                    "description": "Whether the assistant may read the resource's records, so that its pages offer themselves to a\nmessage.",
+                    "type": "boolean"
+                },
                 "pluralModelLabel": {
                     "description": "What the records are called, such as \"blog posts\".",
                     "type": "string"
@@ -7778,6 +8486,10 @@
                 "v": {
                     "$ref": "#/$defs/Version",
                     "description": "The schema version, always `VERSION`."
+                },
+                "withoutRecordNavigation": {
+                    "description": "Whether a record's pages lead to no previous or next record, so that a link from the list to one\nleaves out the list's query.",
+                    "type": "boolean"
                 }
             },
             "required": [
@@ -8414,26 +9126,38 @@
             ],
             "description": "A button of the toolbar, or a dropdown of buttons."
         },
-        "SearchMode": {
-            "description": "How a table's search matches the searchable columns (D41).",
-            "oneOf": [
+        "SaveButton": {
+            "description": "A button that saves a form with some of its fields set, such as Publish. The renderer sends the\nform's own save with `_button={name}` in the query, and the server puts `values` over what the\nform submits, under the fields' own rules. Its conditions read the form as it stands. None of its\nfields may be hidden or disabled once `values` are in place: the renderer leaves such a button\nout, and the server refuses it with a `403`, as one whose conditions hide it. The renderer also\nleaves out a button whose values the form holds already.",
+            "type": "object",
+            "allOf": [
                 {
-                    "const": "contains",
-                    "description": "Each word of the search is contained in one of the columns, as a `like` that no index can\nhelp finds it."
+                    "$ref": "#/$defs/Visibility"
                 },
                 {
-                    "const": "trigram",
-                    "description": "As `Contains`, through the trigram indexes of PostgreSQL's `pg_trgm` on the text columns."
-                },
-                {
-                    "const": "fullText",
-                    "description": "The search's words in the full-text index of the text columns, the most relevant records\nfirst."
-                },
-                {
-                    "const": "engine",
-                    "description": "The keys that the model's search engine finds, of which the list shows those that it holds,\nup to the engine's limit: the totals are approximate."
+                    "type": "object",
+                    "properties": {
+                        "label": {
+                            "description": "What the button says.",
+                            "type": "string"
+                        },
+                        "name": {
+                            "description": "What the save's query calls the button.",
+                            "type": "string"
+                        },
+                        "values": {
+                            "additionalProperties": true,
+                            "description": "What the button sets, by field, as the fields submit it.",
+                            "type": "object"
+                        }
+                    },
+                    "required": [
+                        "name",
+                        "label",
+                        "values"
+                    ]
                 }
-            ]
+            ],
+            "unevaluatedProperties": false
         },
         "Section": {
             "description": "A titled group of components, which the user can collapse when it is `collapsible`. Its\ncomponents are laid out in its own `columns`, or else like the form's.",
@@ -8446,7 +9170,7 @@
                     "type": "object",
                     "properties": {
                         "aside": {
-                            "description": "Whether the heading and the description sit beside the components, from the `md`\ncontainer size up, rather than above them.",
+                            "description": "Whether the heading and the description sit beside the components, from the `3xl`\ncontainer size up, rather than above them.",
                             "type": "boolean"
                         },
                         "children": {
@@ -8500,7 +9224,7 @@
                             "type": "boolean"
                         },
                         "headerActions": {
-                            "description": "The actions in the section's header, beside its heading: a form section's form actions, or\nan infolist section's record actions with their states on the record.",
+                            "description": "The actions in the section's header, beside its heading: a form section's form actions, or\nthose of an infolist section's record actions that the record offers the user.",
                             "items": {
                                 "$ref": "#/$defs/SectionHeaderAction"
                             },
@@ -8606,8 +9330,8 @@
                             "description": "Whether the user may edit the chosen related record in a modal, through the related resource's\nform, which the field's option-form endpoint serves and saves.",
                             "type": "boolean"
                         },
-                        "loadingMessage": {
-                            "description": "The text shown while the first options load, in place of the catalog's.",
+                        "emptyMessage": {
+                            "description": "The text shown when there is no option to choose, or a search finds none, in place of the\ncatalog's.",
                             "type": "string"
                         },
                         "maxItems": {
@@ -8623,14 +9347,6 @@
                         "multiple": {
                             "description": "Whether the user chooses several options, which the field writes as a list.",
                             "type": "boolean"
-                        },
-                        "noOptionsMessage": {
-                            "description": "The text shown when there is no option to choose at all, in place of the catalog's.",
-                            "type": "string"
-                        },
-                        "noSearchResultsMessage": {
-                            "description": "The text shown when a search finds no option, in place of the catalog's.",
-                            "type": "string"
                         },
                         "nullable": {
                             "description": "Whether the column takes `null`, which the renderer sends when the choice is cleared.",
@@ -8653,6 +9369,10 @@
                         "optionsFrom": {
                             "$ref": "#/$defs/OptionsFrom",
                             "description": "The fields whose values the options depend on, which the renderer loads them for from the\nfield-options endpoint."
+                        },
+                        "optionsSource": {
+                            "$ref": "#/$defs/OptionsSource",
+                            "description": "The codes that are the options, such as every country's."
                         },
                         "position": {
                             "$ref": "#/$defs/SelectPosition",
@@ -8679,10 +9399,6 @@
                             "minimum": 0,
                             "type": "integer"
                         },
-                        "searchPrompt": {
-                            "description": "The text that invites the user to type, shown while the search is empty, in place of the\ncatalog's.",
-                            "type": "string"
-                        },
                         "searchResults": {
                             "description": "Whether the server finds the options as the user types, from the field-options endpoint's\n`?search=`, rather than the select holding them. With `optionsFrom`, each search carries the\nvalues of those fields as `parent`, the select offers nothing while one of them has no value,\nand a change of one clears the choice, as the type of a polymorphic relation does its record.",
                             "type": "boolean"
@@ -8690,10 +9406,6 @@
                         "searchable": {
                             "description": "Whether the user can filter the options by typing.",
                             "type": "boolean"
-                        },
-                        "searchingMessage": {
-                            "description": "The text shown while a search runs, in place of the catalog's.",
-                            "type": "string"
                         },
                         "suffix": {
                             "description": "Text shown after the select.",
@@ -8707,9 +9419,12 @@
                             "description": "Whether the user may choose from the related resource's table in a modal, with its search, sort,\nfilters and tabs, which the field's table endpoint serves.",
                             "type": "boolean"
                         },
-                        "withoutOptionLabelWrapping": {
-                            "description": "Whether an option's label that is wider than the list is cut short rather than wrapped.",
-                            "type": "boolean"
+                        "typeModals": {
+                            "additionalProperties": {
+                                "$ref": "#/$defs/OptionModals"
+                            },
+                            "description": "The modals that the record select of a polymorphic relation opens for each of its types, by\nthe morph name that the type field holds: the select offers the chosen type's alone, and its\noption-form and table endpoints take the type as `parent`. A type that offers the user none is\nleft out.",
+                            "type": "object"
                         },
                         "withoutSelectablePlaceholder": {
                             "description": "Whether the user can't go back to no choice once one is made, even on a nullable column.",
@@ -8858,7 +9573,7 @@
                     "type": "string"
                 },
                 "parent": {
-                    "description": "The value of the option that this one sits under in a tree, or none at the tree's root.",
+                    "description": "The value of the option that this one sits under: in a tree, its parent's, or none at the tree's root,\nand among the option labels of a list's items, the type of a polymorphic relation's record, since\nrecords of two types may share a key.",
                     "type": "string"
                 },
                 "value": {
@@ -8922,19 +9637,6 @@
             "type": "object",
             "additionalProperties": false
         },
-        "SlideOverPosition": {
-            "description": "The side of the page that a slide-over enters from: its start, the left in a left-to-right\nlanguage, or its end.",
-            "oneOf": [
-                {
-                    "const": "start",
-                    "description": "The start of the page."
-                },
-                {
-                    "const": "end",
-                    "description": "The end of the page."
-                }
-            ]
-        },
         "Slider": {
             "description": "A slider over a number, or with `range`, over a pair of numbers from a low end to a high end,\nwhose thumbs move from `minValue` to `maxValue` by `step`. The wire carries the number, or the pair\nas a JSON array.",
             "type": "object",
@@ -8994,6 +9696,50 @@
                 }
             ]
         },
+        "SparklineColumn": {
+            "description": "A column that draws the record's values, an array of numbers in the order of time, such as a section's posts\nper week, as a line without axes. Its text alternative gives the lowest, the highest and the last value. `null` and an empty array show the placeholder.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/ColumnBase"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "color": {
+                            "$ref": "#/$defs/Color",
+                            "description": "The color of the line, `primary` unless set."
+                        },
+                        "lazy": {
+                            "description": "Whether the values are ones that the server loads apart from the record, which the cell shows a\nplaceholder for until the page's `lazyStates` holds them.",
+                            "type": "boolean"
+                        },
+                        "placeholder": {
+                            "description": "The text shown for a record without values.",
+                            "type": "string"
+                        }
+                    }
+                }
+            ]
+        },
+        "SparklineEntry": {
+            "description": "An entry that draws the record's values, an array of numbers, as a `SparklineColumn` does.",
+            "type": "object",
+            "allOf": [
+                {
+                    "$ref": "#/$defs/EntryBase"
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "color": {
+                            "$ref": "#/$defs/Color",
+                            "description": "The color of the line, `primary` unless set."
+                        }
+                    }
+                }
+            ]
+        },
         "Stat": {
             "description": "One labelled figure of a stats overview.",
             "properties": {
@@ -9010,7 +9756,7 @@
                 },
                 "color": {
                     "$ref": "#/$defs/Color",
-                    "description": "The color of the description and of the sparkline, unless they set their own."
+                    "description": "The color of the description and of the sparkline, unless they set their own, and of the target's bar,\nunless its thresholds do."
                 },
                 "comparison": {
                     "$ref": "#/$defs/StatComparison",
@@ -9047,6 +9793,22 @@
                     "$ref": "#/$defs/NumberFormat",
                     "description": "How the renderer formats a number, such as an amount of money in a currency."
                 },
+                "progress": {
+                    "$ref": "#/$defs/StatProgress",
+                    "description": "The target that the value fills a bar toward."
+                },
+                "range": {
+                    "$ref": "#/$defs/StatRange",
+                    "description": "The range that the value and its comparison cover, one of `ranges`: the one that the viewer\npicked, which the query string carries as `{widget}[range]=value`, or the stat's default. The\nstats of one overview that offer ranges share the widget's key."
+                },
+                "ranges": {
+                    "description": "The ranges that the viewer picks from to reload the widget, in order.",
+                    "items": {
+                        "$ref": "#/$defs/StatRange"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                },
                 "url": {
                     "description": "The page that the stat leads to, such as the list of the records it counts.",
                     "type": "string"
@@ -9068,11 +9830,19 @@
                 "label",
                 "value"
             ],
+            "dependentRequired": {
+                "range": [
+                    "ranges"
+                ],
+                "ranges": [
+                    "range"
+                ]
+            },
             "type": "object",
             "additionalProperties": false
         },
         "StatComparison": {
-            "description": "How a stat's value, an aggregate over the last `days`, compares with the same aggregate over the\n`days` before them, which the renderer words as \"+12% vs the previous 30 days\".",
+            "description": "How a stat's value, an aggregate over the last `days`, compares with the same aggregate over the\n`days` before them, which the renderer words as \"+12% vs the previous 30 days\". Under a stat's `range`\nof `mtd`, `qtd` or `ytd`, the value covers the month, the quarter or the year so far, and the period\nbefore it the same stretch of the one before, which the renderer words as \"+12% vs the same period last\nmonth\".",
             "properties": {
                 "change": {
                     "description": "The change as a fraction of the previous value, as `0.12` for 12% more, or none when the\nprevious value was zero or none.",
@@ -9082,7 +9852,7 @@
                     ]
                 },
                 "days": {
-                    "description": "How many days each of the two periods spans.",
+                    "description": "How many days each of the two periods spans, or under a `range` of `mtd`, `qtd` or `ytd`, the\ndays of the month, the quarter or the year so far, today's included.",
                     "minimum": 0,
                     "type": "integer"
                 }
@@ -9093,6 +9863,32 @@
             ],
             "type": "object",
             "additionalProperties": false
+        },
+        "StatProgress": {
+            "description": "The target of a stat's value, which a bar under the value fills toward, as a `ProgressColumn`'s does.",
+            "properties": {
+                "maxValue": {
+                    "description": "The target, a number or the text of an exact one, which the renderer formats as the value. Without\none above zero, the stat shows no bar.",
+                    "type": [
+                        "number",
+                        "string"
+                    ]
+                },
+                "thresholds": {
+                    "description": "The colors of the bar from a share of its maximum up, where the highest that the value reaches\nwins.",
+                    "items": {
+                        "$ref": "#/$defs/ProgressThreshold"
+                    },
+                    "type": "array"
+                }
+            },
+            "type": "object",
+            "additionalProperties": false
+        },
+        "StatRange": {
+            "description": "A range that a stat covers, up to the current moment: `{n}d` for the last `n` times 24 hours, as\n`30d`, `mtd` for the month so far, `qtd` for the quarter so far and `ytd` for the year so far. The\nlast three start at midnight in the time zone that the page shows its dates in.",
+            "pattern": "^([1-9][0-9]*d|mtd|qtd|ytd)$",
+            "type": "string"
         },
         "StatsOverview": {
             "description": "The data of a `StatsOverviewWidget`.",
@@ -9159,7 +9955,7 @@
                         },
                         "columns": {
                             "$ref": "#/$defs/ResponsiveCount",
-                            "description": "The columns that the step lays its components out in. Without them, it lays them out in its\nform's."
+                            "description": "The columns that the step lays its components out in. Without them, it lays them out in its\nform's or infolist's."
                         },
                         "description": {
                             "description": "The text under the step's name.",
@@ -9187,20 +9983,33 @@
             ]
         },
         "Summarizer": {
-            "description": "A summary of a `TextColumn`'s values, whose value a list's summaries carry under its `kind`,\nfor the page, for all the matching records and for each group.",
+            "description": "A summary of a `TextColumn`'s or an `IconColumn`'s values, whose value a list's summaries carry\nunder its `kind`, for the page, for all the matching records and for each group.",
             "type": "object",
             "properties": {
+                "icons": {
+                    "description": "Whether a `count` of an `IconColumn` counts the records of each value that the column draws an\nicon for, which the summary's `icons` carries.",
+                    "type": "boolean"
+                },
                 "kind": {
                     "$ref": "#/$defs/SummaryKind",
                     "description": "What the summary computes, which also names its value."
                 },
                 "label": {
-                    "description": "What the summary's value is headed by, rather than the kind's own word.",
+                    "description": "What the summary's value is headed by, rather than the kind's own word. A `custom` summary\nalways has one.",
                     "type": "string"
                 },
                 "locale": {
                     "description": "The BCP 47 locale that writes the summary's value, as in `\"vi-VN\"`, rather than the column's\nor the panel's.",
                     "type": "string"
+                },
+                "name": {
+                    "description": "The name of a `custom` summary, which it always has, under which a list's summaries carry its value\nin `custom`.",
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$"
+                },
+                "plain": {
+                    "description": "Whether a `custom` summary's value is text, which shows as it is, rather than a number or a\nmoment, which shows as the column writes its values.",
+                    "type": "boolean"
                 }
             },
             "required": [
@@ -9226,6 +10035,10 @@
                 {
                     "const": "range",
                     "description": "The smallest and the largest value."
+                },
+                {
+                    "const": "custom",
+                    "description": "A typed aggregate of the records that the host declares, which its `name` tells apart."
                 }
             ]
         },
@@ -9260,7 +10073,7 @@
                         },
                         "columns": {
                             "$ref": "#/$defs/ResponsiveCount",
-                            "description": "The columns that the tab lays its components out in. Without them, it lays them out in its\nform's."
+                            "description": "The columns that the tab lays its components out in. Without them, it lays them out in its\nform's or infolist's."
                         },
                         "icon": {
                             "$ref": "./icons.schema.json#/$defs/Icon",
@@ -9290,8 +10103,16 @@
                     "description": "Whether the per-page selector offers \"All\", the page size of `maxSelectableRecords`, which\n`paginationPageOptions` then holds.",
                     "type": "boolean"
                 },
+                "board": {
+                    "$ref": "#/$defs/Board",
+                    "description": "The board that the list offers beside its rows, which `?layout=board` shows."
+                },
+                "calendar": {
+                    "$ref": "#/$defs/Calendar",
+                    "description": "The calendar that the list offers beside its rows, which `?layout=calendar` shows."
+                },
                 "clientSide": {
-                    "description": "Whether the browser sorts and searches the records, which the list receives all at once, up\nto `maxSelectableRecords`, while its filters and tabs still ask the server.",
+                    "description": "Whether the browser sorts and searches the records, which the list receives all at once, up\nto `maxSelectableRecords`, while its filters and tabs still ask the server. The browser sums up\nthe records that its search leaves: all of them when the list holds every match, else its own.",
                     "type": "boolean"
                 },
                 "columnBorders": {
@@ -9304,16 +10125,6 @@
                         "$ref": "#/$defs/ColumnGroup"
                     },
                     "type": "array"
-                },
-                "columnManagerColumns": {
-                    "description": "How many columns the column manager lists the table's columns in, one without it.",
-                    "maximum": 255,
-                    "minimum": 1,
-                    "type": "integer"
-                },
-                "columnManagerLayout": {
-                    "$ref": "#/$defs/ColumnManagerLayout",
-                    "description": "Where the column manager opens, a dropdown without one."
                 },
                 "columns": {
                     "description": "The columns, in order.",
@@ -9340,7 +10151,7 @@
                     "maximum": 9007199254740991
                 },
                 "createAnother": {
-                    "description": "Whether the create page offers \"Create & create another\".",
+                    "description": "Whether the create page offers \"Create and add another\".",
                     "type": "boolean"
                 },
                 "defaultGroup": {
@@ -9413,7 +10224,7 @@
                 },
                 "exporter": {
                     "$ref": "#/$defs/Exporter",
-                    "description": "The export of the list's records, or of the selected ones, which the built-in `export`\naction's dialog chooses the columns and the kind of file of."
+                    "description": "The export of the list's records, or of the selected ones, which the built-in `export`\naction's dialog chooses the columns and the kind of file of. Absent for a user who may not export, and where the resource doesn't place the action."
                 },
                 "extremePaginationLinks": {
                     "description": "Whether the pages' links lead to the first and the last page as well.",
@@ -9469,7 +10280,7 @@
                 },
                 "importer": {
                     "$ref": "#/$defs/Importer",
-                    "description": "The import that writes the list's records from a CSV file, which the built-in `import` action\nopens wherever the resource places it."
+                    "description": "The import that writes the list's records from a CSV file, which the built-in `import` action\nopens wherever the resource places it. Absent for a user who may not import, and where the resource doesn't place the action."
                 },
                 "infiniteScroll": {
                     "description": "Whether the list pages by cursor and loads the next page as its end scrolls into view, the\nrecords of each joining those above them.",
@@ -9493,10 +10304,6 @@
                     "type": "integer",
                     "maximum": 9007199254740991
                 },
-                "openRecordUrlInNewTab": {
-                    "description": "Whether a row's URL opens in a new tab.",
-                    "type": "boolean"
-                },
                 "paginationPageOptions": {
                     "description": "The page sizes that the per-page selector offers, the only ones a request may ask for.",
                     "items": {
@@ -9507,8 +10314,8 @@
                     "type": "array"
                 },
                 "pollingInterval": {
-                    "description": "How often the list reloads its records, in milliseconds.",
-                    "minimum": 0,
+                    "description": "How often the list reloads its records, in milliseconds: once a second at most.",
+                    "minimum": 1000,
                     "type": "integer",
                     "maximum": 9007199254740991
                 },
@@ -9521,7 +10328,7 @@
                     "type": "boolean"
                 },
                 "recordActions": {
-                    "description": "The actions on each row.",
+                    "description": "The actions on each row. A resource, a relation manager or a record store that declares none has one\nmenu, a group without a label, of Edit where its records have a form to edit them in, and Delete where\nthey can be deleted.",
                     "items": {
                         "$ref": "#/$defs/ActionItem"
                     },
@@ -9536,7 +10343,7 @@
                     "description": "What a click on a row does: it opens the row's URL without one."
                 },
                 "reorderable": {
-                    "description": "Whether the user may put the records in order, which the list sends to\n`POST {panel}/{resource}/reorderings` as the route keys of every record in their new order.",
+                    "description": "Whether the user may put the records in order, which the list sends to\n`POST {panel}/{resource}/reorderings` as `keys`, the route keys of every record in their new order, and\n`key`, that of the one that the user moved. In a `tree` it sends that one alone, as `key`, `parent`, null\nfor the top, and `before`, the sibling that it goes before, null for the last place, beside the record's\n`version` when the page has it.",
                     "type": "boolean"
                 },
                 "searchDebounce": {
@@ -9551,10 +10358,6 @@
                         "type": "string"
                     },
                     "type": "array"
-                },
-                "searchMode": {
-                    "$ref": "#/$defs/SearchMode",
-                    "description": "How the search matches the searchable columns, when not by the text that they contain."
                 },
                 "searchOnBlur": {
                     "description": "Whether the search input searches only as it loses the focus or the user presses Enter,\nrather than as the user types.",
@@ -9594,16 +10397,16 @@
                     },
                     "type": "array"
                 },
+                "tree": {
+                    "$ref": "#/$defs/TableTree",
+                    "description": "Shows each record under its parent, a record of the same list, while the list is in its own order\nwith no search, filter or tab, as `recordParents` then tells of the page."
+                },
                 "withoutPagination": {
                     "description": "Whether the list shows its records on one page, of up to `maxSelectableRecords`, with no\npage sizes, and previous and next only when more records match.",
                     "type": "boolean"
                 },
                 "withoutQueryPersistence": {
                     "description": "Whether the browser forgets the list's search, filters, sort and page once the user leaves\nit, rather than returning to them.",
-                    "type": "boolean"
-                },
-                "withoutSavedViews": {
-                    "description": "Whether the list offers no Views menu, though the panel keeps saved views.",
                     "type": "boolean"
                 },
                 "withoutStackedOnMobile": {
@@ -9629,6 +10432,10 @@
         "TableGroup": {
             "description": "A group that a table's records may be grouped by: its records follow each other, in the group's\norder, under a row that names their group.",
             "properties": {
+                "collapsed": {
+                    "description": "Whether each collapsible group starts collapsed.",
+                    "type": "boolean"
+                },
                 "collapsible": {
                     "description": "Whether each group's row collapses and expands its records.",
                     "type": "boolean"
@@ -9688,13 +10495,30 @@
             "type": "object",
             "additionalProperties": false
         },
+        "TableTree": {
+            "additionalProperties": false,
+            "description": "A table whose records nest under one another, by a column that holds the key of each record's parent.",
+            "properties": {
+                "maxDepth": {
+                    "description": "The most levels that a move may make, counted from 1 for the records without a parent. Records\nthat are deeper already still show.",
+                    "minimum": 1,
+                    "type": "integer",
+                    "maximum": 9007199254740991
+                }
+            },
+            "type": "object"
+        },
         "TableWidgetData": {
             "additionalProperties": false,
-            "description": "The data of a `TableWidget`: its resource's schema and a page of its records, as a relation\nmanager's tab receives them, with the record actions that the widget offers, and whether the\ntable has a pager.",
+            "description": "The data of a `TableWidget`, and of a `CalendarWidget`, whose `query` lays the records out on the\ntable's calendar: its resource's schema and a page of its records, as a relation\nmanager's tab receives them, with the record actions that the widget offers, whether the table\nhas a pager, and its columns' summaries.",
             "properties": {
                 "can": {
                     "$ref": "./records.schema.json#/$defs/RecordAbilities",
                     "description": "What the user may do to each record of the page."
+                },
+                "listUrl": {
+                    "description": "The resource's list, without a query, which **Open the list** leads to with the table's own.\nAbsent when the list can't show the same records: for a nested resource, for a widget that\nnarrows its query, and for a table apart from a resource.",
+                    "type": "string"
                 },
                 "paginated": {
                     "description": "Whether the table pages its records, rather than showing the first of them alone.",
@@ -9712,6 +10536,10 @@
                     "$ref": "./icons.schema.json#/$defs/IconNodes",
                     "description": "The drawings of the icons that the records' cells and record actions name, from the closures of\nthe columns and the actions."
                 },
+                "recordUrls": {
+                    "$ref": "./records.schema.json#/$defs/RecordUrls",
+                    "description": "Where the rows lead that don't lead to `{resource}/{key}/edit`, or to the View page: where the table's\n`record_url` says, to the list that opens a simple resource's modal, or nowhere for a nested resource's."
+                },
                 "records": {
                     "$ref": "./paginator.schema.json#/$defs/Records",
                     "description": "The page of records that the widget's query asks for."
@@ -9719,6 +10547,10 @@
                 "resource": {
                     "$ref": "#/$defs/Resource",
                     "description": "The resource, as the user may see it, with the columns that the widget shows."
+                },
+                "summaries": {
+                    "$ref": "./records.schema.json#/$defs/TableSummaries",
+                    "description": "The summaries of the columns that summarize their values, when any of those that the widget\nshows does: over the records that the widget's query, search, filters and tab keep, and over\nthe page's when they take several pages."
                 }
             },
             "required": [
@@ -9801,13 +10633,17 @@
                             "$ref": "#/$defs/Color",
                             "description": "The color of the tags' chips. It defaults to the neutral one."
                         },
+                        "emptyMessage": {
+                            "description": "The text shown when no suggested tag matches, in place of the catalog's, while the input takes\nno new tags.",
+                            "type": "string"
+                        },
                         "maxItems": {
                             "description": "The most tags that may be added. The renderer stops taking more once they are.",
                             "minimum": 0,
                             "type": "integer"
                         },
                         "minItems": {
-                            "description": "The fewest tags that may be added, when any is.",
+                            "description": "The fewest tags to add. An empty list falls short of it too.",
                             "minimum": 0,
                             "type": "integer"
                         },
@@ -9815,8 +10651,13 @@
                             "description": "Whether the user may reorder the tags, by dragging their chips or with the keyboard.",
                             "type": "boolean"
                         },
-                        "reorderableWithButtons": {
-                            "description": "Whether each chip of a reorderable list also has buttons that move it back and forth.",
+                        "searchDebounce": {
+                            "description": "How long, in milliseconds, the user's typing pauses before a search goes to the server.",
+                            "minimum": 0,
+                            "type": "integer"
+                        },
+                        "searchResults": {
+                            "description": "Whether the server finds more tags to suggest as the user types, from the field-options\nendpoint's `?search=`. An option's value is the tag.",
                             "type": "boolean"
                         },
                         "separator": {
@@ -9831,7 +10672,7 @@
                             "type": "array"
                         },
                         "suggestions": {
-                            "description": "Tags that the input offers as the user types. The user may still add others.",
+                            "description": "Tags that the input offers as the user types. The user may add others too, unless\n`withoutNewTags`.",
                             "items": {
                                 "type": "string"
                             },
@@ -9844,6 +10685,14 @@
                         "tagSuffix": {
                             "description": "Text shown after each tag in its chip, which the value doesn't hold.",
                             "type": "string"
+                        },
+                        "withoutNewTags": {
+                            "description": "Whether the user adds only the tags that the input suggests. Those that the record holds\nstay.",
+                            "type": "boolean"
+                        },
+                        "withoutReorderingButtons": {
+                            "description": "Whether the handle alone moves a chip, without the buttons that move it back and forth.",
+                            "type": "boolean"
                         }
                     }
                 }
@@ -9935,6 +10784,13 @@
                             "description": "The record's attribute shown, smaller, below the value.",
                             "type": "string"
                         },
+                        "icons": {
+                            "description": "The icons of the values, which win over `icon`: in the value's badge, or before a single value shown as text. The icon that a record's cell state carries wins over both.",
+                            "items": {
+                                "$ref": "#/$defs/ValueIcon"
+                            },
+                            "type": "array"
+                        },
                         "lazy": {
                             "description": "Whether the value is one that the server computes apart from the record, which the cell shows a\nplaceholder for until the page's `lazyStates` holds it.",
                             "type": "boolean"
@@ -9986,6 +10842,13 @@
                         "iconPosition": {
                             "$ref": "#/$defs/IconPosition",
                             "description": "Where the icon sits: before the value by default, or after it."
+                        },
+                        "icons": {
+                            "description": "The icons of the values, which win over `icon`: in the value's badge, or before a single value shown as text.",
+                            "items": {
+                                "$ref": "#/$defs/ValueIcon"
+                            },
+                            "type": "array"
                         }
                     }
                 }
@@ -9995,6 +10858,10 @@
             "description": "How a text column or entry formats its value.",
             "type": "object",
             "properties": {
+                "avatar": {
+                    "description": "Whether the initials of the person that the value names show before it, in a tone that the name picks.",
+                    "type": "boolean"
+                },
                 "badge": {
                     "description": "Whether the value shows as a badge.",
                     "type": "boolean"
@@ -10073,9 +10940,17 @@
                     "description": "Whether a list shows one item per line, rather than separated by commas.",
                     "type": "boolean"
                 },
+                "nameOf": {
+                    "$ref": "#/$defs/CodeKind",
+                    "description": "Shows the name of the code that the value holds, such as \"Vietnam\" for `VN`."
+                },
                 "numeric": {
                     "$ref": "#/$defs/NumberFormat",
                     "description": "Shows a number in the viewer's locale, or an amount of money in a currency."
+                },
+                "phone": {
+                    "$ref": "#/$defs/PhoneFormat",
+                    "description": "Shows a phone number that the value holds in E.164 in this format, with a link that calls it."
                 },
                 "prefix": {
                     "description": "Text before the value, such as a currency sign.",
@@ -10177,12 +11052,16 @@
                             "description": "The smallest number a number input takes.",
                             "type": "number"
                         },
+                        "minorUnits": {
+                            "description": "Whether the value counts the minor unit of its `currency`, as an amount stored in cents. The input shows and reads the amount itself, with the digits that ISO 4217 gives that currency, so `1999` is 19.99 for `USD`, 1,999 for `JPY` and 1.999 for `KWD`, and rounds what is typed to a whole minor unit. `minValue`, `maxValue`, `step` and `default` count the minor unit too. Without a `step`, the arrows step by one of the currency.",
+                            "type": "boolean"
+                        },
                         "nullable": {
                             "description": "Whether the column takes `null`, which the renderer sends for an empty input.",
                             "type": "boolean"
                         },
                         "pattern": {
-                            "description": "A regex that the whole value must match, as the input's `pattern` checks it.",
+                            "description": "A regex that the whole value must match, as the input's `pattern` checks it. A built-in rule's is anchored at\nboth ends, such as `^[\\p{L}\\p{M}\\p{N}_\\-]+$` for letters, digits, dashes and underscores.",
                             "type": "string"
                         },
                         "prefix": {
@@ -10858,7 +11737,7 @@
                     "description": "How many of the page's widget columns it spans, one unless set."
                 },
                 "component": {
-                    "description": "The component that renders it: `StatsOverviewWidget`, `ChartWidget`, `TableWidget`, or the\nname that the host's asset module registers a custom widget under.",
+                    "description": "The component that renders it: `StatsOverviewWidget`, `ChartWidget`, `TableWidget`,\n`CalendarWidget`, or the name that the host's asset module registers a custom widget under.",
                     "type": "string"
                 },
                 "description": {

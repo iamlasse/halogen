@@ -11,10 +11,11 @@ import (
 	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/cache"
 	"go.laravel.com/config"
+	"go.laravel.com/inertia"
 	"go.laravel.com/rate"
 	"go.laravel.com/routing"
+	"go.laravel.com/task"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
@@ -22,6 +23,7 @@ import (
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/names"
+	"halogenhq.dev/halogen/internal/turn"
 	"halogenhq.dev/halogen/internal/upload"
 	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/internal/wire"
@@ -82,11 +84,11 @@ func (p *panel) filesDiskProblems(filesystems config.Filesystems) []error {
 
 func (r *resource) transferDisks() [][2]string {
 	var disks [][2]string
-	if r.export != nil && r.export.Disk != "" {
-		disks = append(disks, [2]string{"the " + r.Labels().Slug + " resource's export file disk", r.export.Disk})
+	if r.resolved.export != nil && r.resolved.export.Disk != "" {
+		disks = append(disks, [2]string{"the " + r.Labels().Slug + " resource's export file disk", r.resolved.export.Disk})
 	}
-	if r.imports != nil && r.imports.Disk != "" {
-		disks = append(disks, [2]string{"the " + r.Labels().Slug + " resource's import file disk", r.imports.Disk})
+	if r.resolved.imports != nil && r.resolved.imports.Disk != "" {
+		disks = append(disks, [2]string{"the " + r.Labels().Slug + " resource's import file disk", r.resolved.imports.Disk})
 	}
 	for _, entry := range r.managers {
 		disks = append(disks, entry.manager.transferDisks()...)
@@ -203,7 +205,7 @@ func (p *panel) upload(r *web.Request) *web.Response {
 		return err
 	}
 	if p.maxPendingUploadBytes > 0 {
-		err = cache.Lock(names.CacheKey("halogen.uploads.quota", auth.ID(r)), quotaLock).BlockRun(r, quotaLock, keep)
+		err = turn.Run(r, names.CacheKey("halogen.uploads.quota", auth.ID(r)), quotaLock, quotaLock, keep)
 	} else {
 		err = keep(r)
 	}
@@ -247,9 +249,12 @@ func (p *panel) uploadTarget(r *web.Request, sent uploadRequest) (bind.Input, fi
 
 		return field, files.PageTarget(path), err
 	}
-	resource := p.resourceBySlug(sent.Resource)
-	if resource == nil {
-		return bind.Input{}, "", notFound
+	if owner, relation, ok := cutManagerPath(sent.Resource); ok {
+		return p.managerUpload(r, owner, relation, sent)
+	}
+	resource, err := p.resourceAt(r, sent.Resource)
+	if err != nil {
+		return bind.Input{}, "", err
 	}
 	slug := resource.Labels().Slug
 	if sent.Action != "" {
@@ -314,13 +319,18 @@ func largestUpload(input bind.Input) int64 {
 }
 
 func (r *resource) uploadInputs() []bind.Input {
-	inputs := slices.Clone(r.inputs)
+	inputs := slices.Clone(r.resolved.inputs)
 	for _, page := range r.recordPages() {
 		inputs = append(inputs, page.uploadInputs()...)
 	}
-	for _, items := range r.actions.bound {
+	for _, items := range r.resolved.actions.bound {
 		for _, action := range bind.Actions(items) {
 			inputs = append(inputs, action.Inputs...)
+		}
+	}
+	for _, entry := range r.relationManagers() {
+		for _, bound := range entry.manager.bound {
+			inputs = append(inputs, bound.resolved.inputs...)
 		}
 	}
 
@@ -384,7 +394,7 @@ func (p *panel) resourceBySlug(slug string) *resource {
 }
 
 func (r *resource) uploadField(ctx context.Context, path string, operation schema.Operation) (bind.Input, error) {
-	return upload.FieldAt(ctx, r.inputs, path, operation)
+	return upload.FieldAt(ctx, r.resolved.inputs, path, operation)
 }
 
 func (r *resource) storeFiles(ctx context.Context, w write, written *written, record any) (*upload.Stored, error) {
@@ -404,19 +414,46 @@ func (r *resource) storeFiles(ctx context.Context, w write, written *written, re
 	}
 	names := func(column string) (bind.Input, bool) { return r.input(column, schema.OperationEdit) }
 	inputs, items := slices.Clone(written.inputs), map[string][]any{}
-	for _, list := range written.children {
+	for _, list := range written.lists() {
 		inputs = append(inputs, list.input)
 		items[list.input.Field.Column] = list.items
 	}
 	settled, inputs, err := upload.StoreForm(ctx, w.session, files.ResourceTarget(r.labels.Slug), inputs, names, written.scratch, stored, items)
 	written.inputs = slices.DeleteFunc(inputs, func(input bind.Input) bool { return input.Children != nil })
+	if panel, ok := ctx.Value(panelKey{}).(*panel); ok {
+		panel.keepHeld(settled, r)
+	}
 
 	return settled, err
 }
 
+// The files of the form's Openable fields, or nil without one.
+func (pg *resourcePages) fileDetailsProp(attributes schema.ResourceRecord, mayRead func() (bool, error)) *inertia.Prop {
+	inputs := pg.resource.formInputs()
+	if !slices.ContainsFunc(inputs, upload.OpensFiles) {
+		return nil
+	}
+
+	return inertia.Lazy(func(ctx context.Context) (schema.FileDetailsByPath, error) {
+		viewer, err := mayRead()
+		if err != nil {
+			return nil, err
+		}
+		return upload.FileDetails(ctx, inputs, attributes, viewer)
+	})
+}
+
+// forViewer is the context of what shows record to a user whom the policy may not let view it: the list, an action's modal
+// and the edit page, whose entries show a private file to whom View allows.
+func (pg *resourcePages) forViewer(r *web.Request, record any) context.Context {
+	return files.ForViewer(r, func() (bool, error) {
+		return isAllowed(pg.authorize(r, schema.RecordAbilityView, record))
+	})
+}
+
 // A private image has a URL for a user who may read its record. The pages keep what the policy said of each of rows.
 func (pg *resourcePages) imageURLs(r *web.Request, rows []any, records *schema.Records) error {
-	if len(pg.resource.list.Images) == 0 {
+	if len(pg.resource.resolved.list.Images) == 0 {
 		return nil
 	}
 	readable := map[string]bool{}
@@ -434,41 +471,67 @@ func (pg *resourcePages) imageURLs(r *web.Request, rows []any, records *schema.R
 }
 
 func (r *resource) imageURLs(ctx context.Context, records *schema.Records, readable map[string]bool) error {
-	for _, row := range recordRows(*records) {
-		mayRead := readable[keyOf(row[r.routeKey])]
-		for _, image := range r.list.Images {
-			value, ok := row[image.Name]
-			if !ok {
-				continue
-			}
-			if !image.Storage.IsPublic() && !mayRead {
-				row[image.Name] = jsontext.Value("null")
-				continue
-			}
-			// A missing image stays as it is stored, null, "" or [], which
-			// the column shows as its default image or its placeholder.
-			paths, one, ok := upload.Paths(value)
-			if !ok || len(paths) == 0 {
-				continue
-			}
-			urls := make([]string, len(paths))
-			for i, path := range paths {
-				url, err := image.Storage.URL(ctx, path)
-				if err != nil {
-					return err
-				}
-				urls[i] = url
-			}
-			var resolved any = urls
-			if one {
-				resolved = urls[0]
-			}
-			encoded, err := json.Marshal(resolved)
+	return imageURLs(ctx, r.resolved.list.Images, r.resolved.routeKey, records, readable)
+}
+
+// imageURLs puts the URL of each image in place of its path. A private image shows in the rows that readable holds, by
+// their key under the column key.
+func imageURLs(ctx context.Context, images []bind.ImageColumn, key string, records *schema.Records, readable map[string]bool) error {
+	// An openable image costs a read of its disk.
+	return task.Each(ctx, recordRows(*records), concurrentRows, func(ctx context.Context, row schema.ResourceRecord) error {
+		return rowImageURLs(ctx, images, row, readable[keyOf(row[key])])
+	})
+}
+
+const concurrentRows = 8
+
+func rowImageURLs(ctx context.Context, images []bind.ImageColumn, row schema.ResourceRecord, mayRead bool) error {
+	for _, image := range images {
+		value, ok := row[image.Name]
+		if !ok {
+			continue
+		}
+		if !image.Storage.IsPublic() && !mayRead {
+			row[image.Name] = jsontext.Value("null")
+			continue
+		}
+		// A missing image stays as it is stored, null, "" or [], which
+		// the column shows as its default image or its placeholder.
+		paths, one, ok := upload.Paths(value)
+		if !ok || len(paths) == 0 {
+			continue
+		}
+		if image.Openable {
+			images, err := image.Storage.OpenableImages(ctx, paths, false)
 			if err != nil {
 				return err
 			}
-			row[image.Name] = encoded
+			var resolved any = images
+			if one {
+				resolved = images[0]
+			}
+			if row[image.Name], err = json.Marshal(resolved); err != nil {
+				return err
+			}
+			continue
 		}
+		urls := make([]string, len(paths))
+		for i, path := range paths {
+			url, err := image.Storage.URL(ctx, path)
+			if err != nil {
+				return err
+			}
+			urls[i] = url
+		}
+		var resolved any = urls
+		if one {
+			resolved = urls[0]
+		}
+		encoded, err := json.Marshal(resolved)
+		if err != nil {
+			return err
+		}
+		row[image.Name] = encoded
 	}
 
 	return nil

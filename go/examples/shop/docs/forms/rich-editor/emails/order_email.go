@@ -1,5 +1,5 @@
-// Package emails holds the sample of the Go edition's page "RichEditor"
-// (docs/go/forms/rich-editor.md) that renders stored content.
+// Package emails holds the sample of the page "Rich Editor"
+// (docs/forms/rich-editor.md) that renders stored content.
 package emails
 
 //#region forms/rich-editor/16

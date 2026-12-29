@@ -72,6 +72,17 @@ pub(crate) struct CrateOptions<'a> {
     pub(crate) migration: bool,
 }
 
+impl CrateOptions<'_> {
+    /// What the README's and SECURITY.md's links start with: the repository's URL, or the way to it from a file of
+    /// its root on GitHub.
+    pub(super) fn repository_url(&self) -> &str {
+        self.repository.map_or("../..", |url| {
+            let url = url.trim_end_matches('/');
+            url.strip_suffix(".git").unwrap_or(url)
+        })
+    }
+}
+
 /// Writes the plugin under the project at `base`, for `renderer` or, with `element`, as custom
 /// elements: in `src/admin/plugins/<name>.rs`, with its asset module in the `dist` directory beside
 /// it and `tests/<name>_plugin.rs`, which checks that it conforms with `renderer`, or with `as_crate`,
@@ -309,7 +320,7 @@ fn make_in_application(
     Ok(notes)
 }
 
-/// Writes the plugin as the repository `packages/<crate>`, in the layout that every edition's generator
+/// Writes the plugin as the repository `packages/<crate>`, in the layout that each language's generator
 /// writes: the crate in `rust`, the frontend in `ui`, whose build `rust/dist` is a copy of, and beside them
 /// the README, the changelog, the licence and the workflows. The frontend is the build of the panel's
 /// renderer's asset module, or with `element`, the custom elements and their cases of the element contract.
@@ -465,25 +476,50 @@ fn make_crate(
             ("migrations", &database.migrations),
             ("register_migrations", &database.register_migrations),
             ("readme_database", &database.readme),
-            ("readme_drivers", database.readme_drivers),
-            ("readme_engines", &database.readme_engines),
+            ("engines", &database.engines),
+            ("language", "rust"),
+            ("repository_url", options.repository_url()),
+            (
+                "advisory_check",
+                " `halogen:doctor --advisories` then warns applications on an affected version.",
+            ),
         ],
     ]
     .concat();
-    let readme = if element {
-        "plugin/readme.element.md.stub"
+    let frontend = if element {
+        "plugin/contributing.element.md.stub"
     } else {
-        "plugin/readme.renderer.md.stub"
+        "plugin/contributing.renderer.md.stub"
     };
     let parts = [
         (
-            "readme_editions",
-            part(project, "plugin.crate.readme.edition.md.stub", &values),
+            "readme_languages",
+            part(project, "plugin.crate.readme.language.md.stub", &values),
         ),
-        ("frontend", part(project, readme, &values)),
-        ("dependabot_editions", dependabot_with_ui(project, &values)),
         (
-            "compatibility_editions",
+            "contributing_tests",
+            format!(
+                "{}\n{}",
+                part(project, "plugin.crate.contributing.md.stub", &values),
+                part(project, "plugin.crate.contributing.databases.md.stub", &values)
+            ),
+        ),
+        ("frontend", part(project, frontend, &values)),
+        (
+            "contributing_release",
+            part(project, "plugin.crate.contributing.release.md.stub", &values),
+        ),
+        (
+            "contributing_first_release",
+            part(project, "plugin.crate.contributing.first-release.md.stub", &values),
+        ),
+        (
+            "advisory_languages",
+            part(project, "plugin.crate.security.md.stub", &values),
+        ),
+        ("dependabot_languages", dependabot_with_ui(project, &values)),
+        (
+            "compatibility_languages",
             part(project, "plugin.crate.compatibility.yml.stub", &values),
         ),
         (
@@ -491,7 +527,7 @@ fn make_crate(
             part(project, "plugin.crate.release.check.yml.stub", &values),
         ),
         ("release_jobs", part(project, "plugin.crate.release.yml.stub", &values)),
-        ("copies", copies(project, "plugin/package.copy.json.stub", &values)),
+        ("copies", part(project, "plugin/package.copy.json.stub", &values)),
     ];
     let values: Vec<_> = values
         .into_iter()
@@ -578,12 +614,14 @@ fn make_crate(
     Ok(notes)
 }
 
-/// The files of a repository that a plugin and a theme have the same, whichever editions it holds, but
-/// for the parts that each edition adds to them.
+/// The files of a repository that a plugin and a theme have the same, whichever languages it holds, but
+/// for the parts that each language adds to them.
 pub(super) fn repository_files(root: &str) -> Vec<(String, &'static str)> {
     [
         ("README.md", "plugin/readme.md.stub"),
         ("CHANGELOG.md", "plugin/changelog.md.stub"),
+        ("CONTRIBUTING.md", "plugin/contributing.md.stub"),
+        ("SECURITY.md", "plugin/security.md.stub"),
         ("LICENSE", "plugin/license.stub"),
         (".github/dependabot.yml", "plugin/dependabot.yml.stub"),
         (".github/workflows/release.yml", "plugin/release.yml.stub"),
@@ -616,11 +654,6 @@ pub(super) fn dependabot_with_ui(project: &Project, values: &[(&str, &str)]) -> 
     )
 }
 
-/// The script that copies what `ui` builds into the crate, from the template `name`.
-pub(super) fn copies(project: &Project, name: &str, values: &[(&str, &str)]) -> String {
-    part(project, name, &[values, &[("edition", "rust")]].concat())
-}
-
 /// Writes the application's `rustfmt.toml` beside the crate, whose source is formatted with it.
 pub(super) fn copy_rustfmt(project: &Project, root: &str, notes: &mut Vec<Note>) -> Result<(), String> {
     if project.exists("rustfmt.toml") {
@@ -646,7 +679,7 @@ fn migration_file(project: &Project, crate_root: &str, table: &str) -> String {
     format!("{directory}/{file}")
 }
 
-/// What a table of the crate's own adds to its manifest, its source, its CI and its README: the
+/// What a table of the crate's own adds to its manifest, its source, its CI, its README and its CONTRIBUTING.md: the
 /// migrations it publishes and registers, MySQL's driver for its tests, and the test legs of every
 /// engine, or nothing.
 #[derive(Default)]
@@ -658,8 +691,7 @@ struct Database {
     migrations: String,
     register_migrations: String,
     readme: String,
-    readme_drivers: &'static str,
-    readme_engines: String,
+    engines: String,
 }
 
 impl Database {
@@ -667,7 +699,6 @@ impl Database {
         if !migration {
             return Self {
                 test_job: project.render("plugin.crate.ci.test.yml.stub", &[]),
-                readme_drivers: "SQLite's and PostgreSQL's",
                 ..Self::default()
             };
         }
@@ -683,8 +714,10 @@ impl Database {
                 part(project, "plugin.crate.register-migrations.rs.stub", &values)
             ),
             readme: format!("\n{}", project.render("plugin.crate.readme.database.md.stub", &values)),
-            readme_drivers: "SQLite's, PostgreSQL's and MySQL's, which serves MariaDB too,",
-            readme_engines: format!("\n{}", part(project, "plugin.crate.readme.engines.md.stub", &values)),
+            engines: format!(
+                "\n{}",
+                part(project, "plugin.crate.contributing.engines.md.stub", &values)
+            ),
         }
     }
 }
@@ -851,7 +884,7 @@ mod tests {
         }
         assert!(!project.exists("tests"), "the application's tests stay as they are");
 
-        // The crate's README, and the repository's, with the crate's row in its table of editions.
+        // The crate's README, and the repository's, with the crate's row in its table of languages.
         let readme = project.read(&format!("{root}/rust/README.md"));
         assert!(readme.contains("cargo add halogen-link-checker"), "{readme}");
         assert!(
@@ -862,12 +895,32 @@ mod tests {
         );
         let readme = project.read(&format!("{root}/README.md"));
         for line in [
-            "The Link Checker plugin of [Halogen]",
-            "| Edition | Package |\n|---|---|\n| [Laravel for Rust](rust/README.md) | [`halogen-link-checker`](https://crates.io/crates/halogen-link-checker) |\n",
-            "npm run build",
-            "`halogen:doctor --advisories`",
+            "The Link Checker plugin for your [Halogen]",
+            "| Laravel | Command | Setup |\n|---|---|---|\n| Rust | `cargo add halogen-link-checker` | [Guide](rust/README.md) |\n",
+            "https://github.com/halogenhq/halogen-link-checker/issues",
         ] {
             assert!(readme.contains(line), "{line}\n{readme}");
+        }
+        // What only its maintainers read, for the crate and the renderer's build.
+        let contributing = project.read(&format!("{root}/CONTRIBUTING.md"));
+        for line in [
+            "DATABASE_URL=postgres://127.0.0.1/link_checker cargo test\n```",
+            "components for the `fixture` renderer",
+            "npm run watch -- --outDir ../rust/dist",
+            "set the version in `rust/Cargo.toml` and `rust/Cargo.lock`",
+            "cargo publish --locked --features database-sqlite",
+        ] {
+            assert!(contributing.contains(line), "{line}\n{contributing}");
+        }
+        assert!(!contributing.contains("npm test"), "{contributing}");
+        assert!(!contributing.contains("mysql"), "{contributing}");
+        let security = project.read(&format!("{root}/SECURITY.md"));
+        for line in [
+            "(https://github.com/halogenhq/halogen-link-checker/security/advisories/new)",
+            "`halogen:doctor --advisories`",
+            "- **Rust:** send it to [RustSec]",
+        ] {
+            assert!(security.contains(line), "{line}\n{security}");
         }
         assert!(
             project
@@ -910,7 +963,7 @@ mod tests {
         let ui = project.read(&format!("{root}/.github/workflows/ui.yml"));
         for line in [
             "run: npm run build",
-            "changed=$(git status --porcelain --ignored --untracked-files=all -- rust go)",
+            "changed=$(git status --porcelain --ignored --untracked-files=all -- rust go php)",
             "run: npx --yes stylelint@18.2.0 --allow-empty-input '**/*.css'",
         ] {
             assert!(ui.contains(line), "{line}\n{ui}");
@@ -923,7 +976,7 @@ mod tests {
         // The plugin directory's check in a workflow of its own, which doesn't fail the crate's.
         let compatibility = project.read(&format!("{root}/.github/workflows/compatibility.yml"));
         assert!(
-            compatibility.contains("uses: halogenhq/plugins/.github/workflows/compatibility.yml@v1 "),
+            compatibility.contains("uses: halogenhq/plugins/.github/workflows/compatibility.yml@v2 "),
             "{compatibility}"
         );
         // It installs Halogen's releases, so it waits for the one that the crate requires.
@@ -935,7 +988,7 @@ mod tests {
         );
         assert!(
             compatibility.ends_with(
-                "    with:\n      edition: rust\n      package: halogen-link-checker\n      \
+                "    with:\n      language: rust\n      package: halogen-link-checker\n      \
                  plugin: halogen_link_checker::LinkChecker\n      renderers: fixture\n"
             ),
             "{compatibility}"
@@ -971,7 +1024,7 @@ mod tests {
         assert_eq!(package["private"], true);
         assert_eq!(
             package["scripts"]["build"],
-            "vite build && npm run copy:rust --if-present && npm run copy:go --if-present"
+            "vite build && npm run copy:rust --if-present && npm run copy:go --if-present && npm run copy:php --if-present"
         );
         assert_eq!(
             package["scripts"]["copy:rust"],
@@ -999,7 +1052,7 @@ mod tests {
         // The renderer of its tests is in its manifest between two releases of Halogen, and `cargo add`'s otherwise.
         let unreleased = Unreleased::of(&project.0, "support");
         assert!(
-            manifest.contains(&format!("features = [\"contract-checks\"] }}{}\n", unreleased.renderer)),
+            manifest.contains(&format!("[dev-dependencies]{}\n", unreleased.renderer)),
             "{manifest}"
         );
         assert!(
@@ -1111,11 +1164,17 @@ mod tests {
         assert!(!ci.replace("${{ ", "").contains("{{ "), "{ci}");
 
         let readme = project.read(&format!("{root}/rust/README.md"));
-        assert!(readme.contains("\n## Migrations\n"), "{readme}");
         assert!(
-            readme.contains("DATABASE_URL=mariadb://root@127.0.0.1/link_checker cargo test"),
+            readme.contains("\n```\n\nThen run `laravel migrate`, which creates the plugin's table.\n\nThe plugin"),
             "{readme}"
         );
+        let contributing = project.read(&format!("{root}/CONTRIBUTING.md"));
+        for line in [
+            "DATABASE_URL=mariadb://root@127.0.0.1/link_checker cargo test\n```",
+            "npm test\nnpm run build",
+        ] {
+            assert!(contributing.contains(line), "{line}\n{contributing}");
+        }
 
         // A second run with `--force` writes the same migration again, rather than a second one.
         make(
@@ -1166,11 +1225,8 @@ mod tests {
             "{compatibility}"
         );
         let readme = project.read(&format!("{root}/rust/README.md"));
-        assert!(!readme.contains("## Migrations"), "{readme}");
-        assert!(
-            readme.contains("The tests take SQLite's and PostgreSQL's from the dev-dependencies"),
-            "{readme}"
-        );
+        assert!(!readme.contains("migrate"), "{readme}");
+        assert!(!project.read(&format!("{root}/CONTRIBUTING.md")).contains("mysql"));
     }
 
     #[test]
@@ -1199,6 +1255,12 @@ mod tests {
                 .contains("name = \"acme-halogen-rating\"")
         );
         assert!(!project.read(&format!("{root}/rust/Cargo.toml")).contains("repository"));
+        // GitHub reads the links from the file's place in the repository, whose URL the crate doesn't know.
+        assert!(
+            project
+                .read(&format!("{root}/SECURITY.md"))
+                .contains("(../../security/advisories/new)")
+        );
         let lib = project.read(&format!("{root}/rust/src/lib.rs"));
         assert!(
             lib.contains(r#"const ID: &'static str = "acme-halogen-rating";"#),

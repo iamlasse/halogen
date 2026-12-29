@@ -39,6 +39,8 @@ type BuiltinComponent struct {
 	DateTimePicker   *DateTimePicker
 	FileUpload       *FileUpload
 	Hidden           *Hidden
+	IconPicker       *IconPicker
+	PhoneInput       *PhoneInput
 	KeyValue         *KeyValue
 	OneTimeCodeInput *OneTimeCodeInput
 	Radio            *Radio
@@ -77,10 +79,13 @@ type BuiltinComponent struct {
 
 	CodeEntry       *CodeEntry
 	ColorEntry      *ColorEntry
+	FileEntry       *FileEntry
 	IconEntry       *IconEntry
 	ImageEntry      *ImageEntry
 	KeyValueEntry   *KeyValueEntry
+	ProgressEntry   *ProgressEntry
 	RepeatableEntry *RepeatableEntry
+	SparklineEntry  *SparklineEntry
 	TextEntry       *TextEntry
 }
 
@@ -106,6 +111,10 @@ func (b BuiltinComponent) MarshalJSONTo(enc *jsontext.Encoder) error {
 		return encodeTagged(enc, "CodeEditor", b.CodeEditor)
 	case b.ColorPicker != nil:
 		return encodeTagged(enc, "ColorPicker", b.ColorPicker)
+	case b.IconPicker != nil:
+		return encodeTagged(enc, "IconPicker", b.IconPicker)
+	case b.PhoneInput != nil:
+		return encodeTagged(enc, "PhoneInput", b.PhoneInput)
 	case b.DateRangePicker != nil:
 		return encodeTagged(enc, "DateRangePicker", b.DateRangePicker)
 	case b.DateTimePicker != nil:
@@ -184,14 +193,20 @@ func (b BuiltinComponent) MarshalJSONTo(enc *jsontext.Encoder) error {
 		return encodeTagged(enc, "CodeEntry", b.CodeEntry)
 	case b.ColorEntry != nil:
 		return encodeTagged(enc, "ColorEntry", b.ColorEntry)
+	case b.FileEntry != nil:
+		return encodeTagged(enc, "FileEntry", b.FileEntry)
 	case b.IconEntry != nil:
 		return encodeTagged(enc, "IconEntry", b.IconEntry)
 	case b.ImageEntry != nil:
 		return encodeTagged(enc, "ImageEntry", b.ImageEntry)
 	case b.KeyValueEntry != nil:
 		return encodeTagged(enc, "KeyValueEntry", b.KeyValueEntry)
+	case b.ProgressEntry != nil:
+		return encodeTagged(enc, "ProgressEntry", b.ProgressEntry)
 	case b.RepeatableEntry != nil:
 		return encodeTagged(enc, "RepeatableEntry", b.RepeatableEntry)
+	case b.SparklineEntry != nil:
+		return encodeTagged(enc, "SparklineEntry", b.SparklineEntry)
 	case b.TextEntry != nil:
 		return encodeTagged(enc, "TextEntry", b.TextEntry)
 	default:
@@ -218,6 +233,12 @@ func (b *BuiltinComponent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case "ColorPicker":
 		*b = BuiltinComponent{ColorPicker: new(ColorPicker)}
 		return decodeTagged(value, b.ColorPicker)
+	case "IconPicker":
+		*b = BuiltinComponent{IconPicker: new(IconPicker)}
+		return decodeTagged(value, b.IconPicker)
+	case "PhoneInput":
+		*b = BuiltinComponent{PhoneInput: new(PhoneInput)}
+		return decodeTagged(value, b.PhoneInput)
 	case "DateRangePicker":
 		*b = BuiltinComponent{DateRangePicker: new(DateRangePicker)}
 		return decodeTagged(value, b.DateRangePicker)
@@ -335,6 +356,9 @@ func (b *BuiltinComponent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case "ColorEntry":
 		*b = BuiltinComponent{ColorEntry: new(ColorEntry)}
 		return decodeTagged(value, b.ColorEntry)
+	case "FileEntry":
+		*b = BuiltinComponent{FileEntry: new(FileEntry)}
+		return decodeTagged(value, b.FileEntry)
 	case "IconEntry":
 		*b = BuiltinComponent{IconEntry: new(IconEntry)}
 		return decodeTagged(value, b.IconEntry)
@@ -344,9 +368,15 @@ func (b *BuiltinComponent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case "KeyValueEntry":
 		*b = BuiltinComponent{KeyValueEntry: new(KeyValueEntry)}
 		return decodeTagged(value, b.KeyValueEntry)
+	case "ProgressEntry":
+		*b = BuiltinComponent{ProgressEntry: new(ProgressEntry)}
+		return decodeTagged(value, b.ProgressEntry)
 	case "RepeatableEntry":
 		*b = BuiltinComponent{RepeatableEntry: new(RepeatableEntry)}
 		return decodeTagged(value, b.RepeatableEntry)
+	case "SparklineEntry":
+		*b = BuiltinComponent{SparklineEntry: new(SparklineEntry)}
+		return decodeTagged(value, b.SparklineEntry)
 	case "TextEntry":
 		*b = BuiltinComponent{TextEntry: new(TextEntry)}
 		return decodeTagged(value, b.TextEntry)
@@ -362,7 +392,9 @@ type BuiltinColumn struct {
 	ColorColumn     *ColorColumn
 	IconColumn      *IconColumn
 	ImageColumn     *ImageColumn
+	ProgressColumn  *ProgressColumn
 	SelectColumn    *SelectColumn
+	SparklineColumn *SparklineColumn
 	TextColumn      *TextColumn
 	TextInputColumn *TextInputColumn
 	ToggleColumn    *ToggleColumn
@@ -390,8 +422,12 @@ func (b BuiltinColumn) MarshalJSONTo(enc *jsontext.Encoder) error {
 		return encodeTagged(enc, "IconColumn", b.IconColumn)
 	case b.ImageColumn != nil:
 		return encodeTagged(enc, "ImageColumn", b.ImageColumn)
+	case b.ProgressColumn != nil:
+		return encodeTagged(enc, "ProgressColumn", b.ProgressColumn)
 	case b.SelectColumn != nil:
 		return encodeTagged(enc, "SelectColumn", b.SelectColumn)
+	case b.SparklineColumn != nil:
+		return encodeTagged(enc, "SparklineColumn", b.SparklineColumn)
 	case b.TextColumn != nil:
 		return encodeTagged(enc, "TextColumn", b.TextColumn)
 	case b.TextInputColumn != nil:
@@ -422,9 +458,15 @@ func (b *BuiltinColumn) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	case "ImageColumn":
 		*b = BuiltinColumn{ImageColumn: new(ImageColumn)}
 		return decodeTagged(value, b.ImageColumn)
+	case "ProgressColumn":
+		*b = BuiltinColumn{ProgressColumn: new(ProgressColumn)}
+		return decodeTagged(value, b.ProgressColumn)
 	case "SelectColumn":
 		*b = BuiltinColumn{SelectColumn: new(SelectColumn)}
 		return decodeTagged(value, b.SelectColumn)
+	case "SparklineColumn":
+		*b = BuiltinColumn{SparklineColumn: new(SparklineColumn)}
+		return decodeTagged(value, b.SparklineColumn)
 	case "TextColumn":
 		*b = BuiltinColumn{TextColumn: new(TextColumn)}
 		return decodeTagged(value, b.TextColumn)

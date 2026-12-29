@@ -1,28 +1,17 @@
-import {
-    trim,
-    colorClass,
-    type MergeTag,
-    type RichEditorBlock,
-    type RichEditorTool,
-    type TextColor,
-} from '@halogenhq/core';
+import type { MergeTag, RichEditorBlock, RichEditorTool, TextColor } from '@halogenhq/core';
+import { toolStates, type EditorPrompt, type RichTextToolStates } from '@halogenhq/core/rich-editor';
 import { useEditorState, type Editor } from '@tiptap/react';
 import { createPopoverController, type PopoverController } from '@ui-sdk/react/popover';
 import { createContext, use, useId, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { fieldSurface } from '@/components/fields/control-state';
-import { Button } from '@/components/ui/button';
-import { Field, FieldLabel } from '@/components/ui/field';
+import { Button } from '@/components/patterns/button';
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent } from '@/components/ui/popover';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
-import { toolState } from './tools';
-
-type ToolStates = Record<string, { active: boolean; available: boolean }>;
 
 type ToolsContextValue = {
     editor: Editor;
-    states: ToolStates;
+    states: RichTextToolStates;
     // The key of the text's color at the cursor, or `''`.
     color: string;
     colors: TextColor[];
@@ -30,7 +19,8 @@ type ToolsContextValue = {
     blocks: RichEditorBlock[];
     onInsertBlock: (block: RichEditorBlock) => void;
     mergeTags: MergeTag[];
-    openLink: (anchor: HTMLElement) => void;
+    // Opens the prompt's popover from the tool that asks for it.
+    ask: (prompt: EditorPrompt, anchor: HTMLElement) => void;
 };
 
 const ToolsContext = createContext<ToolsContextValue | null>(null);
@@ -44,7 +34,9 @@ export function useTools(): ToolsContextValue {
 // A press on a tool would otherwise move the focus away from the editor's selection.
 export const keepSelection = (event: MouseEvent) => event.preventDefault();
 
-// The link tool opens one popover from the toolbar, a dropdown, the overflow menu or a floating toolbar alike.
+type Asked = { prompt: EditorPrompt; anchor: HTMLElement; text: string; isRemovable: boolean };
+
+// The tools open one popover from the toolbar, a dropdown, the overflow menu or a floating toolbar alike.
 export function ToolsProvider({
     editor,
     tools,
@@ -66,62 +58,57 @@ export function ToolsProvider({
 }) {
     const { states, color } = useEditorState({
         editor,
-        selector: ({ editor }) => ({
-            states: Object.fromEntries(tools.map((tool) => [tool, toolState(editor, tool)])) as ToolStates,
-            color: (editor.getAttributes('textColor')['data-color'] as string | undefined) ?? '',
-        }),
+        selector: ({ editor }) => toolStates(editor, tools),
     });
     const [popover] = useState(() => createPopoverController());
-    const [link, setLink] = useState<{ anchor: HTMLElement; href: string }>();
-    // Opened from code rather than rendered open, so that the popover moves the focus to its address.
-    const openLink = (anchor: HTMLElement) => {
-        setLink({ anchor, href: (editor.getAttributes('link').href as string | undefined) ?? '' });
+    const [asked, setAsked] = useState<Asked>();
+    // Opened from code rather than rendered open, so that the popover moves the focus to its text.
+    const ask = (prompt: EditorPrompt, anchor: HTMLElement) => {
+        const text = prompt.read(editor);
+        setAsked({ prompt, anchor, text, isRemovable: !!prompt.remove && text !== '' });
         void popover.open({ anchor });
     };
 
     return (
-        <ToolsContext value={{ editor, states, color, colors, onAttach, blocks, onInsertBlock, mergeTags, openLink }}>
+        <ToolsContext value={{ editor, states, color, colors, onAttach, blocks, onInsertBlock, mergeTags, ask }}>
             {children}
-            <LinkPopover
+            <PromptPopover
                 editor={editor}
                 controller={popover}
-                link={link}
-                active={states.link?.active ?? false}
-                onHrefChange={(href) => setLink(link && { ...link, href })}
+                asked={asked}
+                onTextChange={(text) => setAsked(asked && { ...asked, text })}
             />
         </ToolsContext>
     );
 }
 
 // Holds a form, so it renders through `container` into the page's body, outside the form that holds the editor.
-function LinkPopover({
+function PromptPopover({
     editor,
     controller,
-    link,
-    active,
-    onHrefChange,
+    asked,
+    onTextChange,
 }: {
     editor: Editor;
     controller: PopoverController;
-    link: { anchor: HTMLElement; href: string } | undefined;
-    active: boolean;
-    onHrefChange: (href: string) => void;
+    asked: Asked | undefined;
+    onTextChange: (text: string) => void;
 }) {
     const t = useTranslator();
     const id = useId();
-    const address = useRef<HTMLInputElement>(null);
-    const apply = (next: string) => {
-        const chain = editor.chain().focus().extendMarkRange('link');
-        const href = trim(next);
-        (href === '' ? chain.unsetLink() : chain.setLink({ href })).run();
+    const input = useRef<HTMLInputElement>(null);
+    const apply = (text: string) => {
+        asked?.prompt.write(editor, text);
         controller.close();
     };
+    const { name, label, help, placeholder, type, remove } = asked?.prompt ?? {};
 
     return (
         <Popover controller={controller}>
             <PopoverContent
-                initialFocus={() => address.current}
-                finalFocus={link?.anchor}
+                aria-label={name && t(name)}
+                initialFocus={() => input.current}
+                finalFocus={asked?.anchor}
                 align="start"
                 container={document.body}
             >
@@ -130,29 +117,31 @@ function LinkPopover({
                     onSubmit={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
-                        apply(link?.href ?? '');
+                        apply(asked?.text ?? '');
                     }}
                 >
                     <Field>
-                        <FieldLabel htmlFor={id}>{t('forms.fields.editor.link_url')}</FieldLabel>
+                        <FieldLabel htmlFor={id}>{label && t(label)}</FieldLabel>
                         <Input
-                            ref={address}
+                            ref={input}
                             id={id}
-                            type="url"
-                            inputMode="url"
-                            placeholder={t('forms.fields.editor.link_placeholder')}
-                            value={link?.href ?? ''}
-                            onChange={(event) => onHrefChange(event.target.value)}
-                            className={cn('h-control', fieldSurface)}
+                            type={type}
+                            inputMode={type}
+                            placeholder={placeholder && t(placeholder)}
+                            aria-describedby={help && `${id}-help`}
+                            value={asked?.text ?? ''}
+                            onChange={(event) => onTextChange(event.target.value)}
+                            className="h-8"
                         />
+                        {help && <FieldDescription id={`${id}-help`}>{t(help)}</FieldDescription>}
                     </Field>
                     <div className="flex justify-end gap-2">
-                        {active && (
+                        {asked?.isRemovable && remove && (
                             <Button type="button" variant="ghost" size="sm" onClick={() => apply('')}>
-                                {t('forms.fields.editor.unlink')}
+                                {t(remove)}
                             </Button>
                         )}
-                        <Button type="submit" size="sm" className={cn('h-control-sm', colorClass('primary', 'solid'))}>
+                        <Button type="submit" size="sm">
                             {t('forms.fields.editor.apply')}
                         </Button>
                     </div>

@@ -30,6 +30,7 @@ type panelFilter struct {
 	label, placeholder       string
 	labelKey, placeholderKey *i18n.Label
 	multiple, alwaysOn       bool
+	promoted                 bool
 	options                  []form.SelectOption
 	keys                     func(ctx context.Context, slug string, values []string) *db.Query
 	search                   func(ctx context.Context, search string) ([]schema.SelectOption, error)
@@ -55,8 +56,7 @@ func NewPanelFilter[U auth.Authenticatable](name string, keys func(ctx context.C
 	}}}
 }
 
-// Label sets the filter's label in place of the one its name gives: words,
-// or a catalog's label, which reads in the request's locale.
+// Label sets the filter's label in place of the one its name gives.
 func (f *PanelFilter[U]) Label[T i18n.Words](label T) *PanelFilter[U] {
 	f.engine.label, f.engine.labelKey = messages.WordsOf(label)
 
@@ -64,7 +64,7 @@ func (f *PanelFilter[U]) Label[T i18n.Words](label T) *PanelFilter[U] {
 }
 
 // Placeholder sets the text of the filter's select while it keeps every
-// record: words, or a catalog's label.
+// record.
 func (f *PanelFilter[U]) Placeholder[T i18n.Words](text T) *PanelFilter[U] {
 	f.engine.placeholder, f.engine.placeholderKey = messages.WordsOf(text)
 
@@ -82,6 +82,14 @@ func (f *PanelFilter[U]) Multiple() *PanelFilter[U] {
 // select filter's AlwaysVisible does.
 func (f *PanelFilter[U]) AlwaysVisible() *PanelFilter[U] {
 	f.engine.alwaysOn = true
+
+	return f
+}
+
+// Promoted shows the filter as a button of its own beside the list's search,
+// as a table's select filter's Promoted does.
+func (f *PanelFilter[U]) Promoted() *PanelFilter[U] {
+	f.engine.promoted = true
 
 	return f
 }
@@ -128,6 +136,9 @@ func (f *panelFilter) schema(ctx context.Context) (schema.Filter, error) {
 	if f.alwaysOn {
 		shown.AlwaysOn = new(true)
 	}
+	if f.promoted {
+		shown.Promoted = new(true)
+	}
 	if f.multiple {
 		shown.Multiple = new(true)
 	}
@@ -168,7 +179,7 @@ func (f *panelFilter) bind(list *resource) (schema.Filter, bind.Filter, error) {
 	for i, option := range f.options {
 		options[i] = option.Value
 	}
-	slug, column, keys, search, labels := list.Labels().Slug, list.keyColumn, f.keys, f.search, f.labels
+	slug, column, keys, search, labels := list.Labels().Slug, list.resolved.keyColumn, f.keys, f.search, f.labels
 	bound := bind.Filter{
 		Name:    f.name,
 		Choices: options,
@@ -212,5 +223,5 @@ func (r *resource) listIn(ctx context.Context) *bind.Table {
 		return added.list
 	}
 
-	return &r.list
+	return &r.resolved.list
 }

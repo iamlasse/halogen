@@ -1,20 +1,25 @@
 //! The values of a form that rows outside the record's own hold, which a save takes from its input and writes beside
-//! the record's row: the links of a `#[belongs_to_many]` field, the items of a has-many repeater, and the record of a
-//! layout over a `#[has_one]` relation, which follow the record, or over a `#[belongs_to]` relation, which precedes it.
+//! the record's row: the links of a `#[belongs_to_many]` field, the items of a has-many repeater, the record of a
+//! layout over a `#[has_one]` relation, which follow the record, or over a `#[belongs_to]` relation, which precedes it,
+//! a relation manager's join row and a plugin's value. The write path asks each through [`RelatedValue`] alone.
 
 use std::any::Any;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use laravel::db::{self, TransactionObserver};
 use serde_json::{Map, Value};
 
+use super::children::field_of;
+use super::model::ModelFacts;
 use super::writer::Writer;
-use super::writes::EditForm;
+use super::writes::{EditForm, record_object};
 use crate::action::Replica;
 use crate::events::FieldChange;
 use crate::form::input::FormInput;
+use crate::form::item_passwords::leave_item_passwords_out;
+use crate::form::passwords::Passwords;
 use crate::form::spec::FormSpec;
-use crate::form::{FileRules, ItemKeys, KeptUpload, Rollback, StoredFiles, UploadTarget, kept_upload};
+use crate::form::{FieldAccess, FileRules, ItemKeys, KeptUpload, Rollback, StoredFiles, UploadTarget, kept_upload};
 use crate::resource::{BoxFuture, ErasedRecord};
 use crate::schema::CheckboxListOptions;
 
@@ -47,6 +52,31 @@ pub(crate) trait RelatedValue: Send + Sync {
         value
     }
 
+    /// Narrows `access`, the writer's to the form's fields, by what they may do with the rows that the value keeps for
+    /// `record`, or that a create makes without one. None by default.
+    fn access<'a>(
+        &'a self,
+        edit: &'a EditForm<'a>,
+        writer: &'a dyn Writer,
+        record: Option<&'a ErasedRecord<'a>>,
+        access: &'a mut FieldAccess,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (edit, writer, record, access);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Whether a create of the model can't do without the value, which the save validates as a required field.
+    fn is_required_by(&self, model: &ModelFacts) -> bool {
+        let _ = model;
+        false
+    }
+
+    /// Whether the save pairs the items that `input` sends with the related records by the keys that they carry, which
+    /// [`ItemKeys`] reads before the validation drops them.
+    fn pairs_items(&self) -> bool {
+        false
+    }
+
     /// Checks what `input` writes beside the field's own rules, against `record`, the record that an edit changes,
     /// and `stored`, its values, with `files`, the uploads that the save may take.
     fn check<'a>(
@@ -60,6 +90,13 @@ pub(crate) trait RelatedValue: Send + Sync {
     ) -> BoxFuture<'a, ()> {
         let _ = (form, writer, input, record, stored, files);
         Box::pin(async { Ok(()) })
+    }
+
+    /// Whether `form`, which `keys` pair with their records, was entered over other rows than `stored`, the record's
+    /// values, holds: another save changed them since the user opened the record, though the save may carry no version.
+    fn is_overtaken(&self, edit: &EditForm<'_>, form: &FormInput, keys: &ItemKeys, stored: &Value) -> bool {
+        let _ = (edit, form, keys, stored);
+        false
     }
 
     /// Takes what the save writes out of `form`, before the resource's hooks see the input: `None` when the input
@@ -246,7 +283,7 @@ impl<'a> TakenValues<'a> {
         for (value, taken) in preceding {
             changes.extend(value.write_before(write, form, taken).await?);
         }
-        Ok(changes)
+        Ok(Passwords::of(write.edit.form.fields()).mask(changes))
     }
 
     /// Writes each value that follows the record as `write` says, and returns the changes of those that changed.
@@ -255,24 +292,82 @@ impl<'a> TakenValues<'a> {
         for (value, taken) in self.0 {
             changes.extend(value.write(write, taken).await?);
         }
-        Ok(changes)
+        Ok(Passwords::of(write.edit.form.fields()).mask(changes))
     }
 }
 
-/// Gives `write.record`, the copy of `source` that a replicate created, the related values that `source` holds and
-/// that copy themselves, apart from those that `replica` leaves out.
-pub(crate) async fn replicate(
-    write: RelatedWrite<'_>,
-    source: &ErasedRecord<'_>,
+/// What a replicate copies: `record`, without what `replica` leaves out, for a user who has `access` to the form's
+/// fields.
+pub(crate) struct Copied<'a> {
+    pub record: &'a ErasedRecord<'a>,
+    pub replica: &'a Replica,
+    pub access: Arc<FieldAccess>,
+}
+
+/// The values that a copy of `record` starts from, as its edit page shows them to a user who has `access` to the form's
+/// fields, with the related values that `replica` takes, and the labels of the lists that it goes without, since the user
+/// may not create their items.
+pub(crate) async fn copied_values(
+    edit: &EditForm<'_>,
+    writer: &dyn Writer,
+    access: &FieldAccess,
     replica: &Replica,
-) -> laravel::Result<()> {
-    let excluded = replica.excluded_related_values();
-    for value in write
-        .edit
-        .related_values()
-        .filter(|value| !excluded.contains(&value.name()))
-    {
-        value.replicate(write, source).await?;
+    record: &ErasedRecord<'_>,
+) -> laravel::Result<(Map<String, Value>, Vec<String>)> {
+    let copies = |name: &str| replica.copied_items().contains(&name);
+    let mut left = Vec::new();
+    let mut related = Map::new();
+    let mut children = Vec::new();
+    for link in &edit.writes.links {
+        let Some(field) = field_of(edit.form, link.name()) else {
+            continue;
+        };
+        let is_repeater = field.items().is_some();
+        let taken = if is_repeater {
+            copies(link.name())
+        } else {
+            !replica.excludes(link.name())
+        };
+        if !taken || access.is_hidden(link.name()) {
+            continue;
+        }
+        let Some(loaded) = link.load(edit, record, false).await? else {
+            continue;
+        };
+        if !access.is_read_only(link.name()) {
+            related.insert(link.name().to_owned(), loaded);
+        } else if is_repeater && loaded.as_array().is_some_and(|items| !items.is_empty()) {
+            left.push(field.label());
+        }
+    }
+    for fact in edit.writes.children.iter().filter(|fact| copies(fact.name())) {
+        if let Some(field) = field_of(edit.form, fact.name())
+            && let Some(loaded) = fact.load(edit, record, false).await?
+        {
+            related.insert(fact.name().to_owned(), loaded);
+            children.push((fact, field));
+        }
+    }
+    let mut related = record_object(edit.record, edit.form.format_states(Value::Object(related))?)?;
+    for (fact, field) in children {
+        if let Some(items) = related.get_mut(fact.name()) {
+            fact.renew(writer, field, access, items, &mut left).await?;
+        }
+    }
+    let mut values = record_object(edit.record, edit.edit_record(record)?)?;
+    values.extend(related);
+    leave_item_passwords_out(edit.form.fields(), &mut values);
+    Ok((values, left))
+}
+
+/// Gives `write.record`, the copy that a replicate created, the related values of `source` that copy themselves and
+/// whose fields the user may write.
+pub(crate) async fn replicate(write: RelatedWrite<'_>, source: &Copied<'_>) -> laravel::Result<()> {
+    let excluded = source.replica.excluded_related_values();
+    for value in write.edit.related_values() {
+        if !excluded.contains(&value.name()) && !source.access.is_locked(value.name()) {
+            value.replicate(write, source.record).await?;
+        }
     }
     Ok(())
 }

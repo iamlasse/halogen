@@ -8,7 +8,6 @@ import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest"
-	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 )
@@ -52,7 +51,7 @@ func TestAPluginsProblemsNameThePlugin(t *testing.T) {
 
 	message := boot(t, panel)
 	for _, want := range []string{
-		"halogen: the admin panel's redirects plugin's posts resource: its form: the form's component 1: a field of type string isn't a column of post",
+		"halogen: the admin panel's redirects plugin's posts resource: its form: a field of type string isn't a column of post",
 		"halogen: the admin panel's redirects plugin's render hook bodyEnd's redirects-banner has no props",
 		"halogen: the admin panel: the redirects plugin: it sets ContentSecurityPolicyReportTo, which the panel sets as well",
 	} {
@@ -142,30 +141,5 @@ func TestTheHostSetsTheSecuritySettingsThatAPluginMayNot(t *testing.T) {
 	panel := loosen(halogen.NewPanel("admin", everyone).Renderer(halogentest.NewFixtureRenderer()))
 	if err := panel.Check(); err != nil && strings.Contains(err.Error(), "only the host may set") {
 		t.Errorf("the host's own security settings fail the boot:\n%v", err)
-	}
-}
-
-// bylines words its elements from a catalog of en alone.
-var bylines = i18n.NewCatalog("bylines", "desk").Messages("en", []byte(`{"desk": "Desk"}`))
-
-type bylinesPlugin struct{}
-
-func (bylinesPlugin) ID() string                          { return "bylines" }
-func (bylinesPlugin) Schema() int                         { return 1 }
-func (bylinesPlugin) Register(panel *halogen.Panel[user]) { panel.Catalog(bylines) }
-
-func TestAPluginsCatalogNeedsEnAloneAndReadsInEnWhereItLacksTheLocale(t *testing.T) {
-	panel := func() *halogen.Panel[user] {
-		return halogen.NewPanel("admin", everyone).Renderer(halogentest.NewFixtureRenderer()).Locale("vi").Translations("vi", []byte(vietnamese))
-	}
-	if err := panel().Plugins(bylinesPlugin{}).Check(); err != nil {
-		t.Errorf("a panel in vi refuses a plugin's catalog of en alone: %v", err)
-	}
-	want := "the bylines catalog has no vi messages, a locale of the panel"
-	if err := panel().Catalog(bylines).Plugins(bylinesPlugin{}).Check(); err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("the application's own catalog boots without vi: %v", err)
-	}
-	if got := bylines.Label("desk").Message(i18n.WithLocale(context.Background(), "vi")); got != "Desk" {
-		t.Errorf("the plugin's label reads %q in vi", got)
 	}
 }

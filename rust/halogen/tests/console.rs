@@ -17,8 +17,6 @@ pub mod support;
 use support::renderer::Fixture;
 
 /// The templates without placeholders, compiled as the application has them.
-#[path = "../src/console/stubs/dashboard.rs.stub"]
-mod dashboard;
 #[path = "../src/console/stubs/policy.admin.verified.rs.stub"]
 mod policy;
 
@@ -235,12 +233,13 @@ async fn a_new_application_installs_the_panel_and_a_resource() {
         "{app_rs}"
     );
 
-    app.command("make:halogen-resource -G")
+    app.command("make:halogen-resource")
         .expects_question("Which model is the resource for?", "User")
+        .expects_choice("Who may view, create, update and delete users?", false)
         .await
         .assert_successful()
         .assert_error_output_contains("Created src/admin/resources/users.rs.")
-        .assert_error_output_contains("lets every panel user view, create, edit and delete every user");
+        .assert_error_output_contains("refuses everyone until you say who may view, create, update and delete users");
     let resource = skeleton.read("src/admin/resources/users.rs");
     assert!(
         resource.contains("TextInput::new(User::email).email().required()"),
@@ -257,13 +256,14 @@ async fn a_new_application_installs_the_panel_and_a_resource() {
 
     // The flags of what only some panels need.
     app.command(
-        "halogen:install --notifications --saved-views --activity-log --discussions --collaboration --imports --ai",
+        "halogen:install --notifications --saved-views --dashboard-layouts --activity-log --discussions --collaboration --imports --ai",
     )
     .await
     .assert_successful();
     for model in [
         "database_notification",
         "saved_view",
+        "dashboard_layout",
         "activity_entry",
         "discussion_message",
         "collaboration_draft",
@@ -281,7 +281,7 @@ async fn a_new_application_installs_the_panel_and_a_resource() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(migrations.len(), 9, "{migrations:?}");
+    assert_eq!(migrations.len(), 10, "{migrations:?}");
     // The Forge's suite migrates the same tables on every engine.
     for (suffix, migrated) in THE_FORGES_MIGRATIONS {
         let file = migrations
@@ -318,7 +318,7 @@ async fn an_installed_application_adds_what_the_doctor_and_the_skill_ask_for() {
 }
 
 /// The migrations of The Forge that `halogen:install` writes as they are, by the end of their files' names.
-const THE_FORGES_MIGRATIONS: [(&str, &str); 7] = [
+const THE_FORGES_MIGRATIONS: [(&str, &str); 8] = [
     (
         "_create_notifications_table.rs",
         include_str!("../../examples/demo/database/migrations/0001_01_01_000016_create_notifications_table.rs"),
@@ -326,6 +326,10 @@ const THE_FORGES_MIGRATIONS: [(&str, &str); 7] = [
     (
         "_create_saved_views_table.rs",
         include_str!("../../examples/demo/database/migrations/0001_01_01_000019_create_saved_views_table.rs"),
+    ),
+    (
+        "_create_dashboard_layouts_table.rs",
+        include_str!("../../examples/demo/database/migrations/2026_12_27_090000_create_dashboard_layouts_table.rs"),
     ),
     (
         "_create_activity_log_table.rs",
@@ -355,22 +359,27 @@ const THE_FORGES_MIGRATIONS: [(&str, &str); 7] = [
 
 /// Each `make:halogen-*` generator, run on the installed skeleton with the flags that they all take, and
 /// with each option that writes other templates.
-const GENERATORS: [&str; 35] = [
+const GENERATORS: [&str; 40] = [
     "make:halogen-resource --model User --view --simple -F",
-    "make:halogen-resource --model User -G -F",
-    "make:halogen-exporter --model User -G -F",
+    "make:halogen-resource --model User -F",
+    "make:halogen-exporter --model User -F",
     "make:halogen-importer --model User -F",
     "make:halogen-relation-manager User posts --model User -F --path src/models/user.rs",
     "make:halogen-panel Write -F",
+    "make:halogen-resource --model User --panel Write -F",
+    "make:halogen-dashboard Desk --home --panel Write -F",
     "make:halogen-cluster Website -F",
     "make:halogen-page Reports -F",
     "make:halogen-page Newsletter --form -F",
     "make:halogen-page Usage --read-only -F",
     "make:halogen-page Calendar --custom -F",
     "make:halogen-page Agenda --custom --element -F",
+    "make:halogen-dashboard Home --home -F",
+    "make:halogen-dashboard Sales -F",
     "make:halogen-widget SalesOverview -F",
     "make:halogen-widget SalesChart --chart -F",
     "make:halogen-widget UsersOverview --model User -F",
+    "make:halogen-widget Totals --model User --model User -F",
     "make:halogen-widget UsersChart --chart --model User -F",
     "make:halogen-widget RecentUsers --table --resource UserResource -F",
     "make:halogen-component MapPicker -F",
@@ -437,7 +446,7 @@ async fn every_generator_takes_the_same_flags_and_writes_formatted_code() {
         "make:halogen-panel Write -F --model User",
         "make:halogen-cluster Website -F --model User",
         "make:halogen-page Reports -F --model User",
-        "make:halogen-component MapPicker -F -G",
+        "make:halogen-component MapPicker -F --model User",
         "make:halogen-action Reindex --page Reports -F --model User",
         "make:halogen-plugin Redirects -F --model User",
         "make:halogen-theme -F --model User",
@@ -501,10 +510,4 @@ async fn the_installed_policy_lets_verified_users_in_locally_and_in_tests() {
     for env in ["production", "staging"] {
         assert!(!lets_in(env, &verified).await, "{env}");
     }
-}
-
-#[test]
-fn the_installed_dashboard_has_no_widget_yet() {
-    let widgets = <dashboard::AdminDashboard as halogen::Dashboard>::widgets(halogen::widgets::Widgets::new());
-    assert!(widgets.into_vec().is_empty());
 }

@@ -49,7 +49,7 @@ func TestOnlyTheEditorsSaveTheSettingsThatTheirReadersSee(t *testing.T) {
 
 	viewer := tests.As(t, client, models.RoleViewer)
 	page := viewer.Get("/admin/forge/website/settings").AssertOK().Prop[schema.Page]("page")
-	if page.Submit != nil || page.SubmitDenial == nil || *page.SubmitDenial != "Only editors change the settings." {
+	if page.Submit != nil || page.SubmitDenial == nil || *page.SubmitDenial != "Only editors change the settings" {
 		t.Fatalf("a viewer's settings page submits %v, under %v", page.Submit, page.SubmitDenial)
 	}
 	viewer.PatchJSON("/admin/forge/website/settings", input).AssertForbidden()
@@ -138,8 +138,8 @@ func TestTheSettingsToolsShowAsTheEditorsMayRunThem(t *testing.T) {
 	page := editor.Get("/admin/forge/website/settings")
 	halogentest.ReadFormPage(t, page)
 	page.AssertOK().
-		// The tools share one menu.
-		AssertProp("page.headerActions.0.label", "Tools").
+		// The tools share one menu, named in the editor's Vietnamese.
+		AssertProp("page.headerActions.0.label", "Công cụ").
 		AssertProp("page.headerActions.0.group.0.name", "purge-cache").
 		AssertProp("page.headerActions.0.group.0.requiresConfirmation", true).
 		AssertProp("actionStates.purge-cache", map[string]any{}).
@@ -150,7 +150,7 @@ func TestTheSettingsToolsShowAsTheEditorsMayRunThem(t *testing.T) {
 	// submit's reason, and no test email to send.
 	viewer := tests.As(t, client, models.RoleViewer)
 	viewer.Get("/admin/forge/website/settings").AssertOK().
-		AssertProp("actionStates.purge-cache", map[string]any{"disabled": true, "tooltip": "Only editors change the settings."}).
+		AssertProp("actionStates.purge-cache", map[string]any{"disabled": true, "tooltip": "Only editors change the settings"}).
 		AssertProp("formActions", map[string]any{})
 }
 
@@ -168,7 +168,7 @@ func TestPurgingTheCacheStartsANewGenerationOfTheWebsitesPages(t *testing.T) {
 
 	editor := tests.As(t, client, models.RoleEditor).From("/admin/forge/website/settings")
 	purged := halogentest.CallResourceAction(editor, "/admin/forge/website/settings", "purge-cache", nil)
-	halogentest.AssertNotified(t, purged, schema.StatusSuccess, "The website's cache was purged.")
+	halogentest.AssertNotified(t, purged, schema.StatusSuccess, "Đã xóa bộ nhớ đệm của trang web")
 	if got := generation(); got != 1 {
 		t.Fatalf("the website's pages are of generation %d", got)
 	}
@@ -188,7 +188,7 @@ func TestPurgingTheCacheStartsANewGenerationOfTheWebsitesPages(t *testing.T) {
 // queue, as one job on no record that puts every post of the title back,
 // and none of its sister title's, then tells the editor how many it holds.
 // A second rebuild meanwhile is refused. The editor reads the panel in
-// Vietnamese, the action's label from The Forge's catalog included.
+// Vietnamese, the action's label from The Forge's lang file included.
 func TestTheSearchIndexIsRebuiltOnTheQueueForTheTitlesPosts(t *testing.T) {
 	client := tests.New(t)
 	ctx := client.Context()
@@ -208,8 +208,10 @@ func TestTheSearchIndexIsRebuiltOnTheQueueForTheTitlesPosts(t *testing.T) {
 		return halogentest.CallResourceAction(editor, "/admin/forge/website/settings", "rebuild-search-index", nil)
 	}
 
-	halogentest.AssertNotified(t, rebuild(), schema.StatusInfo, "Xây dựng lại chỉ mục tìm kiếm đang chạy ở chế độ nền.")
-	halogentest.AssertNotified(t, rebuild(), schema.StatusWarning, "Xây dựng lại chỉ mục tìm kiếm đang chạy rồi.")
+	rebuild().
+		AssertRedirect("/admin/forge/website/settings").
+		AssertProp("queuedRuns.0.label", "Xây dựng lại chỉ mục tìm kiếm")
+	halogentest.AssertNotified(t, rebuild(), schema.StatusWarning, "Xây dựng lại chỉ mục tìm kiếm đang chạy rồi")
 	if batches := queue.Batches(); len(batches) != 1 || batches[0].Queue != "search" {
 		t.Fatalf("the rebuilds queued %d batches", len(batches))
 	}
@@ -227,7 +229,7 @@ func TestTheSearchIndexIsRebuiltOnTheQueueForTheTitlesPosts(t *testing.T) {
 	}
 	halogentest.AssertActivityNotLogged(t, ctx, admin.Activity, "/admin", "posts", elsewhere.ID)
 	halogentest.AssertDatabaseNotificationSent[*halogen.Notification](t, notifications, tests.Staff(t, ctx, models.RoleEditor), func(n schema.Notification) bool {
-		return n.Title == fmt.Sprintf("The search index holds the title's %d posts.", len(posts)) && n.Status == schema.StatusSuccess
+		return n.Title == fmt.Sprintf("Chỉ mục tìm kiếm có %d bài viết của ấn phẩm", len(posts)) && n.Status == schema.StatusSuccess
 	})
 }
 
@@ -257,14 +259,14 @@ func TestATestEmailGoesOutFromTheContactAddressBeforeItIsSaved(t *testing.T) {
 	}
 
 	sendTestEmail(t, editor, "not an address").AssertUnprocessable().
-		AssertJSONPath("errors.contact_email", []string{"The contact address field must be a valid email address."})
+		AssertJSONPath("errors.contact_email", []string{"Trường địa chỉ liên hệ phải là địa chỉ email hợp lệ."})
 	emails.AssertNothingSent()
 
 	sendTestEmail(t, editor, "desk@example.com").AssertOK().
-		AssertJSONPath("notification.title", "Test email sent to "+user.Email+".").
+		AssertJSONPath("notification.title", "Đã gửi email thử đến "+user.Email).
 		AssertJSONPath("notification.status", "success")
 	emails.AssertSent(func(_ admin.TestEmail, email *mail.Email) bool {
-		return email.HasTo(user.Email) && email.From.Email == "desk@example.com" && email.Subject == "A test email from The Forge"
+		return email.HasTo(user.Email) && email.From.Email == "desk@example.com" && email.Subject == "Email thử từ The Forge"
 	})
 	if address := publication(t, ctx).ContactEmail; address != "newsroom@example.com" {
 		t.Errorf("the test stored the contact address %s", address)
@@ -286,8 +288,8 @@ func TestAnEditorSendsFiveTestEmailsAnHour(t *testing.T) {
 	emails.AssertSentTimes[admin.TestEmail](5)
 	// The toast waits in the session for the page that the editor stays on.
 	editor.Get("/admin/forge/website/settings").
-		AssertFlash("toasts.0.title", "Five test emails an hour").
-		AssertFlash("toasts.0.body", "Send the next one in 12 minutes.").
+		AssertFlash("toasts.0.title", "Năm email thử mỗi giờ").
+		AssertFlash("toasts.0.body", "Gửi email tiếp theo sau 12 phút").
 		AssertFlash("toasts.0.status", "warning")
 
 	// The hour gives the attempts back one by one, every twelve minutes.

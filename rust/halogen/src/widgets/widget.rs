@@ -1,17 +1,19 @@
 use std::any::{TypeId, type_name};
+use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::db::Builder;
+use laravel::http::Request;
 use laravel::inertia::{self, LiveListener, Props};
 use laravel::model::Model;
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::{ExactDuration, ZonedDateTimeArithmetic};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::chart::{ChartFilter, filter_value};
+use super::chart::{ChartFilter, ChartWidget, filter_value};
 use super::table::{self, TableDefaults};
 use crate::action::Input;
 use crate::hash::cache_key;
@@ -76,8 +78,8 @@ pub trait Widget: WidgetName + Send + Sync + 'static {
     type Filters: Input + Sync;
 
     /// What it shows: a [`StatsOverviewWidget`](super::StatsOverviewWidget), a
-    /// [`ChartWidget`](super::ChartWidget), a [`TableWidget`](super::TableWidget), or the props of a
-    /// [`CustomWidget`](super::CustomWidget).
+    /// [`ChartWidget`](super::ChartWidget), a [`TableWidget`](super::TableWidget), a
+    /// [`CalendarWidget`](super::CalendarWidget), or the props of a [`CustomWidget`](super::CustomWidget).
     type Content: WidgetContent;
 
     /// The heading above it.
@@ -94,6 +96,14 @@ pub trait Widget: WidgetName + Send + Sync + 'static {
         Self::HEADING.map(Into::into)
     }
 
+    /// The text under its heading for the user of `context`, as [`heading`](Self::heading) is, such as one in their
+    /// language, `Some(lang::get!("Placed in the last 30 days."))`: [`DESCRIPTION`](Self::DESCRIPTION) unless
+    /// implemented.
+    fn description(context: &Context<'_, Self>) -> Option<String> {
+        let _ = context;
+        Self::DESCRIPTION.map(Into::into)
+    }
+
     /// What the widget shows to the user of `context`, with the page's filters, and on a resource's
     /// page, its table's query or its record's key.
     fn content(context: &Context<'_, Self>) -> impl Future<Output = laravel::Result<Self::Content>> + Send;
@@ -102,6 +112,12 @@ pub trait Widget: WidgetName + Send + Sync + 'static {
 /// What a [`Widget`] shows, which names the component that renders it. The trait is sealed:
 /// Halogen renders a stats overview, a chart or a resource's table itself, and a host's
 /// [`CustomWidget`](super::CustomWidget) through its asset module.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't the content of a widget",
+    label = "no `impl halogen::widgets::CustomWidget` for this type",
+    note = "use a built-in content, such as `StatsOverviewWidget` or `ChartWidget`, or implement \
+            `halogen::widgets::CustomWidget` for `{Self}`, the props of your component"
+)]
 pub trait WidgetContent: sealed::Sealed + Send + 'static {
     /// The component that renders it.
     const COMPONENT: &'static str;
@@ -134,7 +150,7 @@ pub(crate) mod sealed {
 /// The props of a widget that a component of the host's asset module renders, which the asset
 /// module registers under [`COMPONENT`](Self::COMPONENT) with
 /// `registerHalogenComponent('SalesMap', lazy(() => import('./sales-map')))`, as a
-/// [`CustomField`](crate::custom::CustomField)'s. The component receives them as `data`, beside its
+/// [`CustomField`](crate::custom::CustomField)'s. The component receives them as `props`, beside its
 /// `widget`, typed by the TypeScript generated from the `<name>.schema.json` that describes them.
 ///
 /// ```ignore
@@ -192,6 +208,7 @@ impl std::fmt::Debug for Data {
 
 pub(crate) enum DataKind {
     Json(Value),
+    Chart(Box<ChartWidget>),
     Table(TableDefaults),
 }
 
@@ -221,6 +238,7 @@ impl Location {
 /// A page of a resource that shows its header and footer widgets, which
 /// [`WidgetOptions::on`] places a widget on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[non_exhaustive]
 pub enum WidgetPage {
     /// The list, whose table's query the widget reads.
     Index,
@@ -262,10 +280,16 @@ impl<W: Widget + ?Sized> Context<'_, W> {
     /// as `{widget}[filter]=value`, or `F`'s default when they picked none, or one that `F` doesn't
     /// have. The chart offers `F`'s options through [`ChartWidget::filter`](super::ChartWidget::filter).
     pub fn chart_filter<F: ChartFilter>(&self) -> F {
-        form_urlencoded::parse(self.query.as_bytes())
-            .find(|(key, _)| key == "filter")
-            .and_then(|(_, value)| F::VALUES.iter().find(|option| filter_value(*option) == value).cloned())
+        self.query_value("filter")
+            .and_then(|value| F::VALUES.iter().find(|option| filter_value(*option) == value).cloned())
             .unwrap_or_default()
+    }
+
+    // The value of the widget's own query key `key`, which the query string carries as `{widget}[key]`.
+    pub(crate) fn query_value(&self, key: &str) -> Option<String> {
+        form_urlencoded::parse(self.query.as_bytes())
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.into_owned())
     }
 
     /// The user the widget shows to.
@@ -337,6 +361,7 @@ pub struct WidgetOptions<U> {
     placeholder_height: Option<u32>,
     pages: Vec<WidgetPage>,
     visible_from: Option<ContainerSize>,
+    hidden_by_default: bool,
 }
 
 impl<U> std::fmt::Debug for WidgetOptions<U> {
@@ -369,6 +394,15 @@ impl<U: Send + Sync + 'static> WidgetOptions<U> {
         self
     }
 
+    /// Offers the widget to the users who arrange the dashboard, rather than showing it to everyone:
+    /// `widgets.add_with::<PostsPerWeek>(|widget| widget.hidden_by_default())`. The panel fails to boot
+    /// where nobody can add it: on a resource's or a schema page, and on a dashboard without
+    /// [layouts](crate::Panel::dashboard_layouts).
+    pub fn hidden_by_default(mut self) -> Self {
+        self.hidden_by_default = true;
+        self
+    }
+
     /// Holds the widget's place at `pixels` tall while its data loads, rather than at the height
     /// that its kind takes, so that the page doesn't move when the data comes.
     pub fn placeholder_height(mut self, pixels: u32) -> Self {
@@ -390,8 +424,8 @@ impl<U: Send + Sync + 'static> WidgetOptions<U> {
 
     /// Reloads the widget's data every `interval` while the page is open. A widget that reloads
     /// [`live`](Self::live) polls only where the panel reaches no Reverb server.
-    pub fn poll(mut self, interval: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let interval = crate::time::exact(interval);
+    pub fn poll(mut self, interval: impl Into<ExactDuration>) -> Self {
+        let interval = *interval.into();
         self.poll = Some(interval);
         self
     }
@@ -413,8 +447,9 @@ impl<U: Send + Sync + 'static> WidgetOptions<U> {
 
     /// Caches the widget's data through `cache::flexible`: for `fresh`, the cached data shows as it
     /// is, and until `stale` it still shows while it is computed again in the background. The cache
-    /// key holds the widget, the page's validated filters, its table query or record, the user,
-    /// whose query scope the data follows, and in a panel with tenants, the request's tenant.
+    /// key holds the widget, the page, its validated filters, its table query or record, the user,
+    /// whose query scope the data follows, the locale, the time zone, and in a panel with tenants, the
+    /// request's tenant.
     pub fn cache(
         mut self,
         fresh: impl Into<ZonedDateTimeArithmetic>,
@@ -446,7 +481,9 @@ impl<U: Send + Sync + 'static> WidgetOptions<U> {
 type ContentFn<U, F> =
     fn(Arc<AnyPanel<U>>, U, Arc<F>, Location, Option<PageResource<U>>, String) -> BoxFuture<'static, Data>;
 
-type HeadingFn<U, F> = fn(&AnyPanel<U>, &U, &F, &Location, Option<&dyn Resource<U>>, &str) -> Option<String>;
+// A widget's heading and description.
+type WordsFn<U, F> =
+    fn(&AnyPanel<U>, &U, &F, &Location, Option<&dyn Resource<U>>, &str) -> (Option<String>, Option<String>);
 
 type PageResource<U> = Arc<dyn Resource<U>>;
 
@@ -457,8 +494,7 @@ pub struct WidgetConfiguration<U, F = ()> {
     component: &'static str,
     when_visible: bool,
     custom: bool,
-    heading: HeadingFn<U, F>,
-    description: Option<&'static str>,
+    words: WordsFn<U, F>,
     model: Option<TypeId>,
     options: WidgetOptions<U>,
     content: ContentFn<U, F>,
@@ -473,7 +509,6 @@ impl<U, F> std::fmt::Debug for WidgetConfiguration<U, F> {
             .field("component", &self.component)
             .field("when_visible", &self.when_visible)
             .field("custom", &self.custom)
-            .field("description", &self.description)
             .finish_non_exhaustive()
     }
 }
@@ -486,8 +521,7 @@ impl<U, F> Clone for WidgetConfiguration<U, F> {
             component: self.component,
             when_visible: self.when_visible,
             custom: self.custom,
-            heading: self.heading,
-            description: self.description,
+            words: self.words,
             model: self.model,
             options: self.options.clone(),
             content: self.content,
@@ -507,6 +541,7 @@ impl<U> Clone for WidgetOptions<U> {
             placeholder_height: self.placeholder_height,
             pages: self.pages.clone(),
             visible_from: self.visible_from,
+            hidden_by_default: self.hidden_by_default,
         }
     }
 }
@@ -578,6 +613,7 @@ impl<U: PanelUser, F: Input + Sync> Widgets<U, F> {
             placeholder_height: None,
             pages: Vec::new(),
             visible_from: None,
+            hidden_by_default: false,
         });
         self.widgets.push(WidgetConfiguration {
             name,
@@ -585,8 +621,7 @@ impl<U: PanelUser, F: Input + Sync> Widgets<U, F> {
             component: W::Content::COMPONENT,
             when_visible: W::Content::WHEN_VISIBLE,
             custom: <W::Content as sealed::Sealed>::CUSTOM,
-            heading: heading::<W>,
-            description: W::DESCRIPTION,
+            words: words::<W>,
             model: W::Content::model(),
             options,
             content: content::<W>,
@@ -652,22 +687,23 @@ fn content<W: Widget>(
     })
 }
 
-fn heading<W: Widget>(
+fn words<W: Widget>(
     panel: &AnyPanel<W::User>,
     user: &W::User,
     filters: &W::Filters,
     location: &Location,
     resource: Option<&dyn Resource<W::User>>,
     query: &str,
-) -> Option<String> {
-    W::heading(&Context::<W> {
+) -> (Option<String>, Option<String>) {
+    let context = Context::<W> {
         panel,
         user,
         filters,
         location,
         resource,
         query,
-    })
+    };
+    (W::heading(&context), W::description(&context))
 }
 
 pub(crate) fn prop_name(name: &str) -> String {
@@ -687,6 +723,10 @@ impl<U, F> WidgetConfiguration<U, F> {
         &self.options.pages
     }
 
+    pub(crate) fn is_hidden_by_default(&self) -> bool {
+        self.options.hidden_by_default
+    }
+
     #[cfg(feature = "dev-mcp")]
     pub(crate) fn component(&self) -> &'static str {
         self.component
@@ -704,7 +744,7 @@ impl<U: Send + Sync + 'static, F> WidgetConfiguration<U, F> {
 }
 
 impl<U: PanelUser, F: Input + Sync> WidgetConfiguration<U, F> {
-    async fn can_view(&self, panel: &AnyPanel<U>, user: &U) -> laravel::Result<bool> {
+    pub(crate) async fn can_view(&self, panel: &AnyPanel<U>, user: &U) -> laravel::Result<bool> {
         if let Some(ability) = &self.options.visible_for
             && !ability.check(user).await?.allowed()
         {
@@ -747,11 +787,12 @@ impl<U: PanelUser, F: Input + Sync> WidgetConfiguration<U, F> {
         live: bool,
     ) -> schema::Widget {
         let query = scoped_query(query_string, &self.name);
+        let (heading, description) = (self.words)(panel, user, filters, location, resource, &query);
         schema::Widget {
             name: self.name.clone(),
             component: self.component.into(),
-            heading: (self.heading)(panel, user, filters, location, resource, &query),
-            description: self.description.map(Into::into),
+            heading,
+            description,
             column_span: self.options.column_span,
             // A live widget reloads on the writes it follows rather than on an interval.
             polling_interval: self
@@ -784,7 +825,7 @@ impl<U: PanelUser, F: Input + Sync> WidgetConfiguration<U, F> {
         filters: Arc<F>,
         location: Location,
         resource: Option<PageResource<U>>,
-        query_string: String,
+        (path, query_string): (String, String),
     ) -> laravel::Result<Value> {
         let Some((fresh, stale)) = self.options.cache else {
             return resolve(
@@ -807,6 +848,9 @@ impl<U: PanelUser, F: Input + Sync> WidgetConfiguration<U, F> {
             crate::tenancy::ownership::cache_scope(),
             // The data holds the locale's words.
             crate::i18n::locale(),
+            crate::i18n::timezone_name(),
+            // The links of a table's pages lead back to the page, whose path tells a nested resource's parent too.
+            path,
         ))?;
         // The whole digest: two users' keys that met would show one the other's data.
         let key = cache_key("halogen:widget", &[&panel.name(), self.type_name, &shown]);
@@ -840,11 +884,48 @@ async fn resolve<U: PanelUser, F>(
     .0
     {
         DataKind::Json(value) => Ok(value),
+        DataKind::Chart(chart) => Ok(serde_json::to_value(linked(&panel, &user, *chart).await?)?),
         DataKind::Table(defaults) => {
             let resource = panel.resource_of(defaults.model()).ok_or_else(|| laravel::abort(404))?;
-            serde_json::to_value(table::page(&panel, &user, &**resource, defaults, &query).await?).map_err(Into::into)
+            let list_url = if defaults.narrows() {
+                None
+            } else {
+                table::list_url(&**resource)?
+            };
+            let mut page = table::page(&panel, &user, &**resource, defaults, &query).await?;
+            page.list_url = list_url;
+            Ok(serde_json::to_value(page)?)
         }
     }
+}
+
+// `chart` with the lists behind its values that `user` may open in `panel`.
+async fn linked<U: PanelUser>(panel: &AnyPanel<U>, user: &U, chart: ChartWidget) -> laravel::Result<schema::Chart> {
+    let (mut chart, links) = chart.into_parts();
+    let mut open: HashMap<String, bool> = HashMap::new();
+    for (dataset, links) in chart.datasets.iter_mut().zip(links) {
+        let mut urls = Vec::with_capacity(links.len());
+        for link in links {
+            let Some(link) = link else {
+                urls.push(None);
+                continue;
+            };
+            let index = (link.index)()?;
+            let is_open = match open.get(&index) {
+                Some(is_open) => *is_open,
+                None => {
+                    let is_open = table::can_open_list(panel, user, &index).await?;
+                    open.insert(index.clone(), is_open);
+                    is_open
+                }
+            };
+            urls.push(is_open.then(|| link.under(&index)));
+        }
+        if urls.iter().any(Option::is_some) {
+            dataset.urls = urls;
+        }
+    }
+    Ok(chart)
 }
 
 /// A widget apart from a page, as the assistant offers it to a screen, by its name.
@@ -854,6 +935,8 @@ pub(crate) trait LoneWidget<U>: Send + Sync {
     fn list_abilities<'p>(&'p self, list: &mut AbilityList<'p, U>);
 
     fn component(&self) -> &'static str;
+
+    fn is_hidden_by_default(&self) -> bool;
 
     // Its data for `user` with `filters`, its typed `Filters` as JSON, and the table's own query of a table widget. None
     // for a user who may not see it.
@@ -879,6 +962,10 @@ impl<U: PanelUser, F: Input + Sync> LoneWidget<U> for WidgetConfiguration<U, F> 
         self.component
     }
 
+    fn is_hidden_by_default(&self) -> bool {
+        WidgetConfiguration::is_hidden_by_default(self)
+    }
+
     fn lone_data(
         &self,
         panel: Arc<AnyPanel<U>>,
@@ -892,7 +979,14 @@ impl<U: PanelUser, F: Input + Sync> LoneWidget<U> for WidgetConfiguration<U, F> 
             }
             let filters = Arc::new(F::decode(filters)?);
             let data = self
-                .data(panel, user, filters, Location::Dashboard, None, query_string)
+                .data(
+                    panel,
+                    user,
+                    filters,
+                    Location::Dashboard,
+                    None,
+                    (String::new(), query_string),
+                )
                 .await?;
             Ok(Some(data))
         })
@@ -920,8 +1014,9 @@ pub(crate) async fn props<U: PanelUser, F: Input + Sync>(
     widgets: &[WidgetConfiguration<U, F>],
     filters: Arc<F>,
     (location, resource): (Location, Option<&PageResource<U>>),
-    query_string: &str,
+    request: &Request,
 ) -> laravel::Result<(Vec<schema::Widget>, Props)> {
+    let (path, query_string) = (request.uri().path(), request.uri().query().unwrap_or_default());
     let mut schemas = Vec::new();
     let mut props = Props::new();
     if widgets.is_empty() {
@@ -942,13 +1037,10 @@ pub(crate) async fn props<U: PanelUser, F: Input + Sync>(
             !listeners.is_empty(),
         ));
         let (widget_, panel, user) = (widget.clone(), Arc::clone(panel), user.clone());
-        let (filters, location, query_string) = (Arc::clone(&filters), location.clone(), query_string.to_owned());
+        let (filters, location) = (Arc::clone(&filters), location.clone());
+        let url = (path.to_owned(), query_string.to_owned());
         let resource = resource.cloned();
-        let prop = inertia::lazy(async move || {
-            widget_
-                .data(panel, user, filters, location, resource, query_string)
-                .await
-        });
+        let prop = inertia::lazy(async move || widget_.data(panel, user, filters, location, resource, url).await);
         let prop = match (widget.options.eager, widget.loads_when_visible()) {
             (true, _) => prop,
             (false, true) => prop.optional(),
@@ -962,6 +1054,22 @@ pub(crate) async fn props<U: PanelUser, F: Input + Sync>(
         props.insert(prop_name(&widget.name), prop.rescue());
     }
     Ok((schemas, props))
+}
+
+pub(crate) fn hidden_by_default_problems<'a, U: 'a, F: 'a>(
+    name: &str,
+    widgets: impl IntoIterator<Item = &'a WidgetConfiguration<U, F>>,
+    place: &str,
+) -> Vec<String> {
+    widgets
+        .into_iter()
+        .filter(|widget| widget.is_hidden_by_default())
+        .map(|widget| hidden_by_default_problem(name, widget.name(), place))
+        .collect()
+}
+
+pub(crate) fn hidden_by_default_problem(name: &str, widget: &str, place: &str) -> String {
+    format!("{name}'s widget `{widget}` is `hidden_by_default`, and nobody can add it there: leave that to {place}")
 }
 
 // One widget in both would share one prop.
@@ -995,7 +1103,7 @@ pub(crate) async fn resource_props<U: PanelUser>(
     user: &U,
     resource: &PageResource<U>,
     location: Location,
-    query_string: &str,
+    request: &Request,
 ) -> laravel::Result<Props> {
     let filters = Arc::new(());
     let header = resource.schema().header_widgets();
@@ -1005,7 +1113,7 @@ pub(crate) async fn resource_props<U: PanelUser>(
         header,
         Arc::clone(&filters),
         (location.clone(), Some(resource)),
-        query_string,
+        request,
     )
     .await?;
     let (footer, footer_data) = props(
@@ -1014,7 +1122,7 @@ pub(crate) async fn resource_props<U: PanelUser>(
         resource.schema().footer_widgets(),
         filters,
         (location, Some(resource)),
-        query_string,
+        request,
     )
     .await?;
     Ok(header_data

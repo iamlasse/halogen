@@ -1,8 +1,8 @@
 use super::wizard::StepSpec;
 use super::{
     Layout, LayoutChild, LayoutChildSpec, Shown, bind_children, children_actions, children_entries, children_fields,
-    children_restrictions, children_schema, children_steps, hide_children, infolist_entries, infolist_layouts,
-    infolist_schema, infolist_schema_for, visibility,
+    children_restrictions, children_schema, children_steps, children_visibilities, hide_children, infolist_entries,
+    infolist_layouts, infolist_schema, infolist_schema_for, visibility,
 };
 use crate::action::SaveSectionAction;
 use crate::action::form_action::FormActionEntry;
@@ -85,12 +85,12 @@ enum Footer {
 }
 
 impl<C: LayoutChild + ?Sized> Section<C> {
-    /// A section headed `heading`: words, or a catalog's key, which reads in the request's locale.
+    /// A section headed `heading`, which reads in the request's locale.
     pub fn new(heading: impl Into<Label>) -> Self {
         let heading = heading.into();
         Self {
             spec: SectionSpec {
-                name: heading.text_in(crate::i18n::FALLBACK),
+                name: heading.english(),
                 heading,
                 description: None,
                 icon: None,
@@ -429,12 +429,20 @@ impl FormComponentSpec for SectionSpec<dyn FormComponentSpec> {
         children_entries(&self.components)
     }
 
+    fn visibilities(&self) -> Vec<&Visibility> {
+        let own = &self.shown.visibility;
+        [own]
+            .into_iter()
+            .chain(children_visibilities(&self.components))
+            .collect()
+    }
+
     fn form_actions(&self) -> Vec<&FormActionEntry> {
         self.own_actions().chain(children_actions(&self.components)).collect()
     }
 
     fn restrictions(&self) -> Vec<Restriction<'_>> {
-        let own = self.shown.restriction(self.fields());
+        let own = self.shown.restriction(self.fields(), self.entries());
         own.into_iter().chain(children_restrictions(&self.components)).collect()
     }
 

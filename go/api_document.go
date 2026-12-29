@@ -6,11 +6,11 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
+	"go.laravel.com/str"
 	"go.laravel.com/urls"
 	"go.laravel.com/web"
 
@@ -78,7 +78,7 @@ func (p *panel) apiDescription(ctx context.Context) (map[string]any, error) {
 	tags := []any{}
 	hasActions := false
 	for _, resource := range p.apiResources() {
-		exposure := resource.exposures[bind.InterfaceAPI]
+		exposure := resource.resolved.exposures[bind.InterfaceAPI]
 		hasActions = hasActions || exposure.HasActions()
 		slug := resource.labels.Slug
 		base := "/" + slug
@@ -90,16 +90,21 @@ func (p *panel) apiDescription(ctx context.Context) (map[string]any, error) {
 			tag["description"] = exposure.Description
 		}
 		tags = append(tags, tag)
-		described := describedResource{slug: slug, nested: resource.parent() != nil}
+		described := describedResource{slug: slug, nested: resource.parent() != nil, versioned: !resource.withoutVersionCheck}
 		described.row, described.record = resource.recordComponents(exposure, schemas)
-		described.add(resource, exposure, base, paths)
+		described.gated = p.needsSubscription(resource)
+		if parent := resource.parent(); parent != nil {
+			described.gated = described.gated || p.needsSubscription(parent)
+		}
+		described.add(p, resource, exposure, base, paths)
 	}
 	if api := p.ai.api; api != nil {
 		if api.Search {
 			pathItem(paths, "/search")["get"] = searchOperation()
 		}
 		for _, action := range api.Actions {
-			pathItem(paths, "/actions/"+action.Name)["post"] = panelActionOperation(action.Name)
+			run, open := p.panelRun(action.Name)
+			pathItem(paths, "/actions/"+action.Name)["post"] = gatedWhen(open && run.needsSubscription(), panelActionOperation(action.Name))
 		}
 	}
 	if hasActions {
@@ -170,13 +175,26 @@ type describedResource struct {
 	slug        string
 	row, record map[string]any
 	nested      bool
+	// Whether an answer carries the record's ETag, which a write sends back.
+	versioned bool
+	// gated is whether the resource, or its parent, needs the tenant's subscription.
+	gated bool
 }
 
-func (d describedResource) add(resource *resource, exposure bind.Exposure, base string, paths map[string]map[string]any) {
+// gatedWhen adds the 402 that a tenant without a subscription gets from operation.
+func gatedWhen(gated bool, operation map[string]any) map[string]any {
+	if gated {
+		maps.Copy(operation["responses"].(map[string]any), responses(nil, http.StatusPaymentRequired))
+	}
+
+	return operation
+}
+
+func (d describedResource) add(p *panel, resource *resource, exposure bind.Exposure, base string, paths map[string]map[string]any) {
 	record := base + "/{key}"
 	if exposure.Reads {
-		pathItem(paths, base)["get"] = d.list()
-		pathItem(paths, record)["get"] = d.read()
+		pathItem(paths, base)["get"] = gatedWhen(d.gated, d.list())
+		pathItem(paths, record)["get"] = gatedWhen(d.gated, d.read())
 	}
 	input := func(operation schema.Operation) map[string]any {
 		if exposure.InputType != nil {
@@ -186,26 +204,31 @@ func (d describedResource) add(resource *resource, exposure bind.Exposure, base 
 		return write.document()
 	}
 	if exposure.Creates {
-		pathItem(paths, base)["post"] = d.create(input(schema.OperationCreate))
+		pathItem(paths, base)["post"] = gatedWhen(d.gated, d.create(input(schema.OperationCreate)))
 	}
 	if exposure.Updates {
-		// An update saves the fields that it sends alone, so none is required.
+		// An update saves the form's fields that it sends alone, so none is required. An input of its own is
+		// decoded whole.
 		body := input(schema.OperationEdit)
-		delete(body, "required")
-		pathItem(paths, record)["patch"] = d.update(body)
+		if exposure.InputType == nil {
+			delete(body, "required")
+		}
+		pathItem(paths, record)["patch"] = gatedWhen(d.gated, d.update(body))
 	}
 	if exposure.Deletes {
-		pathItem(paths, record)["delete"] = d.delete()
+		pathItem(paths, record)["delete"] = gatedWhen(d.gated, d.delete())
 	}
 	for _, action := range exposure.Actions {
-		pathItem(paths, base+"/actions/"+action.Name)["post"] = d.action(action.Name, false)
+		pathItem(paths, base+"/actions/"+action.Name)["post"] = gatedWhen(d.gated, d.action(action.Name, false))
 	}
 	for _, action := range exposure.BulkActions {
-		pathItem(paths, base+"/actions/"+action.Name)["post"] = d.action(action.Name, true)
+		pathItem(paths, base+"/actions/"+action.Name)["post"] = gatedWhen(d.gated, d.action(action.Name, true))
 	}
 	for _, relation := range exposure.RelationManagers {
 		item := pathItem(paths, record+"/relationships/"+relation)
-		item["post"], item["delete"] = d.relationship(relation, "attach"), d.relationship(relation, "detach")
+		related := p.relatedBy(resource, relation)
+		gated := d.gated || related != nil && p.needsSubscription(related)
+		item["post"], item["delete"] = gatedWhen(gated, d.relationship(relation, "attach")), gatedWhen(gated, d.relationship(relation, "detach"))
 	}
 }
 
@@ -242,7 +265,9 @@ func (d describedResource) list() map[string]any {
 		{"per_page", "The page's size.", map[string]any{"type": "integer", "minimum": 1}},
 		{"group", "One of the list's groups, prefixed with `-` for the groups from the highest value down.", map[string]any{"type": "string"}},
 		{"summaries", "`true` for the summaries of the columns that the list sums up.", map[string]any{"type": "boolean"}},
-		{"read", "One of the list's tabs or lenses, by name.", map[string]any{"type": "string"}},
+		{"tab", "One of the list's tabs, by name.", map[string]any{"type": "string"}},
+		{"lens", "One of the resource's lenses, by name, in place of a tab.", map[string]any{"type": "string"}},
+		{"locale", "The content locale that translatable columns show, as in `vi`.", map[string]any{"type": "string"}},
 	} {
 		d.withParameters(operation, queryParameter(parameter.name, parameter.description, parameter.schema, "form"))
 	}
@@ -256,14 +281,30 @@ func (d describedResource) list() map[string]any {
 	return operation
 }
 
+const (
+	ifMatchWrite = "The `ETag` of the version that the client read: without it the write is a `428`, and with an older one a `412` that carries the record as it is now."
+	ifMatchRun   = "For an action that requires the records' versions, the `ETag` of each selected record: without it the run is a `428`, and an action of one record with an older one a `412` that carries the record as it is now."
+)
+
+// overVersion gives operation the If-Match that description describes, and returns the statuses that refuse it, with
+// those of a version that is missing or old. A resource without its version check asks for neither.
+func (d describedResource) overVersion(operation map[string]any, description string, statuses ...int) []int {
+	if !d.versioned {
+		return statuses
+	}
+	d.withParameters(operation, headerParameter("If-Match", description))
+
+	return append(statuses, 412, 428)
+}
+
 func (d describedResource) read() map[string]any {
-	operation := d.withParameters(d.operation("read", "Read one of the "+d.slug),
-		pathParameter("key", "The record's key."),
-		headerParameter("If-None-Match", "The `ETag` of the version that the client holds, which answers `304` when it is still the record's."))
-	operation["responses"] = responses(map[int]any{
-		200: jsonResponse("The record.", d.record, true),
-		304: plainResponse("The record hasn't changed since the version that `If-None-Match` names."),
-	}, 401, 403, 404, 429)
+	operation := d.withParameters(d.operation("read", "Read one of the "+d.slug), pathParameter("key", "The record's key."))
+	answers := map[int]any{200: jsonResponse("The record.", d.record, d.versioned)}
+	if d.versioned {
+		d.withParameters(operation, headerParameter("If-None-Match", "The `ETag` of the version that the client holds, which answers `304` when it is still the record's."))
+		answers[304] = plainResponse("The record hasn't changed since the version that `If-None-Match` names.")
+	}
+	operation["responses"] = responses(answers, 401, 403, 404, 429)
 
 	return operation
 }
@@ -271,25 +312,27 @@ func (d describedResource) read() map[string]any {
 func (d describedResource) create(body map[string]any) map[string]any {
 	operation := d.operation("create", "Create one of the "+d.slug)
 	operation["requestBody"] = requestBody(body)
-	operation["responses"] = responses(map[int]any{201: jsonResponse("The record, created.", d.record, true)}, 401, 403, 404, 422, 429)
+	operation["responses"] = responses(map[int]any{201: jsonResponse("The record, created. A credential or a user who may not read it gets no body and no `ETag`.", d.record, d.versioned)}, 401, 403, 404, 409, 422, 429)
 
 	return operation
 }
 
 func (d describedResource) update(body map[string]any) map[string]any {
-	operation := d.withParameters(d.operation("update", "Update one of the "+d.slug), pathParameter("key", "The record's key."), ifMatchParameter())
+	operation := d.withParameters(d.operation("update", "Update one of the "+d.slug), pathParameter("key", "The record's key."))
+	refusals := d.overVersion(operation, ifMatchWrite, 401, 403, 404, 409, 422, 429)
 	operation["requestBody"] = requestBody(body)
 	operation["responses"] = responses(map[int]any{
-		200: jsonResponse("The record, updated.", d.record, true),
-		204: plainResponse("The record is updated, and out of what the user may read."),
-	}, 401, 403, 404, 412, 422, 428, 429)
+		200: jsonResponse("The record, updated.", d.record, d.versioned),
+		204: plainResponse("The record is updated, and out of what the user or the credential may read."),
+	}, refusals...)
 
 	return operation
 }
 
 func (d describedResource) delete() map[string]any {
-	operation := d.withParameters(d.operation("delete", "Delete one of the "+d.slug), pathParameter("key", "The record's key."), ifMatchParameter())
-	operation["responses"] = responses(map[int]any{204: plainResponse("The record is deleted.")}, 401, 403, 404, 412, 428, 429)
+	operation := d.withParameters(d.operation("delete", "Delete one of the "+d.slug), pathParameter("key", "The record's key."))
+	refusals := d.overVersion(operation, ifMatchWrite, 401, 403, 404, 409, 429)
+	operation["responses"] = responses(map[int]any{204: plainResponse("The record is deleted.")}, refusals...)
 
 	return operation
 }
@@ -320,7 +363,8 @@ func (d describedResource) action(name string, bulk bool) map[string]any {
 						"all":     map[string]any{"const": true},
 						"filters": map[string]any{"type": "object"},
 						"search":  map[string]any{"type": "string"},
-						"read":    map[string]any{"type": "string", "description": "One of the list's tabs or lenses, by name."},
+						"tab":     map[string]any{"type": "string", "description": "One of the list's tabs, by name."},
+						"lens":    map[string]any{"type": "string", "description": "One of the resource's lenses, by name, in place of a tab."},
 						"except":  keys,
 					},
 					"required":             []string{"all"},
@@ -329,27 +373,30 @@ func (d describedResource) action(name string, bulk bool) map[string]any {
 			},
 		}
 	}
-	operation := d.withParameters(d.operation("actions."+name, "Run `"+name+"`"), headerParameter("If-Match",
-		"For an action that requires the records' versions, the `ETag` of each selected record: without it the run is a `428`, and an action of one record with an older one a `412` that carries the record as it is now."))
-	operation["requestBody"] = requestBody(map[string]any{
+	operation := d.operation("actions."+name, "Run `"+name+"`")
+	refusals := d.overVersion(operation, ifMatchRun, 401, 403, 404, 406, 409, 422, 423, 429)
+	body := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"selection": selection,
 			"input":     map[string]any{"type": "object", "description": "The action's input, as its modal takes it."},
 		},
 		"additionalProperties": false,
-	})
+	}
+	if bulk {
+		body["required"] = []string{"selection"}
+	}
+	operation["requestBody"] = requestBody(body)
 	operation["responses"] = responses(map[int]any{
 		200: jsonResponse("The outcome of each record, and the action's data.", componentRef("ActionRunResult"), false),
 		202: acceptedResponse(),
-	}, 401, 403, 404, 406, 412, 422, 423, 428, 429)
+	}, refusals...)
 
 	return operation
 }
 
 func (d describedResource) relationship(relation, verb string) map[string]any {
-	first, size := utf8.DecodeRuneInString(verb)
-	operation := d.withParameters(d.operation("relationships."+relation+"."+verb, fmt.Sprintf("%c%s records of `%s`", unicode.ToUpper(first), verb[size:], relation)),
+	operation := d.withParameters(d.operation("relationships."+relation+"."+verb, fmt.Sprintf("%s records of `%s`", str.UpperFirst(verb), relation)),
 		pathParameter("key", "The record's key."))
 	keys := map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1}
 	if verb == "attach" {
@@ -442,10 +489,6 @@ func queryParameter(name, description string, schema map[string]any, style strin
 
 func headerParameter(name, description string) map[string]any {
 	return parameterOf("header", name, description, map[string]any{"type": "string"}, false)
-}
-
-func ifMatchParameter() map[string]any {
-	return headerParameter("If-Match", "The `ETag` of the version that the client read: without it the write is a `428`, and with an older one a `412` that carries the record as it is now.")
 }
 
 func requestBody(schema map[string]any) map[string]any {

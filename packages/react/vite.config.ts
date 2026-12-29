@@ -71,8 +71,7 @@ const modules = (...paths: string[]) => new RegExp(paths.join('|').replaceAll('/
 // names goes to the first group that imports it, so a page can come to load a group that it has no other use for. Its
 // budget catches that.
 const groups = [
-    // Changes with React and Lucide alone. The icons' chunks import Lucide's runtime, so they keep their hashes, and the
-    // browser its copies, when the panel's code changes.
+    // Changes with React and Lucide alone. The browser keeps its copy when the panel's code changes.
     {
         name: 'react',
         test: modules(
@@ -83,8 +82,8 @@ const groups = [
     // What every page runs on, with Inertia and core, whose two entries the import map gives to a host's module.
     { name: 'app', test: modules('/core/src/(index|registry)\\.ts$', '/react/src/app\\.tsx$') },
     // What a guest page and the panel's layout both draw with: UI SDK's kernel, the primitives, and the icons of the form,
-    // which the panel's pages draw too. The textarea is one, which a form's textarea and the assistant's and a
-    // discussion's composers load without the form's group.
+    // which the panel's pages draw too. The input group and its textarea are two, which the assistant's composer and a
+    // discussion's load without the form's group.
     {
         name: 'base',
         test: modules(
@@ -92,16 +91,13 @@ const groups = [
             '/@ui-sdk/core/dist/page/overlays/',
             '/@ui-sdk/core/dist/foundation/(focus|number|platform)/',
             '/@ui-sdk/core/dist/foundation/drag-and-drop/pointer\\.js$',
-            '/react/src/components/(brand-logo|icon|fields/grid|form/field-placeholder)\\.tsx$',
-            '/react/src/components/fields/control-state\\.ts$',
-            '/react/src/components/ui/(avatar|button|card|checkbox|collapsible|field|input|separator|skeleton|textarea|tooltip)\\.tsx$',
+            '/react/src/components/(brand-logo|environment-indicator|icon|patterns/(button|spinner|status-badge)|fields/grid|form/field-placeholder)\\.tsx$',
+            '/react/src/components/ui/(avatar|button|card|checkbox|collapsible|field|input|input-group|separator|skeleton|textarea|tooltip)\\.tsx$',
             '/react/src/hooks/use-snapshot\\.ts$',
             '/react/src/lib/(clipboard|format|writes)\\.ts$',
         ),
     },
-    // The other icons that the renderer imports by name, which a guest page never draws. Only the map of every icon
-    // imports the rest, each as a chunk of its own, which `DynamicIcon` loads for a name that no response carries the
-    // drawing of.
+    // The other icons that the renderer imports by name, which a guest page never draws.
     { name: 'icons', test: modules('/lucide-react/dist/esm/icons/'), minShareCount: 2 },
     // The form, and the layout of the guest pages. Login takes nothing from the groups below.
     {
@@ -114,13 +110,14 @@ const groups = [
     },
     // What every page of the panel draws: the shell, a page's sub-navigation and its widgets, which the dashboard
     // loads with nothing else. A list's record props join them, which the assistant reads on any page without the
-    // list's chunk, and core's dates, which a stat writes as a column does, so that a widget waits for no list's chunk.
+    // list's chunk, and core's dates and progress with the sparkline, which a stat shows as a column does, so that a widget
+    // waits for no list's chunk.
     {
         name: 'panel',
         test: modules(
-            '/core/src/(formatted-date|record-props)\\.ts$',
+            '/core/src/(formatted-date|progress|record-props)\\.ts$',
             '/react/src/components/(sub-navigation|widgets/widget)\\.tsx$',
-            '/react/src/components/patterns/(empty-state|filter-button)\\.tsx$',
+            '/react/src/components/patterns/(empty-state|filter-button|sparkline)\\.tsx$',
             '/react/src/layouts/app-layout\\.tsx$',
         ),
     },
@@ -131,21 +128,22 @@ const groups = [
         test: modules(
             '/core/src/record-modal\\.ts$',
             '/react/src/components/patterns/responsive-dialog\\.tsx$',
-            '/react/src/components/ui/(alert-dialog|badge|dialog)\\.tsx$',
+            '/react/src/components/ui/(alert-dialog|badge)\\.tsx$',
         ),
     },
-    // What a resource's pages share: their header actions, the cells of a column or an entry, a table's rows and the
-    // form's width, which the relation managers under it take. A discussion, which a page opens on intent, stays out of
-    // every group, in a chunk of its own.
+    // What a resource's pages share: their header actions, a record's place in its list, the cells of a column or an
+    // entry, a table's rows, the form's width, which the relation managers under it take, and the managers' loading
+    // table, each of which would be a chunk of its own between the pages, the managers' tabs and their table. A
+    // discussion, which a page opens on intent, stays out of every group, in a chunk of its own.
     {
         name: 'records',
         test: modules(
-            '/core/src/(heading|rows|table-pagination)\\.ts$',
-            '/react/src/components/(create-link|actions/header-actions)\\.tsx$',
-            '/react/src/components/columns/(color|icon|image|text)-column\\.tsx$',
+            '/core/src/(form-width|heading|rows|table-pagination)\\.ts$',
+            '/react/src/components/(create-link|record-navigation|actions/header-actions)\\.tsx$',
+            '/react/src/components/relation-managers/manager-skeleton\\.tsx$',
+            '/react/src/components/columns/(color|icon|image|progress|sparkline|text)-column\\.tsx$',
             '/react/src/components/ui/table\\.tsx$',
             '/react/src/hooks/use-row-navigation\\.ts$',
-            '/react/src/lib/form-width\\.ts$',
         ),
     },
     // UI SDK's list box, behind the select and each combobox.
@@ -169,8 +167,8 @@ export default defineConfig({
         tailwindcss(),
         reactEntries(),
         schemaVersion(),
-        // Each script and stylesheet has its Brotli copy beside it, as `app.js.br`, which the backends serve as it is. An
-        // icon, under a kilobyte, gains nothing from one.
+        // Each script and stylesheet has its Brotli copy beside it, as `app.js.br`, which the backends serve as it is. One
+        // under a kilobyte gains nothing from it.
         compression({ algorithms: ['brotliCompress'], include: /\.(js|css)$/, threshold: 1024 }),
     ],
     resolve: {

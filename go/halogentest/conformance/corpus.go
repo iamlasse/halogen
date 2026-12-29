@@ -173,6 +173,8 @@ func scenePart(key string, value jsontext.Value) (CorpusPart, error) {
 		"optionLabels":  "ResourcesEditProps",
 		"formActions":   "ResourcesEditProps",
 		"query":         "ResourcesIndexProps",
+		"boardColumns":  "ResourcesIndexProps",
+		"recordParents": "ResourcesIndexProps",
 		"groups":        "ResourcesIndexProps",
 		"pageSummaries": "ResourcesIndexProps",
 		"allSummaries":  "ResourcesIndexProps",

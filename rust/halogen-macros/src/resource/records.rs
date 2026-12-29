@@ -77,17 +77,19 @@ pub(super) fn record_writes(parts: RecordWrites) -> TokenStream {
         ..
     } = saving;
     let increment_saved = &version.increment_saved;
+    let input = &lifecycle.input;
     quote! {
         /// Inserts the record that a create's input describes, through the model's setters,
         /// which run its hooks and dispatch its events, or through the action's replaced write or the
         /// resource's `create_record` in their place.
         async fn create_record(
             form: ::halogen::macro_support::FormInput,
+            input: &#input,
             scope: Scope<'_>,
             user: &#user,
             using: ::core::option::Option<&::halogen::ReplacedCreate<#user>>,
         ) -> ::laravel::Result<ResourceModel> {
-            let _ = (scope, user);
+            let _ = (scope, user, input);
             if let ::core::option::Option::Some(using) = using {
                 let mut form = form;
                 let data = form.take_data::<ResourceModel>();
@@ -95,7 +97,7 @@ pub(super) fn record_writes(parts: RecordWrites) -> TokenStream {
                 #relate_data
                 let data = tenant_data(data)?;
                 let values = ::halogen::macro_support::form_values(data);
-                let record: ResourceModel = using.call(::core::stringify!(#resource), values, user).await?.downcast()?;
+                let record: ResourceModel = using.call(::core::stringify!(#resource), values, input, user).await?.downcast()?;
                 #relate_created
                 return ::core::result::Result::Ok(record);
             }
@@ -107,7 +109,10 @@ pub(super) fn record_writes(parts: RecordWrites) -> TokenStream {
         async fn write_translations(
             record: &mut ResourceModel,
             form: ::halogen::macro_support::FormInput,
+            input: &#input,
+            user: &#user,
         ) -> ::laravel::Result<()> {
+            let _ = input;
             #model_translations
         }
 
@@ -115,16 +120,17 @@ pub(super) fn record_writes(parts: RecordWrites) -> TokenStream {
         async fn update_record(
             record: &mut ResourceModel,
             form: ::halogen::macro_support::FormInput,
+            input: &#input,
             user: &#user,
             using: ::core::option::Option<&::halogen::ReplacedSave<#user>>,
         ) -> ::laravel::Result<()> {
-            let _ = user;
+            let _ = (user, input);
             if let ::core::option::Option::Some(using) = using {
                 let mut form = form;
                 let values = ::halogen::macro_support::form_values(form.take_data::<ResourceModel>());
                 form.finish()?;
                 let saved = ::halogen::ErasedRecord::owned(::core::stringify!(#resource), ::core::clone::Clone::clone(&*record));
-                *record = using.call(saved, values, user).await?.downcast()?;
+                *record = using.call(saved, values, input, user).await?.downcast()?;
                 #increment_saved
                 return ::core::result::Result::Ok(());
             }
@@ -176,6 +182,7 @@ pub(super) fn record_writes(parts: RecordWrites) -> TokenStream {
             user: &#user,
             record: ResourceModel,
         ) -> ::laravel::Result<()> {
+            let title = reported_title(&::halogen::ErasedRecord::new(slug, &record))?;
             let mut hooks = Delete {
                 slug,
                 user,
@@ -183,8 +190,8 @@ pub(super) fn record_writes(parts: RecordWrites) -> TokenStream {
                 record: ::core::option::Option::Some(record),
                 deleted: ::core::option::Option::None,
             };
-            let deleting = ::halogen::macro_support::Deleting { slug, model: model_facts(), writes: write_facts() };
-            ::halogen::macro_support::delete(deleting, ::halogen::macro_support::written_by(user), &mut hooks).await
+            let deleting = ::halogen::macro_support::Deleting { slug, model: model_facts(), writes: write_facts(), passwords: passwords(), title };
+            ::halogen::macro_support::delete(deleting, &::halogen::macro_support::Writing::new(user, &[]), &mut hooks).await
         }
     }
 }

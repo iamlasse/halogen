@@ -3,15 +3,15 @@ package write
 import (
 	"context"
 	"net/http"
-	"strconv"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/lang"
 	"go.laravel.com/model"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/action"
+	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/form"
-	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 
@@ -27,12 +27,12 @@ var starts = []models.Stage{models.StagePitch, models.StageDraft}
 // under the publication they write for: the posts that the editors haven't
 // published yet, from the idea they pitch to the draft that the editors
 // review. A draft goes to the editors from the primary button of its edit
-// page. Its labels, its fields', its columns' and its button's come from the
-// Portal catalog, in the writer's language.
+// page.
 func Drafts() *Resource[models.Post] {
 	return panels.NewResource[models.Post]().
 		Slug("drafts").
 		TenantOwnershipRelationship(func(p *models.Post) *int64 { return &p.PublicationID }).
+		AI(func(*models.Post) *ai.Access { return ai.NewReadAccess() }).
 		Policy(Policy[models.Post]{
 			Owner:   "PostPolicy",
 			ViewAny: policies.ViewAnyPosts,
@@ -41,17 +41,17 @@ func Drafts() *Resource[models.Post] {
 			Update:  policies.UpdatePost,
 			Delete:  policies.DeletePost,
 		}).
-		ModelLabel(Words.Label(PortalPost)).
-		PluralModelLabel(Words.Label(PortalPosts)).
-		NavigationLabel(Words.Label(PortalMyPosts)).
+		ModelLabel("post").
+		PluralModelLabel("posts").
+		NavigationLabel("My posts").
 		NavigationIcon(schema.IconPenLine).
 		NavigationSort(1).
 		Version(func(p *models.Post) *int64 { return &p.LockVersion }).
 		RecordTitleAttribute(func(p *models.Post) *string { return &p.Title }).
 		// The writer's own posts that aren't out yet. A published post
 		// belongs to the editors, in /admin.
-		QueryFunc(func(_ context.Context, query *model.Builder[models.Post], user *models.User) *model.Builder[models.Post] {
-			return query.WhereEq("user_id", user.ID).WhereEq("published", false)
+		QueryFunc(func(_ context.Context, query *model.Builder[models.Post], user *models.User) (*model.Builder[models.Post], error) {
+			return query.WhereEq("user_id", user.ID).WhereEq("published", false), nil
 		}).
 		BeforeCreate(capDrafts).
 		AfterCreate(uniqueSlug).
@@ -66,12 +66,12 @@ func Drafts() *Resource[models.Post] {
 				form.NewTextInput(&p.Title).Required().MaxLength(255).Autofocus(),
 				form.NewToggleButtons(&p.Stage).
 					EnumOptions(starts...).
-					Colors(stageColors()).
-					Icons(stageIcons()).
+					EnumColors(starts...).
+					EnumIcons(starts...).
 					Default(models.StagePitch).
 					Grouped().
 					HiddenOn(schema.OperationEdit),
-				form.NewTextarea(&p.Excerpt).Label(Words.Label(PortalExcerpt)).Rows(3).Autosize().MaxLength(500),
+				form.NewTextarea(&p.Excerpt).Label("Excerpt").Rows(3).Autosize().MaxLength(500),
 				// The article's images stay on the private disk beside those
 				// that the editors attach in /admin.
 				form.NewRichEditor(&p.Content).
@@ -82,8 +82,8 @@ func Drafts() *Resource[models.Post] {
 		Table(func(p *models.Post) *table.Table {
 			return table.New(
 				table.NewTextColumn(&p.Title).Description(&p.Excerpt).Searchable().Sortable().CardTitle(),
-				table.NewTextColumn(&p.Stage).Badge().Labels(stageLabels()...).Colors(stageValueColors()...).CardBadge(),
-				table.NewTextColumn(&p.UpdatedAt).Label(Words.Label(PortalUpdated)).Since().Sortable().CardMeta(),
+				table.NewTextColumn(&p.Stage).Badge().EnumLabels(workflow...).EnumColors(workflow...).CardBadge(),
+				table.NewTextColumn(&p.UpdatedAt).Label("Updated").Since().Sortable().CardMeta(),
 			).DefaultSort(&p.UpdatedAt, table.SortDirectionDesc)
 		}).
 		// The draft goes to the editors from the primary button of its edit
@@ -91,7 +91,7 @@ func Drafts() *Resource[models.Post] {
 		// toast as from its row in /admin.
 		EditHeaderActions(
 			action.NewDeleteAction(),
-			action.NewRecordAction(admin.SubmitForReview{}).Label(Words.Label(PortalSubmitForReview)).Button().Color(schema.ColorPrimary),
+			action.NewRecordAction(admin.SubmitForReview{}).Label("Send to the editors").Button().Color(schema.ColorPrimary),
 		)
 }
 
@@ -103,7 +103,7 @@ func capDrafts(ctx context.Context) error {
 		return err
 	}
 	if drafts >= admin.MaxDrafts {
-		return web.Errorf(http.StatusConflict, "%s", Words.MessageWith(ctx, PortalTooManyDrafts, map[string]string{"count": strconv.Itoa(drafts)}))
+		return web.Errorf(http.StatusConflict, "%s", lang.Get(ctx, "You have :count unpublished posts. Finish or delete one before starting another.", "count", drafts))
 	}
 
 	return nil
@@ -117,46 +117,10 @@ func uniqueSlug(ctx context.Context, post *models.Post) error {
 		return err
 	}
 	if taken {
-		return web.Errorf(http.StatusConflict, "%s", Words.MessageWith(ctx, PortalSlugTaken, map[string]string{"slug": post.Slug}))
+		return web.Errorf(http.StatusConflict, "%s", lang.Get(ctx, "Another post already has the address \":slug\". Choose another title.", "slug", post.Slug))
 	}
 
 	return nil
 }
 
-func stageColors() map[string]schema.Color {
-	colors := map[string]schema.Color{}
-	for _, stage := range starts {
-		colors[string(stage)] = stage.Color()
-	}
-
-	return colors
-}
-
-func stageIcons() map[string]schema.Icon {
-	icons := map[string]schema.Icon{}
-	for _, stage := range starts {
-		icons[string(stage)] = stage.Icon()
-	}
-
-	return icons
-}
-
 var workflow = []models.Stage{models.StagePitch, models.StageDraft, models.StageInReview, models.StageReady}
-
-func stageLabels() []i18n.ValueLabel {
-	labels := make([]i18n.ValueLabel, len(workflow))
-	for i, stage := range workflow {
-		labels[i] = table.ValueLabel(string(stage), stage.Label())
-	}
-
-	return labels
-}
-
-func stageValueColors() []schema.ValueColor {
-	colors := make([]schema.ValueColor, len(workflow))
-	for i, stage := range workflow {
-		colors[i] = table.ValueColor(string(stage), stage.Color())
-	}
-
-	return colors
-}

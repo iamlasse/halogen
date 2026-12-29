@@ -1,0 +1,19 @@
+# Halogen {{ title }}
+
+The {{ title }} {{ kind }} for your [Halogen](https://halogenhq.dev) panel.
+
+## Install
+
+| Laravel | Command | Setup |
+|---|---|---|
+{{ readme_languages }}
+
+## Help
+
+Ask a question or report a bug in [Issues]({{ repository_url }}/issues). Report a vulnerability [privately](SECURITY.md).
+
+To work on the {{ kind }} itself, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)

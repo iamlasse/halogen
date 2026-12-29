@@ -3,6 +3,7 @@ package accountflows
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"path"
@@ -11,16 +12,19 @@ import (
 	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/cache"
 	"go.laravel.com/date"
 	"go.laravel.com/rate"
 	"go.laravel.com/urls"
+	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/accounts"
 	"halogenhq.dev/halogen/internal/accountsession"
+	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/pages"
 	"halogenhq.dev/halogen/internal/panelsession"
+	"halogenhq.dev/halogen/internal/turn"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -49,6 +53,9 @@ func (a *Accounts) Scope(r *web.Request, next web.Next) *web.Response {
 	}
 	if r.HasSession() && auth.Check(r) {
 		scope.Recent = a.isRecent(r)
+		if user := a.users.Current(r); user != nil && !a.HasPassword(user) {
+			scope.Confirm = accounts.RequirePasswordConfirmation
+		}
 	}
 	response := next(r.WithContext(accountsession.With(r.Context(), scope)))
 	if scope.Destination == "" || response.Status != http.StatusLocked {
@@ -65,13 +72,23 @@ func (a *Accounts) Scope(r *web.Request, next web.Next) *web.Response {
 		return response
 	}
 
-	return web.Redirect(urls.To(r, a.services.Path+"/confirm-password")).WithStatus(http.StatusSeeOther)
+	return web.Redirect(urls.To(r, a.services.url("/confirm-password"))).WithStatus(http.StatusSeeOther)
 }
 
 // A script's request, which reads the refusal and visits the confirm page
 // itself.
 func isFetch(r *web.Request) bool {
 	return r.ExpectsJSON() && r.Header.Get("X-Inertia") == ""
+}
+
+// Confirmed returns ctx for a queued run of user, whose request confirmed
+// what its form asks.
+func (a *Accounts) Confirmed(ctx context.Context, user auth.Authenticatable) context.Context {
+	if a.HasPassword(user) {
+		return ctx
+	}
+
+	return bind.WithoutPassword(ctx, func(context.Context) error { return nil })
 }
 
 // A user with neither a password nor a second factor has only their login to
@@ -82,14 +99,24 @@ func (a *Accounts) isRecent(r *web.Request) bool {
 	}
 	user := a.users.Current(r)
 
-	return user != nil && user.AuthPassword() == "" && len(a.enabled(user)) == 0 && a.isWithinTimeout(r, accountsession.LoggedInKey)
+	return user != nil && !a.HasPassword(user) && len(a.enabled(user)) == 0 && a.isWithinTimeout(r, accountsession.LoggedInKey)
+}
+
+// HasPassword reports whether user can confirm it's them with a password,
+// which nobody can on a panel without a password login.
+func (a *Accounts) HasPassword(user auth.Authenticatable) bool {
+	return !a.WithoutPasswordLogin && user.AuthPassword() != ""
 }
 
 // The session's entry names its user, so that an impersonation inherits
 // neither the impersonator's confirmation nor their login.
 func (a *Accounts) isWithinTimeout(r *web.Request, key string) bool {
-	last, ok := r.Session().Value[accountsession.Confirmed](key)
-	if !ok || last.User != auth.ID(r) {
+	user := a.users.Current(r)
+	if user == nil {
+		return false
+	}
+	last, ok := accountsession.ConfirmedOf(r.Session(), key, user)
+	if !ok || !last.IsOf(r, user) {
 		return false
 	}
 	age := date.Now(r).Sub(last.At)
@@ -145,10 +172,20 @@ func (a *Accounts) AllowRequiredSetUp(r *web.Request, next web.Next) *web.Respon
 	return next(r)
 }
 
+// CheckConfirmed refuses r unless the user confirmed their password
+// recently. The confirm page leads back to the page that sent r.
+func (a *Accounts) CheckConfirmed(r *web.Request) error {
+	if isPasswordConfirmed(r) {
+		return nil
+	}
+
+	return a.ConfirmationRequired(r, "")
+}
+
 // RequireConfirmation is Laravel's password.confirm.
 func (a *Accounts) RequireConfirmation(r *web.Request, next web.Next) *web.Response {
-	if !isPasswordConfirmed(r) {
-		return web.Fail(a.ConfirmationRequired(r, ""))
+	if err := a.CheckConfirmed(r); err != nil {
+		return web.Fail(err)
 	}
 
 	return next(r)
@@ -175,7 +212,7 @@ func (a *Accounts) ConfirmBefore(r *web.Request, query string) error {
 
 func returnTo(panel, referer, run, action, record string) string {
 	page, err := url.Parse(referer)
-	if err != nil || (page.Path != panel && !strings.HasPrefix(page.Path, panel+"/")) || path.Clean(page.Path) != page.Path || strings.Contains(page.Path, "\\") {
+	if err != nil || (page.Path != panel && !strings.HasPrefix(page.Path, strings.TrimSuffix(panel, "/")+"/")) || path.Clean(page.Path) != page.Path || strings.Contains(page.Path, "\\") {
 		return panel
 	}
 	if record != "" && action != "" && run == page.Path+"/"+record+"/actions/"+action {
@@ -203,13 +240,13 @@ func (a *Accounts) enabled(user auth.Authenticatable) []string {
 func (a *Accounts) showConfirmation(r *web.Request) *web.Response {
 	returns, _ := r.Session().Value[string](confirmationReturnKey)
 	user := a.users.Current(r)
-	props := pages.AuthConfirmPassword{
-		HasPassword: user.AuthPassword() != "",
-		URL:         urls.To(r, a.services.Path+"/confirm-password"), CancelURL: cmp.Or(returns, urls.To(r, a.services.Path)),
+	props := schema.PasswordConfirmation{
+		HasPassword: a.HasPassword(user),
+		URL:         urls.To(r, a.services.url("/confirm-password")), CancelURL: cmp.Or(returns, urls.To(r, a.services.Path)),
 		Providers: []schema.MultiFactorChallengeProvider{}, Provider: schema.Null[string](), ResendURL: schema.Null[string](),
 	}
 	if a.services.Factors == nil {
-		return pages.RenderInBrowser(r, props)
+		return answerConfirmation(r, props)
 	}
 	asked, err := a.services.Factors.Ask(r, a.services.Path, user, a.services.Trans)
 	if err != nil {
@@ -223,7 +260,20 @@ func (a *Accounts) showConfirmation(r *web.Request) *web.Response {
 		props.ResendURL = schema.NewNullable(props.URL + "/codes")
 	}
 
-	return pages.RenderInBrowser(r, props)
+	return answerConfirmation(r, props)
+}
+
+// The dialog over an action asks for the page's props alone.
+func answerConfirmation(r *web.Request, props schema.PasswordConfirmation) *web.Response {
+	if isFetch(r) {
+		return web.JSON(props).WithHeader("Cache-Control", "no-store")
+	}
+
+	return pages.RenderInBrowser(r, pages.AuthConfirmPassword{PasswordConfirmation: props})
+}
+
+func (a *Accounts) confirmationStatus(r *web.Request) *web.Response {
+	return web.JSON(schema.PasswordConfirmationStatus{Confirmed: isPasswordConfirmed(r)}).WithHeader("Cache-Control", "no-store")
 }
 
 func (a *Accounts) resend(r *web.Request) *web.Response {
@@ -239,25 +289,34 @@ func (a *Accounts) resend(r *web.Request) *web.Response {
 	}
 	sent, err := a.services.Factors.SendCode(r, a.services.Path, user, answer.Provider)
 	if err != nil {
+		if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+			a.services.NotifyThrottled(r, tooMany)
+		}
 		return web.Fail(err)
 	}
 	if !sent {
 		return web.Abort(404)
+	}
+	if isFetch(r) {
+		return web.NoContent().WithStatus(http.StatusAccepted)
 	}
 	a.notify(r, a.services.Trans(r, "auth.multi_factor.challenge.code_sent", nil), schema.StatusSuccess, false)
 
 	return web.Back()
 }
 
-// The next answer from the address waits as long for its turn.
+// The next answer from the network waits as long for its turn.
 const confirmationTurn = 10 * time.Second
+
+// What a user answers from every network together.
+var confirmationsByUser = rate.Per(20, 10*time.Minute)
 
 func (a *Accounts) confirm(r *web.Request) *web.Response {
 	var answer struct {
-		Password string `json:"password"`
-		Provider string `json:"provider"`
-		Code     string `json:"code"`
-		Recovery string `json:"recovery_code"`
+		Password string                        `json:"password"`
+		Provider string                        `json:"provider"`
+		Code     string                        `json:"code"`
+		Recovery validation.Sometimes[*string] `json:"recovery_code"`
 	}
 	if err := r.ValidateInto(&answer); err != nil {
 		return web.Fail(err)
@@ -266,30 +325,37 @@ func (a *Accounts) confirm(r *web.Request) *web.Response {
 	user := a.users.Current(r)
 	enabled := a.enabled(user)
 	field, key := "password", "auth.password_confirmation.invalid"
-	recovery := strings.TrimSpace(answer.Recovery)
+	sent, isRecovery := answer.Recovery.Get()
+	recovery := optional.Value(sent)
 	switch {
-	case len(enabled) > 0 && recovery != "":
+	// The framework reads an empty recovery code as null: a wrong one, whose error shows where the user types it.
+	case len(enabled) > 0 && isRecovery:
 		field, key = "recovery_code", "auth.multi_factor.challenge.invalid_recovery_code"
 	case len(enabled) > 0:
 		field, key = "code", "auth.multi_factor.challenge.invalid"
 	}
-	// An answer counts against the user's limit before it's verified, and an address's answers take turns, since only
+	// An answer counts against the user's limit before it's verified, and a network's answers take turns, since only
 	// a wrong one counts against its limit, so that answers sent at once outrun neither.
-	own := "halogen.password_confirmation:" + panel + "|" + auth.ID(r) + "|" + r.IP()
+	network := r.IPNetwork()
+	own := "halogen.password_confirmation:" + panel + "|" + auth.ID(r) + "|" + network
 	if _, err := rate.Attempt(r, own, rate.PerMinute(5)); err != nil {
 		return a.rateError(r, field, err)
 	}
-	address := "halogen.password_confirmation.ip:" + r.IP()
+	anywhere := "halogen.password_confirmation.user:" + panel + "|" + auth.ID(r)
+	if _, err := rate.Attempt(r, anywhere, confirmationsByUser); err != nil {
+		return a.rateError(r, field, err)
+	}
+	byNetwork := "halogen.password_confirmation.ip:" + network
 	var valid bool
-	err := cache.Lock("halogen.password_confirmation.turn:"+r.IP(), confirmationTurn).BlockRun(r, confirmationTurn, func(context.Context) error {
-		if _, err := rate.Check(r, address, a.services.LoginLimit); err != nil {
+	err := turn.Run(r, "halogen.password_confirmation.turn:"+network, confirmationTurn, confirmationTurn, func(context.Context) error {
+		if _, err := rate.Check(r, byNetwork, a.services.LoginLimit); err != nil {
 			return err
 		}
 		var err error
-		switch field {
-		case "password":
-			valid = answer.Password != "" && auth.CheckPassword(r, answer.Password)
-		case "recovery_code":
+		switch {
+		case field == "password":
+			valid = answer.Password != "" && a.HasPassword(user) && auth.CheckPassword(r, answer.Password)
+		case recovery != "":
 			valid, err = a.services.Factors.SpendRecoveryCode(r, user, recovery)
 		default:
 			valid, err = a.services.Factors.Verify(r, panel, user, answer.Provider, answer.Code)
@@ -298,7 +364,7 @@ func (a *Accounts) confirm(r *web.Request) *web.Response {
 			return err
 		}
 
-		return rate.Hit(r, address, a.services.LoginLimit)
+		return rate.Hit(r, byNetwork, a.services.LoginLimit)
 	})
 	if err != nil {
 		return a.rateError(r, field, err)
@@ -307,13 +373,17 @@ func (a *Accounts) confirm(r *web.Request) *web.Response {
 		dispatch(r, accounts.PasswordConfirmationFailed{Panel: panel, Actor: auth.ID(r), IP: r.IP()})
 		return web.Invalid(field, a.services.Trans(r, key, nil))
 	}
-	if err := rate.Clear(r, own); err != nil {
+	if err := errors.Join(rate.Clear(r, own), rate.Clear(r, anywhere)); err != nil {
 		return web.Fail(err)
 	}
-	r.Session().Put(accountsession.ConfirmedKey, accountsession.Confirmed{User: auth.ID(r), At: date.Now(r)})
+	accountsession.PutConfirmed(r.Session(), accountsession.ConfirmedKey, a.users.Current(r), date.Now(r))
 	r.Session().Forget(preparedKey)
 	dispatch(r, accounts.PasswordConfirmed{Panel: panel, Actor: auth.ID(r), IP: r.IP()})
 
+	// The page to return to stays for a visit that waits on the confirm page, in another tab.
+	if isFetch(r) {
+		return web.NoContent().WithStatus(http.StatusCreated)
+	}
 	returns, _ := r.Session().Pull[string](confirmationReturnKey)
 
 	return web.Redirect(cmp.Or(returns, urls.To(r, panel)))

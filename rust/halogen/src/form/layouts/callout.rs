@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
-use super::content;
 use super::section::hide_action;
+use super::{content, infolist_content};
 use crate::action::form_action::FormActionEntry;
 use crate::form::FormActions;
 use crate::i18n::Label;
@@ -48,7 +48,7 @@ impl<M> std::fmt::Debug for Callout<M> {
 }
 
 impl<M> Callout<M> {
-    /// A callout headed `heading`, words or a catalog's key.
+    /// A callout headed `heading`.
     pub fn new(heading: impl Into<Label>) -> Self {
         Self {
             spec: CalloutSpec {
@@ -141,6 +141,7 @@ impl CalloutSpec {
 }
 
 content!(Callout, CalloutSpec, "callout", actions);
+infolist_content!(Callout);
 
 #[cfg(test)]
 mod tests {

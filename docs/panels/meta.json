@@ -1,0 +1,15 @@
+{
+  "title": "Panels",
+  "index": "Introduction",
+  "pages": [
+    "index",
+    "navigation",
+    "custom-pages",
+    "appearance",
+    "notifications",
+    "command-palette",
+    "languages",
+    "realtime",
+    "collaboration"
+  ]
+}

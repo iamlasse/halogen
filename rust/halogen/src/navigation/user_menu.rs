@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::build::is_visible;
 use crate::PanelUser;
 use crate::action::{AnyPanelAction, PanelAction};
+use crate::activity_log::timeline::RunLabel;
 use crate::i18n::Label;
 use crate::icon_nodes;
 use crate::panel::{AbilityList, AnyPanel};
@@ -43,7 +44,7 @@ impl<U> Clone for MenuTarget<U> {
 ///     .user_menu_items([MenuItem::action::<ClearMyDrafts>()])
 /// ```
 pub struct MenuItem<U> {
-    label: Label,
+    pub(crate) label: Label,
     target: MenuTarget<U>,
     icon: Option<Icon>,
     color: Option<Color>,
@@ -64,8 +65,7 @@ impl<U: PanelUser> MenuItem<U> {
         }
     }
 
-    /// A link that the panel needs a [`url`](Self::url) for, labelled in words, or by a catalog's key,
-    /// which reads in the request's locale.
+    /// A link that the panel needs a [`url`](Self::url) for.
     pub fn new(label: impl Into<Label>) -> Self {
         Self {
             label: label.into(),
@@ -203,7 +203,7 @@ impl<U: PanelUser> AnyPanel<U> {
 
     // The name and the label of each action whose run names no resource and no page: the menus', the interfaces', the
     // factor providers' and those of the home dashboard, which has no path.
-    pub(crate) fn own_action_labels(&self) -> BTreeMap<String, String> {
+    pub(crate) fn own_action_labels(&self) -> BTreeMap<String, RunLabel> {
         let hosted = self
             .auth
             .multi_factor_authentication
@@ -214,7 +214,7 @@ impl<U: PanelUser> AnyPanel<U> {
             .chain(self.tenant_menu_actions())
             .chain(self.actions.iter().map(|action| &**action))
             .chain(hosted.flat_map(|provider| provider.actions.iter()))
-            .map(|action| (action.name().to_owned(), action.label()))
+            .map(|action| action.run_label())
             .chain(home.flat_map(|page| page.action_labels()))
             .collect()
     }

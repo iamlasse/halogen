@@ -5,7 +5,10 @@ import (
 
 	"go.laravel.com/laraveltest"
 
-	deployment "shop/docs/deployment/deployment/bootstrap"
+	"halogenhq.dev/halogen/halogentest"
+
+	"shop/docs/test-and-deploy/deployment/admin"
+	deployment "shop/docs/test-and-deploy/deployment/bootstrap"
 )
 
 func TestShopAnswersItsHostsBehindTheLoadBalancer(t *testing.T) {
@@ -13,4 +16,9 @@ func TestShopAnswersItsHostsBehindTheLoadBalancer(t *testing.T) {
 		"APP_ENV": "testing", "DATABASE_URL": "sqlite::memory:", "APP_URL": "https://shop.example.com",
 	}))
 	client.Get("/up").AssertOK()
+}
+
+func TestTheProductionPanelsBoot(t *testing.T) {
+	halogentest.AssertPanelBoots(t, admin.Panel())
+	halogentest.AssertPanelBoots(t, admin.PanelOnItsDomain())
 }

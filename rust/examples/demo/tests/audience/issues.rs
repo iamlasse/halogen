@@ -6,6 +6,7 @@
 
 use app::admin::actions::{SendIssue, SendIssueEmail, SendTestIssue};
 use app::admin::resources::IssueResource;
+use app::events::IssueReachedReaders;
 use app::models::{
     HeadingBlock, Issue, IssuePolicy, IssueSection, IssueStatus, Leadable, Meetup, Post, Role, SponsorBlock,
     StoryBlock, Subscriber, SubscriberStatus, User,
@@ -14,7 +15,8 @@ use halogen::form::{Form, TextInput};
 use halogen::table::{SortDirection, Table, TextColumn};
 use halogen::testing::FieldPath;
 use halogen::testing::prelude::*;
-use halogen::{Notification, Status};
+use halogen::{Action, Notification, Status};
+use laravel::broadcast;
 use laravel::db::Json;
 use laravel::foundation::Providers;
 use laravel::http::client::Attachment;
@@ -27,7 +29,7 @@ use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::{Timestamp, ToSpan};
 use serde_json::{Value, json};
 
-use crate::support::{anvil, draft, forge, staff};
+use crate::support::{anvil, draft, error_names, forge, staff};
 
 fn heading(content: &str) -> IssueSection {
     IssueSection::Heading(HeadingBlock {
@@ -57,14 +59,6 @@ fn step(request: TestRequest, user: &User, fields: &str) -> TestRequest {
         .header("precognition-validate-only", fields)
 }
 
-/// The names of the fields that a JSON response's errors name, in order.
-#[track_caller]
-fn error_names(response: &TestResponse) -> Vec<String> {
-    response.assert_status(422);
-    let errors = response.json()["errors"].clone();
-    errors.as_object().expect("the errors").keys().cloned().collect()
-}
-
 #[track_caller]
 fn assert_invalid(response: &TestResponse, fields: &[&str]) {
     response
@@ -81,7 +75,12 @@ async fn a_step_is_validated_alone_and_writes_nothing(app: Application) -> larav
     let editor = staff(Role::Editor).await?;
     let store = |input: Value| app.halogen().tenant(&forge).store_raw::<IssueResource>(input);
 
-    let response = step(store(json!({ "subject": "" })), &editor, "number,subject").await;
+    let response = step(
+        store(json!({ "number": null, "subject": "" })),
+        &editor,
+        "number,subject",
+    )
+    .await;
     assert_invalid(&response, &["number", "subject"]);
     assert_eq!(
         response.json()["errors"]["subject"],
@@ -153,7 +152,7 @@ async fn a_step_is_authorized_first(app: Application) -> laravel::Result<()> {
     .await
     .assert_status(403)
     .assert_header("precognition", "true")
-    .assert_json_path("message", "The editors write the newsletter.");
+    .assert_json_path("message", "The editors write the newsletter");
     assert_eq!(Issue::query().count().await?, 0);
     Ok(())
 }
@@ -184,7 +183,11 @@ async fn steps_are_throttled_but_saves_are_not(app: Application) -> laravel::Res
     // The limit refills one step a second, so a slow run would earn the 61st back.
     app.freeze_time();
     let editor = staff(Role::Editor).await?;
-    let store = || app.halogen().tenant(&forge).store::<IssueResource>(FormData::new());
+    let store = || {
+        app.halogen()
+            .tenant(&forge)
+            .store::<IssueResource>(FormData::new().set(Issue::number, 0))
+    };
     for _ in 0..60 {
         step(store(), &editor, "number").await.assert_status(422);
     }
@@ -429,7 +432,7 @@ async fn a_sent_issue_no_longer_changes(app: Application) -> laravel::Result<()>
     page.equals("resource.form.components.0.component", "Callout")
         .equals(
             "resource.form.components.0.heading",
-            "This issue has been sent, so it can't change.",
+            "This issue has been sent, so it can't change",
         )
         .equals("resource.form.components.0.status", "warning")
         // The page offers no save to press, nor its shortcut.
@@ -452,7 +455,7 @@ async fn a_sent_issue_no_longer_changes(app: Application) -> laravel::Result<()>
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "This issue has been sent, so it can't change.");
+        .assert_notified(Status::Danger, "This issue has been sent, so it can't change");
     assert_eq!(Issue::find_or_fail(sent.id).await?.subject, "Sent");
 
     // A draft opens as it always does.
@@ -495,8 +498,7 @@ async fn a_test_send_mails_the_issue_to_the_editor(app: Application) -> laravel:
     list.assert_record_action_visible::<SendTestIssue>(ready.id)
         .equals(&format!("recordActions.{}.send-test-issue.disabled", empty.id), true)
         .missing(&format!("recordActions.{}.send-test-issue.disabled", ready.id));
-    list.equals("resource.table.recordActions.0.name", "send-test-issue")
-        .equals("resource.table.recordActions.0.view", "button");
+    list.equals("resource.table.recordActions.0.name", "send-test-issue");
 
     // An issue without a section has nothing to send.
     app.halogen()
@@ -507,6 +509,8 @@ async fn a_test_send_mails_the_issue_to_the_editor(app: Application) -> laravel:
         .assert_forbidden();
     mail.assert_nothing_sent();
 
+    // It runs in no transaction, so it locks no row.
+    laravel::db::listen(|query| assert!(!query.sql.contains("for update"), "{}", query.sql));
     app.halogen()
         .tenant(&forge)
         .call_action::<IssueResource, SendTestIssue>(ready.id, ())
@@ -514,7 +518,7 @@ async fn a_test_send_mails_the_issue_to_the_editor(app: Application) -> laravel:
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, &format!("Test sent to {}.", editor.email));
+        .assert_notified(Status::Success, &format!("Test sent to {}", editor.email));
     // The note greets the editor, as it will greet each reader.
     let first_name = editor.name.split_whitespace().next().expect("a name");
     mail.assert_sent_where::<Message>(|sent| {
@@ -542,6 +546,61 @@ async fn a_test_send_mails_the_issue_to_the_editor(app: Application) -> laravel:
         .acting_as_past_challenge(&author)
         .await
         .assert_forbidden();
+    Ok(())
+}
+
+/// The component of `form` named `name`, wherever its layouts hold it.
+fn component<'a>(form: &'a Value, name: &str) -> Option<&'a Value> {
+    match form {
+        Value::Object(object) if object.get("name").and_then(Value::as_str) == Some(name) => Some(form),
+        Value::Object(object) => object.values().find_map(|value| component(value, name)),
+        Value::Array(items) => items.iter().find_map(|item| component(item, name)),
+        _ => None,
+    }
+}
+
+#[laravel::test]
+#[cfg_attr(
+    feature = "mysql",
+    ignore = "InnoDB's full-text index finds committed rows alone, and each test runs in a transaction that never commits, until U49"
+)]
+async fn the_editor_picks_the_lead_article_from_the_posts_table(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let post = create!(Post::factory().published() { title: "Ownership, by the numbers" })
+        .recycle(&forge)
+        .await?;
+    let issue = create!(Issue::factory() { subject: "This week", sections: Json(vec![heading("More")]) })
+        .recycle(&forge)
+        .await?;
+
+    // The lead's record select opens the posts' table while its type is a post, and no table for a meetup.
+    let edit = app
+        .get(format!("/admin/forge/issues/{}/edit", issue.id))
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_halogen();
+    let form = edit.prop("resource.form").expect("the issue's form");
+    let lead = component(form, "lead_id").expect("the lead's record select");
+    assert_eq!(lead["typeModals"], json!({ "post": { "tableSelect": true } }));
+
+    let table = app
+        .get("/admin/forge/issues/fields/lead_id/table?parent=post&search=Ownership")
+        .header("accept", "application/json")
+        .acting_as_past_challenge(&editor)
+        .await;
+    table.assert_status(200);
+    let table = table.json();
+    assert_eq!(table["resource"]["slug"], "posts");
+    assert_eq!(
+        table["options"],
+        json!([{ "value": post.id.to_string(), "label": "Ownership, by the numbers" }])
+    );
+    app.get("/admin/forge/issues/fields/lead_id/table?parent=meetup")
+        .header("accept", "application/json")
+        .acting_as_past_challenge(&editor)
+        .await
+        .assert_status(403);
     Ok(())
 }
 
@@ -668,19 +727,35 @@ async fn the_view_page_sends_the_issue_to_the_subscribed_readers_once(app: Appli
         .assert_halogen()
         .equals("actionStates.send-issue.disabled", true);
 
+    let reach = |issue: i64| {
+        app.halogen()
+            .tenant(&forge)
+            .show::<IssueResource>(issue)
+            .acting_as_past_challenge(&editor)
+    };
+    reach(ready.id)
+        .await
+        .assert_halogen()
+        .equals("headerWidgets.0.name", "issue-reach")
+        .equals("widget:issue-reach.stats", json!([]));
+
     // The send runs on the queue, as does each reader's email, which the tests run at once, and tells the editor when
     // it's done.
     let notifications = notification::fake();
+    let broadcasts = broadcast::fake();
     app.halogen()
         .tenant(&forge)
         .call_action::<IssueResource, SendIssue>(ready.id, ())
         .acting_as_past_challenge(&editor)
+        .from("/admin/forge/issues")
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Info, "Send is running in the background.");
+        .assert_not_notified()
+        .equals("queuedRuns.0.label", "Send")
+        .equals("queuedRuns.0.notification.title", "Sent to 2 readers");
     notifications.assert_database_notification_sent::<Notification>(&editor, |notification| {
-        notification.title == "Sent to 2 readers." && notification.status == Status::Success
+        notification.title == "Sent to 2 readers" && notification.status == Status::Success
     });
     mail.assert_sent_times::<Message>(2);
     // Each reader's note greets them by their own name, under the preheader in their own language.
@@ -699,6 +774,16 @@ async fn the_view_page_sends_the_issue_to_the_subscribed_readers_once(app: Appli
     let sent = Issue::find_or_fail(ready.id).await?;
     assert_eq!(sent.status, IssueStatus::Sent);
     assert!(sent.sent_at.is_some());
+    // The list and the issue's page follow the send by the issue's ID alone, on the title's channel.
+    assert_eq!((sent.reached, sent.readers), (Some(2), Some(2)));
+    broadcasts.assert_broadcasted_times::<IssueReachedReaders>(2);
+    broadcasts.assert_broadcasted_where::<IssueReachedReaders>(|event| {
+        event.channels == ["private-issues.forge"] && event.payload == json!({ "issue": ready.id })
+    });
+    reach(ready.id).await.assert_halogen().equals(
+        "widget:issue-reach.stats",
+        json!([{ "label": "Readers reached", "value": 2, "progress": { "maxValue": 2 } }]),
+    );
 
     // A sent issue goes out once.
     app.halogen()
@@ -734,6 +819,38 @@ async fn the_view_page_sends_the_issue_to_the_subscribed_readers_once(app: Appli
         "{refused}"
     );
     mail.assert_sent_times::<Message>(2);
+    Ok(())
+}
+
+/// Two editors press Send on one issue at once, each run having read it before the other's write.
+#[laravel::test]
+async fn two_sends_of_one_issue_reach_each_reader_once(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let mail = mail::fake();
+    create!(Subscriber::factory() { email: "ada@example.com", status: SubscriberStatus::Subscribed })
+        .recycle(&forge)
+        .await?;
+    let issue = create!(Issue::factory() { number: 1, sections: Json(vec![heading("This week")]) })
+        .recycle(&forge)
+        .await?;
+    let (mut first, mut second) = (issue.clone(), issue);
+
+    let refused = app
+        .halogen::<User>()
+        .tenant(&forge)
+        .scope(async || {
+            SendIssue::handle(&mut first, &editor, ()).await?;
+            laravel::Result::Ok(SendIssue::handle(&mut second, &editor, ()).await)
+        })
+        .await?;
+    assert_eq!(
+        refused.err().map(|error| error.status().as_u16()),
+        Some(403),
+        "the second send finds the issue sent"
+    );
+    assert_eq!(first.status, IssueStatus::Sent);
+    mail.assert_sent_times::<Message>(1);
     Ok(())
 }
 
@@ -846,7 +963,7 @@ impl halogen::ResourceHooks for ContestedIssueResource {
     async fn form_locked(issue: &Issue, _user: &User) -> Option<String> {
         let mut sending = Issue::find_or_fail(issue.id).await.expect("the issue");
         sending.update().status(IssueStatus::Sent).await.expect("the send");
-        (issue.status == IssueStatus::Sent).then(|| "This issue has been sent, so it can't change.".to_owned())
+        (issue.status == IssueStatus::Sent).then(|| "This issue has been sent, so it can't change".to_owned())
     }
 }
 
@@ -878,7 +995,7 @@ async fn a_save_without_a_version_checks_the_lock_again_once_it_holds_the_issue(
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "This issue has been sent, so it can't change.");
+        .assert_notified(Status::Danger, "This issue has been sent, so it can't change");
     let issue = Issue::find_or_fail(issue.id).await?;
     assert_eq!((issue.subject.as_str(), issue.status), ("Draft", IssueStatus::Sent));
     Ok(())

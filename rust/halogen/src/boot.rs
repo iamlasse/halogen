@@ -32,6 +32,8 @@ pub(crate) struct BootChecks {
     settings: Vec<(&'static str, Option<&'static str>)>,
     pub(crate) colors: Vec<(String, String)>,
     pub(crate) live_channels: Vec<(String, &'static str)>,
+    // The slugs of the resources that the plugins add.
+    pub(crate) plugin_resources: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +58,9 @@ impl BootChecks {
     pub(crate) fn resource<U: 'static>(&mut self, name: &str, resource: &dyn Resource<U>) {
         self.slugs
             .push((self.owner(name), resource.identity().slug().to_owned()));
+        if self.plugin.is_some() {
+            self.plugin_resources.push(resource.identity().slug().to_owned());
+        }
         self.problems.extend_from_slice(resource.schema().problems());
         let infolist = resource
             .schema()
@@ -73,11 +78,21 @@ impl BootChecks {
             resource.schema().header_widgets(),
             resource.schema().footer_widgets(),
         ));
+        self.problems.extend(crate::widgets::hidden_by_default_problems(
+            name,
+            resource
+                .schema()
+                .header_widgets()
+                .iter()
+                .chain(resource.schema().footer_widgets()),
+            "a dashboard",
+        ));
         self.unlabeled(name, &unlabeled(&schema), "Title");
         self.problems.extend(crate::action::key_binding::resource_problems(
             name,
             &schema.table,
             &resource.schema().page_headers(),
+            resource.navigation().has_record_navigation(),
         ));
         self.list(name, resource, &schema.table);
         for lens in resource.navigation().lenses() {
@@ -251,8 +266,7 @@ impl BootChecks {
         self.problems.push(problem);
     }
 
-    /// The ID of the plugin whose `register` runs, or `None` for the host's builder.
-    pub(crate) fn plugin(&self) -> Option<&'static str> {
+    pub(crate) fn plugin_id(&self) -> Option<&'static str> {
         self.plugin.as_ref().map(|plugin| plugin.id)
     }
 
@@ -427,7 +441,6 @@ impl BootChecks {
         }
     }
 
-    #[cfg_attr(not(feature = "contract-checks"), allow(dead_code))]
     pub(crate) fn props_of<'a>(&'a self, component: &'a str) -> impl Iterator<Item = (&'a str, &'a Value)> {
         self.props
             .iter()
@@ -519,7 +532,7 @@ impl<U: PanelUser> panel::AnyPanel<U> {
             panel::files::problems(self, config),
             panel::branding::problems(self, config),
             panel::http::problems(self),
-            panel::auth::problems(self),
+            panel::auth::problems(self, config),
             panel::ai::problems(self, config),
             crate::tenancy::problems(self),
             crate::navigation::problems(self),
@@ -828,15 +841,11 @@ mod tests {
 
     #[test]
     fn a_slug_of_the_panels_own_paths_or_its_login_pages_is_a_problem() {
-        let checks = slugs(&[
-            ("LoginResource", "login"),
-            ("SignInPage", "sign-in"),
-            ("UploadsPage", "uploads"),
-        ]);
+        let checks = slugs(&[("LoginResource", "login"), ("UploadsPage", "uploads")]);
         assert_eq!(
-            checks.slug_problems(&["sign-in"]),
+            checks.slug_problems(&["login"]),
             [
-                "SignInPage's slug `sign-in` is one of the panel's own paths, whose routes would shadow it: give it \
+                "LoginResource's slug `login` is one of the panel's own paths, whose routes would shadow it: give it \
               another",
                 "UploadsPage's slug `uploads` is one of the panel's own paths, whose routes would shadow it: give it \
               another",

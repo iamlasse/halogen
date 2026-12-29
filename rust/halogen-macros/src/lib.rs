@@ -31,11 +31,11 @@ mod action;
 mod activity_log;
 mod args;
 mod blocks;
-mod catalog;
 mod cluster;
 mod collaboration_draft;
 mod columns;
 mod conversation;
+mod dashboard_layout;
 mod database_notification;
 mod discussion;
 mod import;
@@ -56,9 +56,8 @@ mod widget;
 use proc_macro::TokenStream;
 
 /// Labels each variant of a unit-only enum: `#[derive(halogen::HasLabel)]` implements
-/// `halogen::HasLabel` with the variant's `#[label("In review")]`, its `#[label(Portal::InReview)]`, a
-/// key of a `halogen::i18n::Catalog`, which reads in each request's locale, or else its name in
-/// sentence case, as "In review" for `InReview`.
+/// `halogen::HasLabel` with the variant's `#[label("In review")]`, which
+/// reads in each request's locale, or else its name in sentence case, as "In review" for `InReview`.
 #[proc_macro_derive(HasLabel, attributes(label))]
 pub fn has_label(item: TokenStream) -> TokenStream {
     options::expand_label(item.into())
@@ -89,24 +88,11 @@ pub fn has_icon(item: TokenStream) -> TokenStream {
 }
 
 /// Describes the variants of a unit-only enum: `#[derive(halogen::HasDescription)]` implements
-/// `halogen::HasDescription` with the variant's `#[description(..)]`, words or a catalog's key, if
-/// it has one. With
+/// `halogen::HasDescription` with the variant's `#[description(..)]`, if it has one. With
 /// `HasOptions`, `Visibility::descriptions()` lists them for a radio's `descriptions(..)`.
 #[proc_macro_derive(HasDescription, attributes(description))]
 pub fn has_description(item: TokenStream) -> TokenStream {
     options::expand_description(item.into())
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Makes each variant of a unit-only enum a key of the application's messages:
-/// `#[derive(halogen::i18n::Catalog)]` implements `halogen::i18n::Catalog` with the messages of each
-/// locale that `#[catalog(en = include_str!("../lang/forge/en.json"), vi = ..)]` names, and
-/// `Display` with the key's message in the request's locale. A variant's key is its
-/// `#[key("meetups.this_week")]`, or else its name in snake case, as `starts_at` for `StartsAt`.
-#[proc_macro_derive(Catalog, attributes(catalog, key))]
-pub fn catalog(item: TokenStream) -> TokenStream {
-    catalog::expand(item.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -139,8 +125,8 @@ pub fn ability(input: TokenStream) -> TokenStream {
 /// Names an action on the wire: `#[derive(halogen::Action)] pub struct PublishSelected;` is the
 /// action `publish-selected`, its type's name in the contract's kebab case, in which a run of capitals
 /// is one word (`HTTPPing` and `HttpPing` are both `http-ping`). `#[action(id = "ping")]` declares
-/// another ID, in kebab case. Implement `halogen::Action<R>` for the type to make it an action of the
-/// resource `R`.
+/// another ID, in kebab case. Implement `halogen::Action` for the type to say what it runs on
+/// a record.
 #[proc_macro_derive(Action, attributes(action))]
 pub fn action(item: TokenStream) -> TokenStream {
     action::expand(item.into())
@@ -218,7 +204,7 @@ pub fn blocks(item: TokenStream) -> TokenStream {
 ///     }
 ///
 ///     fn table(table: Table<Post>) -> Table<Post> {
-///         table.columns((TextColumn::new(Post::title).searchable().sortable(),))
+///         table.columns([TextColumn::new(Post::title).searchable().sortable()])
 ///     }
 ///
 ///     async fn before_save(post: &Post, _input: &(), _user: &User) -> laravel::Result<()> {
@@ -227,8 +213,12 @@ pub fn blocks(item: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// Read [Resources](https://halogenhq.dev/rust/docs/0.x/resources/definition) for the arguments and the
-/// hooks, and [Record stores](https://halogenhq.dev/rust/docs/0.x/resources/record-stores) for a
+/// A resource without pages takes `representation = ..` and `input = ..` in place of a form and a table. No form field
+/// checks the key of a related record in its input, so give that column an `exists` rule in `rules`, within the panel's
+/// tenant.
+///
+/// Read [Resources](https://halogenhq.dev/rust/docs/0.x/reference/resource-methods) for the arguments and the
+/// hooks, and [Record stores](https://halogenhq.dev/rust/docs/0.x/resources/custom-data-sources) for a
 /// resource over a store.
 #[proc_macro_attribute]
 pub fn resource(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -259,7 +249,7 @@ pub fn resource(args: TokenStream, item: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// Read [Schema pages](https://halogenhq.dev/rust/docs/0.x/pages/schema-pages) for the arguments and
+/// Read [Schema pages](https://halogenhq.dev/rust/docs/0.x/panels/custom-pages#schema-pages) for the arguments and
 /// the hooks.
 #[proc_macro_attribute]
 pub fn page(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -289,7 +279,7 @@ pub fn page(args: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[cluster(..)]` takes:
 ///
 /// - `slug`, derived from the type's name without `Cluster` (`website`) unless given;
-/// - `title`, words or a catalog key, derived from the name ("Website") unless given, and
+/// - `title`, derived from the name ("Website") unless given, and
 ///   `navigation_label` and `breadcrumb`, the title unless given;
 /// - `navigation_icon`, an `Icon`, `navigation_group`, a value of the panel's type of groups such as
 ///   `Desk::Administration`, and `navigation_sort`, of the cluster's item in the navigation.
@@ -307,16 +297,16 @@ pub fn cluster(item: TokenStream) -> TokenStream {
 /// #[halogen::relation_manager(relationship = User::posts, record_title_attribute = Post::title)]
 /// impl halogen::RelationManagerHooks for PostsRelationManager {
 ///     fn form(form: Form<Post>) -> Form<Post> {
-///         form.components((TextInput::new(Post::title).required(),))
+///         form.components([TextInput::new(Post::title).required()])
 ///     }
 ///
 ///     fn table(table: Table<Post>) -> Table<Post> {
-///         table.columns((TextColumn::new(Post::title).searchable(),))
+///         table.columns([TextColumn::new(Post::title).searchable()])
 ///     }
 /// }
 /// ```
 ///
-/// Read [Relation managers](https://halogenhq.dev/rust/docs/0.x/resources/relation-managers) for the
+/// Read [Relation managers](https://halogenhq.dev/rust/docs/0.x/resources/managing-relationships) for the
 /// arguments and the hooks.
 #[proc_macro_attribute]
 pub fn relation_manager(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -370,10 +360,10 @@ fn rejected(error: syn::Error, item: proc_macro2::TokenStream) -> proc_macro2::T
 ///
 /// `user` is the panel's user model, `crate::models::User` by default.
 ///
-/// It also writes the queued actions' job and batch callback, `DatabaseNotificationQueuedRun`
-/// and `DatabaseNotificationQueuedRunFinished` for this model, which carry the user and tell them
-/// how the run went. Read
-/// [Database notifications](https://halogenhq.dev/rust/docs/0.x/notifications/database).
+/// It also writes the queued actions' job, batch callback and last job, `DatabaseNotificationQueuedRun`,
+/// `DatabaseNotificationQueuedRunFinished` and `DatabaseNotificationQueuedRunFinish` for this model,
+/// which carry the user and tell them how the run went. Read
+/// [Database notifications](https://halogenhq.dev/rust/docs/0.x/panels/notifications#database).
 #[proc_macro_derive(DatabaseNotificationStore, attributes(database_notification))]
 pub fn database_notification_store(item: TokenStream) -> TokenStream {
     database_notification::expand(item.into())
@@ -403,7 +393,7 @@ pub fn activity_log_store(item: TokenStream) -> TokenStream {
 ///
 /// `user` is the panel's user model, `crate::models::User` by default, and `search` the user's
 /// columns that the mention picker searches, `[User::name]` by default. Read
-/// [Discussions](https://halogenhq.dev/rust/docs/0.x/realtime/discussions).
+/// [Discussions](https://halogenhq.dev/rust/docs/0.x/panels/collaboration#discussions).
 #[proc_macro_derive(DiscussionStore, attributes(discussion))]
 pub fn discussion_store(item: TokenStream) -> TokenStream {
     discussion::expand(item.into())
@@ -416,7 +406,7 @@ pub fn discussion_store(item: TokenStream) -> TokenStream {
 /// document, whose state a write replaces only at the version it read, so that no update is lost.
 /// `#[derive(halogen::CollaborationDraftStore)]` goes after
 /// `#[model(table = "halogen_collaboration_drafts")]` and takes no attribute. Read
-/// [Collaborative editing](https://halogenhq.dev/rust/docs/0.x/realtime/collaborative-editing).
+/// [Collaborative editing](https://halogenhq.dev/rust/docs/0.x/panels/collaboration#collaborative-editing).
 #[proc_macro_derive(CollaborationDraftStore)]
 pub fn collaboration_draft_store(item: TokenStream) -> TokenStream {
     collaboration_draft::expand(item.into())
@@ -433,7 +423,7 @@ pub fn collaboration_draft_store(item: TokenStream) -> TokenStream {
 ///
 /// `user` is the panel's user model, `crate::models::User` by default, and `messages` the messages'
 /// model, `crate::models::ConversationMessage` by default. Read
-/// [The assistant](https://halogenhq.dev/rust/docs/0.x/integrations/assistant).
+/// [The assistant](https://halogenhq.dev/rust/docs/0.x/ai-and-api/assistant).
 #[proc_macro_derive(ConversationStore, attributes(conversation))]
 pub fn conversation_store(item: TokenStream) -> TokenStream {
     conversation::expand(item.into())
@@ -448,10 +438,25 @@ pub fn conversation_store(item: TokenStream) -> TokenStream {
 /// `#[model(table = "saved_views")]`.
 ///
 /// `user` is the panel's user model, `crate::models::User` by default. Read
-/// [Saved views](https://halogenhq.dev/rust/docs/0.x/tables/saved-views).
+/// [Saved views](https://halogenhq.dev/rust/docs/0.x/tables/tabs-and-saved-views).
 #[proc_macro_derive(SavedViewStore, attributes(saved_view))]
 pub fn saved_view_store(item: TokenStream) -> TokenStream {
     saved_view::expand(item.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Implements `halogen::store::DashboardLayoutStore` on the `#[model]` of the users' layouts of the
+/// dashboards, which `halogen:install --dashboard-layouts` writes with its migration, with typed
+/// queries of one dashboard that each filter by the user's key:
+/// `#[derive(halogen::DashboardLayoutStore)]` with `#[dashboard_layout(user = User)]`, after
+/// `#[model(table = "dashboard_layouts")]`.
+///
+/// `user` is the panel's user model, `crate::models::User` by default. Read
+/// [Dashboards](https://halogenhq.dev/rust/docs/0.x/widgets/dashboards).
+#[proc_macro_derive(DashboardLayoutStore, attributes(dashboard_layout))]
+pub fn dashboard_layout_store(item: TokenStream) -> TokenStream {
+    dashboard_layout::expand(item.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -477,7 +482,7 @@ pub fn screen_store(item: TokenStream) -> TokenStream {
 /// `#[model(table = "halogen_access_tokens")]`.
 ///
 /// `user` is the panel's user model, `crate::models::User` by default. Read
-/// [Access](https://halogenhq.dev/rust/docs/0.x/integrations/access).
+/// [Access](https://halogenhq.dev/rust/docs/0.x/ai-and-api/access-tokens).
 #[proc_macro_derive(AccessTokenStore, attributes(access_token))]
 pub fn access_token_store(item: TokenStream) -> TokenStream {
     access_token::expand(item.into())
@@ -496,7 +501,7 @@ pub fn access_token_store(item: TokenStream) -> TokenStream {
 /// `user` is the panel's user model, `crate::models::User` by default, and `consents`, `codes`,
 /// `tokens` and `identities` the models of the other tables, `crate::models::OauthConsent`,
 /// `OauthAuthorizationCode`, `OauthToken` and `OauthIdentity` by default. Read
-/// [OAuth](https://halogenhq.dev/rust/docs/0.x/integrations/oauth).
+/// [OAuth](https://halogenhq.dev/rust/docs/0.x/ai-and-api/oauth).
 #[proc_macro_derive(OauthStore, attributes(oauth))]
 pub fn oauth_store(item: TokenStream) -> TokenStream {
     oauth_store::expand(item.into())
@@ -504,7 +509,7 @@ pub fn oauth_store(item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `halogen::auth::HasAppAuthentication` on a `#[model]` user, whose authenticator app
+/// Implements `halogen::accounts::HasAppAuthentication` on a `#[model]` user, whose authenticator app
 /// a panel's app authentication checks codes against. The model needs
 /// `app_authentication_secret: Option<Encrypted<String>>` and `app_authentication_last_step:
 /// Option<i64>`, both `#[serde(skip)]`, and an `email`, which names the account in the app.
@@ -516,7 +521,7 @@ pub fn has_app_authentication(item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `halogen::auth::HasAppAuthenticationRecovery` on a `#[model]` user, whose recovery
+/// Implements `halogen::accounts::HasAppAuthenticationRecovery` on a `#[model]` user, whose recovery
 /// codes stand in for the authenticator app once each. The model needs
 /// `app_authentication_recovery_codes: Option<Encrypted<Vec<String>>>`, `#[serde(skip)]`.
 #[proc_macro_derive(HasAppAuthenticationRecovery)]
@@ -527,7 +532,7 @@ pub fn has_app_authentication_recovery(item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `halogen::auth::HasEmailAuthentication` on a `#[model]` user, who receives codes by
+/// Implements `halogen::accounts::HasEmailAuthentication` on a `#[model]` user, who receives codes by
 /// email. The model needs `has_email_authentication: bool`.
 #[proc_macro_derive(HasEmailAuthentication)]
 pub fn has_email_authentication(item: TokenStream) -> TokenStream {
@@ -537,8 +542,8 @@ pub fn has_email_authentication(item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `halogen::auth::HasPasskeys` on a `#[model]` user, who passes the second factor with
-/// a passkey. The model needs `passkeys: Option<Json<Vec<halogen::auth::Passkey>>>`, `#[serde(skip)]`.
+/// Implements `halogen::accounts::HasPasskeys` on a `#[model]` user, who passes the second factor with
+/// a passkey. The model needs `passkeys: Option<Json<Vec<halogen::accounts::Passkey>>>`, `#[serde(skip)]`.
 #[proc_macro_derive(HasPasskeys)]
 pub fn has_passkeys(item: TokenStream) -> TokenStream {
     syn::parse(item)

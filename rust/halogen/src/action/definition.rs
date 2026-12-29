@@ -1,4 +1,4 @@
-use std::any::{Any, TypeId, type_name};
+use std::any::{Any, type_name};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -7,20 +7,21 @@ use std::time::Duration;
 use laravel::auth::Access;
 use laravel::rate_limit::Limit;
 use laravel::routing::RouteModel;
-use laravel::time::{ExactDuration, ZonedDateTimeArithmetic};
+use laravel::str::Str;
+use laravel::time::ExactDuration;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::builtin::{IntoAttributes, Replica};
+use super::builtin::{IntoAttributes, IntoRelations, Replica};
 use super::bulk::Titles;
 use super::modal::{Modal, RecordModal};
 use super::trigger::{Trigger, trigger_methods, trigger_style_methods};
-use super::{Action, Footer, FooterAction, Input, InputField};
+use super::{Footer, FooterAction, Input, InputField};
 use crate::form::{Form, FormComponent, FormData, FormSpec, IntoComponents, Step, Wizard};
 use crate::i18n::Label;
 use crate::resource::{BoxFuture, ErasedRecord, RecordFn};
 use crate::schema::{self, KeyBinding};
-use crate::{Badge, Color, Icon, ModelColumn, ModelResource, Notification};
+use crate::{Badge, Color, Icon, ModelColumn, Notification};
 
 pub(super) type FillFn<U> = dyn Fn(&ErasedRecord<'_>, &U) -> laravel::Result<Value> + Send + Sync;
 
@@ -165,8 +166,7 @@ pub(crate) struct RateLimit {
 
 pub(super) struct FooterEntry {
     pub(super) name: &'static str,
-    pub(super) resource: TypeId,
-    pub(super) footer: Box<dyn Any + Send + Sync>,
+    pub(super) footer: ForUser,
 }
 
 /// How an action shows, and on which records of the model `M`. `I` is the action's input, whose
@@ -188,6 +188,7 @@ pub struct ActionDefinition<M, I = ()> {
 #[derive(Default)]
 pub(super) struct ActionSpec {
     trigger: Trigger,
+    past_label: Option<Label>,
     pub(super) per_record: PerRecord,
     requires_confirmation: bool,
     requires_password_confirmation: bool,
@@ -263,6 +264,13 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     trigger_methods!(spec.trigger);
 
     trigger_style_methods!(spec.trigger);
+
+    /// What the activity log says of a run, as "Approved" for an action labelled "Approve". Without it, the log says
+    /// "Ran Approve", or what the panel's translations give `activity.event.approve`.
+    pub fn past_label(mut self, label: impl Into<Label>) -> Self {
+        self.spec.past_label = Some(label.into());
+        self
+    }
 
     /// The trigger's label on each record, in place of [`label`](Self::label), as one action that
     /// features a post or unfeatures it reads "Feature" or "Unfeature". The modal's heading follows
@@ -340,10 +348,10 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     /// Runs the action only for a user who confirmed it's them within the panel's
     /// [`password_confirmation`](crate::Panel::password_confirmation) timeout, three hours unless set,
     /// as Laravel's `password.confirm` middleware asks: their password, or their second factor when
-    /// they turned one on. A run without a recent confirmation runs nothing and leads to
-    /// `{panel}/confirm-password`, which returns to the page once the user confirms, with a record
-    /// action's modal open again on its record from the list. A request that expects JSON gets a
-    /// `423` instead.
+    /// they turned one on. The page asks in a dialog before it sends the run. The server refuses a run
+    /// without a recent confirmation, which runs nothing and leads to `{panel}/confirm-password`: that
+    /// returns to the page once the user confirms, with a record action's modal open again on its
+    /// record from the list. A request that expects JSON gets a `423` instead.
     pub fn requires_password_confirmation(mut self) -> Self {
         self.spec.requires_password_confirmation = true;
         self
@@ -378,8 +386,8 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     ///
     /// ```ignore
     /// definition.steps([
-    ///     Step::new("Event").schema((TextInput::new(ScheduleMeetupInput::title).required(),)),
-    ///     Step::new("Time").schema((DateTimePicker::new(ScheduleMeetupInput::starts_at).required(),)),
+    ///     Step::new("Event").schema([TextInput::new(ScheduleMeetupInput::title).required()]),
+    ///     Step::new("Time").schema([DateTimePicker::new(ScheduleMeetupInput::starts_at).required()]),
     /// ])
     /// ```
     ///
@@ -433,8 +441,7 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     pub fn extra_footer_action<A>(mut self) -> Self
     where
         I: Input,
-        A: FooterAction<I> + Action<A::Resource>,
-        A::Resource: ModelResource<Model = M>,
+        A: FooterAction<I, Model = M>,
     {
         assert!(
             self.spec.footers.iter().all(|footer| footer.name != A::NAME),
@@ -443,8 +450,7 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
         );
         self.spec.footers.push(FooterEntry {
             name: A::NAME,
-            resource: TypeId::of::<A::Resource>(),
-            footer: Box::new(Footer::new::<A, I>()),
+            footer: ForUser::new::<A::User, _>(Footer::new::<A, I>()),
         });
         self
     }
@@ -574,7 +580,9 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     /// [`ActionResult::download`](super::ActionResult::download), such as a statement that it writes
     /// as it streams. The run's request checks and validates the input as any run does, then sends
     /// the browser to a one-time link for the user, where the action runs and streams its file while
-    /// the page stays as it is. Only a record action downloads.
+    /// the page stays as it is. A record action, a [`ResourceAction`](super::ResourceAction), a
+    /// [`PageAction`](super::PageAction) and a [`BulkCollectionAction`](super::BulkCollectionAction)
+    /// download.
     pub fn downloads(mut self) -> Self {
         self.spec.downloads = true;
         self
@@ -609,7 +617,7 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     /// Runs the action only on the record as the user saw it: a run carries the record's version as
     /// the page or the row showed it (D24), and the panel refuses a run on a record that changed
     /// since, before `handle`, so that nothing runs. A record action's run then shows "The post
-    /// changed since you opened it." as a danger toast, worded with the resource's model label. A
+    /// has changed. Reload and try again." as a danger toast, worded with the resource's model label. A
     /// bulk action takes each selected row's version from the list and rejects a record that changed
     /// since, as "changed since you selected it", while the others run; it runs on the rows the user
     /// chose, never on every matching record, which carries no versions. A run that sends no version,
@@ -672,8 +680,8 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     ///
     /// When `length` is shorter than a second or longer than a day, which a queued run is kept for.
     #[track_caller]
-    pub fn timeout(mut self, length: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let length = crate::time::exact(length);
+    pub fn timeout(mut self, length: impl Into<ExactDuration>) -> Self {
+        let length = *length.into();
         assert!(
             (Duration::from_secs(1)..=super::queued::LIFETIME).contains(&length),
             "the timeout of {length:?} is shorter than a second or longer than a day, which a queued run is kept for",
@@ -706,12 +714,27 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
 
     /// Leaves `attributes` out of the copy that the built-in [`ReplicateAction`](super::ReplicateAction) makes: a
     /// column's value, which the form's defaults, or [`mutate_record_data_with`](Self::mutate_record_data_with), fill,
-    /// and a related value that copies itself, such as a media collection's files, which the copy goes without, as in
-    /// `excluded_attributes((Meetup::slides, Attribute::related_value("photos")))`.
+    /// the records that a `#[belongs_to_many]` field chooses, and a related value that copies itself, such as a media
+    /// collection's files, which the copy goes without, as in
+    /// `excluded_attributes([Attribute::relationship(Post::tags), Attribute::related_value("photos")])`.
     pub fn excluded_attributes(mut self, attributes: impl IntoAttributes<M>) -> Self {
         for attribute in attributes.into_attributes() {
             self.spec.replica.exclude(attribute);
         }
+        self
+    }
+
+    /// Gives the copy that the built-in [`ReplicateAction`](super::ReplicateAction) makes the items of the create form's
+    /// repeaters over `relations`, as in `copied_items(Invoice::lines)`, or a tuple of them: those of a
+    /// [`Repeater::has_many`](crate::form::Repeater::has_many) as new records, with the items of the repeaters in them,
+    /// and the links of a [`Repeater::belongs_to_many`](crate::form::Repeater::belongs_to_many) with their join rows'
+    /// values.
+    ///
+    /// The items keep their order, and go through the rules, the hooks and the related resource's policy as those of a
+    /// new record do. A policy whose `create` refuses the user leaves the repeater's items behind, and the toast names
+    /// them.
+    pub fn copied_items<By>(mut self, relations: impl IntoRelations<M, By>) -> Self {
+        self.spec.replica.copy_items(relations.into_relations());
         self
     }
 
@@ -724,6 +747,9 @@ impl<M: 'static, I: 'static> ActionDefinition<M, I> {
     ///     data.insert(Meetup::starts_at, meetup.starts_at.add_months(1));
     /// })
     /// ```
+    ///
+    /// The items that [`copied_items`](Self::copied_items) takes are [`FormData::items`] and
+    /// [`FormData::insert_items`].
     pub fn mutate_record_data_with(mut self, mutate: impl Fn(&mut FormData<M>, &M) + Send + Sync + 'static) -> Self {
         self.spec.replica.mutate = Some(Box::new(move |values, record| {
             let mut data = FormData::from_values(values);
@@ -772,6 +798,7 @@ impl ActionSpec {
             requires_version: self.requires_version,
             optimistic: self.optimistic.clone(),
             queued: self.queued,
+            past_label: self.past_label.as_ref().map(Label::text),
             ..schema::Action::default()
         };
         let label = self
@@ -787,6 +814,7 @@ impl ActionSpec {
 
     pub(super) fn words(&self) -> Words {
         Words {
+            past_label: self.past_label.clone(),
             modal_heading: self.modal.heading.clone(),
             modal_description: self.modal.description.clone(),
             modal_submit_action_label: self.modal.submit_action_label.clone(),
@@ -798,6 +826,21 @@ impl ActionSpec {
         assert!(
             !self.without_database_transactions,
             "the action `{name}` runs in no transaction already: remove its `without_database_transactions`",
+        );
+    }
+
+    // The export and the import run from dialogs of their own, whose endpoints read none of these.
+    pub(super) fn assert_words_alone(&self, name: &str) {
+        assert!(
+            self.form.is_none()
+                && self.footers.is_empty()
+                && self.rate_limit.is_none()
+                && !self.requires_password_confirmation
+                && !self.queued
+                && !self.without_database_transactions,
+            "the built-in action `{name}` runs from a dialog of its own: remove its `schema`, `steps`, \
+             `extra_footer_action`, `rate_limit`, `requires_password_confirmation`, `queued` and \
+             `without_database_transactions`, which that dialog doesn't use",
         );
     }
 
@@ -854,6 +897,7 @@ impl<M: 'static> ActionDefinition<M, ()> {
 pub(crate) struct Words {
     pub(crate) label: Option<Label>,
     pub(crate) tooltip: Option<Label>,
+    pub(crate) past_label: Option<Label>,
     pub(crate) modal_heading: Option<Label>,
     pub(crate) modal_description: Option<Label>,
     pub(crate) modal_submit_action_label: Option<Label>,
@@ -867,6 +911,9 @@ pub(super) fn localized(mut schema: schema::Action, words: &Words) -> schema::Ac
     if words.tooltip.is_some() {
         schema.tooltip = text(&words.tooltip);
     }
+    if words.past_label.is_some() {
+        schema.past_label = text(&words.past_label);
+    }
     if words.modal_heading.is_some() {
         schema.modal_heading = text(&words.modal_heading);
     }
@@ -879,13 +926,20 @@ pub(super) fn localized(mut schema: schema::Action, words: &Words) -> schema::Ac
     schema
 }
 
-fn default_label(name: &str) -> String {
-    let words = name.replace('-', " ");
-    let mut chars = words.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
+// A built-in's is the panel's own English, which its name isn't always.
+pub(super) fn default_label(name: &str) -> String {
+    match name {
+        "attach" | "associate" => "Add existing".to_owned(),
+        "detach" | "dissociate" => "Remove".to_owned(),
+        "force-delete" => "Delete permanently".to_owned(),
+        "replicate" => "Duplicate".to_owned(),
+        _ => in_words(name),
     }
+}
+
+/// The words of a kebab-case name, as "Send to press" for `send-to-press`.
+pub(crate) fn in_words(name: &str) -> String {
+    name.replace('-', " ").upper_first()
 }
 
 #[cfg(test)]
@@ -893,6 +947,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::i18n::tests::localized as application;
     use crate::{Color, Icon};
 
     #[test]
@@ -1109,20 +1164,14 @@ mod tests {
         assert_eq!(shown(&fallback, Access::deny("Not yours.")), Some("Not yours.".into()));
     }
 
-    fn application() -> laravel::Application {
-        laravel::Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .create()
-    }
-
     #[laravel::test(app = application)]
     fn an_actions_words_follow_the_requests_locale(_app: laravel::Application) {
         let definition = ActionDefinition::<(), ()>::new()
-            .label(crate::i18n::TestCatalog::Calendar)
-            .tooltip(crate::i18n::TestCatalog::Calendar)
-            .modal_heading(crate::i18n::TestCatalog::Calendar)
+            .label("Calendar")
+            .tooltip("Calendar")
+            .modal_heading("Calendar")
             .modal_description("Plan the week.")
-            .modal_submit_action_label(crate::i18n::TestCatalog::Calendar);
+            .modal_submit_action_label("Calendar");
         let schema = definition.spec.to_schema("open-calendar");
         assert_eq!(schema.modal_heading.as_deref(), Some("Calendar"));
         crate::i18n::set_locale("vi");

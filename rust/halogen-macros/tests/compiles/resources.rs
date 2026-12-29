@@ -2,7 +2,7 @@ use crate::support::{Category, CategoryPolicy, Post, PostPolicy, User, UserPolic
 use halogen::action::Actions;
 use halogen::form::{DateTimePicker, Form, Rule, Rules, Select, TextInput, Textarea, Toggle};
 use halogen::macro_support::ResourceCapabilities;
-use halogen::table::{SelectFilter, SortDirection, Table, TextColumn};
+use halogen::table::{SelectFilter, Table, TextColumn};
 use halogen::{Action, ActionDefinition, ActionResult, Icon, Resource};
 use laravel::auth::{Access, policy};
 use laravel::db::Builder;
@@ -88,8 +88,6 @@ impl halogen::ResourceHooks for ShelfResource {
     fn table(table: Table<Category>) -> Table<Category> {
         table
             .columns((TextColumn::new(Category::name),))
-            .without_pagination()
-            .default_sort(Category::position, SortDirection::Asc)
             .reorderable(Category::position)
     }
 
@@ -117,7 +115,7 @@ impl halogen::ResourceHooks for UserResource {
     }
 }
 
-/// A form without fields, and every label given.
+/// A table alone, with every label given.
 #[halogen::resource(
     model = Post,
     policy = PostPolicy,
@@ -130,10 +128,6 @@ impl halogen::ResourceHooks for UserResource {
     record_title_attribute = Post::title,
 )]
 impl halogen::ResourceHooks for ArticleResource {
-    fn form(form: Form<Post>) -> Form<Post> {
-        form
-    }
-
     fn table(table: Table<Post>) -> Table<Post> {
         table
     }
@@ -252,7 +246,9 @@ struct ChangeAuthorInput {
     r#type: Option<String>,
 }
 
-impl Action<ActedResource> for ChangeAuthor {
+impl Action for ChangeAuthor {
+    type Model = Post;
+    type User = User;
     type Input = ChangeAuthorInput;
 
     fn definition(definition: ActionDefinition<Post, ChangeAuthorInput>) -> ActionDefinition<Post, ChangeAuthorInput> {
@@ -277,7 +273,9 @@ impl Action<ActedResource> for ChangeAuthor {
 #[derive(halogen::Action)]
 struct Archive;
 
-impl Action<ActedResource> for Archive {
+impl Action for Archive {
+    type Model = Post;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Post>) -> ActionDefinition<Post> {
@@ -342,16 +340,16 @@ fn resources_declare_what_their_hooks_say() {
     );
     assert_eq!(schema.record_route_key_name, "id");
     assert_eq!(posts.identity().model(), std::any::TypeId::of::<Post>());
-    assert_eq!(
-        posts.schema().relationships(),
-        [("user_id", std::any::TypeId::of::<User>())]
-    );
+    let relationships = posts.schema().relationships();
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0].0, "user_id");
+    assert_eq!(relationships[0].1, std::any::TypeId::of::<User>());
     assert!(categories.schema().relationships().is_empty());
     // A relationship filter is keyed by its relation.
-    assert_eq!(
-        WholePostResource::new().schema().relationships(),
-        [("user", std::any::TypeId::of::<User>())]
-    );
+    let relationships = WholePostResource::new().schema().relationships();
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0].0, "user");
+    assert_eq!(relationships[0].1, std::any::TypeId::of::<User>());
 
     assert_eq!(ScopedResource::new().identity().slug(), "posts");
     assert_eq!(UncheckedResource::new().identity().slug(), "posts");
@@ -360,6 +358,8 @@ fn resources_declare_what_their_hooks_say() {
     let articles = ArticleResource::default();
     let schema = articles.schema().declared();
     assert_eq!(articles.identity().slug(), "articles");
+    assert!(articles.identity().has_pages());
+    assert!(schema.form.components.is_empty());
     assert_eq!(schema.navigation_label, "Writing");
     assert_eq!(articles.navigation().navigation_label(), "Writing");
     assert_eq!(articles.navigation().navigation_icon(), Some(Icon::Newspaper));

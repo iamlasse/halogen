@@ -1,68 +1,55 @@
 <script setup lang="ts">
 import { errorId, textValue, type Textarea } from '@halogenhq/core';
-import type { FormDataConvertible } from '@inertiajs/core';
 import { computed } from 'vue';
-import FieldHeading from '@/components/fields/field-heading.vue';
-import FieldHelperText from '@/components/fields/field-helper-text.vue';
-import { controlState } from '@/components/fields/control-state';
-import FieldError from '@/components/ui/field/field-error.vue';
-import Field from '@/components/ui/field/field.vue';
-import TextareaControl from '@/components/ui/textarea.vue';
+import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
+import type { ControlEmits, ControlProps } from '@/components/fields/props';
+import { Field, FieldError } from '@/components/ui/field';
+import { Textarea as TextareaControl } from '@/components/ui/textarea';
 import { cn } from '@/lib/cn';
 
 // `withoutGrammarly` asks Grammarly's extension, by the attributes that it reads, to leave the field alone.
-const { component, value, change, blur, id, ariaDescribedBy, error, disabled } = defineProps<{
-    component: Textarea;
-    value: unknown;
-    change: (value: FormDataConvertible) => void;
-    blur?: () => void;
-    id: string;
-    ariaDescribedBy?: string;
-    error?: string;
-    disabled: boolean;
-}>();
+const { component } = defineProps<ControlProps<Textarea>>();
+const emit = defineEmits<ControlEmits>();
 
-const { name, required, placeholder, maxLength, minLength, autosize, readOnly, cols, withoutGrammarly } = component;
-const grammarly: Record<string, string> = withoutGrammarly
-    ? { 'data-gramm': 'false', 'data-gramm_editor': 'false', 'data-enable-grammarly': 'false' }
-    : {};
+const GRAMMARLY_OFF = { 'data-gramm': 'false', 'data-gramm_editor': 'false', 'data-enable-grammarly': 'false' };
 const rows = computed(() => component.rows ?? 4);
-const shown = computed(() => (value == null ? '' : String(value)));
-
-const onType = (text: string | undefined) => change(textValue(component, text ?? ''));
+// `min-h` keeps the rows while the content sizes the field; a fixed field sizes by `rows`. A field stretches its
+// control over its column, whatever its `cols`.
+const style = computed(() => ({
+    minHeight: component.autosize ? `calc(${rows.value}lh + 1rem + 2px)` : undefined,
+    width: component.cols ? `calc(${component.cols}ch + 1.25rem + 2px)` : undefined,
+}));
 </script>
 
 <template>
-    <Field :data-invalid="!!error">
-        <FieldHeading :component :id />
+    <Field :data-invalid="!!error" :data-disabled="disabled || undefined">
+        <FieldHeading :id="id" :component="component" />
         <TextareaControl
-            v-bind="grammarly"
-            :id
-            :name
-            :required
-            :disabled
-            :placeholder
-            :readonly="readOnly ?? undefined"
-            :maxlength="maxLength ?? undefined"
-            :minlength="minLength ?? undefined"
+            :id="id"
+            v-bind="component.withoutGrammarly ? GRAMMARLY_OFF : {}"
+            :name="component.name"
+            :required="component.required"
+            :disabled="disabled"
+            :readonly="component.readOnly ?? undefined"
+            :placeholder="component.placeholder ?? undefined"
+            :maxlength="component.maxLength ?? undefined"
+            :minlength="component.minLength ?? undefined"
             :rows="rows"
-            :cols="cols ?? undefined"
-            :model-value="shown"
+            :cols="component.cols ?? undefined"
+            :model-value="value == null ? '' : String(value)"
             :aria-invalid="!!error"
             :aria-describedby="ariaDescribedBy"
+            :style="style"
             :class="
                 cn(
-                    autosize ? 'field-sizing-content' : 'min-h-0 field-sizing-fixed',
-                    cols && 'w-auto max-w-full',
-                    controlState({ readOnly, disabled }),
+                    component.autosize ? 'field-sizing-content' : 'min-h-0 field-sizing-fixed',
+                    component.cols && 'max-w-full',
                 )
             "
-            :style="autosize ? { minHeight: `calc(${rows}lh + 1rem + 2px)` } : undefined"
-            @update:model-value="onType"
-            @blur="blur"
+            @update:model-value="(text) => emit('change', textValue(component, text ?? ''))"
+            @blur="emit('blur')"
         />
-        <!-- `min-h` keeps the rows while the content sizes the field; a fixed field sizes by `rows`. -->
-        <FieldHelperText :component :id :value />
+        <FieldHelperText :id="id" :component="component" :value="value" />
         <FieldError :id="errorId(id)">{{ error }}</FieldError>
     </Field>
 </template>

@@ -43,17 +43,17 @@ func Orders() *Resource[models.Order] {
 						MaxLength(20).
 						Unique(),
 					form.NewSelect(&o.CustomerID).
-						Relationship(&o.Customer, "name").
+						Relationship(&o.Customer, &o.Customer.Name).
 						Label("Customer").
 						Searchable().
 						Required(),
 					form.NewTextInput(&o.Total).Prefix("$").Required().MinValue(0),
-					//#region forms/form-actions/2
+					//#region forms/field-basics/form-actions-2
 					form.NewTextInput(&o.ShippingCountry).
 						Required().
 						MaxLength(100).
 						SuffixAction(action.NewFormAction(UseCustomerCountry{})),
-					//#endregion forms/form-actions/2
+					//#endregion forms/field-basics/form-actions-2
 					form.NewDateTimePicker(&o.PlacedAt).Required().BeforeDate(form.RelativeDateNow),
 					// Couriers deliver from 8 am to 8 pm, on the half hour.
 					form.NewTimePicker(&o.DeliverAfter).
@@ -73,8 +73,8 @@ func Orders() *Resource[models.Order] {
 				form.NewSection("Status").WithoutGrow().Schema(
 					form.NewToggleButtons(&o.Status).
 						EnumOptions(models.OrderStatuses...).
-						Colors(statusButtonColors(models.OrderStatuses)).
-						Icons(statusIcons(models.OrderStatuses)).
+						EnumColors(models.OrderStatuses...).
+						EnumIcons(models.OrderStatuses...).
 						Default(models.OrderStatusPending).
 						Columns(1),
 					form.NewDateTimePicker(&o.ShippedAt),
@@ -89,19 +89,19 @@ func Orders() *Resource[models.Order] {
 					Sortable().
 					Searchable().
 					Summarize(table.NewCount().Label("Orders")),
-				table.NewRelationshipTextColumn(&o.Customer, "name").
+				table.NewTextColumn(&o.Customer.Name).
 					Label("Customer").
 					Description(&o.ShippingCountry).
 					Sortable().
 					Searchable(),
 				table.NewTextColumn(&o.Status).
 					Badge().
-					Labels(statusLabels(models.OrderStatuses)...).
-					Colors(statusColors(models.OrderStatuses)...).
-					IconFunc(func(o *models.Order) schema.Icon { return o.Status.Icon() }).
+					EnumLabels(models.OrderStatuses...).
+					EnumColors(models.OrderStatuses...).
+					EnumIcons(models.OrderStatuses...).
 					Sortable(),
 				table.NewCountTextColumn(&o.Items).Label("Items"),
-				table.NewTextColumn(&o.Total).Money("USD").Sortable(),
+				table.NewTextColumn(&o.Total).Money("USD").Sortable().Summarize(table.NewSum(), table.NewAverage()),
 				table.NewTextColumn(&o.PlacedAt).Label("Placed").DateTime().Sortable(),
 			).Tabs(
 				table.NewTab("all"),
@@ -120,7 +120,7 @@ func Orders() *Resource[models.Order] {
 				table.NewTab("cancelled").Icon(schema.IconCircleX).Filter(&o.Status, models.OrderStatusCancelled),
 			).
 				Groups(
-					table.NewGroup(&o.Status).Labels(statusLabels(models.OrderStatuses)...).Collapsible(),
+					table.NewGroup(&o.Status).EnumLabels(models.OrderStatuses...).Collapsible(),
 					table.NewDateGroup(&o.PlacedAt).Label("Day placed").Descending(),
 				).
 				Filters(table.NewDateFilter(&o.PlacedAt).Label("Placed"), orderSegment(o)).
@@ -131,7 +131,7 @@ func Orders() *Resource[models.Order] {
 			return entries.New(form.NewFlex().From(schema.ContainerSize3XL).Schema(
 				form.NewSection("Order").Columns(2).Schema(
 					entries.NewTextEntry(&o.Number).Prefix("#"),
-					entries.NewRelationshipTextEntry(&o.Customer, "name").Label("Customer"),
+					entries.NewTextEntry(&o.Customer.Name).Label("Customer"),
 					entries.NewTextEntry(&o.Total).Money("USD"),
 					entries.NewTextEntry(&o.ShippingCountry),
 					entries.NewTextEntry(&o.PlacedAt).Label("Placed").DateTime(),
@@ -140,8 +140,8 @@ func Orders() *Resource[models.Order] {
 				form.NewSection("Status").WithoutGrow().Schema(
 					entries.NewTextEntry(&o.Status).
 						Badge().
-						Labels(statusLabels(models.OrderStatuses)...).
-						Colors(statusColors(models.OrderStatuses)...),
+						EnumLabels(models.OrderStatuses...).
+						EnumColors(models.OrderStatuses...),
 					entries.NewTextEntry(&o.ShippedAt).
 						Label("Shipped").
 						Since().
@@ -157,7 +157,6 @@ func Orders() *Resource[models.Order] {
 		).
 		// AI clients and the assistant read the orders without their notes,
 		// ship them, and delete one once the user confirms it.
-		//#region integrations/resource-access/orders
 		AI(func(o *models.Order) *ai.Access {
 			return ai.NewReadAccess().
 				Description("Orders awaiting shipment or already with the carrier.").
@@ -166,8 +165,5 @@ func Orders() *Resource[models.Order] {
 				BulkAction[MarkSelectedAsShipped]().
 				WithoutFields(&o.Notes)
 		}).
-		//#endregion integrations/resource-access/orders
-		//#region actions/bulk-actions/2
 		ToolbarActions(action.NewBulkAction(MarkSelectedAsShipped{}), action.NewDeleteBulkAction())
-	//#endregion actions/bulk-actions/2
 }

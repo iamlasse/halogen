@@ -1,0 +1,55 @@
+/*
+ * The rows of a table that shows as a tree. The cell of a row's title starts one step in for each level over it, which
+ * `--tree-level` counts.
+ */
+
+@utility tree-cell {
+    --tree-step: 1.5rem;
+
+    @apply flex items-center gap-1 ps-[calc(var(--tree-level)*var(--tree-step))];
+
+    @media (width < 40rem) {
+        --tree-step: 1rem;
+    }
+}
+
+/*
+ * The copy that a drag shows is out of the table, so it keeps the handle and the title alone, with how many rows it takes.
+ * It carries the row's own box as inline styles.
+ */
+@utility tree-row {
+    /* Over the pinned cells, which cover an outline of the row. */
+    &[data-moving]:not([data-drag-preview])::after {
+        @apply pointer-events-none absolute inset-0 z-3 border-2 border-ring content-[''];
+    }
+
+    &[data-dragging] > * {
+        @apply opacity-40;
+    }
+
+    &[data-drag-preview] {
+        --cell-padding: --spacing(2);
+
+        @apply flex w-fit! max-w-[calc(100vw---spacing(8))] items-center rounded-lg! border! border-border! pe-3! shadow-lg;
+    }
+
+    &[data-drag-preview] > :not(:first-child, :has([data-tree-cell])) {
+        @apply hidden;
+    }
+
+    &[data-drag-preview] > * {
+        @apply static border-0 bg-transparent bg-none;
+    }
+
+    &[data-drag-preview] [data-tree-cell] {
+        @apply ps-0;
+    }
+
+    &[data-drag-preview] [data-tree-toggle] {
+        @apply hidden;
+    }
+
+    &[data-drag-count]::after {
+        @apply min-w-5 rounded-full bg-primary px-1.5 text-center text-xs/5 text-primary-foreground content-[attr(data-drag-count)];
+    }
+}

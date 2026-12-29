@@ -1,9 +1,12 @@
 package halogen
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +17,8 @@ import (
 	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/assistant"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
+	"halogenhq.dev/halogen/internal/doctor"
 	"halogenhq.dev/halogen/internal/oauth"
 	"halogenhq.dev/halogen/internal/providers"
 	"halogenhq.dev/halogen/internal/registry"
@@ -34,7 +39,9 @@ type panelAI struct {
 	declared *ai.OAuthServer
 	oauth    *oauth.Server
 	mcp      *bind.MCP
-	api      *bind.API
+	// What the panel opens to AI of the resources whose own access doesn't say it.
+	exposures map[*resource]bind.Exposure
+	api       *bind.API
 	// The panel's own actions, which no menu and no page shows.
 	actions []PanelAction
 
@@ -51,40 +58,40 @@ type panelAI struct {
 
 // MCPServer is the settings of a panel's MCP server, which mcp.New returns.
 type MCPServer interface {
-	BindMCP() bind.MCP
+	mcpBinder
 }
 
 // AIAccess is what a resource opens to AI, which ai.NewAccess and
 // ai.NewReadAccess return.
 type AIAccess interface {
-	BindAIAccess(probe *bind.Probe) (bind.Exposure, error)
+	aiAccessBinder
 }
 
 // APIServer is the settings of a panel's HTTP API, which api.New returns.
 type APIServer interface {
-	BindAPI() bind.API
+	apiBinder
 }
 
 // APIAccess is what a resource opens to scripts through the HTTP API, which
 // api.NewAccess and api.NewReadAccess return.
 type APIAccess interface {
-	BindAPIAccess(probe *bind.Probe) (bind.Exposure, error)
+	apiAccessBinder
 }
 
 // PanelAction is an action of the panel, which runs for the user on no record
 // and no page, as action.NewPanelAction returns it.
 type PanelAction interface {
-	BindPanelAction(target bind.ActionTarget) (*bind.Action, error)
+	panelActionBinder
 }
 
 // Actions adds actions to the panel that no menu and no page shows, for its
-// HTTP API and its MCP server to run on no record:
+// HTTP API, its MCP server and its assistant to run on no record:
 //
 //	panel.Actions(action.NewPanelAction(RebuildIndex{})).API(api.New().Action[RebuildIndex]())
 //
 // A panel WithoutUI has no other action than its resources'. One with pages
 // opens a page's header action the same way, without adding it here. The
-// panel fails to boot when neither interface opens one of actions, and when
+// panel fails to boot when none of the three opens one of actions, and when
 // it adds one twice.
 func (p *Panel[U]) Actions(actions ...PanelAction) *Panel[U] {
 	p.engine.ai.actions = append(p.engine.ai.actions, actions...)
@@ -95,8 +102,18 @@ func (p *Panel[U]) Actions(actions ...PanelAction) *Panel[U] {
 // AssistantSettings is the settings of a panel's assistant, which
 // assistant.New returns.
 type AssistantSettings interface {
-	BindAssistant() bind.Assistant
+	assistantBinder
 }
+
+// Their own names keep the binders' types out of the documentation.
+type (
+	mcpBinder         = bind.MCPBinder
+	aiAccessBinder    = bind.AIAccessBinder
+	apiBinder         = bind.APIBinder
+	apiAccessBinder   = bind.APIAccessBinder
+	panelActionBinder = bind.PanelActionBinder
+	assistantBinder   = bind.AssistantBinder
+)
 
 // Assistant turns the panel's assistant on, with settings' settings, for the
 // users whom it admits. It acts as the signed-in user, through the panel's
@@ -216,33 +233,42 @@ func (p *Panel[U]) API(server APIServer) *Panel[U] {
 // manager that the resource doesn't have.
 func (r *Resource[M, U]) API[A APIAccess](access func(p *M) A) *Resource[M, U] {
 	r.engine.accesses[bind.InterfaceAPI] = resolvedOver(func(probe *bind.Probe, p *M) (bind.Exposure, error) {
-		return access(p).BindAPIAccess(probe)
+		opened := access(p)
+		if isNil(opened) {
+			return bind.Exposure{}, errors.New("its function returns no access: return api.NewAccess() to open nothing")
+		}
+		return opened.BindAPIAccess(probe)
 	})
 
 	return r
 }
 
-// AI sets what the resource opens to AI, such as the clients of the panel's
-// MCP server, its reads alone unless set:
+// AI sets what the resource opens to AI, the panel's assistant and the clients
+// of its MCP server, nothing unless set:
 //
 //	resource.AI(func(p *models.Product) *ai.Access {
 //		return ai.NewReadAccess().Update().Action[actions.Publish]()
 //	})
 //
 // It only narrows: a call still needs the credential's scope and the policy's
-// ability. The panel fails to boot when access opens an action that the
-// resource doesn't run.
+// ability. A plugin's resource opens nothing until the host opens it with
+// ResourceAdditions.OpenToAI, which opens the reads of a resource that
+// declares no access. The panel fails to boot when access opens an action that the
+// resource doesn't run, or a relation manager that it doesn't have.
 func (r *Resource[M, U]) AI[A AIAccess](access func(p *M) A) *Resource[M, U] {
 	r.engine.accesses[bind.InterfaceAI] = resolvedOver(func(probe *bind.Probe, p *M) (bind.Exposure, error) {
-		return access(p).BindAIAccess(probe)
+		opened := access(p)
+		if isNil(opened) {
+			return bind.Exposure{}, errors.New("its function returns no access: return ai.NewAccess() to open nothing")
+		}
+		return opened.BindAIAccess(probe)
 	})
 
 	return r
 }
 
-// The API opens nothing unless it is told to.
 func (r *resource) bootExposures(probe *bind.Probe) []error {
-	r.exposures = [bind.Interfaces]bind.Exposure{bind.InterfaceAI: {Reads: true}}
+	r.resolved.exposures = [bind.Interfaces]bind.Exposure{}
 	var problems []error
 	for i, access := range r.accesses {
 		if access == nil {
@@ -251,14 +277,50 @@ func (r *resource) bootExposures(probe *bind.Probe) []error {
 		at := bind.Interface(i)
 		exposure, err := access(probe)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("its %s access: %w", at, err))
+			problems = append(problems, callsite.Within(fmt.Sprintf("its %s access", at), err))
 			continue
 		}
 		problems = append(problems, r.exposureProblems(at, &exposure)...)
-		r.exposures[at] = exposure
+		r.resolved.exposures[at] = exposure
+	}
+	for at := range r.resolved.exposures {
+		problems = append(problems, r.pagelessExposure(bind.Interface(at), &r.resolved.exposures[at])...)
 	}
 
 	return problems
+}
+
+// What the panel p opens of the resource to the interface.
+func (r *resource) exposure(p *panel, at bind.Interface) bind.Exposure {
+	if at != bind.InterfaceAI {
+		return r.resolved.exposures[at]
+	}
+	own := cmp.Or(r.resolved.lensOf, r.resolved.self, r)
+	if p != nil {
+		if decided, ok := p.ai.exposures[own]; ok {
+			return decided
+		}
+	}
+
+	return own.resolved.exposures[at]
+}
+
+// openToAI opens to AI the resources that the host's ResourcesFunc opens, whose access is its reads where the resource
+// declares none, and closes the others of a plugin.
+func (p *panel) openToAI(resource *resource, opened, offered bool) []error {
+	declared := resource.accesses[bind.InterfaceAI] != nil
+	switch {
+	case opened && !declared:
+		exposure := bind.Exposure{Reads: true}
+		problems := resource.pagelessExposure(bind.InterfaceAI, &exposure)
+		p.ai.exposures[resource] = exposure
+
+		return problems
+	case offered && !opened && declared:
+		p.ai.exposures[resource] = bind.Exposure{}
+	}
+
+	return nil
 }
 
 // An action takes the name that the resource runs it under, which its Definition may set.
@@ -267,7 +329,7 @@ func (r *resource) exposureProblems(at bind.Interface, exposure *bind.Exposure) 
 	placed := func(runs func(action *bind.Action) bool, places ...actionPlace) []*bind.Action {
 		var actions []*bind.Action
 		for _, place := range places {
-			actions = append(actions, bind.Actions(r.actions.bound[place])...)
+			actions = append(actions, bind.Actions(r.resolved.actions.bound[place])...)
 		}
 
 		return slices.DeleteFunc(actions, func(action *bind.Action) bool { return !runs(action) })
@@ -279,6 +341,9 @@ func (r *resource) exposureProblems(at bind.Interface, exposure *bind.Exposure) 
 				problems = append(problems, fmt.Errorf(problem, at, ref.Name))
 				continue
 			}
+			if action.Builtin == bind.BuiltinReplicate {
+				problems = append(problems, fmt.Errorf("its %s access opens the %s action, which only the panel's pages run: open creating a record, which takes the values of the copy", at, action.Schema.Name))
+			}
 			refs[i].Name = action.Schema.Name
 		}
 	}
@@ -287,8 +352,26 @@ func (r *resource) exposureProblems(at bind.Interface, exposure *bind.Exposure) 
 	}
 	bulk := func(action *bind.Action) bool { return action.Kind == bind.ActionBulk }
 	exposure.Actions, exposure.BulkActions = slices.Clone(exposure.Actions), slices.Clone(exposure.BulkActions)
-	resolve(exposure.Actions, placed(single, placeRecord, placeIndexHeader, placeCreateHeader, placeEditHeader, placeViewHeader, placeToolbar),
+	singles := placed(single, placeRecord, placeIndexHeader, placeCreateHeader, placeEditHeader, placeViewHeader, placeToolbar)
+	resolve(exposure.Actions, singles,
 		"its %s access opens the %s action, which the resource doesn't run: show it in its RecordActions, a page's header actions or its ToolbarActions")
+	exposure.ActionTools = slices.Clone(exposure.ActionTools)
+	for i, tool := range exposure.ActionTools {
+		action, ok := tool.Action.Find(singles)
+		if !ok {
+			continue
+		}
+		exposure.ActionTools[i].Action.Name = action.Schema.Name
+		var modal reflect.Type
+		takes := "no input"
+		if action.NewInput != nil {
+			modal = reflect.TypeOf(action.NewInput()).Elem()
+			takes = modal.String()
+		}
+		if tool.Input != nil && tool.Input.Modal != modal {
+			problems = append(problems, fmt.Errorf("its %s access gives the %s action a tool whose Input turns %s into %s, where the action's modal takes %s: return the modal's input from the function", at, action.Schema.Name, tool.Input.Type, tool.Input.Modal, takes))
+		}
+	}
 	resolve(exposure.BulkActions, placed(bulk, placeToolbar),
 		"its %s access opens the %s bulk action, which the resource doesn't run: show it in its ToolbarActions")
 	if exposure.Deletes {
@@ -414,7 +497,7 @@ func (p *panel) aiProblems() []error {
 		problem(`its API accepts no credential: keep personal access tokens with AccessTokens(ai.NewAccessTokens("halogen_access_tokens")), or let clients ask for access with OAuth(ai.NewOAuthServer("halogen_oauth"))`)
 	}
 	for _, resource := range p.resources {
-		if resource.exposures[bind.InterfaceAPI].IsOpen() && slices.Contains(apiSegments, resource.labels.Slug) {
+		if resource.resolved.exposures[bind.InterfaceAPI].IsOpen() && slices.Contains(apiSegments, resource.labels.Slug) {
 			problem("the %s resource opens to the API, whose own /%s path would shadow it: give it another Slug", resource.labels.Slug, resource.labels.Slug)
 		}
 	}
@@ -504,10 +587,10 @@ func (p *panel) openActionProblems(opens string, refs []bind.ActionRef) []error 
 func (p *panel) credentialTables() []string {
 	var tables []string
 	if p.ai.tokens != nil {
-		tables = append(tables, p.ai.tokens.Table())
+		tables = append(tables, p.ai.tokens.BindAccessTokens().Table)
 	}
 	if p.ai.declared != nil {
-		tables = append(tables, p.ai.declared.TablePrefix())
+		tables = append(tables, p.ai.declared.BindOAuthServer().TablePrefix)
 	}
 
 	return tables
@@ -528,10 +611,10 @@ func (p *panel) pruneCredentials(ctx context.Context) error {
 	return nil
 }
 
-func (p *panel) credentialFindings(ctx context.Context) []string {
-	var findings []string
+func (p *panel) credentialFindings(ctx context.Context) []doctor.Finding {
+	var findings []doctor.Finding
 	if p.ai.tokens != nil {
-		findings = append(findings, tableFinding(ctx, p.ai.tokens.HasTable, "personal access tokens", "the MCP server checks")...)
+		findings = append(findings, tableFinding(ctx, p.ai.tokens.BindAccessTokens().HasTable, "personal access tokens", "the MCP server checks")...)
 	}
 	if p.ai.oauth != nil {
 		findings = append(findings, tableFinding(ctx, p.ai.oauth.HasTables, "the OAuth server", "keeps its clients, consents, codes, tokens and identities")...)
@@ -559,6 +642,7 @@ func (p *panel) registerAI(app *laravel.Registrar) error {
 	if p.ai.oauth == nil {
 		return nil
 	}
+	p.ai.oauth.Among(p.isServedElsewhere)
 	provider, err := oauth.ReadIdentityProvider(app.Env())
 	if err != nil {
 		return fmt.Errorf("halogen: the %s panel's OAuth server: %w", p.id, err)
@@ -572,7 +656,7 @@ func (p *panel) registerAI(app *laravel.Registrar) error {
 	}
 	p.ai.endpoints = &oauth.Endpoints{
 		Server: p.ai.oauth, Provider: provider, Users: p.users,
-		Issuer: p.rootURL, MCP: p.mcpURL, ConsentOf: p.consentURLOf,
+		Issuer: p.rootURL, Canonical: p.canonicalURL, MCP: tokenServerMCP.path(), ConsentOf: p.consentURLOf,
 		Admit: p.admits, Dispatch: p.dispatchAI,
 	}
 

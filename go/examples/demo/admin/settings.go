@@ -2,11 +2,11 @@ package admin
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"time"
 
 	"go.laravel.com/cache"
+	"go.laravel.com/lang"
 	"go.laravel.com/mail"
 	"go.laravel.com/model"
 	"go.laravel.com/rate"
@@ -19,10 +19,10 @@ import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/action"
 	"halogenhq.dev/halogen/form"
+	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/tenancy"
 
-	"demo/admin/newsroom"
 	"demo/models"
 	"demo/policies"
 )
@@ -56,7 +56,7 @@ func (Settings) Defaults() Settings {
 // The staff who read the settings open it, and only the editors save it. It
 // sits in the Website cluster.
 func SettingsPage() *halogen.Page[Settings, models.User] {
-	return halogen.NewPage[Settings](newsroom.Words.Label("settings.title"), policies.ViewSettings).
+	return halogen.NewPage[Settings]("Settings", policies.ViewSettings).
 		Slug("settings").
 		NavigationIcon(schema.IconSettings).
 		// The settings lead the Website cluster's sub-navigation.
@@ -67,29 +67,29 @@ func SettingsPage() *halogen.Page[Settings, models.User] {
 				// A settings page reads down its headings, each beside the
 				// fields it describes.
 				form.NewSection("Publication").
-					Description(newsroom.Words.Label("settings.publication_description")).
 					Aside().
-					InlineLabel().
+					Columns(2).
 					Schema(
 						form.NewTextInput(&s.SiteName).Required().MaxLength(100),
 						form.NewTextInput(&s.Tagline).MaxLength(255),
 						form.NewTextInput(&s.ContactEmail).
 							Email().
 							Required().
-							HelperText(newsroom.Words.Label("settings.contact_email_help")).
-							HintAction(action.NewFormAction(SendTestEmail{})),
-						form.NewToggle(&s.CommentsEnabledByDefault).Label(newsroom.Words.Label("settings.comments_enabled")),
+							HelperText("Also the sender of the magazine's emails").
+							HintAction(action.NewFormAction(SendTestEmail{})).
+							ColumnSpanFull(),
+						form.NewToggle(&s.CommentsEnabledByDefault).Label("Open new posts for comments").ColumnSpanFull(),
 					),
 				form.NewSection("Search engines").
-					Description(newsroom.Words.Label("settings.search_engines_description")).
+					Description("Helps search engines show the magazine").
 					Aside().
 					Schema(form.NewCodeEditor(&s.StructuredData).Language(schema.LanguageJSON)),
 			)
 		}).
 		// The upkeep of the website, which the settings' editors reach for
 		// less often than the form.
-		HeaderActions(action.NewActionGroup(action.NewPageAction(PurgeCache{}), action.NewPageAction(RebuildSearchIndex{}), action.NewPageAction(InviteStaff{})).
-			Label(newsroom.Words.Label("settings.tools")).
+		HeaderActions(action.NewActionGroup(action.NewPageAction(InviteStaff{}), action.NewPageAction(PurgeCache{}), action.NewPageAction(RebuildSearchIndex{})).
+			Label("Tools").
 			Icon(schema.IconWrench).
 			Button().
 			Outlined()).
@@ -109,10 +109,10 @@ type PurgeCache struct{}
 // Definition warns that the website slows down for a while, and tells a user
 // who may not purge it why.
 func (PurgeCache) Definition(d *action.Definition[struct{}, struct{}]) *action.Definition[struct{}, struct{}] {
-	return d.Label(newsroom.Words.Label("settings.purge_cache")).
+	return d.Label("Purge the website's cache").PastLabel("Purged the website's cache").
 		Icon(schema.IconRefreshCw).
 		RequiresConfirmation().
-		ModalDescription(newsroom.Words.Label("settings.purge_cache_description")).
+		ModalDescription("The website will be slower for a while").
 		AuthorizationTooltip()
 }
 
@@ -127,7 +127,7 @@ func (PurgeCache) Handle(ctx context.Context, _ *models.User, _ struct{}) (*acti
 		return nil, err
 	}
 
-	return action.Success("The website's cache was purged."), nil
+	return action.Success(lang.Get(ctx, "The website's cache was purged")), nil
 }
 
 // RebuildSearchIndex puts every post of the title into the website's search
@@ -139,10 +139,10 @@ type RebuildSearchIndex struct{}
 
 // Definition queues the rebuild on the search queue, one at a time.
 func (RebuildSearchIndex) Definition(d *action.Definition[struct{}, struct{}]) *action.Definition[struct{}, struct{}] {
-	return d.Label(newsroom.Words.Label("settings.rebuild_search_index")).
+	return d.Label("Rebuild the search index").PastLabel("Rebuilt the search index").
 		Icon(schema.IconScanSearch).
 		RequiresConfirmation().
-		ModalDescription("Every post of the title goes into the website's search again, in the background.").
+		ModalDescription("Runs in the background").
 		Queue("search").
 		Timeout(30 * time.Minute).
 		WithoutOverlapping().
@@ -166,11 +166,7 @@ func (RebuildSearchIndex) Handle(ctx context.Context, user *models.User, _ struc
 			return nil, err
 		}
 	}
-	if len(posts) == 1 {
-		return action.Success("The search index holds the title's one post."), nil
-	}
-
-	return action.Success(fmt.Sprintf("The search index holds the title's %d posts.", len(posts))), nil
+	return action.Success(lang.Choice(ctx, len(posts), "The search index holds the title's one post", "The search index holds the title's :count posts")), nil
 }
 
 // SendTestEmail sends the editor an email from the contact address as the
@@ -181,10 +177,10 @@ type SendTestEmail struct{}
 
 // Definition allows five emails an hour and says when the next one may go.
 func (SendTestEmail) Definition(d *action.Definition[Settings, struct{}]) *action.Definition[Settings, struct{}] {
-	return d.Label(newsroom.Words.Label("settings.send_test_email")).RateLimit(rate.PerHour(5)).
+	return d.Label("Send a test email").PastLabel("Sent a test email").Icon(schema.IconSend).RateLimit(rate.PerHour(5)).
 		RateLimitedNotificationFunc(func(wait time.Duration) action.Notification {
 			return halogen.NewNotification("Five test emails an hour").
-				Body(fmt.Sprintf("Send the next one in %d minutes.", int(math.Ceil(wait.Minutes())))).
+				Body(i18n.LabelWith("Send the next one in :minutes minutes", "minutes", math.Ceil(wait.Minutes()))).
 				Status(schema.StatusWarning)
 		})
 }
@@ -201,7 +197,10 @@ func (SendTestEmail) Handle(ctx context.Context, state *form.State, s *Settings,
 	sender := struct {
 		ContactEmail string `json:"contact_email"`
 	}{from}
-	invalid, err := validation.Validate(ctx, &sender, rule.Field(&sender.ContactEmail, rule.Required, rule.Email).Label("contact address"))
+	invalid, err := validation.Validate(ctx, &sender, rule.Field(&sender.ContactEmail,
+		rule.Required.Message(lang.Get(ctx, "The contact address field is required.")),
+		rule.Email.Message(lang.Get(ctx, "The contact address field must be a valid email address.")),
+	))
 	if err != nil {
 		return nil, err
 	}
@@ -209,24 +208,26 @@ func (SendTestEmail) Handle(ctx context.Context, state *form.State, s *Settings,
 		return nil, &web.InputError{Fields: invalid}
 	}
 	siteName, _ := state.Get(&s.SiteName)
-	if err := mail.To(user).Send(ctx, TestEmail{From: from, SiteName: siteName}); err != nil {
+	test := TestEmail{
+		From:    from,
+		Subject: lang.Get(ctx, "A test email from :site", "site", siteName),
+		Text:    lang.Get(ctx, "The publication's mail settings work."),
+	}
+	if err := mail.To(user).Send(ctx, test); err != nil {
 		return nil, err
 	}
 
-	return action.Success("Test email sent to " + user.Email + "."), nil
+	return action.Success(lang.Get(ctx, "Test email sent to :email", "email", user.Email)), nil
 }
 
-// TestEmail is the email that SendTestEmail sends from the contact address.
+// TestEmail is the email that SendTestEmail sends from the contact address,
+// worded in the sender's language, since they receive it.
 type TestEmail struct {
-	From     string
-	SiteName string
+	From          string
+	Subject, Text string
 }
 
 // Build returns the test email's message.
-func (m TestEmail) Build() mail.Message {
-	return mail.Message{
-		From:    mail.Addr(m.From),
-		Subject: "A test email from " + m.SiteName,
-		Text:    "The publication's mail settings work.",
-	}
+func (m TestEmail) Build(context.Context) mail.Message {
+	return mail.Message{From: mail.Addr(m.From), Subject: m.Subject, Text: m.Text}
 }

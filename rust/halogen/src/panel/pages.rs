@@ -2,22 +2,25 @@ use std::any::TypeId;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use laravel::str::Str;
 
 use super::any_panel::morph_models;
 use super::auth::Profile;
 use super::{AnyPanel, HomeUrl, Panel};
 use crate::action::AnyPanelAction;
+use crate::action::run::RunInput;
 use crate::boot::short_name;
 use crate::cluster::{self, ClusterInfo, RegisteredCluster};
 use crate::custom::{CustomPage, RegisteredPage};
 use crate::dashboard::{AnyDashboard, Dashboard, RegisteredDashboard};
-use crate::form::FormSpec;
-use crate::form::options::related_models;
+use crate::form::options::{related_models, selects};
+use crate::form::{FormSpec, item_form_fields};
+use crate::model_type::ModelType;
 use crate::page::{AnyPage, Page, PageOptions, PanelPage, Registered, SubPage};
 use crate::panel_id::PanelId;
 use crate::records::ExposedAction;
-use crate::resource::{BoxFuture, Resource};
+use crate::resource::engine::relations::RelatedPeek;
+use crate::resource::{BoxFuture, RecordOptions, Resource};
 use crate::resource_url::RedirectPage;
 use crate::schema::Icon;
 use crate::widgets::{Widget, WidgetOptions, Widgets};
@@ -58,7 +61,7 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// Where every resource's create page goes once it creates a record: its edit page unless set,
     /// as in `resource_create_page_redirect(RedirectPage::Index)`. A page that the user may not open
     /// falls back to the edit page, then the View page, then the list. A resource's own
-    /// `create_page_redirect` hook overrides it, and "Create & create another" returns to the create
+    /// `create_page_redirect` hook overrides it, and "Create and add another" returns to the create
     /// page.
     pub fn resource_create_page_redirect(mut self, page: RedirectPage) -> Self {
         self.checks.sets("resource_create_page_redirect");
@@ -100,7 +103,8 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// [`ResourceAdditions`](crate::resource::ResourceAdditions) it is handed for the resource's
     /// [`ResourceIdentity`](crate::ResourceIdentity): header, record and bulk actions typed by the
     /// panel's user, columns and filters, as a plugin adds its "Pin" to every list, and as Filament's
-    /// `Table::configureUsing` pushes them:
+    /// `Table::configureUsing` pushes them. The host opens resources to AI with it too
+    /// ([`ResourceAdditions::open_to_ai`](crate::resource::ResourceAdditions::open_to_ai)):
     ///
     /// ```ignore
     /// panel.resources_with(|resource, additions| match resource.slug() {
@@ -124,7 +128,11 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         + Sync
         + 'static,
     ) -> Self {
-        self.resources_with.push(Arc::new(add));
+        let plugin = self.checks.plugin_id();
+        self.resources_with.push(crate::resource::ResourcesWith {
+            plugin,
+            add: Arc::new(add),
+        });
         self
     }
 
@@ -376,8 +384,7 @@ pub(crate) struct PageActionRunner<U> {
     pub(crate) exposed: ExposePageAction<U>,
 }
 
-pub(crate) type RunPageAction<U> =
-    for<'a> fn(&'a AnyPanel<U>, &'a U, &'a str, Map<String, Value>) -> BoxFuture<'a, ActionResult>;
+pub(crate) type RunPageAction<U> = for<'a> fn(&'a AnyPanel<U>, &'a U, &'a str, RunInput) -> BoxFuture<'a, ActionResult>;
 
 pub(crate) type ExposePageAction<U> = for<'a> fn(&'a AnyPanel<U>, &'a U, &'a str) -> BoxFuture<'a, ExposedAction>;
 
@@ -428,7 +435,7 @@ fn run<'a, P: PanelPage>(
     panel: &'a AnyPanel<P::User>,
     user: &'a P::User,
     name: &'a str,
-    input: Map<String, Value>,
+    input: RunInput,
 ) -> BoxFuture<'a, ActionResult> {
     Box::pin(async move {
         let (page, actions) = panel.find_page_actions::<P>()?;
@@ -438,9 +445,17 @@ fn run<'a, P: PanelPage>(
     })
 }
 
+fn dashboard_layout_problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
+    panel
+        .pages
+        .iter()
+        .filter_map(|page| page.as_dashboard())
+        .flat_map(|dashboard| dashboard.layout_problems(panel))
+        .collect()
+}
+
 pub(crate) fn problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
     let mut problems = Vec::new();
-    let auth = &panel.auth.slugs;
     // The Activity page's route, which the panel registers before its resources'.
     let activity = panel
         .features
@@ -448,20 +463,15 @@ pub(crate) fn problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
         .as_ref()
         .and_then(|log| log.page.as_ref())
         .map(|_| "activity");
-    let own: Vec<&str> = [
-        &auth.login,
-        &auth.request_password_reset,
-        &auth.reset_password,
-        &auth.registration,
-    ]
-    .into_iter()
-    .map(|slug| slug.as_ref())
-    .chain(activity)
-    .collect();
+    let own: Vec<&str> = ["login", "forgot-password", "reset-password", "register"]
+        .into_iter()
+        .chain(activity)
+        .collect();
     problems.extend(panel.checks.slug_problems(&own));
     if let Some(dashboard) = &panel.dashboard {
         problems.extend(dashboard.panel_widget_problems(&panel.widgets));
     }
+    problems.extend(dashboard_layout_problems(panel));
     if panel.dashboard.is_some() && panel.home_url.is_some() {
         problems.push(
             "it has a home dashboard and a `home_url`, which both claim the panel's own path: give the dashboard \
@@ -494,9 +504,11 @@ pub(crate) fn problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
         for (field, model) in page.related_models() {
             if panel.resource_of(model).is_none() {
                 problems.push(format!(
-                    "the `{}` page's `{field}` relates to a model that the panel has no resource for: add that \
-                     model's resource, whose query scope and policy bound the records it offers",
+                    "the `{}` page's `{field}` relates to `{}`, which the panel has no resource for: {}, whose query \
+                     scope and policy bound the records it offers",
                     page.slug(),
+                    model.name(),
+                    with_resource_of(panel, model),
                 ));
             }
         }
@@ -524,11 +536,12 @@ pub(crate) fn problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
             for (field, model) in page.related_models() {
                 if panel.resource_of(model).is_none() {
                     problems.push(format!(
-                        "the `{}` resource's record page `{}`'s `{field}` relates to a model that the panel has \
-                         no resource for: add that model's resource, whose query scope and policy bound the \
-                         records it offers",
+                        "the `{}` resource's record page `{}`'s `{field}` relates to `{}`, which the panel has no \
+                         resource for: {}, whose query scope and policy bound the records it offers",
                         resource.identity().slug(),
                         page.slug(),
+                        model.name(),
+                        with_resource_of(panel, model),
                     ));
                 }
             }
@@ -537,64 +550,98 @@ pub(crate) fn problems<U: PanelUser>(panel: &AnyPanel<U>) -> Vec<String> {
     for resource in &panel.resources {
         let owner = format!("the `{}` resource", resource.identity().slug());
         problems.extend(unlinked(panel, &owner, resource.schema().related_links()));
+        problems.extend(unpeekable(panel, &owner, resource.schema().peeks()));
         for lens in resource.navigation().lenses() {
             if let Some(shown) = resource.lens(lens.name()) {
                 problems.extend(unlinked(panel, &lens.owner(&owner), shown.schema().related_links()));
+                problems.extend(unpeekable(panel, &lens.owner(&owner), shown.schema().peeks()));
+                problems.extend(unrelated_filters(
+                    panel,
+                    &lens.owner(&owner),
+                    &shown.schema().filter_forms(),
+                ));
             }
         }
+        let items = item_form_fields(resource.schema().form_fields());
+        let item_morphs = items
+            .iter()
+            .filter(|(_, field)| field.morph().is_some())
+            .flat_map(|(_, field)| field.related_models());
         for (field, model) in resource
             .schema()
             .relationships()
             .into_iter()
             .chain(morph_models(&**resource))
+            .chain(item_morphs)
         {
             if panel.resource_of(model).is_none() {
                 problems.push(format!(
-                    "the `{}` resource's `{field}` relates to a model that the panel has no resource for: add \
-                         that model's resource, whose query scope and policy bound the records it offers and writes",
+                    "the `{}` resource's `{field}` relates to `{}`, which the panel has no resource for: {}, whose \
+                     query scope and policy bound the records it offers and writes",
                     resource.identity().slug(),
+                    model.name(),
+                    with_resource_of(panel, model),
                 ));
             }
         }
         problems.extend(unrelated_modals(panel, &owner, &resource.actions().modal_forms()));
-        for field in resource.schema().form_fields() {
-            let Some(options) = field.relationship() else {
-                continue;
-            };
-            let (Some(form), Some(related)) = (
-                options.create_form(),
-                options.model().and_then(|model| panel.resource_of(model)),
-            ) else {
-                continue;
-            };
-            for problem in related.schema().create_option_form_problems(&form) {
-                problems.push(format!(
-                    "the `{}` resource's `{}` creates a record through a form that the `{}` resource can't \
-                         save: {problem}",
-                    resource.identity().slug(),
-                    field.name(),
-                    related.identity().slug(),
-                ));
-            }
-        }
+        problems.extend(unrelated_filters(panel, &owner, &resource.schema().filter_forms()));
+        problems.extend(unsaved_creates(panel, &owner, selects(resource.schema().form_fields())));
+        problems.extend(unsaved_modal_creates(panel, &owner, &resource.actions().modal_forms()));
         for manager in resource.schema().relation_managers() {
             let manager = manager.manager();
             problems.extend_from_slice(manager.problems());
-            if panel.resource_of(manager.related_model()).is_none() {
-                problems.push(format!(
-                    "the `{}` resource's relation manager of `{}` manages records of a model that the panel has \
-                         no resource for: add that model's resource, whose query scope and policy the manager's \
-                         records keep to",
+            match panel.resource_of(manager.related_model()) {
+                None => problems.push(format!(
+                    "the `{}` resource's relation manager of `{}` manages records of `{}`, which the panel has no \
+                     resource for: {}, whose query scope and policy the manager's records keep to",
                     resource.identity().slug(),
                     manager.relationship(),
-                ));
+                    manager.related_model().name(),
+                    with_resource_of(panel, manager.related_model()),
+                )),
+                Some(related)
+                    if manager.lists_nested_resource()
+                        && related.identity().parent_model() != Some(manager.owner_model()) =>
+                {
+                    problems.push(format!(
+                        "the `{}` resource's relation manager of `{}` lists a nested resource, but the panel's \
+                             resource of its records, `{}`, isn't nested under it: register the nested resource as \
+                             the panel's one resource of its model",
+                        resource.identity().slug(),
+                        manager.relationship(),
+                        related.identity().slug(),
+                    ))
+                }
+                Some(_) => {}
             }
             let owner = format!("{owner}'s relation manager of `{}`", manager.relationship());
             problems.extend(unrelated_modals(panel, &owner, &manager.modal_forms()));
+            let selects = manager.form().into_iter().flat_map(|form| selects(form.fields()));
+            problems.extend(unsaved_creates(panel, &owner, selects));
+            problems.extend(unsaved_modal_creates(panel, &owner, &manager.modal_forms()));
+            problems.extend(unrelated_filters(panel, &owner, &manager.filter_forms()));
             problems.extend(unlinked(panel, &owner, manager.related_links()));
+            problems.extend(unpeekable(panel, &owner, manager.peeks()));
         }
     }
     problems
+}
+
+// The command boots the panel too, which the declaration that needs the resource stops.
+fn with_resource_of<U>(panel: &AnyPanel<U>, model: ModelType) -> String {
+    format!(
+        "take it out, run `{}` and put it back beside that resource",
+        command(panel, model)
+    )
+}
+
+fn command<U>(panel: &AnyPanel<U>, model: ModelType) -> String {
+    let command = format!("laravel make:halogen-resource {}", model.name());
+    match panel.id() {
+        "admin" => command,
+        id => format!("{command} --panel {}", id.studly()),
+    }
 }
 
 fn unrelated_panel_modals<'a, U: PanelUser>(
@@ -614,8 +661,10 @@ fn unrelated_modals<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, forms: &[(&s
                 continue;
             }
             let problem = format!(
-                "{owner}'s action `{action}` relates its `{field}` to a model that the panel has no resource for: add \
-                 that model's resource, whose query scope and policy bound the records it offers"
+                "{owner}'s action `{action}` relates its `{field}` to `{}`, which the panel has no resource for: {}, \
+                 whose query scope and policy bound the records it offers",
+                model.name(),
+                with_resource_of(panel, model),
             );
             // An action in several places is one problem.
             if !problems.contains(&problem) {
@@ -626,15 +675,106 @@ fn unrelated_modals<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, forms: &[(&s
     problems
 }
 
-fn unlinked<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, links: Vec<(&'static str, TypeId)>) -> Vec<String> {
+// The forms of their own that `selects` creates records through, which only the related resource saves.
+fn unsaved_creates<'a, U: PanelUser>(
+    panel: &AnyPanel<U>,
+    owner: &str,
+    selects: impl Iterator<Item = (String, &'a RecordOptions)>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (field, options) in selects {
+        let (Some(form), Some(related)) = (
+            options.create_form(),
+            options.model().and_then(|model| panel.resource_of(model)),
+        ) else {
+            continue;
+        };
+        for problem in related.schema().create_option_form_problems(&form) {
+            problems.push(format!(
+                "{owner}'s `{field}` creates a record through a form that the `{}` resource can't save: {problem}",
+                related.identity().slug(),
+            ));
+        }
+    }
+    problems
+}
+
+fn unsaved_modal_creates<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, forms: &[(&str, &FormSpec)]) -> Vec<String> {
+    let mut problems: Vec<String> = Vec::new();
+    for (action, form) in forms {
+        let owner = format!("{owner}'s action `{action}`");
+        for problem in unsaved_creates(panel, &owner, selects(form.fields())) {
+            // An action in several places is one problem.
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+    }
+    problems
+}
+
+fn unrelated_filters<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, forms: &[(&str, &FormSpec)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (filter, form) in forms {
+        for (field, model) in related_models(form) {
+            if panel.resource_of(model).is_none() {
+                problems.push(format!(
+                    "{owner}'s filter `{filter}` relates its `{field}` to `{}`, which the panel has no resource for: {}, \
+                     whose query scope and policy bound the records it offers",
+                    model.name(),
+                    with_resource_of(panel, model),
+                ));
+            }
+        }
+    }
+    problems
+}
+
+fn unpeekable<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, peeks: Vec<RelatedPeek<'_>>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for RelatedPeek {
+        name,
+        relates_one,
+        model,
+        peek,
+    } in peeks
+    {
+        let cannot = format!("{owner} can't peek at the related record of `{name}`");
+        if !relates_one {
+            problems.push(format!(
+                "{cannot}: its relation relates several records. Peek from a relation to one record, or drop the peek"
+            ));
+            continue;
+        }
+        let related = panel.unnested_resource_of(model);
+        let shown = related.and_then(|related| Some((related, related.schema().infolist()?)));
+        let Some((related, infolist)) = shown.filter(|(related, _)| related.authorization().has_view_page()) else {
+            problems.push(format!(
+                "{cannot}: the panel has no resource for `{}` with an infolist, or only one nested under a parent record. \
+                 Add an `infolist()` to the model's resource, whose entries the peek shows, or drop the peek. `{}` \
+                 writes the resource, once the peek is out",
+                model.name(),
+                command(panel, model),
+            ));
+            continue;
+        };
+        let found = peek.problems(model.into(), related.identity().slug(), infolist);
+        problems.extend(found.into_iter().map(|problem| format!("{cannot}: {problem}")));
+    }
+    problems
+}
+
+fn unlinked<U: PanelUser>(panel: &AnyPanel<U>, owner: &str, links: Vec<(&'static str, ModelType)>) -> Vec<String> {
     links
         .into_iter()
         .filter(|(_, model)| panel.unnested_resource_of(*model).is_none())
-        .map(|(column, _)| {
+        .map(|(column, model)| {
             format!(
-                "{owner} can't link `{column}` to its related record: the panel has no resource for its model, or only \
-                 one nested under a parent record. Add the model's resource, whose policy decides the page that the cell \
-                 opens, or drop `url_to_related()`"
+                "{owner} can't link `{column}` to its related record: the panel has no resource for `{}`, or only one \
+                 nested under a parent record. Drop `url_to_related()`, and add it back once `{}` wrote the resource, \
+                 whose policy decides the page that the cell opens",
+                model.name(),
+                command(panel, model),
             )
         })
         .collect()

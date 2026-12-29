@@ -2,7 +2,6 @@ package halogen
 
 import (
 	"net/http"
-	"slices"
 	"strings"
 
 	"go.laravel.com/web"
@@ -16,17 +15,18 @@ import (
 
 // The user must see the select, be allowed to change it and list the related records, or it is a 403.
 func (pg *resourcePages) fieldTable(r *web.Request) *web.Response {
-	field := r.PathValue("field")
-	offered, err := pg.resource.selectModals(r)
+	access, err := pg.resource.fieldAccess(r)
 	if err != nil {
 		return web.Fail(err)
 	}
-	modals := offered[field]
-	if !modals.grant.TableSelect {
+	modals, _, err := pg.panel.selectModalsOf(r, pg.resource.resolved.inputs, access)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if !modals.grant.TableSelect || modals.records == nil {
 		return web.Abort(http.StatusForbidden)
 	}
-	at := slices.IndexFunc(pg.resource.inputs, func(input bind.Input) bool { return input.Field.Column == field })
-	records := pg.resource.inputs[at].Records
+	records := modals.records
 	base := records.Offered(r, bind.OptionsQuery{
 		Base:   modals.related.scoped(r),
 		Record: strings.TrimSpace(r.URL.Query().Get("record")),
@@ -36,7 +36,7 @@ func (pg *resourcePages) fieldTable(r *web.Request) *web.Response {
 }
 
 func (pg *resourcePages) relationFieldTable(r *web.Request) *web.Response {
-	mp, err := pg.bindManager(r, recordEdit)
+	mp, err := pg.bindForms(r)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -48,7 +48,7 @@ func (pg *resourcePages) relationLinkTable(r *web.Request) *web.Response {
 	if r.PathValue("field") != linkedField {
 		return web.Abort(http.StatusNotFound)
 	}
-	mp, err := pg.bindManager(r, recordEdit)
+	mp, err := pg.bindForms(r)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -72,17 +72,26 @@ func (pg *resourcePages) relationLinkTable(r *web.Request) *web.Response {
 // The table of related that a relationship select opens to choose from: the page of the records of base that the
 // request's query asks for, as the user may see them.
 func (p *panel) selectTable(r *web.Request, related *resource, base rows.Rows, records *bind.Records) *web.Response {
+	if err := p.refusesReached(r, related); err != nil {
+		return web.Fail(err)
+	}
 	declared, err := related.declaredFor(r)
 	if err != nil {
 		return web.Fail(err)
 	}
 	declared.Form, declared.Infolist = schema.Form{Columns: grid.Columns(1)}, nil
 	declared.Table = onlyChoosing(declared.Table)
-	query := related.tableQuery(r)
-	query.Group = nil
+	query, err := related.tableQuery(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	query.Group, query.Layout, query.Limits, query.Calendar, query.Date = nil, "", nil, "", ""
 	delete(query.Filters, related.trash.filter)
 	listing, err := related.index(r, base, query, 0)
 	if err != nil {
+		return web.Fail(err)
+	}
+	if err := related.fillLazyColumns(r, listing); err != nil {
 		return web.Fail(err)
 	}
 	// The related resource is the panel's, of its users.
@@ -105,10 +114,10 @@ func (p *panel) selectTable(r *web.Request, related *resource, base rows.Rows, r
 // record in the trash can't be chosen, so the filter that shows them goes too.
 func onlyChoosing(table schema.Table) schema.Table {
 	table.RecordActions, table.ToolbarActions, table.HeaderActions, table.EmptyStateActions = nil, nil, nil, nil
-	table.Groups, table.DefaultGroup, table.Expansion = nil, nil, nil
+	table.Board, table.Calendar, table.Tree, table.Groups, table.DefaultGroup, table.Expansion = nil, nil, nil, nil, nil, nil
 	table.Importer, table.Exporter = nil, nil
 	table.Live, table.PollingInterval, table.PollingToggle, table.Reorderable = nil, nil, nil, nil
-	table.Filters = slices.DeleteFunc(slices.Clone(table.Filters), func(filter schema.Filter) bool { return filter.Component == "TrashedFilter" })
+	table.Filters = withoutTrashedFilters(table.Filters)
 
 	return table
 }

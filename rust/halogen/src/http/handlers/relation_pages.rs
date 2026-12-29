@@ -6,7 +6,6 @@ use serde_json::{Map, Value};
 
 use super::relation_managers::manager_page;
 use super::resources::{self, list_answer, schema_prop};
-use crate::form::Operation;
 use crate::form::options::{FieldOptions, OptionsQuery};
 use crate::http::partial;
 use crate::http::precognition::{self, Precognition};
@@ -18,8 +17,9 @@ use crate::page::{
 use crate::panel::AnyPanel;
 use crate::relation_manager::related_for;
 use crate::relation_manager::{RelationManager, RelationManagerTab, prop_name, scoped_query};
-use crate::render_hook::{self, HookPage};
+use crate::render_hook;
 use crate::resource::decisions::reading_erased;
+use crate::resource::{Write, WriteKind, outside_trash};
 use crate::schema::{IconNodes, PageComponent, Status, SubNavigationItem};
 use crate::tenancy::Segments;
 use crate::{ErasedRecord, Notification, Panel, RecordAbility, Resource, ResourcePage};
@@ -39,8 +39,9 @@ pub(crate) async fn show<U: PanelUser, I: PanelId>(
         match sub_page.kind() {
             SubPage::Page(record_page) if record_page.slug() == page => {
                 let (owner, sub_navigation) = owner(&panel, &user, &*resource, &key, &page).await?;
-                enter_record_page(&*resource, &owner);
-                let version = resource.reads().record_version(&owner)?;
+                let owner = outside_trash(&*resource, owner)?;
+                enter_record_page(PageComponent::PagesShow, &*resource, &owner);
+                let version = resource.reads().record_version(&owner).await?;
                 let title = record_page.label();
                 let frame = RecordFrame {
                     slug: record_page_path(resource.identity().slug(), &key, &page),
@@ -79,8 +80,10 @@ pub(crate) async fn update<U: PanelUser, I: PanelId>(
 ) -> laravel::Result<Response> {
     let resource = panel.resource_at(&user, &slug).await?;
     let record_page = find_record_page(&*resource, &page)?;
-    let submitted = record_page.update(&panel, &user, &*resource, &key, input).await?;
-    if Precognition::current().is_some() {
+    let write = Write::sent(WriteKind::Form, input, Precognition::current());
+    let checks = write.check.is_some();
+    let submitted = record_page.update(&panel, &user, &*resource, &key, write).await?;
+    if checks {
         return precognition::respond(submitted);
     }
     match submitted {
@@ -109,9 +112,10 @@ pub(crate) async fn options<U: PanelUser, I: PanelId>(
     let resource = panel.resource_at(&user, &slug).await?;
     let Ok(record_page) = find_record_page(&*resource, &page) else {
         let nested = panel.resource_at(&user, &record_page_path(&slug, &key, &page)).await?;
-        return super::field_options::options(&panel, &user, &nested, &field, &request).await;
+        return super::field_options::options(&panel, &user, &*nested, &field, &request).await;
     };
     let owner = resource.authorization().owner(&user, ResourcePage::View(&key)).await?;
+    let owner = outside_trash(&*resource, owner)?;
     let query = OptionsQuery::of(&request);
     Ok(Json(record_page.options(&panel, &user, &owner, &field, query).await?))
 }
@@ -144,11 +148,14 @@ async fn relation_page<U: PanelUser>(
     let name = manager.relationship();
     let slug = relation_slug(name);
     let (owner, items) = owner(panel, user, &**resource, key, &slug).await?;
-    related_for(panel, user, manager.related_model()).await?;
-    enter_record_page(&**resource, &owner);
+    let related = related_for(panel, user, manager.related_model()).await?;
+    if manager.has_visibility() && !manager.bind(&owner, related)?.is_visible() {
+        return Err(laravel::abort(404));
+    }
+    let component = PageComponent::ResourcesRelated;
+    enter_record_page(component, &**resource, &owner);
     let title = manager.title();
     let breadcrumbs = record_breadcrumbs(panel, &**resource, &owner, key, title.clone())?;
-    let component = PageComponent::ResourcesRelated;
     let schema_prop = if partial::takes(request, component, "resource") {
         schema_prop(resource, list_answer(panel, user, &**resource).await?)?
     } else {
@@ -171,7 +178,7 @@ async fn relation_page<U: PanelUser>(
             &table_user,
             &*bound,
             &scoped_query(&query_string, name),
-            Operation::Edit,
+            false,
         )
         .await
     });
@@ -216,10 +223,6 @@ async fn owner<U: PanelUser>(
     Ok((owner, items))
 }
 
-fn enter_record_page<U>(resource: &dyn Resource<U>, record: &ErasedRecord<'_>) {
-    let slug = resource.identity().slug();
-    render_hook::enter(match resource.identity().record_key(record) {
-        Ok(key) => HookPage::record(slug, key),
-        Err(_) => HookPage::resource(slug),
-    });
+fn enter_record_page<U>(component: PageComponent, resource: &dyn Resource<U>, record: &ErasedRecord<'_>) {
+    render_hook::enter_resource(component, resource, resource.identity().record_key(record).ok());
 }

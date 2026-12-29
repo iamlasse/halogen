@@ -16,23 +16,21 @@ import { HostComponent } from '@/components/host-component';
 import { Icon } from '@/components/icon';
 import { useFormStore } from '@/hooks/use-form-store';
 import { opened } from '@/test/form';
+import { PanelProvider } from '@/lib/panel-context';
 import { loadHostComponent } from '@/lib/registry';
 
 afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
 });
 
 type Point = { lat: number; lng: number };
 
-function PointPicker({ component, value, onChange, id }: CustomFieldProps<{ center: [number, number] }>) {
+function PointPicker({ props, value, onChange, controlId }: CustomFieldProps<{ center: [number, number] }>) {
     const point = value as Point | null;
     return (
-        <button
-            id={id}
-            type="button"
-            onClick={() => onChange({ lat: component.props.center[0], lng: component.props.center[1] })}
-        >
+        <button id={controlId} type="button" onClick={() => onChange({ lat: props.center[0], lng: props.center[1] })}>
             {point ? `${point.lat},${point.lng}` : 'Pick'}
         </button>
     );
@@ -52,12 +50,12 @@ const picker = {
 // Each commit's `options`.
 const received: FieldOptions[] = [];
 
-function TopicPicker({ id, value, onChange, options }: CustomFieldProps<null, string[]>) {
+function TopicPicker({ controlId, value, onChange, options }: CustomFieldProps<null, string[]>) {
     useLayoutEffect(() => {
         received.push(options);
     });
     return (
-        <button id={id} type="button" onClick={() => onChange([...(value ?? []), '9'])}>
+        <button id={controlId} type="button" onClick={() => onChange([...(value ?? []), '9'])}>
             {(value ?? []).join(',')}
         </button>
     );
@@ -102,7 +100,11 @@ function renderForm(schema: Component[], record?: ResourceRecord) {
         useLayoutEffect(() => {
             latest.current = store;
         });
-        return <FormRenderer store={store} resourceUrl="/admin/meetups" />;
+        return (
+            <PanelProvider>
+                <FormRenderer store={store} resourceUrl="/admin/meetups" />
+            </PanelProvider>
+        );
     }
     render(<Form />);
     return opened(latest.current!);
@@ -170,22 +172,61 @@ describe('the host registry', () => {
         ]);
     });
 
-    it('shows a component that no asset module registers as unknown, and says why', () => {
+    it('shows a component that no asset module registers as unknown', () => {
+        vi.spyOn(window, 'reportError').mockImplementation(() => {});
         renderForm([{ ...picker, component: 'Missing' } as Component]);
         expect(screen.getByRole('alert').textContent).toBe(
-            'Unknown component MissingNo asset module registers Missing, since the panel loads none.',
+            "Unknown component MissingThis part didn't load. Reload the page.",
         );
     });
 
-    it('shows a component whose code fails to load as unknown, and keeps the rest of the form', async () => {
-        vi.spyOn(console, 'error').mockImplementation(() => {});
-        registerHalogenComponent('BrokenPicker', () => Promise.reject(new Error('404')));
+    it('shows a component whose code fails to load as unknown, and loads it again on request', async () => {
+        vi.spyOn(window, 'reportError').mockImplementation(() => {});
+        const load = vi.fn().mockRejectedValueOnce(new Error('404')).mockResolvedValue({ default: PointPicker });
+        registerHalogenComponent('BrokenPicker', load);
         renderForm([{ ...picker, name: 'venue', component: 'BrokenPicker' } as Component, picker]);
 
         expect((await screen.findByRole('alert')).textContent).toContain(
-            'The code of BrokenPicker failed to load. Reload the page to try again.',
+            "This part didn't load. Check your connection and try again.",
         );
-        expect(screen.getByLabelText('Location')).toBeTruthy();
+        fireEvent.click(screen.getByLabelText('Location'));
+
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+        await waitFor(() => expect(screen.getAllByLabelText('Location')).toHaveLength(2));
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(screen.getAllByLabelText('Location').map((control) => control.textContent)).toEqual(['Pick', '21,105']);
+        expect(load).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps what a component throws in its place, and draws it again on request', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const failures = vi.fn((event: ErrorEvent) => event.preventDefault());
+        window.addEventListener('error', failures);
+        let broken = true;
+        registerHalogenComponent('Gauge', () =>
+            Promise.resolve({
+                default: () => {
+                    if (broken) throw new Error('no reading');
+                    return <p>42 sales</p>;
+                },
+            }),
+        );
+        render(
+            <PanelProvider>
+                <HostComponent name="Gauge" props={{}} />
+                <p>Beside it</p>
+            </PanelProvider>,
+        );
+        expect((await screen.findByRole('alert')).textContent).toContain(
+            "Failed component GaugeThis part stopped working. Try again, or reload the page. The browser's console has the error.",
+        );
+        expect(failures.mock.calls.map(([event]) => (event.error as Error).message)).toEqual(['no reading']);
+        window.removeEventListener('error', failures);
+        expect(screen.getByText('Beside it')).toBeTruthy();
+
+        broken = false;
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+        expect(await screen.findByText('42 sales')).toBeTruthy();
     });
 
     it('renders a component whose code has loaded in the first commit, with no fallback (UX-051)', async () => {
@@ -199,6 +240,7 @@ describe('the host registry', () => {
     });
 
     it('draws a custom icon from the node that its asset module registers, and leaves an unregistered one empty', () => {
+        vi.stubGlobal('reportError', vi.fn());
         registerHalogenIcon('forge-anvil', [['path', { d: 'M4.5 7.5h15v3h-15z', fill: 'currentColor' }]]);
         const { container } = render(
             <>

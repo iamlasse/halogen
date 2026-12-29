@@ -120,7 +120,7 @@ async fn in_transaction(request: Request, next: Next) -> laravel::Result<Respons
     }
 }
 
-fn with_request_transactions() -> Application {
+pub fn with_request_transactions() -> Application {
     with_gallery()
         .with_middleware(|middleware, _| {
             middleware.append(in_transaction);
@@ -335,7 +335,7 @@ async fn slides_whose_actions_listener_fails_stay_with_their_meetup(app: Applica
     let (public, local) = (storage::fake("public")?, storage::fake("local")?);
     let admin = staff(Role::Admin).await?;
     let rust = meetup("Rust night").await?;
-    let deck = include_bytes!("../../database/seeders/media/slides/shipping-rust.pdf").as_slice();
+    let deck = include_bytes!("../../../../../examples/forge/media/slides/shipping-rust.pdf").as_slice();
     let uploaded = app
         .halogen()
         .tenant(&forge)
@@ -362,7 +362,7 @@ async fn slides_whose_actions_listener_fails_stay_with_their_meetup(app: Applica
         .await
         .assert_reported::<db::AfterCommitError>()
         .assert_halogen()
-        .assert_notified(Status::Success, "Slides uploaded.");
+        .assert_notified(Status::Success, "Slides uploaded");
 
     let slides = Meetup::find_or_fail(rust.id).await?.slides.0;
     assert_eq!(slides.len(), 1, "{slides:?}");

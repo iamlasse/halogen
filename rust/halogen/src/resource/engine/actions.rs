@@ -1,26 +1,34 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use laravel::auth::Access;
+use serde_json::Value;
 
 use super::ResourceEngine;
-use super::deletes::{DeleteWrite, Deleting, delete};
+use super::deletes::{DeleteWrite, delete_in};
 use super::finders::{find, find_locked};
+use super::related_values::{Copied, copied_values};
 use super::writer::{Writer, Writing};
-use super::writes::{record_object, store_copy, transaction};
+use super::writes::{lock_reason, refuse_locked, store_copy, transaction};
 use crate::action::bulk::{BULK_CHUNK, BulkRecordAction, BulkRun};
 use crate::action::changes;
-use crate::action::queued::TimeBudget;
+use crate::action::queued::{self, TimeBudget};
+use crate::action::run::RunInput;
 use crate::action::undo::keep_version;
-use crate::action::{ActionResult, BulkCheck, BulkOutcome, DeleteAction, RecordAction, RecordOutcome, Replica, Skip};
+use crate::action::{
+    ActionResult, BulkCheck, BulkOutcome, DeleteAction, RecordAction, RecordOutcome, Replica, Skip, is_downloading,
+};
+use crate::activity_log::runs::Written;
 use crate::events::{ActionRan, BulkActionRan, Origin};
-use crate::form::{StoredFiles, UploadTarget};
+use crate::form::{FieldAccess, StoredFiles, UploadTarget, detach_files};
 use crate::http::precognition::Precognition;
 use crate::macro_support::{boxed, dispatch_write, written_by};
 use crate::resource::pages::replicated;
-use crate::resource::{BoxFuture, ErasedRecord, SavedRecord, Write, WriteKind};
+use crate::resource::{BoxFuture, ErasedRecord, RecordAbility, SavedRecord, Write, WriteKind};
 use crate::schema::BuiltinActionName;
+use crate::table::option_text;
 use crate::trace::Trace;
-use crate::{PanelUser, Resource, ResourcePage};
+use crate::{Notification, PanelUser, Resource, ResourcePage};
 
 /// A record action's run by a user: the action, with what the resource that shows it brings to the
 /// run.
@@ -76,12 +84,14 @@ trait RecordRun: Send + Sync {
 
     fn authorize<'a>(&'a self, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, ()>;
 
-    fn throttle<'a>(&'a self, slug: &'a str, key: &'a str) -> BoxFuture<'a, ()>;
+    fn throttle<'a>(&'a self, slug: &'a str, key: &'a str, check: Option<&'a Precognition>) -> BoxFuture<'a, ()>;
 
     fn replica(&self) -> Option<&Replica>;
 
-    // The result of a `ReplicateAction`'s run, once the create wrote `copy`.
-    fn replicated(&self, copy: SavedRecord) -> BoxFuture<'_, ActionResult>;
+    fn field_access(&self) -> BoxFuture<'_, Arc<FieldAccess>>;
+
+    // The result of a `ReplicateAction`'s run, once the create wrote `copy` without the items that `left` names.
+    fn replicated<'a>(&'a self, copy: SavedRecord, left: &'a [String]) -> BoxFuture<'a, ActionResult>;
 
     fn writer(&self) -> Box<dyn Writer + '_>;
 
@@ -98,10 +108,13 @@ trait RecordRun: Send + Sync {
 
     fn deleted(&self) -> BoxFuture<'_, ActionResult>;
 
+    // The toast that names the record of a built-in's run, whose message is `message` and whose record is `title`.
+    fn toast(&self, message: &'static str, title: Option<String>) -> BoxFuture<'_, Notification>;
+
     fn run<'a>(
         &'a self,
         record: &'a mut ErasedRecord<'static>,
-        input: Map<String, Value>,
+        input: RunInput,
     ) -> BoxFuture<'a, (ActionResult, StoredFiles)>;
 }
 
@@ -118,16 +131,20 @@ impl<U: PanelUser> RecordRun for ActionRun<'_, U> {
         Box::pin(self.action.authorize(self.user, record))
     }
 
-    fn throttle<'a>(&'a self, slug: &'a str, key: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(self.action.throttle(self.user, slug, key))
+    fn throttle<'a>(&'a self, slug: &'a str, key: &'a str, check: Option<&'a Precognition>) -> BoxFuture<'a, ()> {
+        Box::pin(self.action.throttle(self.user, slug, key, check))
     }
 
     fn replica(&self) -> Option<&Replica> {
         self.action.replica()
     }
 
-    fn replicated(&self, copy: SavedRecord) -> BoxFuture<'_, ActionResult> {
-        Box::pin(replicated(self.resource, copy))
+    fn field_access(&self) -> BoxFuture<'_, Arc<FieldAccess>> {
+        self.resource.schema().field_access(self.user)
+    }
+
+    fn replicated<'a>(&'a self, copy: SavedRecord, left: &'a [String]) -> BoxFuture<'a, ActionResult> {
+        Box::pin(replicated(self.resource, copy, left))
     }
 
     fn writer(&self) -> Box<dyn Writer + '_> {
@@ -162,14 +179,22 @@ impl<U: PanelUser> RecordRun for ActionRun<'_, U> {
         Box::pin(async move {
             let index = ResourcePage::<str>::Index.current_url::<U>(self.resource.identity().slug(), false)?;
             let trash = self.resource.writes().is_some_and(|writes| writes.has_soft_deletes());
-            DeleteAction::deleted::<U>(index, trash).await
+            Ok(DeleteAction::deleted(index, trash))
+        })
+    }
+
+    fn toast(&self, message: &'static str, title: Option<String>) -> BoxFuture<'_, Notification> {
+        Box::pin(async move {
+            let panel = crate::panel::current::<U>().await?;
+            let label = self.resource.identity().model_label();
+            Ok(Notification::about(panel.trans(message, &[("label", &label)]), title))
         })
     }
 
     fn run<'a>(
         &'a self,
         record: &'a mut ErasedRecord<'static>,
-        input: Map<String, Value>,
+        input: RunInput,
     ) -> BoxFuture<'a, (ActionResult, StoredFiles)> {
         Box::pin(self.action.run(self.user, record, input, self.uploads.as_ref()))
     }
@@ -182,7 +207,7 @@ pub fn run_action<'a, U: PanelUser>(
     engine: Box<dyn ResourceEngine + 'a>,
     run: ActionRun<'a, U>,
     key: &'a str,
-    input: Map<String, Value>,
+    input: RunInput,
     version: Option<&'a str>,
     database_transactions: bool,
 ) -> BoxFuture<'a, ActionResult> {
@@ -196,7 +221,7 @@ pub fn run_related_action<'a, U: PanelUser>(
     engine: Box<dyn ResourceEngine + 'a>,
     run: ActionRun<'a, U>,
     key: &'a str,
-    input: Map<String, Value>,
+    input: RunInput,
     version: Option<&'a str>,
     database_transactions: bool,
 ) -> BoxFuture<'a, ActionResult> {
@@ -207,33 +232,45 @@ async fn run_on_key(
     engine: &dyn ResourceEngine,
     run: &dyn RecordRun,
     key: &str,
-    input: Map<String, Value>,
+    input: RunInput,
     version: Option<&str>,
     database_transactions: bool,
 ) -> laravel::Result<ActionResult> {
     let trace = Trace::new(engine.slug(), run.name());
     let record = trace.query(find(engine, key)).await?;
     authorize(engine, run, trace, &record).await?;
-    run.throttle(run.declared_slug(), key).await?;
+    run.throttle(run.declared_slug(), key, input.check.as_ref()).await?;
     let Some(replica) = run.replica() else {
         return run_locked(engine, run, key, input, version, database_transactions).await;
     };
     // The copy is created as the create page creates a record, from the values of the record's edit page, with the
     // create's own transaction and `RecordCreated`.
     let edit = engine.edit_form();
-    let values = record_object(edit.model, edit.edit_record(&record)?)?;
-    let input = replica.input(values, &record);
     let writer = run.writer();
-    let write = Write::new(WriteKind::Replica, input, None);
-    let copy = boxed(|| store_copy(engine, &*writer, edit.form, write, Some((&record, replica)))).await?;
-    run.replicated(copy).await
+    let access = run.field_access().await?;
+    let (mut values, left) = boxed(|| copied_values(&edit, &*writer, &access, replica, &record)).await?;
+    // The save takes a path only from the record that holds it, which the copy isn't.
+    detach_files(edit.form, &mut values).await?;
+    let check = input.check;
+    let input = replica.input(values, &record);
+    let write = Write {
+        check,
+        ..Write::new(WriteKind::Replica, input, None)
+    };
+    let source = Copied {
+        record: &record,
+        replica,
+        access,
+    };
+    let copy = boxed(|| store_copy(engine, &*writer, edit.form, write, Some(source))).await?;
+    run.replicated(copy, &left).await
 }
 
 async fn run_on_related(
     engine: &dyn ResourceEngine,
     run: &dyn RecordRun,
     key: &str,
-    input: Map<String, Value>,
+    input: RunInput,
     version: Option<&str>,
     database_transactions: bool,
 ) -> laravel::Result<ActionResult> {
@@ -247,34 +284,62 @@ async fn run_on_related(
     if !deletes && !is_one_of(&[BuiltinActionName::Detach, BuiltinActionName::Dissociate]) {
         let record = trace.query(find(engine, key)).await?;
         authorize(engine, run, trace, &record).await?;
-        run.throttle(engine.slug(), key).await?;
+        run.throttle(engine.slug(), key, input.check.as_ref()).await?;
         return run_locked(engine, run, key, input, version, database_transactions).await;
     }
-    // A Precognition request is authorized as the run is, and stops before it writes.
-    if Precognition::current().is_some() {
+    let dissociates = is_one_of(&[BuiltinActionName::Dissociate]);
+    // A check is authorized as the run is, and stops before it writes.
+    if input.is_check() {
         let record = trace.query(find(engine, key)).await?;
+        refuse_other_spelling(engine, &record, key)?;
         trace.authorize(run.authorize(&record)).await?;
-        engine.authorize_unlink(name).await?;
-        Precognition::stop(Precognition::current().as_ref())?;
-    }
-    transaction(engine.model(), database_transactions, async || {
-        let mut record = find_locked(engine, key).await?.ok_or_else(|| laravel::abort(404))?;
-        trace.authorize(run.authorize(&record)).await?;
-        if deletes {
-            let written_by = run.writer().written_by();
-            let mut hooks = engine.delete(record, run.delete_write())?;
-            boxed(|| delete(Deleting::of(engine), written_by, &mut *hooks)).await?;
-            return Ok(ActionResult::none());
+        if dissociates {
+            refuse_locked(engine, &record).await?;
         }
-        let before = engine.model().copy(&record)?;
+    }
+    engine.authorize_unlink(name).await?;
+    if input.is_check() {
+        input.stop_check()?;
+    }
+    transaction(engine.source(), database_transactions, async || {
+        let mut record = find_locked(engine, key).await?.ok_or_else(|| laravel::abort(404))?;
+        refuse_other_spelling(engine, &record, key)?;
+        trace.authorize(run.authorize(&record)).await?;
+        if dissociates {
+            refuse_locked(engine, &record).await?;
+        }
+        if deletes {
+            let writer = run.writer();
+            let title = title_of(engine, &record)?;
+            let mut hooks = engine.delete(record, run.delete_write())?;
+            boxed(|| delete_in(engine, &*writer, &mut *hooks)).await?;
+            return Ok(ActionResult::notify(
+                run.toast("resources.notifications.deleted", title).await?,
+            ));
+        }
+        let before = engine.source().record().copy(&record)?;
         match engine.unlink(name, &mut record) {
             Some(unlink) => unlink.await?,
             None => return Err(laravel::abort(404)),
         }
         ran(engine, run, &before, &record).await?;
+        if is_one_of(&[BuiltinActionName::Detach]) {
+            let key = engine.source().record().key_of(&record)?;
+            engine.tell_detached(vec![key]).await?;
+        }
         Ok(ActionResult::none())
     })
     .await
+}
+
+// A key's type may read a text that isn't how the key is written, such as ` 7`. A program that sends both would run on
+// the record twice.
+fn refuse_other_spelling(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>, key: &str) -> laravel::Result<()> {
+    if engine.source().record().route_key_of(record)? == key {
+        Ok(())
+    } else {
+        Err(laravel::abort(404))
+    }
 }
 
 async fn authorize(
@@ -294,18 +359,18 @@ async fn run_locked(
     engine: &dyn ResourceEngine,
     run: &dyn RecordRun,
     key: &str,
-    mut input: Map<String, Value>,
+    mut input: RunInput,
     version: Option<&str>,
     database_transactions: bool,
 ) -> laravel::Result<ActionResult> {
     let trace = Trace::new(engine.slug(), run.name());
     // The selected records' keys reach the action only for the records in the scope.
     if let Some(field) = run.selected_records_field() {
-        let keys = selected_keys(engine, input.remove(field)).await?;
-        input.insert(field.to_owned(), Value::Array(keys));
+        let keys = selected_keys(engine, input.values.remove(field)).await?;
+        input.values.insert(field.to_owned(), Value::Array(keys));
     }
     let database_transactions = database_transactions && !run.leaves_transactions();
-    transaction(engine.model(), database_transactions, async || {
+    transaction(engine.source(), database_transactions, async || {
         let mut record = find_locked(engine, key).await?.ok_or_else(|| laravel::abort(404))?;
         authorize(engine, run, trace, &record).await?;
         if run.requires_version() || version.is_some() {
@@ -326,19 +391,31 @@ pub(crate) fn sent_keys(value: Option<Value>, limit: u64) -> laravel::Result<Vec
     }
 }
 
+// The selected records' keys reach the action only for the records that the source finds.
 async fn selected_keys(engine: &dyn ResourceEngine, value: Option<Value>) -> laravel::Result<Vec<Value>> {
     let keys = sent_keys(value, engine.table().selection_limit())?;
-    let model = engine.model();
-    let wanted: Vec<_> = keys.iter().filter_map(|key| model.decode_route_key(key)).collect();
-    let records = engine
-        .scoped()
-        .filter(model.route_key_column().is_in(wanted))
-        .get()
-        .await?;
+    let source = engine.source();
+    let facts = source.record();
+    let wanted: Vec<String> = keys.iter().filter_map(option_text).collect();
+    let records = source.find_all(&wanted).await?;
     records
         .iter(engine.slug())
-        .map(|record| model.attribute(&record, model.route_key))
+        .map(|record| facts.attribute(&record, facts.route_key))
         .collect()
+}
+
+// What the toast of a built-in says that it did to the record.
+fn done(action: &str) -> Option<&'static str> {
+    let is = |builtin: BuiltinActionName| builtin.as_str() == action;
+    if is(BuiltinActionName::Delete) {
+        Some("resources.notifications.deleted")
+    } else if is(BuiltinActionName::Restore) {
+        Some("resources.notifications.restored")
+    } else if is(BuiltinActionName::ForceDelete) {
+        Some("resources.notifications.force_deleted")
+    } else {
+        None
+    }
 }
 
 // The files that the run stored settle as a save's do.
@@ -346,17 +423,21 @@ fn run_record<'a>(
     engine: &'a dyn ResourceEngine,
     run: &'a dyn RecordRun,
     record: &'a mut ErasedRecord<'static>,
-    input: Map<String, Value>,
+    input: RunInput,
 ) -> BoxFuture<'a, ActionResult> {
     Box::pin(changes::collecting(async move {
-        let edit = engine.edit_form();
-        let before = edit.model.copy(record)?;
-        let (result, files) = match run.delete_write() {
+        let facts = engine.source().record();
+        let before = facts.copy(record)?;
+        let message = done(run.name());
+        let title = match message {
+            Some(_) => title_of(engine, record)?,
+            None => None,
+        };
+        let (mut result, files) = match run.delete_write() {
             Some(write) => {
-                Precognition::stop(Precognition::current().as_ref())?;
-                let deleting = Deleting::of(engine);
-                let mut hooks = engine.delete(edit.model.copy(record)?, Some(write))?;
-                delete(deleting, run.writer().written_by(), &mut *hooks).await?;
+                input.stop_check()?;
+                let mut hooks = engine.delete(facts.copy(record)?, Some(write))?;
+                delete_in(engine, &*run.writer(), &mut *hooks).await?;
                 (run.deleted().await?, StoredFiles::default())
             }
             None => run.run(record, input).await?,
@@ -364,6 +445,10 @@ fn run_record<'a>(
         // A download action's first request checked the run, which its link makes.
         if result.is_pending_download() {
             return Ok(result);
+        }
+        if let Some(message) = message {
+            let toast = run.toast(message, title).await?;
+            result = result.or_notify(|| toast);
         }
         let ran = ran(engine, run, &before, record).await;
         files.settle(&ran).await;
@@ -380,19 +465,22 @@ async fn ran(
     record: &ErasedRecord<'_>,
 ) -> laravel::Result<()> {
     let (panel, actor, origin) = run.writer().written_by()?;
-    let key = engine.model().key_of(record)?;
-    keep_version(engine.slug(), &key, || engine.reported_version(record))?;
-    dispatch_write(ActionRan {
-        panel,
-        resource: engine.slug().to_owned(),
-        key,
-        actor,
-        origin,
-        action: run.name().into(),
-        changes: engine.reported_changes(before, record)?,
-        action_changes: changes::reported(),
-    })
-    .await
+    let key = engine.source().record().key_of(record)?;
+    keep_version(engine.slug(), &key, || engine.reported_version(record)).await?;
+    let written = run.writer().written().of(engine.source().record().json(record)?);
+    written
+        .during(dispatch_write(ActionRan {
+            panel,
+            resource: engine.slug().to_owned(),
+            key,
+            title: engine.reported_title(record)?,
+            actor,
+            origin,
+            action: run.name().into(),
+            changes: engine.reported_changes(before, record)?,
+            action_changes: changes::reported(),
+        }))
+        .await
 }
 
 // A `BulkRun` as the engine reads it, whatever its user.
@@ -403,6 +491,8 @@ trait BulkRuns: Send + Sync {
 
     fn is_all_records(&self) -> bool;
 
+    fn is_download(&self) -> bool;
+
     fn leaves_transactions(&self) -> bool;
 
     fn outcome(&self, keys: &[String]) -> BulkOutcome;
@@ -410,6 +500,8 @@ trait BulkRuns: Send + Sync {
     fn time_budget(&self) -> BoxFuture<'_, TimeBudget>;
 
     fn written_by(&self) -> laravel::Result<(String, Value, Origin)>;
+
+    fn written(&self) -> Written;
 
     // Takes `record`, whose route key is `key`, once the action allows it: it waits for the run that takes the allowed
     // records together when `together` holds, and otherwise runs as `run_on` runs it, in a transaction of its own, while
@@ -453,6 +545,7 @@ struct Running<'a> {
     engine: &'a dyn ResourceEngine,
     trace: Trace<'a>,
     written_by: &'a (String, Value, Origin),
+    written: &'a Written,
 }
 
 impl Running<'_> {
@@ -460,20 +553,23 @@ impl Running<'_> {
     // version that the run left `record` at, inside its transaction, for an undoable run's undo.
     async fn ran(self, action: &str, before: &ErasedRecord<'_>, record: &ErasedRecord<'_>) -> laravel::Result<()> {
         let Self { engine, written_by, .. } = self;
-        let (slug, key) = (engine.slug(), engine.model().key_of(record)?);
+        let (slug, key) = (engine.slug(), engine.source().record().key_of(record)?);
         let (panel, actor, origin) = written_by.clone();
-        keep_version(slug, &key, || engine.reported_version(record))?;
-        dispatch_write(BulkActionRan {
-            panel,
-            resource: slug.to_owned(),
-            key,
-            actor,
-            origin,
-            action: action.to_owned(),
-            changes: engine.reported_changes(before, record)?,
-            action_changes: changes::reported(),
-        })
-        .await
+        keep_version(slug, &key, || engine.reported_version(record)).await?;
+        let written = self.written.clone().of(engine.source().record().json(record)?);
+        written
+            .during(dispatch_write(BulkActionRan {
+                panel,
+                resource: slug.to_owned(),
+                key,
+                title: engine.reported_title(record)?,
+                actor,
+                origin,
+                action: action.to_owned(),
+                changes: engine.reported_changes(before, record)?,
+                action_changes: changes::reported(),
+            }))
+            .await
     }
 }
 
@@ -491,8 +587,11 @@ impl<U: PanelUser> BulkRun<'_, U> {
         if let Some(rejected) = self.rejection(record).await? {
             return Ok(Some(rejected));
         }
-        let allowed = is_allowed(engine, self.name(), record).await?;
-        Ok((!allowed).then_some(RecordOutcome::Rejected(None)))
+        if !is_allowed(engine, self.name(), record).await? {
+            return Ok(Some(RecordOutcome::Rejected(None)));
+        }
+        let locked = dissociate_lock(engine, self.name(), record).await?;
+        Ok(locked.map(|reason| RecordOutcome::Rejected(Some(reason))))
     }
 
     async fn run_key(&self, running: Running<'_>, key: &str) -> laravel::Result<bool> {
@@ -512,7 +611,10 @@ impl<U: PanelUser> BulkRun<'_, U> {
             let current = engine.edit_form().version_beside(&record, sent).await?;
             self.check_version(key, current.as_ref()).await?;
         }
-        let before = engine.model().copy(&record)?;
+        if let Some(reason) = dissociate_lock(engine, self.name(), &record).await? {
+            return Err(Skip(reason).into());
+        }
+        let before = engine.source().record().copy(&record)?;
         let unlinked = match engine.unlink(self.name(), &mut record) {
             Some(unlink) => {
                 unlink.await?;
@@ -525,6 +627,19 @@ impl<U: PanelUser> BulkRun<'_, U> {
         }
         running.ran(self.name(), &before, &record).await?;
         Ok(true)
+    }
+}
+
+// Why `action` can't dissociate `record`, which writes the record's foreign key as an update does.
+async fn dissociate_lock(
+    engine: &dyn ResourceEngine,
+    action: &str,
+    record: &ErasedRecord<'_>,
+) -> laravel::Result<Option<String>> {
+    if action == BuiltinActionName::Dissociate.as_str() {
+        lock_reason(engine, record).await
+    } else {
+        Ok(None)
     }
 }
 
@@ -548,6 +663,10 @@ impl<U: PanelUser> BulkRuns for BulkRun<'_, U> {
         self.is_all_records()
     }
 
+    fn is_download(&self) -> bool {
+        self.is_download()
+    }
+
     fn leaves_transactions(&self) -> bool {
         self.leaves_transactions()
     }
@@ -564,6 +683,10 @@ impl<U: PanelUser> BulkRuns for BulkRun<'_, U> {
         written_by(self.user)
     }
 
+    fn written(&self) -> Written {
+        Written::by(self.user)
+    }
+
     fn attempt<'a>(
         &'a self,
         running: Running<'a>,
@@ -578,6 +701,13 @@ impl<U: PanelUser> BulkRuns for BulkRun<'_, U> {
                 return Ok(Attempt::Rejected(rejected));
             }
             if together {
+                if self.is_all_records() && self.requires_version() {
+                    let sent = self.sent_version(key);
+                    let current = running.engine.edit_form().version_beside(record, sent).await?;
+                    if let Err(stale) = self.check_version(key, current.as_ref()).await {
+                        return Ok(Attempt::Ran(Err(stale)));
+                    }
+                }
                 return Ok(Attempt::Held);
             }
             if budget.is_spent() {
@@ -585,8 +715,8 @@ impl<U: PanelUser> BulkRuns for BulkRun<'_, U> {
             }
             // A run that fails, such as a delete that a foreign key restricts, rolls its record back, so that the
             // outcome still tells what the others did.
-            let model = running.engine.model();
-            let ran = transaction(model, database_transactions, async || self.run_key(running, key).await).await;
+            let source = running.engine.source();
+            let ran = transaction(source, database_transactions, async || self.run_key(running, key).await).await;
             Ok(Attempt::Ran(ran))
         })
     }
@@ -619,9 +749,13 @@ impl<U: PanelUser> BulkRuns for BulkRun<'_, U> {
                         continue;
                     }
                 }
-                before.push(engine.model().copy(&record)?);
+                before.push(engine.source().record().copy(&record)?);
                 records.push(record);
                 ran_on.push(key.clone());
+            }
+            // One left the user's reach since the first look, so the file has none.
+            if self.is_download() && records.len() < keys.len() {
+                return Ok((Vec::new(), ActionResult::none()));
             }
             let result = trace.write(self.run_all(&mut records)).await?;
             for (before, record) in before.iter().zip(&records) {
@@ -641,14 +775,15 @@ pub struct Selected<'a> {
     /// The rows' versions as the list showed them, by route key.
     pub versions: BTreeMap<String, String>,
     /// The input of the action's modal.
-    pub input: Map<String, Value>,
+    pub input: RunInput,
 }
 
 /// Runs `action` for `user` on the records that `selected` names, loading them a hundred at a time,
 /// once its input passes the action's modal. Each record gets its own transaction, which
 /// `database_transactions` turns off, unless the run is atomic or takes the records together. A run
 /// during the request stops between two records once it has spent its time, and the outcome tells what
-/// it didn't get to.
+/// it didn't get to. A download's run, outside its link, only tells which records the file would take,
+/// with the [pending download](ActionResult::is_pending_download) that the link runs with.
 pub fn run_bulk<'a, U: PanelUser>(
     engine: Box<dyn ResourceEngine + 'a>,
     user: &'a U,
@@ -658,9 +793,15 @@ pub fn run_bulk<'a, U: PanelUser>(
 ) -> BoxFuture<'a, BulkOutcome> {
     Box::pin(async move {
         let Selected { keys, versions, input } = selected;
-        action.throttle(user, engine.slug()).await?;
+        action.throttle(user, engine.slug(), input.check.as_ref()).await?;
+        let names_viewed = input.names_viewed;
+        let pending = (action.is_download() && !is_downloading()).then(|| input.values.clone());
         let run = action.prepare(user, input).await?.versions(versions);
-        run_on_keys(&*engine, &run, keys, database_transactions).await
+        let mut outcome = run_on_keys(&*engine, &run, keys, database_transactions, names_viewed).await?;
+        if let Some(input) = pending {
+            outcome.result = Some(ActionResult::pending_download(action.kept(input)));
+        }
+        Ok(outcome)
     })
 }
 
@@ -673,16 +814,12 @@ pub fn check_bulk<'a, U: PanelUser>(
     keys: &'a [String],
 ) -> BoxFuture<'a, BulkCheck> {
     Box::pin(async move {
-        let (slug, model) = (engine.slug(), engine.model());
+        let (slug, source) = (engine.slug(), engine.source());
+        engine.authorize_unlink(action.name()).await?;
         let ability = engine.run_ability(action.name());
         let mut accesses = HashMap::new();
         for chunk in keys.chunks(BULK_CHUNK) {
-            let wanted = model.parse_route_keys(chunk);
-            let records = engine
-                .scoped()
-                .filter(model.route_key_column().is_in(wanted))
-                .get()
-                .await?;
+            let records = source.find_all(chunk).await?;
             for record in records.iter(slug) {
                 let mut access = action.record_access(user, &record).await?;
                 if let (Some(granted), Some(ability)) = (&access, ability)
@@ -690,7 +827,12 @@ pub fn check_bulk<'a, U: PanelUser>(
                 {
                     access = Some(engine.allows(&record, ability).await?);
                 }
-                accesses.insert(model.route_key_of(&record)?, access);
+                if access.as_ref().is_some_and(Access::allowed)
+                    && let Some(reason) = dissociate_lock(&*engine, action.name(), &record).await?
+                {
+                    access = Some(Access::deny(reason));
+                }
+                accesses.insert(source.record().route_key_of(&record)?, access);
             }
         }
         Ok(BulkCheck::new(keys, accesses))
@@ -702,22 +844,33 @@ fn run_on_keys<'a>(
     run: &'a dyn BulkRuns,
     keys: &'a [String],
     database_transactions: bool,
+    names_viewed: bool,
 ) -> BoxFuture<'a, BulkOutcome> {
     Box::pin(async move {
-        let (slug, model) = (engine.slug(), engine.model());
+        let (slug, source) = (engine.slug(), engine.source());
         let trace = Trace::new(slug, run.name());
+        if run.is_atomic() && source.connection()?.is_none() {
+            return Err(laravel::Error::msg(format!(
+                "the resource `{slug}` can't run the atomic bulk action `{}`: its records have no transaction to \
+                 write every record or none in",
+                run.name()
+            )));
+        }
+        engine.authorize_unlink(run.name()).await?;
         let mut outcome = run.outcome(keys);
         // An atomic run and a collection's run take the records that the action allows together, in one transaction,
         // once the selection is read.
         let together = run.is_atomic() || run.is_all_records();
         let database_transactions = database_transactions && !run.leaves_transactions();
-        let mut allowed = Vec::new();
+        let (mut allowed, mut detached) = (Vec::new(), Vec::new());
+        let detaches = run.name() == BuiltinActionName::Detach.as_str();
         let budget = run.time_budget().await?;
         let written_by = &run.written_by()?;
         let running = Running {
             engine,
             trace,
             written_by,
+            written: &run.written(),
         };
         for (index, chunk) in keys.chunks(BULK_CHUNK).enumerate() {
             if !together && budget.is_spent() {
@@ -726,32 +879,95 @@ fn run_on_keys<'a>(
                 }
                 break;
             }
-            let wanted = model.parse_route_keys(chunk);
-            let records = trace
-                .query(engine.scoped().filter(model.route_key_column().is_in(wanted)).get())
-                .await?;
-            for record in records.iter(slug) {
-                let key = model.route_key_of(&record)?;
-                let title = title_of(engine, &record)?;
-                match run
-                    .attempt(running, &record, &key, &budget, database_transactions, together)
-                    .await?
-                {
-                    Attempt::Rejected(rejected) => outcome.set(&key, title, rejected),
-                    Attempt::Held => {
-                        outcome.set(&key, title, RecordOutcome::NotAttempted(None));
-                        allowed.push(key);
+            let records = match trace.query(source.find_all(chunk)).await {
+                Ok(records) => records,
+                // The records of the chunks before are written, so the user learns of them.
+                Err(error) if !together && index > 0 => {
+                    laravel::report(error);
+                    for key in &keys[index * BULK_CHUNK..] {
+                        outcome.set(key, None, RecordOutcome::NotAttempted(None));
                     }
-                    Attempt::NotAttempted => outcome.set(&key, title, budget.not_attempted()),
-                    Attempt::Ran(ran) => outcome.record(&key, title, ran),
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            let mut found = Vec::new();
+            for record in records.iter(slug) {
+                let key = source.record().route_key_of(&record)?;
+                // Another spelling of a key, which its type also reads, stays rejected.
+                if chunk.contains(&key) {
+                    found.push((key, record));
                 }
             }
+            found.sort_by_key(|(key, _)| chunk.iter().position(|selected| selected == key));
+            for (key, record) in found {
+                if !together {
+                    queued::record_started(&key).await;
+                }
+                let title = match named(engine, &record, names_viewed).await {
+                    Ok(title) => title,
+                    Err(error) if together => return Err(error),
+                    Err(error) => {
+                        laravel::report(error);
+                        outcome.set(&key, None, RecordOutcome::Failed(None));
+                        queued::record_ended(&outcome, &key);
+                        continue;
+                    }
+                };
+                match run
+                    .attempt(running, &record, &key, &budget, database_transactions, together)
+                    .await
+                {
+                    Err(error) if together => return Err(error),
+                    Err(error) => {
+                        laravel::report(error);
+                        outcome.set(&key, title, RecordOutcome::Failed(None));
+                    }
+                    Ok(Attempt::Rejected(rejected)) => outcome.set(&key, title, rejected),
+                    Ok(Attempt::Held) => {
+                        outcome.set(&key, title, RecordOutcome::NotAttempted(None));
+                        allowed.push(key.clone());
+                    }
+                    Ok(Attempt::NotAttempted) => outcome.set(&key, title, budget.not_attempted()),
+                    Ok(Attempt::Ran(ran)) => {
+                        if detaches && matches!(ran, Ok(true)) {
+                            detached.push(source.record().key_of(&record)?);
+                        }
+                        outcome.record(&key, title, ran);
+                    }
+                }
+                if !together {
+                    queued::record_ended(&outcome, &key);
+                }
+            }
+        }
+        if !detached.is_empty()
+            && let Err(error) = engine.tell_detached(detached).await
+        {
+            // The records are detached already, so a log that fails is no failure of the run.
+            laravel::report(error);
         }
         if allowed.is_empty() {
             return Ok(outcome);
         }
+        if run.is_download() {
+            if !is_downloading() {
+                for key in &allowed {
+                    outcome.set(key, None, RecordOutcome::Succeeded);
+                }
+                return Ok(outcome);
+            }
+            // The toast of the click named the records of the file, so it has all of them or none.
+            if allowed.len() < keys.len() {
+                return Ok(outcome);
+            }
+        }
+        queued::records_started();
         if run.is_all_records() {
+            // A file streams once the transaction would be over.
+            let database_transactions = database_transactions && !run.is_download();
             run_all(running, run, &allowed, database_transactions, &mut outcome).await;
+            queued::records_ended(&outcome).await;
             return Ok(outcome);
         }
         // Each record of an atomic run writes in a savepoint of the run's transaction, so that a `Skip` rolls back its
@@ -759,9 +975,9 @@ fn run_on_keys<'a>(
         // others not attempted. The run promises that, so it takes its transaction even where the resource's writes run
         // without one.
         let mut failed = None;
-        let ran = transaction(model, true, async || {
+        let ran = transaction(source, true, async || {
             for key in &allowed {
-                match transaction(model, true, async || run.run_on(running, key).await).await {
+                match transaction(source, true, async || run.run_on(running, key).await).await {
                     Err(error) if !error.is::<Skip>() => {
                         failed = Some(key.clone());
                         return Err(error);
@@ -775,6 +991,7 @@ fn run_on_keys<'a>(
         if let Err(error) = ran {
             outcome.roll_back(&allowed, failed.as_deref(), &error);
         }
+        queued::records_ended(&outcome).await;
         Ok(outcome)
     })
 }
@@ -786,8 +1003,7 @@ async fn run_all(
     database_transactions: bool,
     outcome: &mut BulkOutcome,
 ) {
-    let model = running.engine.model();
-    let ran = transaction(model, database_transactions, async || {
+    let ran = transaction(running.engine.source(), database_transactions, async || {
         run.run_together(running, allowed).await
     })
     .await;
@@ -803,16 +1019,27 @@ async fn run_all(
     }
 }
 
-// The title that the outcome names `record` by: the one that the resource's `record_title` gives it, or else the value
-// of the column that titles the records, as text.
-fn title_of(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>) -> laravel::Result<Option<String>> {
+async fn named(
+    engine: &dyn ResourceEngine,
+    record: &ErasedRecord<'_>,
+    names_viewed: bool,
+) -> laravel::Result<Option<String>> {
+    if names_viewed && !engine.allows(record, RecordAbility::View).await?.allowed() {
+        return Ok(None);
+    }
+    title_of(engine, record)
+}
+
+// The title that the outcome and the toasts name `record` by: the one that the resource's `record_title` gives it, or
+// else the value of the column that titles the records, as text.
+pub(super) fn title_of(engine: &dyn ResourceEngine, record: &ErasedRecord<'_>) -> laravel::Result<Option<String>> {
     if let Some(title) = engine.own_title(record)? {
         return Ok(Some(title));
     }
     let Some(name) = engine.title_attribute() else {
         return Ok(None);
     };
-    Ok(match engine.model().attribute(record, name)? {
+    Ok(match engine.source().record().attribute(record, name)? {
         Value::Null => None,
         Value::String(title) => Some(title),
         title => Some(title.to_string()),

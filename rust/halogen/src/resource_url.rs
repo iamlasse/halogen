@@ -35,6 +35,7 @@ pub fn current_url<U: PanelUser, K: RouteParam + ?Sized>(
 /// `PostResource::url(ResourcePage::Edit(&post.id))` links to a post's edit page in the panel
 /// [`Admin`](crate::Admin), `PostResource::url_in::<Write>(..)` to one in the panel `Write`, and a key
 /// of another type doesn't compile.
+#[non_exhaustive]
 pub enum ResourcePage<'a, K: ?Sized + 'a> {
     /// The list.
     Index,
@@ -87,24 +88,6 @@ impl<'a, K: ?Sized> ResourcePage<'a, K> {
             Self::Index | Self::Create => None,
             Self::Edit(record) | Self::View(record) => Some(record),
         }
-    }
-
-    /// The same page of the record that `map` gives from this page's record, or the error that it
-    /// returns.
-    ///
-    /// # Errors
-    ///
-    /// Fails as `map` fails.
-    pub fn try_map<'b, T: ?Sized>(
-        self,
-        map: impl FnOnce(&'a K) -> laravel::Result<&'b T>,
-    ) -> laravel::Result<ResourcePage<'b, T>> {
-        Ok(match self {
-            Self::Index => ResourcePage::Index,
-            Self::Create => ResourcePage::Create,
-            Self::Edit(record) => ResourcePage::Edit(map(record)?),
-            Self::View(record) => ResourcePage::View(map(record)?),
-        })
     }
 
     pub(crate) fn by_route_key<'k>(
@@ -212,6 +195,7 @@ impl<K: RouteParam + ?Sized> ResourcePage<'_, K> {
 /// Where a resource's create or edit page goes once it saves, for every resource of a panel (see
 /// [`Panel::resource_create_page_redirect`](crate::Panel::resource_create_page_redirect)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RedirectPage {
     /// The list.
     Index,

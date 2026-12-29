@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use laravel::cookie::EncryptCookies;
 use laravel::head::{Head, Robots};
-use laravel::http::middleware::{LimitBody, LimitUploads, Throttle, ValidateSignature};
+use laravel::http::middleware::{LimitBody, LimitUploads, PreventStaleDatabaseReads, Throttle, ValidateSignature};
 use laravel::http::{Method, MiddlewareGroup};
 use laravel::inertia;
 use laravel::prelude::*;
@@ -18,22 +18,24 @@ use crate::cluster::InCluster;
 use crate::collaboration;
 use crate::custom::CustomPage;
 use crate::dashboard::Dashboard;
+use crate::file_details::{PDF_PATH, show_pdf};
 use crate::http::handlers::modal_forms::transfer_options::{self, Exports, Imports};
+use crate::http::handlers::option_forms::{Host, hosts};
 use crate::http::handlers::{
-    access_tokens, action_runs, activity, ai_clients, app_authentication, assets, auth, authorization_server,
-    bulk_action_runs, column_updates, dashboard, database_notifications, discussions, email_authentication,
-    email_authentication_codes, exports, field_options, filter_options, form_action_runs, form_states, global_search,
-    imports, locales, manifest, modal_forms, multi_factor_challenge, multi_factor_provider_actions,
-    multi_factor_set_up, oauth_clients, oauth_consents, oauth_tokens, page_action_runs, pages, password_confirmations,
-    passwords, protected_resource, recovery_codes, relation_managers, relation_pages, reorderings,
-    resource_action_runs, resources, saved_views, select_tables, tenant_menu_actions, undo, uploads, user_menu_actions,
+    access_tokens, action_runs, activity, activity_restores, ai_clients, app_authentication, assets, auth,
+    authorization_server, bulk_action_runs, column_updates, dashboard, dashboard_layouts, database_notifications,
+    devices, discussions, email_authentication, email_authentication_codes, exports, field_options, filter_options,
+    form_action_runs, form_states, global_search, idle, imports, locales, manifest, modal_forms,
+    multi_factor_challenge, multi_factor_provider_actions, multi_factor_set_up, oauth_clients, oauth_consents,
+    oauth_tokens, option_forms, page_action_runs, pages, password_confirmations, passwords, protected_resource,
+    recovery_codes, relation_managers, relation_pages, reorderings, resource_action_runs, resources, saved_views,
+    select_tables, tenant_menu_actions, undo, uploads, user_menu_actions,
 };
 use crate::http::middleware::{
-    AllowGuests, AllowRequiredSetUp, Authenticate, COOKIE, EnsureMultiFactorAuthenticationIsEnabled, HandleAppearance,
-    HandleInertiaRequests, IdentifyTenant, PageExpired, PreventRequestsDuringMaintenance, ReadSession,
-    RecordRememberedLogin, RedirectIfAuthenticated, RenderMaintenance, ReportMaintenance, RequireMultiFactorChallenge,
-    RequirePasswordConfirmation, RequireRecentConfirmation, RequireTenantSubscription, RequireVerifiedEmail,
-    SCHEME_COOKIE, SET_UP_PATH, SessionEnded, SessionLoaded, SetLocale, ShareNavigation, WriteSession, compression,
+    AccountGates, AllowGuests, AllowRequiredSetUp, Authenticate, COOKIE, HandleInertiaRequests, IdentifyTenant,
+    PageResponse, PreventRequestsDuringMaintenance, ReadSession, RedirectIfAuthenticated, ReportMaintenance,
+    RequestContext, RequireRecentConfirmation, RequireTenantSubscription, SCHEME_COOKIE, SET_UP_PATH, SessionEnded,
+    SessionLoaded, WriteSession, compression,
 };
 use crate::http::precognition::{self, HandlePrecognitiveRequests};
 use crate::import::{Importer, MAX_BYTES};
@@ -47,9 +49,9 @@ use crate::{Panel, Renderer, csp};
 use crate::{PanelId, PanelUser};
 
 // A fixed segment beats a resource's or a page's `/{slug}` for the methods that it takes, so a slug among them would
-// lose those pages to the panel's route. `assistant` and `screens` are the assistant's, whose routes come in a patch,
-// which can't take a slug that a resource may have.
-pub(crate) const PANEL_SEGMENTS: [&str; 26] = [
+// lose those pages to the panel's route. `layout` is the home dashboard's. `assistant` and `screens` are the
+// assistant's, whose routes come in a patch, which can't take a slug that a resource may have.
+pub(crate) const PANEL_SEGMENTS: [&str; 30] = [
     "api",
     "logout",
     "auth",
@@ -60,6 +62,8 @@ pub(crate) const PANEL_SEGMENTS: [&str; 26] = [
     "password",
     "confirm-password",
     "database-notifications",
+    "devices",
+    "idle",
     "multi-factor-authentication",
     "queued-runs",
     "global-search",
@@ -76,14 +80,17 @@ pub(crate) const PANEL_SEGMENTS: [&str; 26] = [
     "ready",
     "assistant",
     "screens",
+    "saved-views",
+    "layout",
 ];
 
 // No page of a record may take one of them.
-pub(crate) const RECORD_SEGMENTS: [&str; 11] = [
+pub(crate) const RECORD_SEGMENTS: [&str; 13] = [
     "edit",
     "action-modal",
     "expansion",
     "record-view",
+    "peek",
     "columns",
     "fields",
     "actions",
@@ -91,11 +98,13 @@ pub(crate) const RECORD_SEGMENTS: [&str; 11] = [
     "discussion",
     "access-tokens",
     "ai-clients",
+    "activity",
 ];
 
 // Whether no page of a record, nested resource or lens may take `segment`: one of the record's own routes, `create`,
 // which a nested resource's create page answers beside its parent's record, or `action-downloads`, which the Go
-// edition's download links hold under a record, so that a slug that boots in one edition boots in the other.
+// implementation's download links hold under a record, so that a slug that boots in one implementation boots in
+// the other.
 pub(crate) fn is_record_segment(segment: &str) -> bool {
     RECORD_SEGMENTS.contains(&segment) || ["create", "action-downloads"].contains(&segment)
 }
@@ -112,18 +121,23 @@ pub(crate) const TENANT_ROOT_SEGMENTS: [&str; 6] = [
 
 // The routes of the features that the panel's builder turns on, which it keeps until the panel routes,
 // and the pages that a module outside `http` links to.
+pub(crate) use crate::http::handlers::account_deletions::routes as account_deletion;
 pub(crate) use crate::http::handlers::activity::index as activity_page;
-pub(crate) use crate::http::handlers::auth::routes as login;
+pub(crate) use crate::http::handlers::auth::{page_routes as login_page, routes as login};
 pub(crate) use crate::http::handlers::email_changes::{
     links as email_change_links, revert_routes as email_change_revert, verify_routes as email_change_verify,
 };
 pub(crate) use crate::http::handlers::impersonations::{
-    link as impersonation_link, start_routes as impersonation_start, stop_routes as impersonation_stop,
+    impersonator, link as impersonation_link, start_routes as impersonation_start, stop_routes as impersonation_stop,
 };
+#[cfg(feature = "passkeys")]
+pub(crate) use crate::http::handlers::passkey_logins::routes as passkey_login;
 pub(crate) use crate::http::handlers::password_resets::routes as password_reset;
 pub(crate) use crate::http::handlers::registrations::routes as registration;
 pub(crate) use crate::http::handlers::social_logins::routes as social_login;
-pub(crate) use crate::http::handlers::verification::Verification;
+pub(crate) use crate::http::handlers::verification::{
+    Verification, VerifyPage, VerifyPages, verify_page, verify_page_route,
+};
 
 pub(crate) fn dashboard_routes<D: Dashboard, I: PanelId>(route: &mut Router, path: &str, is_home: bool) {
     if !is_home {
@@ -135,7 +149,22 @@ pub(crate) fn dashboard_routes<D: Dashboard, I: PanelId>(route: &mut Router, pat
     route
         .post(&format!("{path}/actions/{{action}}"), page_action_runs::store::<D, I>)
         .middleware(HandlePrecognitiveRequests);
+    page_download_route::<D, I>(route, path);
     page_modal_routes::<D, I>(route, path);
+}
+
+pub(crate) fn dashboard_layout_routes<D: Dashboard, I: PanelId>(route: &mut Router, path: &str) {
+    route.put(&format!("{path}/layout"), dashboard_layouts::update::<D, I>);
+    route.delete(&format!("{path}/layout"), dashboard_layouts::destroy::<D, I>);
+}
+
+fn page_download_route<P: PanelPage, I: PanelId>(route: &mut Router, path: &str) {
+    route
+        .get(
+            &format!("{path}/actions/downloads/{{token}}"),
+            page_action_runs::downloads::show::<P, I>,
+        )
+        .middleware(ValidateSignature);
 }
 
 fn page_modal_routes<P: PanelPage, I: PanelId>(route: &mut Router, path: &str) {
@@ -164,6 +193,7 @@ pub(crate) fn schema_page_routes<P: Page, I: PanelId>(route: &mut Router, path: 
     route
         .post(&format!("{path}/actions/{{action}}"), page_action_runs::store::<P, I>)
         .middleware(HandlePrecognitiveRequests);
+    page_download_route::<P, I>(route, path);
     page_modal_routes::<P, I>(route, path);
     if P::HAS_SUBMIT {
         route.post(
@@ -190,6 +220,7 @@ pub(crate) fn custom_page_routes<P: CustomPage, I: PanelId>(route: &mut Router, 
     route
         .post(&format!("{path}/actions/{{action}}"), page_action_runs::store::<P, I>)
         .middleware(HandlePrecognitiveRequests);
+    page_download_route::<P, I>(route, path);
     if has_handlers {
         route.post(&format!("{path}/{{handler}}"), crate::custom::handle::<P, I>);
     }
@@ -218,9 +249,59 @@ pub(crate) fn routes<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel
     }
 }
 
+#[cfg(feature = "passkeys")]
+pub(crate) const PASSKEY_ENDPOINTS_PATH: &str = "/.well-known/passkey-endpoints";
+
+// A password manager asks for it without the user's cookies, at the root of the panel's host.
+#[cfg(feature = "passkeys")]
+pub(crate) fn passkey_endpoints<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
+    use crate::http::handlers::passkey_logins::endpoints;
+    let endpoints = |route: &mut Router| {
+        route
+            .get(PASSKEY_ENDPOINTS_PATH, endpoints::<U, I>)
+            .middleware(Throttle::per_minute(60).bucket("halogen.passkey-endpoints"));
+    };
+    match &panel.domain {
+        Some(domain) => route.domain(domain).group(endpoints),
+        None => endpoints(route),
+    }
+}
+
+// The panel lets the user, or a guest, in, then its `auth_middleware` and `gates` run. Without `auth_middleware`
+// between them, the gates let the user in themselves, which saves a middleware's stack.
+fn admitted<U: PanelUser, I: PanelId>(
+    panel: &Panel<U, I>,
+    gates: Option<AccountGates<U, I>>,
+    guests: bool,
+) -> MiddlewareGroup {
+    let middleware = panel.http.auth_middleware.clone();
+    match (gates, middleware) {
+        (Some(gates), None) if guests => MiddlewareGroup::new().with(gates.admitting_guests()),
+        (Some(gates), None) => MiddlewareGroup::new().with(gates.admitting_members()),
+        (gates, middleware) => {
+            let group = if guests {
+                MiddlewareGroup::new().with(AllowGuests(Authenticate(panel.clone())))
+            } else {
+                MiddlewareGroup::new().with(Authenticate(panel.clone()))
+            };
+            let group = match middleware {
+                Some(middleware) => group.with(middleware),
+                None => group,
+            };
+            match gates {
+                Some(gates) => group.with(gates),
+                None => group,
+            }
+        }
+    }
+}
+
 fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
     // Outside every middleware that answers on its own, so that the maintenance page, a 419 and a 423 carry it too.
-    let csp = csp::SendContentSecurityPolicy(Arc::clone(&panel.http.content_security_policy), panel.path.clone());
+    let csp = csp::SendContentSecurityPolicy(
+        Arc::clone(&panel.http.content_security_policy),
+        panel.url_prefix().to_owned().into(),
+    );
     let web = MiddlewareGroup::new()
         .with(compression())
         .with(csp)
@@ -231,15 +312,12 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
         .with(WriteSession(panel.http.session_lock))
         .with(ReadSession)
         .with(StartSession)
-        .with(SessionLoaded::<U>::new())
+        .with(PreventStaleDatabaseReads::default())
+        .with(SessionLoaded(panel.erased()))
         .with(SessionEnded::<U>::new())
-        .with(SetLocale(panel.clone()))
-        .with(RecordRememberedLogin(panel.clone()))
-        .with(HandleAppearance(panel.branding.theme))
+        .with(RequestContext(panel.clone()))
         .with(inertia::middleware(HandleInertiaRequests::new(panel.clone())))
-        .with(ShareNavigation(panel.clone()))
-        .with(RenderMaintenance(panel.clone()))
-        .with(PageExpired(panel.clone()))
+        .with(PageResponse(panel.clone()))
         .with(panel.http.middleware.clone())
         // Only the uploads and the imports take a file, and each route sets its own limit, so that a multipart body
         // elsewhere is no larger than the text that `LimitBody` allows.
@@ -249,25 +327,36 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
         .title_template(format!("%s · {}", panel.brand()))
         .robots([Robots::NoIndex, Robots::NoFollow]);
     let (login, authenticate, guest) = (
-        panel.auth.login,
-        MiddlewareGroup::new()
-            .with(Authenticate(panel.clone()))
-            .with(panel.http.auth_middleware.clone()),
+        panel.auth.login.map(|routes| {
+            if panel.auth.password_login {
+                routes
+            } else {
+                login_page::<U, I>
+            }
+        }),
+        admitted(panel, None, false),
         RedirectIfAuthenticated(panel.clone()),
     );
     let pages = panel.pages.clone();
-    let (password_reset, verification, has_profile) = (
+    let (password_reset, verification, changes_password) = (
         panel.auth.password_reset,
         panel.auth.verification,
-        panel.auth.profile.is_some(),
+        panel.auth.profile.is_some() && panel.auth.password_login,
     );
+    let logs_out_devices = changes_password && panel.auth.devices;
     let (registration, email_change, impersonation) = (
         panel.auth.registration,
         panel.auth.email_change,
         panel.auth.impersonation,
     );
     let social_login = panel.auth.social_login.as_ref().map(|social| social.routes);
-    let slugs = panel.auth.slugs.clone();
+    let passkey_login = panel.auth.passkey_login;
+    let account_deletion = panel
+        .auth
+        .account_deletion
+        .as_ref()
+        .zip(panel.auth.profile)
+        .map(|(deletion, profile)| (deletion.routes, profile.page));
     let has_database_notifications = panel.notifications.database.is_some();
     let has_servers = panel.ai.mcp.is_some() || panel.ai.api.is_some();
     let has_oauth = has_servers && panel.ai.oauth.is_some();
@@ -277,6 +366,7 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
         has_registration: has_oauth && panel.ai.has_registration,
     };
     let has_saved_views = panel.features.saved_views.is_some();
+    let has_dashboard_layouts = panel.features.dashboard_layouts.is_some();
     let has_assistant = panel.ai.assistant.is_some();
     let has_screens = has_assistant && panel.ai.screens.is_some();
     let has_locales = !panel.localization.translator.offered().is_empty();
@@ -299,11 +389,7 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
     // A session that logged in elsewhere meets the challenge before the panel's pages, and a user whom the panel
     // requires a second factor of sets one up first. The challenge, the set-up and the logout are exempt from the
     // gates that lead to them, so that no user is sent in a loop.
-    let challenged = authenticate
-        .clone()
-        .with(RequireVerifiedEmail(panel.clone()))
-        .with(RequireMultiFactorChallenge(panel.clone()))
-        .with(RequirePasswordConfirmation(panel.clone()));
+    let challenged = admitted(panel, Some(AccountGates::without_set_up(panel.clone())), false);
     // Every change of a user's second factors asks for a recent confirmation.
     let required_set_up = MiddlewareGroup::new().with(AllowRequiredSetUp(panel.clone()));
     let confirmed = required_set_up.clone().with(RequireRecentConfirmation(panel.clone()));
@@ -311,20 +397,11 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
         confirmed,
         required_set_up,
     };
-    let gates = MiddlewareGroup::new()
-        .with(RequireVerifiedEmail(panel.clone()))
-        .with(RequireMultiFactorChallenge(panel.clone()))
-        .with(EnsureMultiFactorAuthenticationIsEnabled(panel.clone()))
-        .with(RequirePasswordConfirmation(panel.clone()));
-    let panel_routes = authenticate.clone().with(gates.clone());
+    let panel_routes = admitted(panel, Some(AccountGates::new(panel.clone())), false);
     // A panel with guest access opens its resources' lists and View pages to guests, whom the gates let
     // through, and whom each page authorizes under the resource's policy.
-    let guest_routes = (panel.auth.guest_access && !panel.tenancy.is_enabled()).then(|| {
-        MiddlewareGroup::new()
-            .with(AllowGuests(Authenticate(panel.clone())))
-            .with(panel.http.auth_middleware.clone())
-            .with(gates)
-    });
+    let guest_routes = (panel.auth.guest_access && !panel.tenancy.is_enabled())
+        .then(|| admitted(panel, Some(AccountGates::new(panel.clone())), true));
     let tenancy = panel.tenancy.is_enabled().then(|| TenantRoutes {
         path: panel.tenancy.route_path(),
         domain: panel.tenancy.domain.as_deref().map(str::to_owned),
@@ -369,23 +446,22 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
     let import_uploads = LimitUploads::bytes(usize::try_from(import_uploads).unwrap_or(usize::MAX));
 
     if panel.ai.mcp.is_some() {
-        mcp_routes::<U, I>(route, &panel.path);
+        mcp_routes::<U, I>(route, panel.url_prefix());
         tenant_mcp_route::<U, I>(route, panel);
     }
     if ai.has_oauth {
-        oauth_routes::<U, I>(route, &panel.path, ai);
+        oauth_routes::<U, I>(route, panel.url_prefix(), ai);
     }
     crate::api::routes::routes::<U, I>(route, panel);
 
     // A probe has no session, and only learns whether the checks pass and the panel isn't down.
-    if panel.http.has_readiness_route {
+    if panel.http.readiness.is_some() {
         route
-            .get(&format!("{}/ready", panel.path), crate::console::doctor::ready::<U, I>)
-            .middleware(
-                MiddlewareGroup::new()
-                    .with(Throttle::per_minute(6).bucket("halogen.ready"))
-                    .with(ReportMaintenance),
-            );
+            .get(
+                &format!("{}/ready", panel.url_prefix()),
+                crate::console::doctor::readiness::ready::<U, I>,
+            )
+            .middleware(MiddlewareGroup::new().with(ReportMaintenance));
     }
 
     // A panel without pages serves its MCP server, its API and its probe alone.
@@ -393,22 +469,29 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
         return;
     }
 
-    // The messages are the same for everyone, so the route has no session and none of its cookies. A tenant's page asks
-    // for them on the host that it answers on.
-    let catalog = |route: &mut Router| {
+    // The messages are the same for everyone, and a PDF's URL holds its own authorization, so the routes have no session
+    // and none of its cookies. A tenant's page asks for them on the host that it answers on.
+    let sessionless = |route: &mut Router| {
+        route.get(&format!("{}{PDF_PATH}", panel.url_prefix()), show_pdf);
         route
-            .get(&format!("{}/lang/{{file}}", panel.path), assets::catalog::<U, I>)
+            .get(
+                &format!("{}/lang/{{file}}", panel.url_prefix()),
+                assets::catalog::<U, I>,
+            )
             .middleware(compression());
     };
-    catalog(route);
+    sessionless(route);
     if let Some(domain) = &panel.tenancy.domain {
-        route.domain(domain).group(catalog);
+        route.domain(domain).group(sessionless);
     }
 
     // Browsers send the reports without the page's cookies or CSRF token, so the route has no session.
     if panel.http.content_security_policy.reports_to_panel() {
         route
-            .post(&format!("{}{}", panel.path, csp::REPORTS_PATH), csp::store_report)
+            .post(
+                &format!("{}{}", panel.url_prefix(), csp::REPORTS_PATH),
+                csp::store_report,
+            )
             .middleware(
                 MiddlewareGroup::new()
                     .with(Throttle::per_minute(60).bucket("halogen.csp-reports"))
@@ -436,8 +519,11 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                     }
                 });
                 route.middleware(guest).group(|route| {
-                    for routes in [login, password_reset, registration].into_iter().flatten() {
-                        routes(route, &slugs);
+                    for routes in [login, passkey_login, password_reset, registration]
+                        .into_iter()
+                        .flatten()
+                    {
+                        routes(route);
                     }
                     if let Some(routes) = social_login {
                         routes(route);
@@ -457,6 +543,7 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                 route
                     .post("/logout", auth::logout::<U, I>)
                     .without_middleware::<SessionEnded<U>>();
+                idle::routes::<U, I>(route);
                 // The prompt's own routes, which an unverified user may reach.
                 if let Some(verification) = verification {
                     (verification.routes)(route);
@@ -515,7 +602,13 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                 // subscription the panel or a page or a resource requires gets past the user's account alone.
                 let panel_gate = || subscription.as_ref().and_then(Subscription::panel);
                 let panel_pages = |route: &mut Router, pages: &[Arc<dyn AnyPage<U>>]| {
-                    account_routes::<U, I>(route, has_profile, has_database_notifications, ai);
+                    account_routes::<U, I>(
+                        route,
+                        changes_password,
+                        logs_out_devices,
+                        has_database_notifications,
+                        ai,
+                    );
                     guarded(route, panel_gate(), |route| {
                         if has_assistant {
                             assistant::routes::<U, I>(route);
@@ -525,6 +618,12 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                         }
                         if has_activity_page {
                             route.get("/activity", activity::index::<U, I>);
+                            route.get("/activity/filters/user_id/options", activity::actor_options::<U, I>);
+                        }
+                        if has_saved_views {
+                            route
+                                .get("/saved-views", saved_views::index::<U, I>)
+                                .without_middleware::<WriteSession>();
                         }
                         if has_global_search {
                             route
@@ -538,7 +637,17 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                         let gate = subscription
                             .as_ref()
                             .and_then(|subscription| subscription.page(&**page));
-                        guarded(route, gate, |route| page.routes(route));
+                        guarded(route, gate, |route| {
+                            page.routes(route);
+                            if let Some(dashboard) = page.as_dashboard().filter(|_| has_dashboard_layouts) {
+                                dashboard.layout_routes(route);
+                            }
+                        });
+                        if let Some((routes, profile)) = account_deletion
+                            && profile == page.page_type()
+                        {
+                            routes(route, &format!("/{}", page.slug()));
+                        }
                     }
                     let resources = |route: &mut Router| {
                         let gate = subscription.as_ref().map(Subscription::resources);
@@ -570,7 +679,13 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                             .cloned()
                             .partition(|page| tenancy.registration == Some(page.page_type()));
                         route.middleware(identify.clone()).group(|route| {
-                            account_routes::<U, I>(route, has_profile, has_database_notifications, ai);
+                            account_routes::<U, I>(
+                                route,
+                                changes_password,
+                                logs_out_devices,
+                                has_database_notifications,
+                                ai,
+                            );
                             for page in &outside {
                                 page.routes(route);
                             }
@@ -590,6 +705,7 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
                                 route
                                     .post("/logout", auth::logout::<U, I>)
                                     .without_middleware::<SessionEnded<U>>();
+                                idle::routes::<U, I>(route);
                                 if has_locales {
                                     route.put("/locale", locales::update::<U, I>);
                                 }
@@ -632,7 +748,8 @@ fn mount<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<U, I>) {
 
 fn account_routes<U: PanelUser, I: PanelId>(
     route: &mut Router,
-    has_profile: bool,
+    changes_password: bool,
+    logs_out_devices: bool,
     has_database_notifications: bool,
     ai: AiRoutes,
 ) {
@@ -659,8 +776,11 @@ fn account_routes<U: PanelUser, I: PanelId>(
             modal_forms::user_menu_actions::index::<U, I>,
         )
         .without_middleware::<WriteSession>();
-    if has_profile {
+    if changes_password {
         route.put("/password", passwords::update::<U, I>);
+    }
+    if logs_out_devices {
+        route.delete("/devices", devices::destroy::<U, I>);
     }
     if has_database_notifications {
         route.patch("/database-notifications", database_notifications::all::update::<U, I>);
@@ -705,14 +825,14 @@ fn tenant_mcp_route<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel<
     };
     match tenancy.domain.as_deref() {
         Some(domain) => {
-            let path = format!("{}/mcp", panel.path);
+            let path = format!("{}/mcp", panel.url_prefix());
             route.domain(domain).group(|route| {
                 metadata(route, &path);
                 post_alone(route, &path, protected_resource::store::<U, I>, middleware());
             });
         }
         None => {
-            let path = format!("{}{}/mcp", panel.path, tenancy.route_path());
+            let path = format!("{}{}/mcp", panel.url_prefix(), tenancy.route_path());
             metadata(route, &path);
             post_alone(route, &path, protected_resource::store::<U, I>, middleware());
         }
@@ -919,6 +1039,18 @@ fn signed_resource_routes<U: PanelUser, I: PanelId>(route: &mut Router) {
             action_runs::downloads::show::<U, I>,
         )
         .middleware(ValidateSignature);
+    route
+        .get(
+            "/{resource}/actions/downloads/{token}",
+            resource_action_runs::downloads::show::<U, I>,
+        )
+        .middleware(ValidateSignature);
+    route
+        .get(
+            "/{resource}/bulk-actions/downloads/{token}",
+            bulk_action_runs::downloads::show::<U, I>,
+        )
+        .middleware(ValidateSignature);
 }
 
 // Under their record, since a fixed segment beside `/{key}` would take the place of the record whose key it is.
@@ -932,6 +1064,7 @@ fn view_routes<U: PanelUser, I: PanelId>(route: &mut Router) {
     route.without_middleware::<WriteSession>().group(|route| {
         route.get("/{resource}/{key}/expansion", resources::expansion::<U, I>);
         route.get("/{resource}/{key}/record-view", resources::record_view::<U, I>);
+        route.get("/{resource}/{key}/peek", resources::peek::<U, I>);
     });
 }
 
@@ -987,11 +1120,9 @@ fn collection_routes<U: PanelUser, I: PanelId>(
         .post("/{resource}/actions/{action}", resource_action_runs::store::<U, I>)
         .middleware(HandlePrecognitiveRequests);
     route.post("/{resource}/form-actions/{action}", form_action_runs::store::<U, I>);
-    route.post("/{resource}/fields/{field}/option-form", field_options::store::<U, I>);
-    route.patch(
-        "/{resource}/fields/{field}/option-form/{key}",
-        field_options::update::<U, I>,
-    );
+    option_form_saves::<U, I, hosts::ResourceForm>(route, "/{resource}");
+    option_form_saves::<U, I, hosts::ResourceAction>(route, "/{resource}/actions/{action}");
+    option_form_saves::<U, I, hosts::BulkAction>(route, "/{resource}/bulk-actions/{action}");
     // What the page's parts ask for, and what they write beside the session.
     route.without_middleware::<WriteSession>().group(|route| {
         route.delete("/{resource}/undo/{id}", undo::destroy::<U, I>);
@@ -1038,11 +1169,9 @@ fn collection_routes<U: PanelUser, I: PanelId>(
             "/{resource}/imports/fields/{field}/options",
             transfer_options::index::<U, I, Imports>,
         );
-        route.get("/{resource}/fields/{field}/option-form", field_options::create::<U, I>);
-        route.get(
-            "/{resource}/fields/{field}/option-form/{key}",
-            field_options::edit::<U, I>,
-        );
+        option_form_reads::<U, I, hosts::ResourceForm>(route, "/{resource}");
+        option_form_reads::<U, I, hosts::ResourceAction>(route, "/{resource}/actions/{action}");
+        option_form_reads::<U, I, hosts::BulkAction>(route, "/{resource}/bulk-actions/{action}");
         route.get("/{resource}/fields/{field}/table", select_tables::show::<U, I>);
         route.get("/{resource}/fields/{field}/mentions", rich_content::mentions::<U, I>);
         route.get(
@@ -1058,6 +1187,10 @@ fn collection_routes<U: PanelUser, I: PanelId>(
             rich_content::stored_block_preview::<U, I>,
         );
         route.get("/{resource}/filters/{filter}/options", filter_options::index::<U, I>);
+        route.get(
+            "/{resource}/filters/{filter}/fields/{field}/options",
+            filter_options::fields::index::<U, I>,
+        );
         route.get("/{resource}/columns/{column}/options", column_updates::options::<U, I>);
     });
 }
@@ -1068,6 +1201,10 @@ fn record_routes<U: PanelUser, I: PanelId>(route: &mut Router, import_uploads: L
         .patch("/{resource}/{key}", resources::update::<U, I>)
         .middleware(HandlePrecognitiveRequests);
     route.patch("/{resource}/{key}/columns/{column}", column_updates::update::<U, I>);
+    route.post(
+        "/{resource}/{key}/activity/{entry}/restore",
+        activity_restores::store::<U, I>,
+    );
     route
         .post("/{resource}/{key}/actions/{action}", action_runs::store::<U, I>)
         .middleware(HandlePrecognitiveRequests);
@@ -1128,10 +1265,30 @@ fn record_routes<U: PanelUser, I: PanelId>(route: &mut Router, import_uploads: L
         "/{resource}/{key}/relations/{relation}/imports/retry/{import}",
         imports::retry_related::<U, I>,
     );
+    option_form_saves::<U, I, hosts::RecordAction>(route, "/{resource}/{key}/actions/{action}");
+    option_form_saves::<U, I, hosts::ManagerForm>(route, "/{resource}/{key}/relations/{relation}");
+    option_form_saves::<U, I, hosts::ManagerRecordAction>(
+        route,
+        "/{resource}/{key}/relations/{relation}/{related}/actions/{action}",
+    );
+    option_form_saves::<U, I, hosts::ManagerBulkAction>(
+        route,
+        "/{resource}/{key}/relations/{relation}/bulk-actions/{action}",
+    );
     access_tokens::record_routes::<U, I>(route);
     ai_clients::record_routes::<U, I>(route);
     // What the page's parts ask for, and what they write beside the session.
     route.without_middleware::<WriteSession>().group(|route| {
+        option_form_reads::<U, I, hosts::RecordAction>(route, "/{resource}/{key}/actions/{action}");
+        option_form_reads::<U, I, hosts::ManagerForm>(route, "/{resource}/{key}/relations/{relation}");
+        option_form_reads::<U, I, hosts::ManagerRecordAction>(
+            route,
+            "/{resource}/{key}/relations/{relation}/{related}/actions/{action}",
+        );
+        option_form_reads::<U, I, hosts::ManagerBulkAction>(
+            route,
+            "/{resource}/{key}/relations/{relation}/bulk-actions/{action}",
+        );
         route.get("/{resource}/{key}/action-modal", action_runs::modal::<U, I>);
         route
             .post(
@@ -1210,8 +1367,16 @@ fn record_routes<U: PanelUser, I: PanelId>(route: &mut Router, import_uploads: L
             relation_managers::links::index::<U, I>,
         );
         route.get(
+            "/{resource}/{key}/relations/{relation}/filters/{filter}/options",
+            filter_options::relation_managers::index::<U, I>,
+        );
+        route.get(
+            "/{resource}/{key}/relations/{relation}/filters/{filter}/fields/{field}/options",
+            filter_options::relation_managers::fields::index::<U, I>,
+        );
+        route.get(
             "/{resource}/{key}/relations/{relation}/fields/{field}/options",
-            relation_managers::field_options::index::<U, I>,
+            relation_managers::field_options::<U, I>,
         );
         route.get(
             "/{resource}/{key}/relations/{relation}/actions/{action}/fields/{field}/table",
@@ -1221,12 +1386,42 @@ fn record_routes<U: PanelUser, I: PanelId>(route: &mut Router, import_uploads: L
             "/{resource}/{key}/relations/{relation}/fields/{field}/table",
             select_tables::relation_managers::show::<U, I>,
         );
+        route.get(
+            "/{resource}/{key}/activity/{entry}/restore",
+            activity_restores::show::<U, I>,
+        );
         route.get("/{resource}/{key}/discussion", discussions::index::<U, I>);
         route.post("/{resource}/{key}/discussion", discussions::store::<U, I>);
         route.get("/{resource}/{key}/discussion/mentions", discussions::mentions::<U, I>);
         route.patch("/{resource}/{key}/discussion/{message}", discussions::update::<U, I>);
         route.delete("/{resource}/{key}/discussion/{message}", discussions::destroy::<U, I>);
+        route.post(
+            "/{resource}/{key}/discussion/{message}/answer",
+            discussions::answer::<U, I>,
+        );
     });
+}
+
+fn option_form_reads<U: PanelUser, I: PanelId, H: Host>(route: &mut Router, form: &str) {
+    route.get(
+        &format!("{form}/fields/{{field}}/option-form"),
+        option_forms::create::<U, I, H>,
+    );
+    route.get(
+        &format!("{form}/fields/{{field}}/option-form/{{option}}"),
+        option_forms::edit::<U, I, H>,
+    );
+}
+
+fn option_form_saves<U: PanelUser, I: PanelId, H: Host>(route: &mut Router, form: &str) {
+    route.post(
+        &format!("{form}/fields/{{field}}/option-form"),
+        option_forms::store::<U, I, H>,
+    );
+    route.patch(
+        &format!("{form}/fields/{{field}}/option-form/{{option}}"),
+        option_forms::update::<U, I, H>,
+    );
 }
 
 fn record_page_routes<U: PanelUser, I: PanelId>(route: &mut Router) {

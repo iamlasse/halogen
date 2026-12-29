@@ -1,39 +1,28 @@
 // The staff's second factor: a new editor, whom the panel requires one of, sets up their authenticator app before
 // anything else, from its QR code or its setup key, and keeps the recovery codes that it shows once. Their next login
 // asks for a code, and the one after takes a recovery code instead. The admin adds a passkey on their profile, with
-// the browser's virtual authenticator, logs in with it, and removes it, and confirms it's them before each change. axe
-// finds no violation on the set-up, challenge and confirm pages.
+// the browser's virtual authenticator, answers the login's second step with it, then signs in with it from the login
+// field's autofill alone, and removes it, and confirms it's them before each change. axe finds no violation on the
+// set-up, challenge and confirm pages.
 // The verification link comes from the emails that the `log` mailer writes to SERVER_LOG, as in auth-pages.spec.ts.
 // It adds a staff member whose email is unique to the run.
-import { readFileSync } from 'node:fs';
-
 import type { Page } from '@playwright/test';
 
 import {
     appCode,
     audit,
     CHALLENGE,
+    enterRecoveryCode,
     expect,
     logInThroughForm,
-    SECRETS,
+    nextLink,
     signIn,
-    STAFF,
     submitLogin,
     test,
     toast,
 } from './support';
 
 const SET_UP = '/admin/multi-factor-authentication/set-up';
-
-/** The newest link in the server's log that matches `pattern`, once one is there. */
-async function lastLink(pattern: RegExp) {
-    const links = () =>
-        [...readFileSync(process.env.SERVER_LOG!, 'utf8').replace(/\x1b\[[0-9;]*m/g, '').matchAll(pattern)].map(
-            (match) => match[0].replaceAll('&amp;', '&'),
-        );
-    await expect.poll(() => links().length, { message: 'a link in the server log' }).toBeGreaterThan(0);
-    return links().at(-1)!;
-}
 
 /** Logs `name` out through the user menu. */
 async function logOut(page: Page, name: string) {
@@ -42,20 +31,27 @@ async function logOut(page: Page, name: string) {
     await page.waitForURL('/admin/login');
 }
 
-/** Confirms it's the admin, whom a change of a factor sent to the confirm page, which leads back to their profile. */
+/**
+ * Confirms it's the admin, whom a change of a factor sent to the confirm page, with one of her recovery codes, and
+ * returns on her profile, where the page leads back.
+ */
 async function confirmAsAdmin(page: Page) {
     await page.waitForURL('/admin/confirm-password');
     await page.getByRole('heading', { name: "Confirm it's you" }).waitFor();
     await audit(page, 'the confirm page');
-    await page.getByLabel('Code', { exact: true }).fill(await appCode(SECRETS[STAFF.admin]));
+    await enterRecoveryCode(page, 'admin');
     await page.waitForURL('/admin/forge/profile');
 }
 
-test("a new editor sets their authenticator app up, then logs in with a code and a recovery code", async ({
+test('a new editor sets their authenticator app up, then logs in with a code and a recovery code', async ({
     page,
     browser,
     run,
+    errors,
 }) => {
+    // The login page asks for a passkey's options, which the session's lock refuses while a slow password check holds it,
+    // and what a page still loads as the editor logs out, such as its channels, is refused.
+    errors.allow(/status of (423|401)/);
     const email = `mfa-${run}@example.com`;
     const name = `Second Factor ${run}`;
 
@@ -83,23 +79,22 @@ test("a new editor sets their authenticator app up, then logs in with a code and
     // them to set a second factor up before anything else.
     await submitLogin(page, email, 'a-long-password');
     await page.waitForURL('/admin/verify-email');
-    await page.getByRole('button', { name: 'Resend verification email' }).click();
-    await toast(page, "We've emailed you a new verification link.").waitFor();
-    await page.goto(await lastLink(/https?:\/\/[^\s"'\\]+\/(?:verify-email|email\/verify)\/\d+\/[^\s"'\\]+/g));
+    await page.getByRole('button', { name: 'Send again' }).click();
+    await toast(page, 'New link sent').waitFor();
+    await page.goto(await nextLink(/https?:\/\/[^\s"'\\]+\/verify-email\/verify\?[^\s"'<\\]+/g));
     await page.waitForURL(SET_UP);
     await page.goto('/admin/forge/posts');
     await page.waitForURL(SET_UP);
-    await page.getByRole('heading', { name: 'Set up multi-factor authentication' }).waitFor();
+    await page.getByRole('heading', { name: 'Set up two-factor authentication' }).waitFor();
     await audit(page, 'the set-up page');
 
     // The app reads the QR code, or the setup key typed into it, and its code turns it on.
-    const app = page.getByRole('group', { name: 'Multi-factor authentication' });
-    await app.getByRole('button', { name: 'Set up', exact: true }).click();
+    await page.getByRole('button', { name: 'Set up', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Authenticator app' });
     await expect(dialog.getByRole('img', { name: 'QR code of the setup key' })).toBeVisible();
     const secret = await dialog.getByLabel('Setup key', { exact: true }).inputValue();
     expect(secret, 'a base32 setup key').toMatch(/^[A-Z2-7]{32}$/);
-    await dialog.getByLabel('Code', { exact: true }).fill(await appCode(secret));
+    await dialog.getByLabel('Code', { exact: true }).fill(appCode(secret));
 
     // The recovery codes show once, until they say they saved them.
     const codes = page.getByRole('dialog', { name: 'Recovery codes' });
@@ -118,7 +113,7 @@ test("a new editor sets their authenticator app up, then logs in with a code and
     await page.waitForURL(CHALLENGE);
     await page.getByRole('heading', { name: "Confirm it's you" }).waitFor();
     await audit(page, 'the challenge');
-    await page.getByLabel('Code', { exact: true }).fill(await appCode(secret));
+    await page.getByLabel('Code', { exact: true }).fill(appCode(secret));
     await page.waitForURL('/admin/forge');
 
     // The one after takes a recovery code instead, which then no longer passes.
@@ -127,16 +122,16 @@ test("a new editor sets their authenticator app up, then logs in with a code and
     await page.waitForURL(CHALLENGE);
     await page.getByRole('button', { name: 'Use a recovery code' }).click();
     await page.getByLabel('Recovery code', { exact: true }).fill(recoveryCodes[0]);
-    await page.getByRole('button', { name: 'Verify' }).click();
+    await page.getByRole('button', { name: 'Log in' }).click();
     await page.waitForURL('/admin/forge');
     await logOut(page, name);
     await submitLogin(page, email, 'a-long-password');
     await page.getByRole('button', { name: 'Use a recovery code' }).click();
     await page.getByLabel('Recovery code', { exact: true }).fill(recoveryCodes[0]);
-    await page.getByRole('button', { name: 'Verify' }).click();
+    await page.getByRole('button', { name: 'Log in' }).click();
     // A code that matches none is checked against each of the seven hashed codes left, which the run's debug build
     // takes seconds to do.
-    await expect(page.getByText('This recovery code is invalid or has been used.')).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText('Wrong or used code. Try another one.')).toBeVisible({ timeout: 20_000 });
 });
 
 test('the admin adds a passkey on their profile, logs in with it, and removes it', async ({
@@ -145,43 +140,56 @@ test('the admin adds a passkey on their profile, logs in with it, and removes it
     errors,
 }) => {
     test.skip(browserName !== 'chromium', "the virtual authenticator is Chromium's");
-    // Adding a passkey asks the admin to confirm it's them first.
-    errors.allow(/status of 423/);
+    // Adding a passkey asks the admin to confirm it's them first, and what a page still loads as she logs out is refused.
+    errors.allow(/status of (423|401)/);
     await logInThroughForm(page, 'admin');
 
     // The laptop's fingerprint reader, as the browser's virtual authenticator.
     const devtools = await page.context().newCDPSession(page);
     await devtools.send('WebAuthn.enable');
-    await devtools.send('WebAuthn.addVirtualAuthenticator', {
-        options: {
-            protocol: 'ctap2',
-            transport: 'internal',
-            hasResidentKey: true,
-            hasUserVerification: true,
-            isUserVerified: true,
-        },
-    });
+    const reader = () =>
+        devtools.send('WebAuthn.addVirtualAuthenticator', {
+            options: {
+                protocol: 'ctap2',
+                transport: 'internal',
+                hasResidentKey: true,
+                hasUserVerification: true,
+                isUserVerified: true,
+            },
+        });
+    let { authenticatorId } = await reader();
 
     await page.goto('/admin/forge/profile');
-    const section = page.getByRole('group', { name: 'Multi-factor authentication' });
-    await section.getByRole('button', { name: 'Add a passkey' }).click();
+    const section = page.getByRole('group', { name: 'Two-factor authentication' });
+    await section.getByRole('button', { name: 'Add passkey' }).click();
     await confirmAsAdmin(page);
-    await section.getByRole('button', { name: 'Add a passkey' }).click();
-    const dialog = page.getByRole('dialog', { name: 'Add a passkey' });
+    await section.getByRole('button', { name: 'Add passkey' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add passkey' });
     await dialog.getByLabel('Name', { exact: true }).fill('Newsroom laptop');
-    await dialog.getByRole('button', { name: 'Add a passkey' }).click();
-    await expect(toast(page, 'Passkey added.')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Add passkey' }).click();
+    await expect(toast(page, 'Passkey added')).toBeVisible();
     await expect(section.getByText('Newsroom laptop')).toBeVisible();
+
+    // The virtual reader answers the login field's autofill as the page opens, without the pick that a person makes, so
+    // the laptop is away while she logs in with her password, and comes back with the passkey that it keeps.
+    const { credentials } = await devtools.send('WebAuthn.getCredentials', { authenticatorId });
+    await devtools.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
 
     // The next login asks for the app's code first, and the passkey answers instead.
     await logOut(page, 'Linh Tran');
     await submitLogin(page, 'test@example.com', 'password');
     await page.waitForURL(CHALLENGE);
+    ({ authenticatorId } = await reader());
+    await devtools.send('WebAuthn.addCredential', { authenticatorId, credential: credentials[0] });
     await page
         .getByRole('navigation', { name: 'Other ways to confirm' })
         .getByRole('link', { name: 'Passkey' })
         .click();
-    await page.getByRole('button', { name: 'Use passkey' }).click();
+    await page.getByRole('button', { name: 'Use a passkey' }).click();
+    await page.waitForURL('/admin/forge');
+
+    // The login field's autofill signs her in with the passkey alone, with neither her password nor a second step.
+    await logOut(page, 'Linh Tran');
     await page.waitForURL('/admin/forge');
 
     // The seed's admin keeps only their app, as every other scenario expects.
@@ -193,6 +201,6 @@ test('the admin adds a passkey on their profile, logs in with it, and removes it
     await remove();
     await confirmAsAdmin(page);
     await remove();
-    await expect(toast(page, 'Passkey removed.')).toBeVisible();
+    await expect(toast(page, 'Passkey removed')).toBeVisible();
     await expect(section.getByText('Newsroom laptop')).toBeHidden();
 });

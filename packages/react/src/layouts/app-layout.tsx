@@ -1,6 +1,9 @@
 import {
-    MAX_WIDTHS,
+    pageWidth,
+    navigationItems,
     navigationPlace,
+    pathOf,
+    recordCrumb,
     watchSlowVisits,
     type BreadcrumbItem,
     type SubNavigationItem,
@@ -18,32 +21,44 @@ import {
     type ReactNode,
 } from 'react';
 import { Suspense } from '@/components/suspense';
-import { ActionProgress } from '@/components/action-progress';
+import { ErrorBoundary, PartFailed } from '@/components/error-boundary';
+import { PageFailed } from '@/components/page-failed';
 import { AppSidebar, SidebarToggle } from '@/components/shell/app-sidebar';
 import { AppSidebarHeader, PageBreadcrumbs, paletteKeys } from '@/components/shell/app-sidebar-header';
+import { CommandPalette } from '@/components/shell/command-palette';
+import { ShellSidebarProvider } from '@/components/shell/shell-sidebar-provider';
+import { EnvironmentBadge, EnvironmentLine } from '@/components/environment-indicator';
 import { ImpersonationBanner } from '@/components/impersonation-banner';
 import { NetworkStatus } from '@/components/network-status';
+import { QueuedRuns } from '@/components/queued-runs';
 import { AssistantOwner } from '@/components/assistant/assistant-button';
-import { PageHeader } from '@/components/patterns/page-header';
+import {
+    PageActionsBar,
+    PageActionsRegion,
+    PageDockProvider,
+    PageHeader,
+    useIsDocked,
+} from '@/components/patterns/page-header';
 import { SidePanelDock, SidePanelProvider } from '@/components/patterns/side-panel';
-import { needsHeadingProps, RenderHook, renderHooksOn, useRenderHook } from '@/components/render-hook';
-import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar';
+import { RenderHook, useRenderHook } from '@/components/render-hook';
+import { SidebarInset } from '@/components/ui/sidebar';
 import { Skeleton } from '@/components/ui/skeleton';
-import { WhenShown } from '@/components/when-shown';
+import { useIsBelow } from '@/hooks/use-breakpoint';
 import { useIsHydrated } from '@/hooks/use-hydrated';
+import { useKeptList } from '@/hooks/use-kept-list';
 import { useKeyBindings } from '@/hooks/use-key-bindings';
 import { useRecentRecordTracking } from '@/hooks/use-recent-records';
 import { useRouteFocus } from '@/hooks/use-route-focus';
+import { useScrolledPast } from '@/hooks/use-scrolled-past';
 import { useShellSidebar } from '@/hooks/use-shell-sidebar';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
-import { lazyExport } from '@/lib/lazy';
+import { lazyExport, loadParts } from '@/lib/lazy';
+import { chunks } from '@/lib/page-chunks';
 import { PanelProvider, usePanel } from '@/lib/panel-context';
 import type { LayoutProps } from '@/types';
 
-// Loaded when first opened, since a page shows neither until the user asks for it.
-const CommandPalette = lazyExport(() => import('@/components/shell/command-palette'), 'CommandPalette');
-const ShortcutSheet = lazyExport(() => import('@/components/shell/shortcut-sheet'), 'ShortcutSheet');
+const ShortcutSheet = lazyExport(chunks.shortcutSheet, 'ShortcutSheet');
 
 // Field ids are column names, so the skip link's target is prefixed.
 const CONTENT_ID = 'halogen-content';
@@ -53,7 +68,9 @@ type Props = LayoutProps & { children: ReactNode };
 export default function AppLayout(props: Props) {
     return (
         <PanelProvider>
-            <Shell {...props} />
+            <PageDockProvider>
+                <Shell {...props} />
+            </PageDockProvider>
         </PanelProvider>
     );
 }
@@ -67,34 +84,50 @@ function Shell({
     description,
     breadcrumbs = [],
     actions,
+    docksActions = false,
     headerFilters,
     maxContentWidth,
+    formWidth,
     children,
 }: Props) {
     const page = usePage();
     const panel = usePanel();
     const t = useTranslator();
     const pageTitle = `${title} · ${panel.brandName}`;
+    const pageKey = `${page.component} ${page.url}`;
     const place = navigationPlace(panel);
-    const crumbs = breadcrumbs.length ? breadcrumbs : [{ title }];
+    const keptList = useKeptList();
+    const crumbs = breadcrumbs.length
+        ? breadcrumbs.map((crumb) => (crumb.href ? { ...crumb, href: keptList(crumb.href) } : crumb))
+        : [{ title }];
     const { subNavigation: tabs } = page.props as { subNavigation?: SubNavigationItem[] };
+    // Named above the heading below `sm`, where no breadcrumbs name it.
+    const record = panel.withoutBreadcrumbs ? undefined : recordCrumb(crumbs, tabs);
     const width = maxContentWidth ?? panel.maxContentWidth;
     const heading = useRef<HTMLElement | null>(null);
-    // Transfer focus from the placeholder only if the user left it there.
-    const focused = useRef(false);
-    const headingRef = useCallback((node: HTMLElement | null) => {
-        if (!node) focused.current = heading.current === document.activeElement;
-        else if (focused.current) node.focus({ preventScroll: true });
-        heading.current = node;
-    }, []);
-    const [palette, setPalette] = useState({ open: false, loaded: false });
+    const [isHeadingPast, watchHeading] = useScrolledPast();
+    const headingRef = useCallback(
+        (node: HTMLElement | null) => {
+            if (!node) return;
+            heading.current = node;
+            const stop = watchHeading(node);
+            return () => {
+                heading.current = null;
+                stop?.();
+            };
+        },
+        [watchHeading],
+    );
+    const [isPaletteOpen, setPaletteOpen] = useState(false);
     const [sheet, setSheet] = useState({ open: false, loaded: false });
-    const openPalette = useCallback((open: boolean) => setPalette({ open, loaded: true }), []);
     const openSheet = useCallback((open: boolean) => setSheet({ open, loaded: true }), []);
-    const search = useCallback(() => openPalette(true), [openPalette]);
+    // A boundary that suspends even for code that is there reveals it 300 ms later, so `loadParts` keeps it.
+    useEffect(() => void loadParts((name) => name === 'ShortcutSheet').catch(() => {}), []);
+    const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
     const actionsBefore = useRenderHook('pageHeaderActionsBefore');
     const actionsAfter = useRenderHook('pageHeaderActionsAfter');
-    const slowVisit = useSlowVisit();
+    const slowUrl = useSlowVisit();
+    const slowVisit = slowUrl !== undefined;
     useRouteFocus(heading, pageTitle, slowVisit);
     useRecentRecordTracking();
     // A panel that broadcasts connects once its first page has painted, and its live props refresh from then on.
@@ -106,52 +139,70 @@ function Shell({
     // screen readers need.
     useEffect(() => prepareAnnouncements(document), []);
 
+    const guarded = (part: ReactNode) =>
+        part && (
+            <ErrorBoundary resetKey={pageKey} fallback={(retry) => <PartFailed retry={retry} />}>
+                {part}
+            </ErrorBoundary>
+        );
+    const guardedActions = guarded(actions);
+    const pageActions =
+        actionsBefore.length || actionsAfter.length ? (
+            <>
+                <RenderHook hook="pageHeaderActionsBefore" />
+                {guardedActions}
+                <RenderHook hook="pageHeaderActionsAfter" />
+            </>
+        ) : (
+            guardedActions
+        );
+    const isPhone = useIsBelow('sm');
+    const isDocked = useIsDocked();
+    // The bar has no actions until the header can take them back, or it would hand them over without end.
+    const isActionsBarShown = isPhone && !isDocked && (docksActions || isHeadingPast) && Boolean(pageActions);
     const header = (
         <PageHeader
             data-halogen-page-header=""
             breadcrumbs={
                 (panel.withoutTopbar || place === 'topbar') && (
-                    <ContentBreadcrumbs
-                        title={title}
-                        breadcrumbs={crumbs}
-                        tabs={tabs}
-                        withToggle={!!panel.withoutTopbar && place !== 'none'}
-                    />
+                    <ContentBreadcrumbs title={title} breadcrumbs={crumbs} tabs={tabs} />
                 )
             }
             title={headingText ?? title}
             description={description}
+            // The room of those that move to the bar as the page scrolls stays, so that the page doesn't move.
             actions={
-                actionsBefore.length || actionsAfter.length ? (
-                    <>
-                        <RenderHook hook="pageHeaderActionsBefore" />
-                        {actions}
-                        <RenderHook hook="pageHeaderActionsAfter" />
-                    </>
-                ) : (
-                    actions
-                )
+                !isActionsBarShown ? pageActions : docksActions ? null : <div className="h-9 pointer-coarse:h-11" />
             }
-            filters={headerFilters}
-            beforeHeading={<RenderHook hook="pageHeaderHeadingBefore" />}
+            filters={guarded(headerFilters)}
+            beforeHeading={
+                <>
+                    {record && !title.includes(record.title) && (
+                        <p className="line-clamp-2 text-sm wrap-break-word text-muted-foreground sm:hidden print:block">
+                            {record.title}
+                        </p>
+                    )}
+                    <RenderHook hook="pageHeaderHeadingBefore" />
+                </>
+            }
             afterHeading={<RenderHook hook="pageHeaderHeadingAfter" />}
             headingProps={{ id: CONTENT_ID, ref: headingRef, tabIndex: -1 }}
         />
     );
     return (
-        <SidebarProvider
-            data-halogen-layout=""
-            data-halogen-density={panel.density}
-            data-without-topbar={panel.withoutTopbar ? '' : undefined}
-            defaultOpen={!panel.sidebar?.isCollapsed}
-            style={
-                {
-                    ...(panel.sidebar?.width && { '--sidebar-width': panel.sidebar.width }),
-                    ...(panel.sidebar?.collapsedWidth && { '--sidebar-width-icon': panel.sidebar.collapsedWidth }),
-                } as CSSProperties
-            }
-        >
-            <SidePanelProvider>
+        <SidePanelProvider>
+            <ShellSidebarProvider
+                data-halogen-layout=""
+                data-halogen-density={panel.density}
+                data-without-topbar={panel.withoutTopbar ? '' : undefined}
+                // An `undefined` would drop the registry's own widths.
+                style={
+                    {
+                        ...(panel.sidebar?.width && { '--sidebar-width': panel.sidebar.width }),
+                        ...(panel.sidebar?.collapsedWidth && { '--sidebar-width-icon': panel.sidebar.collapsedWidth }),
+                    } as CSSProperties
+                }
+            >
                 <Head title={pageTitle} />
                 <RenderHook hook="headEnd" />
                 <a
@@ -161,83 +212,68 @@ function Shell({
                         event.preventDefault();
                         heading.current?.focus();
                     }}
-                    className="sr-only focus:not-sr-only focus:fixed focus:start-2 focus:top-2 focus:z-toast focus:rounded-md focus:bg-background focus:px-3 focus:py-2 focus:text-label focus:shadow-md focus:ring-2 focus:ring-ring"
+                    className="sr-only focus:not-sr-only focus:fixed focus:start-2 focus:top-2 focus:z-50 focus:rounded-md focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:shadow-md focus:ring-2 focus:ring-ring"
                 >
                     {t('layout.skip_to_content')}
                 </a>
                 {place === 'sidebar' ? <AppSidebar /> : place === 'topbar' && <MobileSidebar />}
-                {/*
-                The page is a sheet in the room that the docked sidebar leaves, however wide its content would be. Its
-                corners cut the top bar and the action bar, which stick to the window.
-            */}
-                <SidebarInset className="sticky-action-bar-frame min-w-0 md:peer-data-[variant=inset]:overflow-clip md:peer-data-[variant=inset]:ring-1 md:peer-data-[variant=inset]:ring-border">
+                {/* The frame's corners cut the top bar and the action bar, which stick to the window. */}
+                <SidebarInset className="sticky-action-bar-frame min-w-0 md:peer-data-[variant=inset]:overflow-clip">
                     {!panel.withoutTopbar && (
                         <AppSidebarHeader
                             title={title}
                             breadcrumbs={crumbs}
                             tabs={tabs}
                             place={place}
-                            onSearch={search}
+                            isHeadingPast={isHeadingPast}
+                            onSearch={openPalette}
                         />
                     )}
                     <ImpersonationBanner />
                     <NetworkStatus />
-                    <ActionProgress />
+                    <QueuedRuns />
                     <SidePanelDock>
                         <PageContent
                             className={cn(
-                                '@container mx-auto flex w-full min-w-0 flex-1 flex-col gap-region p-page',
-                                width ? MAX_WIDTHS[width] : 'max-w-content',
+                                '@container mx-auto flex w-full min-w-0 flex-1 flex-col gap-3 px-3 py-4 sm:gap-5 sm:p-6',
+                                pageActions && 'max-sm:not-has-[[data-sticky-action-bar]]:pb-20',
+                                pageWidth(width, formWidth),
+                                slowVisit && 'relative',
                             )}
                             aria-busy={slowVisit || undefined}
                         >
-                            {slowVisit && <PageSkeleton />}
-                            <div hidden={slowVisit} className="contents">
+                            {slowUrl !== undefined && <PageSkeleton url={slowUrl} />}
+                            {/* It keeps its height, and with it the scroll that Inertia saves for Back. */}
+                            <div className={cn('contents', slowVisit && 'invisible **:transition-none')}>
                                 <RenderHook hook="contentBefore" />
-                                {renderHooksOn(page).some(needsHeadingProps) ? (
-                                    <WhenShown
-                                        prop="renderHookProps"
-                                        eager
-                                        fallback={
-                                            <Skeleton
-                                                id={CONTENT_ID}
-                                                ref={headingRef}
-                                                tabIndex={-1}
-                                                aria-busy="true"
-                                                className="h-20 w-full"
-                                            />
-                                        }
-                                    >
-                                        {header}
-                                    </WhenShown>
-                                ) : (
-                                    header
-                                )}
-                                {children}
+                                {header}
+                                <ErrorBoundary resetKey={pageKey} fallback={(retry) => <PageFailed retry={retry} />}>
+                                    {children}
+                                </ErrorBoundary>
                                 <RenderHook hook="contentAfter" />
                             </div>
                         </PageContent>
                     </SidePanelDock>
+                    {isActionsBarShown && <PageActionsBar isDock={docksActions}>{pageActions}</PageActionsBar>}
+                    <PageActionsRegion />
                 </SidebarInset>
+                <EnvironmentLine />
                 <KeyboardShortcuts openPalette={openPalette} openSheet={openSheet} />
                 <AssistantOwner />
-                {palette.loaded && (
-                    <Suspense>
-                        <CommandPalette
-                            open={palette.open}
-                            onOpenChange={openPalette}
-                            onShowShortcuts={() => openSheet(true)}
-                        />
-                    </Suspense>
-                )}
+                {/* In the layout's own code: a letter typed after the shortcut has no field until the palette draws. */}
+                <CommandPalette
+                    open={isPaletteOpen}
+                    onOpenChange={setPaletteOpen}
+                    onShowShortcuts={() => openSheet(true)}
+                />
                 {sheet.loaded && (
                     <Suspense>
                         <ShortcutSheet open={sheet.open} onOpenChange={openSheet} />
                     </Suspense>
                 )}
-                <RenderHook hook="bodyEnd" />
-            </SidePanelProvider>
-        </SidebarProvider>
+            </ShellSidebarProvider>
+            <RenderHook hook="bodyEnd" />
+        </SidePanelProvider>
     );
 }
 
@@ -248,19 +284,33 @@ function PageContent(props: ComponentProps<'div'>) {
 }
 
 function useSlowVisit() {
-    const [slow, setSlow] = useState(false);
-    useEffect(() => watchSlowVisits(setSlow), []);
-    return slow;
+    const [url, setUrl] = useState<string>();
+    useEffect(() => watchSlowVisits(setUrl), []);
+    return url;
 }
 
-function PageSkeleton() {
+// It lies over the page that the visit leaves and stays in view, however far down that page is scrolled. A page of the
+// navigation has its title before it lands, from its item's label.
+function PageSkeleton({ url }: { url: string }) {
     const t = useTranslator();
+    const { path, homeUrl, homeLabel, navigation = [] } = usePanel();
+    const pathname = (address: string) => pathOf(address).split('?')[0];
+    const target = pathname(url);
+    const title =
+        !homeUrl && target === (path || '/')
+            ? (homeLabel ?? t('pages.dashboard.title'))
+            : navigationItems(navigation).find((item) => pathname(item.url) === target)?.label;
     return (
-        <div role="status" className="flex flex-col gap-region">
-            <span className="sr-only">{t('controls.pending')}</span>
-            <Skeleton aria-hidden className="h-8 w-48 motion-reduce:animate-none" />
-            <Skeleton aria-hidden className="h-8 w-full max-w-96 motion-reduce:animate-none" />
-            <Skeleton aria-hidden className="h-80 w-full motion-reduce:animate-none" />
+        <div className="absolute inset-0 px-3 py-4 sm:p-6">
+            <div className="sticky top-[calc(var(--header-height)+--spacing(4))] flex flex-col gap-3 sm:top-[calc(var(--header-height)+--spacing(6))] sm:gap-5">
+                {title && <h1 className="text-[1.75rem]/8.5 font-semibold tracking-tight sm:text-3xl">{title}</h1>}
+                <div role="status" className="flex flex-col gap-6">
+                    <span className="sr-only">{t('controls.pending')}</span>
+                    {!title && <Skeleton aria-hidden className="h-8 w-48" />}
+                    <Skeleton aria-hidden className="h-8 w-full max-w-96" />
+                    <Skeleton aria-hidden className="h-80 w-full" />
+                </div>
+            </div>
         </div>
     );
 }
@@ -271,27 +321,23 @@ function MobileSidebar() {
     return overPage ? <AppSidebar /> : null;
 }
 
-// A sidebar that never collapses has its toggle only where it opens over the page, and a panel without navigation has
-// none.
 function ContentBreadcrumbs({
     title,
     breadcrumbs,
     tabs,
-    withToggle,
 }: {
     title: string;
     breadcrumbs: BreadcrumbItem[];
     tabs: SubNavigationItem[] | undefined;
-    withToggle: boolean;
 }) {
     const panel = usePanel();
-    const { overPage } = useShellSidebar();
-    const toggle = withToggle && (overPage || panel.sidebar?.collapsible !== 'none');
+    const { hasToggle } = useShellSidebar();
 
     return (
-        <div className="flex min-h-control min-w-0 items-center gap-2 empty:hidden">
-            {toggle && <SidebarToggle />}
+        <div className="flex min-h-8 min-w-0 items-center gap-2 empty:hidden">
+            {panel.withoutTopbar && hasToggle && <SidebarToggle />}
             <PageBreadcrumbs title={title} breadcrumbs={breadcrumbs} tabs={tabs} />
+            {panel.withoutTopbar && <EnvironmentBadge className="ms-auto" />}
         </div>
     );
 }
@@ -302,7 +348,7 @@ const KeyboardShortcuts = memo(function KeyboardShortcuts({
     openPalette,
     openSheet,
 }: {
-    openPalette: (open: boolean) => void;
+    openPalette: () => void;
     openSheet: (open: boolean) => void;
 }) {
     const t = useTranslator();
@@ -313,7 +359,7 @@ const KeyboardShortcuts = memo(function KeyboardShortcuts({
             label: t('shortcuts.open_palette'),
             keys: paletteKeys(panel),
             isPanel: true,
-            run: () => openPalette(true),
+            run: openPalette,
         },
         {
             id: 'halogen:shortcuts',

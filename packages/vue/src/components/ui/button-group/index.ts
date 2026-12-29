@@ -1,1 +1,1 @@
-export { default as ButtonGroup } from './button-group.vue';
+export { default as ButtonGroup, buttonGroupVariants } from './button-group.vue';

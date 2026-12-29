@@ -8,49 +8,41 @@ package navigation
 import (
 	"cmp"
 	"context"
-	"iter"
 	"slices"
 
 	"go.laravel.com/auth"
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/messages"
-	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/schema"
 )
 
-// Group is a group of the sidebar, which items join by its label's key, a
-// catalog's key or the words themselves, and which shows in the order that
+// Group is a group of the sidebar, which items join by its label's
+// English, and which shows in the order that
 // the panel declares its groups.
 type Group struct {
-	label       i18n.Label
-	icon        schema.Icon
-	collapsible bool
-	collapsed   bool
+	bound bind.NavigationGroup
 }
 
-// NewGroup returns the group labeled label: words, or a catalog's label,
-// which reads in the request's locale. An item joins it by the same words
-// or label:
-//
-//	navigation.NewGroup(newsroom.Label(DeskNewsroom))
+// NewGroup returns the group labeled label. An item joins it by the same words.
 func NewGroup[T i18n.Words](label T) *Group {
-	return &Group{label: i18n.LabelOf(label)}
+	return &Group{bound: bind.NavigationGroup{Label: i18n.LabelOf(label)}}
 }
 
 // Icon sets the icon that stands for the group in a sidebar collapsed to its
 // icons.
 func (g *Group) Icon(icon schema.Icon) *Group {
-	g.icon = icon
+	g.bound.Icon = icon
 
 	return g
 }
 
 // Collapsible lets the user fold the group away.
 func (g *Group) Collapsible() *Group {
-	g.collapsible = true
+	g.bound.Collapsible = true
 
 	return g
 }
@@ -58,45 +50,71 @@ func (g *Group) Collapsible() *Group {
 // Collapsed folds the group away until the user opens it, which makes it
 // collapsible.
 func (g *Group) Collapsed() *Group {
-	g.collapsible, g.collapsed = true, true
+	g.bound.Collapsible, g.bound.Collapsed = true, true
 
 	return g
-}
-
-// Label returns the group's label, whose key its items name.
-func (g *Group) Label() i18n.Label {
-	return g.label
-}
-
-// Schema returns the group as the sidebar receives it in the locale of ctx,
-// with no items yet.
-func (g *Group) Schema(ctx context.Context) schema.NavigationGroup {
-	return schema.NavigationGroup{
-		Label:       new(g.label.Message(ctx)),
-		Icon:        g.icon,
-		Collapsible: optional.Of(g.collapsible),
-		Collapsed:   optional.Of(g.collapsed),
-		Items:       []schema.NavigationItem{},
-	}
 }
 
 // Item is an item of the sidebar: a link beside the resources' and pages'
 // items, or the item of a resource or a page of the panel with settings of
 // its own, such as another group or a parent.
 type Item struct {
+	itemBinding
+
 	bound bind.NavigationItem
 }
 
-// NewItem returns the item labeled label, which leads nowhere until URL or
-// URLFunc sets where: words, or a catalog's label, which reads in the
-// request's locale:
-//
-//	navigation.NewItem(portal.Label(PortalMeetups))
-func NewItem[T i18n.Words](label T) *Item {
-	item := &Item{}
-	item.bound.Label, item.bound.CatalogLabel = messages.WordsOf(label)
+// Their own names keep the bindings' and the binders' types out of the
+// documentation.
+type (
+	itemBinding        = bind.NavigationItemBinding
+	itemsBinding       = bind.NavigationItemsBinding
+	menuItemBinding    = bind.MenuItemBinding
+	resourceItemBinder = bind.ResourceItemBinder
+	pageItemBinder     = bind.PageItemBinder
+	clusterItemBinder  = bind.ClusterItemBinder
+	parentItemBinder   = bind.ParentItemBinder
+	panelActionBinder  = bind.PanelActionBinder
+)
+
+func newItem(bound bind.NavigationItem) *Item {
+	bound.Site = callsite.Here()
+	item := &Item{bound: bound}
+	item.itemBinding = bind.NavigationItemOf(&item.bound)
 
 	return item
+}
+
+// NewItem returns the item labeled label, which leads nowhere until URL or
+// URLFunc sets where.
+func NewItem[T i18n.Words](label T) *Item {
+	item := newItem(bind.NavigationItem{})
+	item.bound.Label, item.bound.LabelKey = messages.WordsOf(label)
+
+	return item
+}
+
+// Resource is a resource of a panel, a *halogen.Resource or a
+// *halogen.StoreResource, as NewResourceItem takes it.
+type Resource interface {
+	resourceItemBinder
+}
+
+// Page is a page of a panel, a *halogen.Page, a *halogen.CustomPage or a
+// *halogen.Dashboard, as NewPageItem takes it.
+type Page interface {
+	pageItemBinder
+}
+
+// Cluster is a *halogen.Cluster, as NewClusterItem takes it.
+type Cluster interface {
+	clusterItemBinder
+}
+
+// Parent is a resource or a page of a panel, whose item ParentItem nests
+// another under.
+type Parent interface {
+	parentItemBinder
 }
 
 // NewResourceItem returns the item of resource, a resource that the panel
@@ -105,25 +123,24 @@ func NewItem[T i18n.Words](label T) *Item {
 // users whom its policy's ViewAny allows. It shows in place of the item that
 // the panel adds for the resource, even one that WithoutNavigation leaves
 // out.
-func NewResourceItem(resource any) *Item {
-	return &Item{bound: bind.NavigationItem{Target: resource}}
+func NewResourceItem(resource Resource) *Item {
+	return newItem(bind.NavigationItem{Target: resource.BindResourceItem().Member})
 }
 
 // NewPageItem returns the item of page, a schema page, a custom page or a
 // dashboard that the panel registers: with its navigation label, icon, group
 // and sort unless the item sets its own, and shown only to the users who may
 // open it. A page that WithoutNavigation leaves out has no item to show.
-func NewPageItem(page any) *Item {
-	return &Item{bound: bind.NavigationItem{Target: page}}
+func NewPageItem(page Page) *Item {
+	return newItem(bind.NavigationItem{Target: page.BindPageItem().Member})
 }
 
-// NewClusterItem returns the item of cluster, a *halogen.Cluster that the
-// panel's resources or pages join, which leads to the first member that the
-// user may open: with the cluster's navigation label, icon, group and sort
-// unless the item sets its own, and shown only to the users who may open one
-// of its members.
-func NewClusterItem(cluster any) *Item {
-	return &Item{bound: bind.NavigationItem{Target: cluster}}
+// NewClusterItem returns the item of cluster, which the panel's resources or
+// pages join, and which leads to the first member that the user may open:
+// with the cluster's navigation label, icon, group and sort unless the item
+// sets its own, and shown only to the users who may open one of its members.
+func NewClusterItem(cluster Cluster) *Item {
+	return newItem(bind.NavigationItem{Target: cluster.BindClusterItem().Member})
 }
 
 // URL sets where the item leads, such as another site.
@@ -161,8 +178,7 @@ func (i *Item) ActiveIcon(icon schema.Icon) *Item {
 	return i
 }
 
-// Group puts the item in the group labeled label: words, or a catalog's
-// label, matched by its key.
+// Group puts the item in the group labeled label, matched by its English.
 func (i *Item) Group[T i18n.Words](label T) *Item {
 	i.bound.Group = i18n.LabelOf(label)
 
@@ -175,8 +191,8 @@ func (i *Item) Group[T i18n.Words](label T) *Item {
 // whose children always show. Both items are in the same group, and a child
 // has no children of its own. A user who doesn't see the parent sees the
 // item in its place.
-func (i *Item) ParentItem(parent any) *Item {
-	i.bound.Parent = parent
+func (i *Item) ParentItem(parent Parent) *Item {
+	i.bound.Parent = parent.BindParentItem().Member
 
 	return i
 }
@@ -214,34 +230,29 @@ func (i *Item) BadgeFunc[U any](badge func(ctx context.Context, user *U) (*schem
 	return i
 }
 
-// BindItem returns the item as the panel reads it.
-func (i *Item) BindItem() *bind.NavigationItem {
-	return &i.bound
-}
-
 // Builder is the navigation that a panel's NavigationFunc builds for a
 // user: the items without a group, then the groups, each with its items, in
 // the order that the builder adds them.
 type Builder struct {
-	groups []*Group
-	items  []grouped
-}
+	itemsBinding
 
-type grouped struct {
-	group i18n.Label
-	item  *bind.NavigationItem
+	groups []*bind.NavigationGroup
+	items  []bind.GroupedItem
 }
 
 // NewBuilder returns a navigation without items.
 func NewBuilder() *Builder {
-	return &Builder{}
+	b := &Builder{}
+	b.itemsBinding = bind.NavigationItemsOf(&b.groups, &b.items)
+
+	return b
 }
 
 // Items adds items without a group, which lead the navigation. An item's own
 // Group is set aside.
 func (b *Builder) Items(items ...*Item) *Builder {
 	for _, item := range items {
-		b.items = append(b.items, grouped{item: item.BindItem()})
+		b.items = append(b.items, bind.GroupedItem{Item: &item.bound})
 	}
 
 	return b
@@ -252,57 +263,52 @@ func (b *Builder) Items(items ...*Item) *Builder {
 // settings, takes from the second those that the first leaves unset, and
 // takes the items of both.
 func (b *Builder) Group(group *Group, items ...*Item) *Builder {
-	index := slices.IndexFunc(b.groups, func(known *Group) bool { return known.label.Equal(group.label) })
+	index := slices.IndexFunc(b.groups, func(known *bind.NavigationGroup) bool {
+		return known.Label.English() == group.bound.Label.English()
+	})
 	if index < 0 {
 		// A copy, since a host may add one group to the builders of many
 		// requests.
-		b.groups = append(b.groups, new(*group))
+		b.groups = append(b.groups, new(group.bound))
 	} else {
 		known := b.groups[index]
-		known.icon = cmp.Or(known.icon, group.icon)
-		known.collapsible = known.collapsible || group.collapsible
-		known.collapsed = known.collapsed || group.collapsed
+		known.Icon = cmp.Or(known.Icon, group.bound.Icon)
+		known.Collapsible = known.Collapsible || group.bound.Collapsible
+		known.Collapsed = known.Collapsed || group.bound.Collapsed
 	}
 	for _, item := range items {
-		b.items = append(b.items, grouped{group: group.label, item: item.BindItem()})
+		b.items = append(b.items, bind.GroupedItem{Group: group.bound.Label, Item: &item.bound})
 	}
 
 	return b
 }
 
-// Groups returns the groups that the builder adds, in their order.
-func (b *Builder) Groups() []*Group {
-	return b.groups
-}
-
-// BindItems returns each item with the label of its group, whose key is empty
-// for none, in the order that the builder adds them.
-func (b *Builder) BindItems() iter.Seq2[i18n.Label, *bind.NavigationItem] {
-	return func(yield func(i18n.Label, *bind.NavigationItem) bool) {
-		for _, entry := range b.items {
-			if !yield(entry.group, entry.item) {
-				return
-			}
-		}
-	}
-}
-
 // MenuItem is an item of the user menu: a link, or an action that runs
 // for the user.
 type MenuItem struct {
+	menuItemBinding
+
 	bound bind.MenuItem
 }
 
 // PanelAction is an action of the panel, as action.NewPanelAction returns it.
 type PanelAction interface {
-	BindPanelAction(target bind.ActionTarget) (*bind.Action, error)
+	panelActionBinder
 }
 
-// NewMenuItem returns the user menu's link labeled label, words or a
-// catalog's label, which leads nowhere until URL or URLFunc sets where.
+func newMenuItem(bound bind.MenuItem) *MenuItem {
+	bound.Site = callsite.Here()
+	item := &MenuItem{bound: bound}
+	item.menuItemBinding = bind.MenuItemOf(&item.bound)
+
+	return item
+}
+
+// NewMenuItem returns the user menu's link labeled label, which leads nowhere
+// until URL or URLFunc sets where.
 func NewMenuItem[T i18n.Words](label T) *MenuItem {
-	item := &MenuItem{}
-	item.bound.Label, item.bound.CatalogLabel = messages.WordsOf(label)
+	item := newMenuItem(bind.MenuItem{})
+	item.bound.Label, item.bound.LabelKey = messages.WordsOf(label)
 
 	return item
 }
@@ -314,7 +320,7 @@ func NewMenuItem[T i18n.Words](label T) *MenuItem {
 //
 //	navigation.NewActionMenuItem(action.NewPanelAction(ClearMyDrafts{}))
 func NewActionMenuItem(action PanelAction) *MenuItem {
-	return &MenuItem{bound: bind.MenuItem{Action: action}}
+	return newMenuItem(bind.MenuItem{Action: action})
 }
 
 // URL sets where the link leads.
@@ -360,9 +366,4 @@ func (m *MenuItem) VisibleFor[U any, A ~func() auth.Ability[U]](ability A) *Menu
 	m.bound.Visible = users.NamedOf(ability)
 
 	return m
-}
-
-// BindMenuItem returns the item as the panel reads it.
-func (m *MenuItem) BindMenuItem() *bind.MenuItem {
-	return &m.bound
 }

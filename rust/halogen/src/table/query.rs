@@ -15,14 +15,16 @@ use super::tab::TabSpec;
 use super::{ColumnSpec, FilterSpec, MAX_SEARCH_LENGTH, MAX_SEARCH_TERMS, TableSpec};
 #[cfg(feature = "dev-mcp")]
 use crate::dev_mcp::ComponentAbility;
-use crate::form::{OPTIONS_LIMIT, json_schema};
+use crate::entries::PeekSpec;
+use crate::form::{FormSpec, OPTIONS_LIMIT, json_schema};
 use crate::icon_nodes;
+use crate::model_type::ModelType;
 use crate::panel::AbilityList;
 use crate::resource::engine::query::ModelQuery;
-use crate::resource::engine::viewer::ErasedUser;
+use crate::resource::engine::viewer::{ErasedUser, Viewer};
 use crate::resource::{ErasedRecord, RecordOptions, TableQuery};
 use crate::schema;
-use crate::schema::props::SortLevel;
+use crate::schema::props::{ListLayout, SortLevel};
 
 impl TableSpec {
     pub(crate) fn shown_columns(&self) -> impl Iterator<Item = &Arc<dyn ColumnSpec>> {
@@ -77,15 +79,26 @@ impl TableSpec {
             .map(Column::name)
     }
 
+    // Those whose cells peek at their related record, whether a user sees them or not.
+    pub(crate) fn peek_columns(&self) -> impl Iterator<Item = (&'static str, &PeekSpec)> {
+        self.columns
+            .iter()
+            .filter_map(|column| Some((column.column().name(), column.column().peek()?)))
+    }
+
     /// The columns the table shows.
     pub fn iter_columns(&self) -> impl Iterator<Item = &Column> {
         self.shown_columns().map(|column| column.column())
     }
 
-    /// Whether a column's cells write the record, as a `ToggleColumn`'s do, so that each row carries
-    /// its version, which the write sends.
+    /// Whether a column's cells write the record, as a `ToggleColumn`'s do, or a move on its board or its
+    /// calendar does, so that each row carries its version, which the write sends.
     pub fn has_editable_columns(&self) -> bool {
-        self.iter_columns().any(Column::is_editable)
+        self.shown_board().is_some()
+            || self
+                .shown_calendar()
+                .is_some_and(|calendar| calendar.written().next().is_some())
+            || self.iter_columns().any(Column::is_editable)
     }
 
     /// Whether the table withholds the model column `name`: whether a column of it is hidden, or
@@ -140,6 +153,11 @@ impl TableSpec {
         json_schema::object(properties, Vec::new(), true)
     }
 
+    pub(crate) fn filter_models(&self) -> Vec<(&'static str, ModelType)> {
+        let model = |filter: &Arc<dyn FilterSpec>| Some((filter.filter().name(), filter.record_options()?.model()?));
+        self.filters.iter().filter_map(model).collect()
+    }
+
     pub(crate) fn filter_names(&self) -> impl Iterator<Item = &'static str> {
         self.filters.iter().map(|filter| filter.filter().name())
     }
@@ -149,7 +167,11 @@ impl TableSpec {
         self.filters.extend(filters.iter().cloned());
     }
 
-    fn filter_named(&self, name: &str) -> Option<&dyn FilterSpec> {
+    pub(crate) fn remove_trashed_filter(&mut self) {
+        self.filters.retain(|filter| !lists_trash(&**filter));
+    }
+
+    pub(crate) fn filter_named(&self, name: &str) -> Option<&dyn FilterSpec> {
         self.shown_filters()
             .find(|filter| filter.filter().name() == name)
             .map(|filter| &**filter)
@@ -371,7 +393,7 @@ impl TableSpec {
         self.shown_groups().map(GroupSpec::to_schema).collect()
     }
 
-    fn query_group(&self, query: &TableQuery) -> Option<(&GroupSpec, bool)> {
+    pub(super) fn query_group(&self, query: &TableQuery) -> Option<(&GroupSpec, bool)> {
         let level = query.group.as_ref()?;
         let group = self.shown_groups().find(|group| group.name() == level.name)?;
         Some((group, level.descending))
@@ -389,9 +411,7 @@ impl TableSpec {
     ///
     /// [`TrashedFilter`]: super::TrashedFilter
     pub fn has_trashed_filter(&self) -> bool {
-        self.filters
-            .iter()
-            .any(|filter| matches!(filter.constraint(&"1".into()), Some(Constraint::Trashed(_))))
+        self.filters.iter().any(|filter| lists_trash(&**filter))
     }
 
     /// Whether the table has groups.
@@ -444,7 +464,8 @@ impl TableSpec {
 
     /// The values that the table's computed columns compute from `record`, by column name, which
     /// its row carries beside the record's attributes, and under [`CELL_STATES`](schema::CELL_STATES)
-    /// what the columns' closures, such as `tooltip_with`, give its cells, by column name. The
+    /// what the columns' closures, such as `tooltip_with`, give its cells, by column name, and under
+    /// [`MAX_VALUES`](schema::MAX_VALUES) the maximums of its progress columns, by column name. The
     /// [`lazy`](super::TextColumn::lazy) columns' values are among them when `lazy` is
     /// [`LazyStates::Inline`], where a [`loaded`](super::TextColumn::loaded) column's is `null`, since
     /// no page asks for it later.
@@ -466,6 +487,16 @@ impl TableSpec {
             .collect();
         if !cells.is_empty() {
             states.insert(schema::CELL_STATES.into(), Value::Object(cells));
+        }
+        let max_values: Map<String, Value> = self
+            .shown_columns()
+            .filter_map(|column| {
+                let max = column.max_value(record, &|name| self.is_withheld(name))?;
+                Some((column.column().name().to_owned(), max))
+            })
+            .collect();
+        if !max_values.is_empty() {
+            states.insert(schema::MAX_VALUES.into(), Value::Object(max_values));
         }
         if let Some(color) = self.record_color.as_ref().and_then(|color| color.call(record)) {
             states.insert(
@@ -565,8 +596,9 @@ impl TableSpec {
     }
 
     /// The drawings of the icons that the closures of the columns and of the record actions give the
-    /// page's records: `records` is the list's paginator, of which only the cells of those columns are
-    /// read, and `record_actions` what each action is on each record.
+    /// page's records, and that the values of the icon columns name: `records` is the list's
+    /// paginator, of which only the cells of those columns are read, and `record_actions` what each
+    /// action is on each record.
     pub fn record_icon_nodes(
         &self,
         records: &Value,
@@ -578,9 +610,13 @@ impl TableSpec {
             .filter(|column| column.has_cell_icons())
             .map(|column| column.column().name())
             .collect();
+        let rows = || records.get("data").and_then(Value::as_array).into_iter().flatten();
+        for column in self.shown_columns().filter(|column| column.names_icon()) {
+            let values = rows().filter_map(|row| row.get(column.column().name()));
+            nodes.extend(icon_nodes::of_names(values.flat_map(icon_nodes::names_in)));
+        }
         if !columns.is_empty() {
-            let rows = records.get("data").and_then(Value::as_array).into_iter().flatten();
-            let cells = rows.filter_map(|row| row.get(schema::CELL_STATES));
+            let cells = rows().filter_map(|row| row.get(schema::CELL_STATES));
             nodes.extend(icon_nodes::of_names(cells.flat_map(|cells| {
                 columns
                     .iter()
@@ -612,6 +648,24 @@ impl TableSpec {
         constraints
     }
 
+    /// The query string that opens the list on every record that `search` finds: with the filters
+    /// cleared when some have a default, and on the first tab that keeps every record when the one
+    /// that it opens on doesn't. `None` when each tab leaves some out.
+    pub(crate) fn query_of_all(&self, search: &str) -> Option<String> {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        if self
+            .shown_filters()
+            .any(|filter| filter.to_schema().props.contains_key("default"))
+        {
+            query.append_pair("filter[]", "");
+        }
+        query.append_pair("search", search);
+        if self.open_tab().is_some_and(|tab| !tab.keeps_all()) {
+            query.append_pair("tab", self.tabs.iter().find(|tab| tab.keeps_all())?.name());
+        }
+        Some(query.finish())
+    }
+
     fn open_tab(&self) -> Option<&TabSpec> {
         self.default_tab
             .and_then(|name| self.tabs.iter().find(|tab| tab.name() == name))
@@ -622,7 +676,7 @@ impl TableSpec {
         self.tabs.iter().find(|tab| tab.name() == name)
     }
 
-    /// The names of the table's filters that keep the records through their `query_with` alone: its
+    /// The names of the table's filters that keep the records through their own query alone: its
     /// [`QueryFilter`]s, [`TernaryFilter::query`]s and custom filters.
     ///
     /// [`QueryFilter`]: super::QueryFilter
@@ -635,7 +689,7 @@ impl TableSpec {
             .collect()
     }
 
-    /// Whether a filter, a tab or the lens of the table narrows a model's query through its `query_with`.
+    /// Whether a filter, a tab or the lens of the table narrows a model's query through a closure.
     pub fn has_query_callbacks(&self) -> bool {
         self.lens_query.is_some()
             || self.filters.iter().any(|filter| filter.filter().closure().is_some())
@@ -661,7 +715,7 @@ impl TableSpec {
             .filter(|level| level.named && level.order.is_none())
         {
             problems.push(format!(
-                "{owner}'s `{}` sort orders nothing: give `Sort::named({:?}, ..)` its order with `query_with`",
+                "{owner}'s `{}` sort orders nothing: give `Sort::named({:?}, ..)` its order with `order_with`",
                 level.name, level.name
             ));
         }
@@ -697,7 +751,14 @@ impl TableSpec {
             .lens_query
             .as_ref()
             .and_then(|(_, closure)| closure.user_problem::<U>(&format!("{owner}'s `query_with`")));
-        options.chain(filters).chain(tabs).chain(search).chain(lens).collect()
+        let board = self.board_user_problem::<U>(owner);
+        options
+            .chain(filters)
+            .chain(tabs)
+            .chain(search)
+            .chain(lens)
+            .chain(board)
+            .collect()
     }
 
     // A custom filter's value goes when its input refuses it, and a filter whose options the server finds keeps
@@ -705,6 +766,7 @@ impl TableSpec {
     pub(crate) async fn validate_filters(
         &self,
         mut filters: std::collections::BTreeMap<String, FilterValue>,
+        viewer: &dyn Viewer,
     ) -> laravel::Result<std::collections::BTreeMap<String, FilterValue>> {
         for filter in &self.filters {
             let name = filter.filter().name();
@@ -712,7 +774,7 @@ impl TableSpec {
                 continue;
             };
             if let Some(input) = filter.input() {
-                if !input.is_valid(value).await? {
+                if !input.is_valid(value, viewer).await? {
                     filters.remove(name);
                 }
                 continue;
@@ -735,6 +797,54 @@ impl TableSpec {
             filters.insert(name.to_owned(), value);
         }
         Ok(filters)
+    }
+
+    /// The names of the filters of `query` whose value the shown filters don't read, or that they don't hold.
+    pub(crate) fn unread_filters(&self, query: &TableQuery) -> Vec<String> {
+        let is_unread = |name: &str, value| !self.filter_named(name).is_some_and(|filter| filter.reads(value));
+        let filters = query.filters.iter();
+        filters
+            .filter(|(name, value)| is_unread(name, value))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// What `query` narrows the list by that the table doesn't read, which a page ignores: a filter as
+    /// `filters.status`, a column's search as `search_columns.email`, and `search`, `tab` and `layout`.
+    pub(crate) async fn unread(&self, query: &TableQuery, viewer: &dyn Viewer) -> laravel::Result<Vec<String>> {
+        let mut unread: Vec<String> = Vec::new();
+        let has_layout = match query.layout {
+            Some(ListLayout::Board) => self.shown_board().is_some(),
+            Some(ListLayout::Calendar) => self.shown_calendar().is_some(),
+            None => true,
+        };
+        if !has_layout {
+            unread.push("layout".to_owned());
+        }
+        if query.search.is_some() && !self.has_search_callback() && self.searchable_columns().is_empty() {
+            unread.push("search".to_owned());
+        }
+        if query.tab.as_deref().is_some_and(|tab| self.tab_named(tab).is_none()) {
+            unread.push("tab".to_owned());
+        }
+        let searched = |name: &str| {
+            self.iter_columns()
+                .any(|column| column.is_searchable_individually() && column.name() == name)
+        };
+        let searches = query.search_columns.keys().filter(|name| !searched(name));
+        unread.extend(searches.map(|name| format!("search_columns.{name}")));
+        let mut filters = self.unread_filters(query);
+        if filters.is_empty() {
+            // What a filter finds out as it runs, such as whether its form's rules accept the value.
+            let read = self.validate_filters(query.filters.clone(), viewer).await?;
+            let changed = query
+                .filters
+                .iter()
+                .filter(|(name, value)| read.get(*name) != Some(value));
+            filters.extend(changed.map(|(name, _)| name.clone()));
+        }
+        unread.extend(filters.into_iter().map(|name| format!("filters.{name}")));
+        Ok(unread)
     }
 
     /// The options that the shown filter `name` finds on the server: those of `values` with their
@@ -773,6 +883,37 @@ impl TableSpec {
                 (!indicators.is_empty()).then(|| (name.to_owned(), indicators))
             })
             .collect()
+    }
+
+    /// The forms of the table's filters that collect their value with one, by filter name.
+    pub fn filter_forms(&self) -> Vec<(&str, &FormSpec)> {
+        self.filters
+            .iter()
+            .filter_map(|filter| Some((filter.filter().name(), filter.input()?.form()?)))
+            .collect()
+    }
+
+    /// What the filters' forms hold for `filters`, a query's validated filters' values, by filter name, as `viewer`
+    /// sees them.
+    pub(crate) async fn filled_filter_forms(
+        &self,
+        filters: &BTreeMap<String, FilterValue>,
+        viewer: &dyn Viewer,
+    ) -> laravel::Result<BTreeMap<String, schema::FilterForm>> {
+        let mut forms = BTreeMap::new();
+        for filter in self.shown_filters() {
+            let name = filter.filter().name();
+            let (Some(input), Some(value)) = (filter.input(), filters.get(name)) else {
+                continue;
+            };
+            if let Some(form) = input.form() {
+                forms.insert(
+                    name.to_owned(),
+                    viewer.filter_form(form, input.form_values(value)).await?,
+                );
+            }
+        }
+        Ok(forms)
     }
 
     /// Whether a filter of the table reads its options as each visit of the list asks, with
@@ -869,13 +1010,12 @@ impl TableSpec {
             .is_some_and(RecordOptions::modifies_query)
     }
 
-    // `query`, a query of the related model of the relation `relation`, as its relationship filter's `query_with` narrows
-    // it for `user`.
+    // `query`, a query of the related model of the relation `relation`, as its relationship filter narrows it for `user`.
     pub(crate) fn relationship_query(
         &self,
         relation: &str,
         query: ModelQuery,
-        user: ErasedUser<'_>,
+        user: Option<ErasedUser<'_>>,
     ) -> laravel::Result<ModelQuery> {
         match self.relationship_filter(relation) {
             Some(options) => options.modify_query(query, user),
@@ -913,6 +1053,7 @@ impl TableQuery {
     /// - filtered by the filters' defaults when the query string sets none of the table's filters,
     ///   as when the list first opens. A list whose filters the user cleared sends an empty
     ///   `filter[]`, which sets none;
+    /// - on its calendar's default view and today, when the calendar's query names neither;
     /// - in the request's content locale, for a table with translatable columns.
     pub fn apply_defaults(mut self, table: &schema::Table, query_string: &str) -> Self {
         self.locale = table.locales.as_ref().and_then(|_| crate::form::translatable::shown());
@@ -952,7 +1093,25 @@ impl TableQuery {
             Some(_) => {}
             None => self.tab = None,
         }
-        let sets_filters = keys.iter().any(|key| key.starts_with("filter["));
+        self.apply_filter_defaults(table, query_string);
+        // A layout groups and pages the records its own way.
+        if self.layout.is_some() {
+            self.group = None;
+            self.page = None;
+            self.cursor = None;
+        }
+        if self.layout == Some(ListLayout::Calendar)
+            && let Some(calendar) = &table.calendar
+        {
+            super::calendar::shown(&mut self, calendar);
+        }
+        self
+    }
+
+    /// Filters the query by the filters' defaults when `query_string` sets none of the filters of `table`, as
+    /// [`apply_defaults`](Self::apply_defaults) does.
+    pub(crate) fn apply_filter_defaults(&mut self, table: &schema::Table, query_string: &str) {
+        let sets_filters = form_urlencoded::parse(query_string.as_bytes()).any(|(key, _)| key.starts_with("filter["));
         if !sets_filters {
             for filter in &table.filters {
                 let default = match filter.props.get("default") {
@@ -968,12 +1127,12 @@ impl TableQuery {
                 self.filters.insert(filter.name.clone(), default);
             }
         }
-        self
     }
 }
 
 /// Where a list's rows find the values of the table's [`lazy`](super::TextColumn::lazy) columns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LazyStates {
     /// In each row, as a relation manager's and a table widget's rows carry them.
     #[default]
@@ -982,4 +1141,8 @@ pub enum LazyStates {
     Deferred,
     /// Apart from the rows, by route key, which the page asked for.
     Loaded,
+}
+
+fn lists_trash(filter: &dyn FilterSpec) -> bool {
+    matches!(filter.constraint(&"1".into()), Some(Constraint::Trashed(_)))
 }

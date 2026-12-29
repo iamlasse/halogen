@@ -1,11 +1,17 @@
-import { recordUrl, type ResourceRecord, type TableWidgetData } from '@halogenhq/core';
+import {
+    listUrl as listAddress,
+    recordUrl,
+    type Records,
+    type ResourceRecord,
+    type TableWidgetData,
+} from '@halogenhq/core';
+import { tableRange } from '@halogenhq/core/screens';
 import type { ListParams } from '@halogenhq/core/table';
 import { Link } from '@inertiajs/react';
-import { useMemo } from 'react';
-import { controlSurface } from '@/components/fields/control-state';
-import { DataTable, type EmbeddedTable } from '@/components/table/data-table';
-import { Button } from '@/components/ui/button';
-import { cn } from '@/lib/cn';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { DataTable } from '@/components/table/data-table';
+import type { EmbeddedTable } from '@/components/table/data-table-props';
+import { Button } from '@/components/patterns/button';
 import { useTranslator } from '@/lib/i18n';
 import { usePanel } from '@/lib/panel-context';
 
@@ -34,28 +40,68 @@ export function ScreenTable({ data, heading, listUrl, namespace, source, inAnswe
         }),
         [data.resource, heading],
     );
+    const { ref, isNarrow } = useNarrow();
     const base = `${panel.path}/${resource.slug}`;
     const embedded: EmbeddedTable = {
         namespace,
         prop: '',
-        withoutPagination: !data.paginated,
+        withoutPagination: !data.paginated || hasOnePage(data.records),
         withoutToolbar: inAnswer,
+        isCard: !inAnswer,
+        isOnCard: inAnswer,
+        isNarrow: inAnswer && isNarrow,
+        rows: 'page',
         recordUrl: (record: ResourceRecord) => recordUrl(base, resource, record),
         runnerFor: () => NO_RUNNER,
-        url: base,
+        url: listAddress(panel.path, resource),
         runner: NO_RUNNER,
         source,
         // An answer's parts sit under its screen's title, as the other parts' headings do.
         headingLevel: inAnswer ? 'h5' : 'h2',
-        actions: listUrl && !inAnswer && (
-            <Button variant="outline" className={cn('h-control', controlSurface)} render={<Link href={listUrl} />}>
-                {t('screens.open_list')}
-            </Button>
-        ),
+        // What an answer without a pager shows of its records, or the way to a page's list.
+        headingEnd: inAnswer
+            ? resource.table.heading &&
+              !data.paginated && (
+                  <p className="shrink-0 text-sm text-muted-foreground tabular-nums">{tableRange(data, t)}</p>
+              )
+            : listUrl && (
+                  <Button variant="ghost" size="sm" className="-my-1 -me-2.75" render={<Link href={listUrl} />}>
+                      {t('screens.open_list')}
+                  </Button>
+              ),
     };
     return (
-        <DataTable resource={resource} records={data.records} can={data.can} query={data.query} embedded={embedded} />
+        <div ref={ref}>
+            <DataTable
+                resource={resource}
+                records={data.records}
+                can={data.can}
+                recordUrls={data.recordUrls}
+                query={data.query}
+                summaries={data.summaries}
+                embedded={embedded}
+            />
+        </div>
     );
 }
+
+// In an answer narrower than this, whose panel the user sizes, a record is a line rather than a table's row.
+const TABLE_FROM = 480;
+
+function useNarrow() {
+    const ref = useRef<HTMLDivElement>(null);
+    const [isNarrow, setNarrow] = useState(true);
+    useLayoutEffect(() => {
+        const element = ref.current!;
+        const measure = () => setNarrow(element.clientWidth < TABLE_FROM);
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, []);
+    return { ref, isNarrow };
+}
+
+const hasOnePage = (records: Records) => 'last_page' in records && records.last_page <= 1;
 
 const NO_RUNNER = { run: () => {}, running: null, modal: null };

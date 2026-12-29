@@ -1,22 +1,15 @@
 // The server trims Unicode White_Space. JavaScript's trim differs on U+0085 and U+FEFF.
+/** @internal */
 export function isBlankText(text: string): boolean {
     return /^\p{White_Space}*$/u.test(text);
 }
 
-// A value that shows as nothing: absent, whitespace only, or an empty list.
-export function isBlank(value: unknown): boolean {
-    return (
-        value === null ||
-        value === undefined ||
-        (typeof value === 'string' && isBlankText(value)) ||
-        (Array.isArray(value) && value.length === 0)
-    );
-}
-
+/** @internal */
 export function trimEnd(text: string): string {
     return text.replace(/\p{White_Space}+$/u, '');
 }
 
+/** @internal */
 export function trim(text: string): string {
     return trimEnd(text.replace(/^\p{White_Space}+/u, ''));
 }

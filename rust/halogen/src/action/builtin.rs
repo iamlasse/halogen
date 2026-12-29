@@ -7,8 +7,9 @@ use laravel::auth::Access;
 use laravel::model::Column;
 use serde_json::{Map, Value};
 
-use super::definition::{ActionSpec, ForUser};
-use super::{Action, ActionDefinition, ActionName, ActionResult, BulkAction};
+use super::definition::{ActionSpec, ForUser, default_label};
+use super::{ActionDefinition, ActionName, ActionOf, ActionResult, BulkActionOf};
+use crate::form::{ByRelation, relation_name};
 use crate::relation_manager::{
     CreateAction, DetachAction, DetachBulkAction, DissociateAction, DissociateBulkAction, ManagerModal,
 };
@@ -17,7 +18,7 @@ use crate::resource::{
     SaveWrite,
 };
 use crate::schema::BuiltinActionName;
-use crate::{Color, Icon, PanelUser, PolicyAbility, ResourcePage};
+use crate::{Color, HasRelation, Icon, PanelUser, PolicyAbility, ResourcePage};
 
 /// Opens a record's edit page, for the users whom the policy's `update` allows.
 #[derive(Debug)]
@@ -43,21 +44,24 @@ pub struct DeleteAction;
 #[derive(Debug)]
 pub struct DeleteBulkAction;
 
-/// Creates a copy of a record through the resource's create form, for the users whom the policy's
-/// `create` allows, after the user confirms, then goes to the copy's edit page. The copy starts from
-/// the record's values of the form's fields, as its edit page shows them, without passwords, then
-/// leaves out the definition's [`excluded_attributes`](ActionDefinition::excluded_attributes) and
+/// Creates a copy of a record through the resource's create form, for the users whom the policy's `view` lets read the
+/// record and whom its `create` allows, unless its optional `replicate` refuses, after the user confirms, then goes to the copy's edit page. The copy starts from
+/// the record's values of the form's fields, as its edit page shows them, without passwords and files, which stay the
+/// record's own, then leaves out the definition's [`excluded_attributes`](ActionDefinition::excluded_attributes) and
 /// takes what [`mutate_record_data_with`](ActionDefinition::mutate_record_data_with) changes. The
 /// create's validation, hooks and [`RecordCreated`](crate::events::RecordCreated) follow, as for the
 /// create page's save, so an invalid copy, such as one whose unique slug the record holds, is a
-/// `422` that writes nothing. A has-many repeater's records stay the record's own, and a related value that copies
-/// itself, such as a media collection's files, goes to the copy unless `excluded_attributes` names it.
+/// `422` that writes nothing. The items of a repeater over a relation stay the record's own unless
+/// [`copied_items`](ActionDefinition::copied_items) names it. The records that a `#[belongs_to_many]` field chooses, and
+/// a related value that copies itself, such as a media collection's files, go to the copy unless `excluded_attributes`
+/// names them or the user may not see or change the field. A relation manager's rows can't show it.
 ///
 /// ```ignore
 /// actions.add_with::<ReplicateAction>(|definition| {
 ///     definition
 ///         .label("Duplicate as next month's meetup")
-///         .excluded_attributes((Meetup::slides, Attribute::related_value("photos")))
+///         .copied_items(Meetup::agenda_items)
+///         .excluded_attributes([Attribute::related_value("photos")])
 ///         .mutate_record_data_with(|data, meetup: &Meetup| data.insert(Meetup::starts_at, next_month(meetup.starts_at)))
 /// })
 /// ```
@@ -65,8 +69,9 @@ pub struct DeleteBulkAction;
 pub struct ReplicateAction;
 
 /// An attribute of `M`'s records that a [`ReplicateAction`]'s copy goes without, which
-/// [`excluded_attributes`](ActionDefinition::excluded_attributes) takes: a column of `M`, or the field of a related
-/// value, which [`related_value`](Self::related_value) names.
+/// [`excluded_attributes`](ActionDefinition::excluded_attributes) takes: a column of `M`, the field of a
+/// `#[belongs_to_many]` relation, which [`relationship`](Self::relationship) names, or that of a related value, which
+/// [`related_value`](Self::related_value) names.
 pub struct Attribute<M> {
     name: &'static str,
     is_related_value: bool,
@@ -74,6 +79,20 @@ pub struct Attribute<M> {
 }
 
 impl<M> Attribute<M> {
+    /// The field that chooses the records of `relation`, a `#[belongs_to_many]` relation, as in
+    /// `relationship(Post::tags)`.
+    pub fn relationship<R, Q>(_relation: R) -> Self
+    where
+        R: Fn(&M) -> Q + 'static,
+        M: HasRelation<R>,
+    {
+        Self {
+            name: relation_name::<R>(),
+            is_related_value: false,
+            model: PhantomData,
+        }
+    }
+
     /// The field that [`CustomField::related`](crate::custom::CustomField::related) declares under `name`, whose
     /// related value no column of `M` holds: `related_value("photos")`.
     pub fn related_value(name: &'static str) -> Self {
@@ -95,7 +114,8 @@ impl<M> fmt::Debug for Attribute<M> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't an attribute of `{M}`",
     label = "expected a column of `{M}` or an `Attribute<{M}>`",
-    note = "a related value's field is `Attribute::related_value(\"photos\")`"
+    note = "a relation's field is `Attribute::relationship(Post::tags)`, and a related value's \
+            `Attribute::related_value(\"photos\")`"
 )]
 pub trait IntoAttribute<M> {
     /// The attribute.
@@ -155,11 +175,63 @@ macro_rules! tuple_attributes {
 
 crate::form::tuples!(tuple_attributes);
 
-// What a `ReplicateAction` leaves out of a copy, and changes in it.
+/// Relations of `M`: one, such as `Order::lines`, or a tuple of up to eight.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a relation of `{M}`",
+    label = "expected a relation of `{M}`, or a tuple of them"
+)]
+pub trait IntoRelations<M, By> {
+    /// The relations' names.
+    fn into_relations(self) -> Vec<&'static str>;
+}
+
+impl<M, R, Q> IntoRelations<M, ByRelation<Q>> for R
+where
+    R: Fn(&M) -> Q + 'static,
+    M: HasRelation<R>,
+{
+    fn into_relations(self) -> Vec<&'static str> {
+        vec![relation_name::<R>()]
+    }
+}
+
+macro_rules! tuple_relations {
+    ($(($r:ident, $q:ident)),+) => {
+        impl<M, $($r, $q),+> IntoRelations<M, ($(ByRelation<$q>,)+)> for ($($r,)+)
+        where
+            $($r: Fn(&M) -> $q + 'static, M: HasRelation<$r>,)+
+        {
+            fn into_relations(self) -> Vec<&'static str> {
+                vec![$(relation_name::<$r>()),+]
+            }
+        }
+    };
+}
+
+tuple_relations!((R1, Q1));
+tuple_relations!((R1, Q1), (R2, Q2));
+tuple_relations!((R1, Q1), (R2, Q2), (R3, Q3));
+tuple_relations!((R1, Q1), (R2, Q2), (R3, Q3), (R4, Q4));
+tuple_relations!((R1, Q1), (R2, Q2), (R3, Q3), (R4, Q4), (R5, Q5));
+tuple_relations!((R1, Q1), (R2, Q2), (R3, Q3), (R4, Q4), (R5, Q5), (R6, Q6));
+tuple_relations!((R1, Q1), (R2, Q2), (R3, Q3), (R4, Q4), (R5, Q5), (R6, Q6), (R7, Q7));
+tuple_relations!(
+    (R1, Q1),
+    (R2, Q2),
+    (R3, Q3),
+    (R4, Q4),
+    (R5, Q5),
+    (R6, Q6),
+    (R7, Q7),
+    (R8, Q8)
+);
+
+// What a `ReplicateAction` leaves out of a copy, takes beside the record's own values, and changes in it.
 #[derive(Default)]
 pub(crate) struct Replica {
     excluded: Vec<&'static str>,
     excluded_related_values: Vec<&'static str>,
+    copied_items: Vec<&'static str>,
     pub(super) mutate: Option<Box<Mutation>>,
 }
 
@@ -167,7 +239,10 @@ type Mutation = dyn Fn(Map<String, Value>, &ErasedRecord<'_>) -> Map<String, Val
 
 impl Replica {
     pub(super) fn is_set(&self) -> bool {
-        !self.excluded.is_empty() || !self.excluded_related_values.is_empty() || self.mutate.is_some()
+        !self.excluded.is_empty()
+            || !self.excluded_related_values.is_empty()
+            || !self.copied_items.is_empty()
+            || self.mutate.is_some()
     }
 
     pub(super) fn exclude<M>(&mut self, attribute: Attribute<M>) {
@@ -176,6 +251,19 @@ impl Replica {
         } else {
             self.excluded.push(attribute.name);
         }
+    }
+
+    pub(super) fn copy_items(&mut self, relations: Vec<&'static str>) {
+        self.copied_items.extend(relations);
+    }
+
+    pub(crate) fn excludes(&self, name: &str) -> bool {
+        self.excluded.contains(&name)
+    }
+
+    // The relations whose repeaters' items the copy takes.
+    pub(crate) fn copied_items(&self) -> &[&'static str] {
+        &self.copied_items
     }
 
     // The fields of the related values that the copy goes without.
@@ -210,16 +298,17 @@ impl CreateAction {
     /// resource's own Create page keeps its write.
     ///
     /// The manager's write path still authorizes, validates, runs `mutate_before_create`, opens the
-    /// transaction, then calls `write` with the form's valid values and the user, and runs the after
-    /// hooks, the write events and the log. The record that `write` returns is related to the owner:
+    /// transaction, then calls `write` with the form's valid values, its extra input and the user, and
+    /// runs the after hooks, the write events and the log. The record that `write` returns is related to the owner:
     /// attached through a `#[belongs_to_many]` relation, whose manager offers `AttachAction`, or with
     /// the owner's key in the data for the manager's `foreign_key`; a manager with neither fails to
     /// boot.
-    pub fn create_with<M, U, F>(write: F) -> impl FnOnce(ManagerModal<M>) -> ManagerModal<M>
+    pub fn create_with<M, I, U, F>(write: F) -> impl FnOnce(ManagerModal<M>) -> ManagerModal<M>
     where
         M: Send + Sync + 'static,
+        I: Send + Sync + 'static,
         U: Send + Sync + 'static,
-        F: for<'a> CreateWrite<'a, M, U> + Send + Sync + 'static,
+        F: for<'a> CreateWrite<'a, M, I, U> + Send + Sync + 'static,
     {
         let write = ReplacedCreate::new(write);
         move |modal| modal.replace_write(Arc::new(write))
@@ -235,12 +324,13 @@ impl EditAction {
     ///
     /// The write path still authorizes, checks the version, validates, runs `mutate_before_save`,
     /// opens the transaction, then calls `write` with the record as it is stored, the form's valid
-    /// values and the user, and runs the after hooks, the write events and the log.
-    pub fn save_with<M, U, F>(write: F) -> impl FnOnce(ActionDefinition<M>) -> ActionDefinition<M>
+    /// values, its extra input and the user, and runs the after hooks, the write events and the log.
+    pub fn save_with<M, I, U, F>(write: F) -> impl FnOnce(ActionDefinition<M>) -> ActionDefinition<M>
     where
         M: Send + Sync + 'static,
+        I: Send + Sync + 'static,
         U: Send + Sync + 'static,
-        F: for<'a> SaveWrite<'a, M, U> + Send + Sync + 'static,
+        F: for<'a> SaveWrite<'a, M, I, U> + Send + Sync + 'static,
     {
         let write = ReplacedSave::new(write);
         move |mut definition| {
@@ -251,11 +341,15 @@ impl EditAction {
 }
 
 impl DeleteAction {
-    /// Deletes the record through `write` in place of the model's delete, for this action alone
+    /// Deletes the record through `write` in place of the model's delete, for this action and not the bulk one
     /// (S-AC-27), as in `actions.add_with::<DeleteAction>(DeleteAction::delete_with(Self::retire))`.
     ///
     /// The write path still authorizes, opens the transaction, runs `before_delete`, then calls
     /// `write` with the record and the user, and runs `after_delete`, `RecordDeleted` and the log.
+    ///
+    /// The `DeleteAction`s of a resource's rows and its record pages' headers share one URL, so the panel boots only
+    /// when each has the same `write`: the same function, or a closure that captures nothing. The Edit page has a
+    /// `DeleteAction` unless the resource declares `edit_header_actions`.
     pub fn delete_with<M, U, F>(write: F) -> impl FnOnce(ActionDefinition<M>) -> ActionDefinition<M>
     where
         M: Send + Sync + 'static,
@@ -269,16 +363,15 @@ impl DeleteAction {
         }
     }
 
-    // What a delete of a record answers once it has deleted it: its toast, the list, whose URL is `index`, and the
-    // restore that undoes it, for a record that went to the `trash`.
-    pub(crate) async fn deleted<U: PanelUser>(index: String, trash: bool) -> laravel::Result<ActionResult> {
-        let panel = crate::panel::current::<U>().await?;
-        let result = ActionResult::success(panel.trans("resources.deleted", &[])).redirect(index);
-        Ok(if trash {
+    // What a delete of a record answers once it has deleted it: the list, whose URL is `index`, and the restore that
+    // undoes it, for a record that went to the `trash`. The run toasts the record that it deleted.
+    pub(crate) fn deleted(index: String, trash: bool) -> ActionResult {
+        let result = ActionResult::none().redirect(index);
+        if trash {
             result.undo::<super::RestoreAction>()
         } else {
             result
-        })
+        }
     }
 }
 
@@ -345,7 +438,9 @@ impl ActionName for DissociateBulkAction {
     const NAME: &'static str = BuiltinActionName::Dissociate.as_str();
 }
 
-impl<R: ModelResource> Action<R> for EditAction {
+impl<R: ModelResource> ActionOf<R> for EditAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -363,7 +458,9 @@ impl<R: ModelResource> Action<R> for EditAction {
     }
 }
 
-impl<R: ModelResource> Action<R> for ViewAction {
+impl<R: ModelResource> ActionOf<R> for ViewAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -381,7 +478,9 @@ impl<R: ModelResource> Action<R> for ViewAction {
     }
 }
 
-impl<R: ModelResource<User: PanelUser>> Action<R> for DeleteAction {
+impl<R: ModelResource<User: PanelUser>> ActionOf<R> for DeleteAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -403,19 +502,21 @@ impl<R: ModelResource<User: PanelUser>> Action<R> for DeleteAction {
 
     async fn handle(record: &mut R::Model, user: &R::User, _input: ()) -> laravel::Result<ActionResult> {
         R::delete(user, record).await?;
-        Self::deleted::<R::User>(R::page_url(ResourcePage::Index)?, R::SOFT_DELETES).await
+        Ok(Self::deleted(R::page_url(ResourcePage::Index)?, R::SOFT_DELETES))
     }
 }
 
-impl<R: ModelResource> Action<R> for ReplicateAction {
+impl<R: ModelResource> ActionOf<R> for ReplicateAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
         definition.icon(Icon::Copy).requires_confirmation()
     }
 
-    async fn authorize(user: &R::User, _record: &R::Model) -> laravel::Result<Access> {
-        R::check_create(user).await
+    async fn authorize(user: &R::User, record: &R::Model) -> laravel::Result<Access> {
+        R::check_replicate(user, record).await
     }
 
     /// The resource makes the copy through its create form, rather than the action's run.
@@ -426,7 +527,9 @@ impl<R: ModelResource> Action<R> for ReplicateAction {
     }
 }
 
-impl<R: ModelResource> BulkAction<R> for DeleteBulkAction {
+impl<R: ModelResource> BulkActionOf<R> for DeleteBulkAction {
+    type Model = R::Model;
+    type User = R::User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -461,7 +564,9 @@ fn unlinks_through_its_manager() -> laravel::Error {
 macro_rules! unlink_actions {
     ($($action:ty, $bulk:ty;)*) => {
         $(
-            impl<R: ModelResource> Action<R> for $action {
+            impl<R: ModelResource> ActionOf<R> for $action {
+                type Model = R::Model;
+                type User = R::User;
                 type Input = ();
 
                 fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -482,7 +587,9 @@ macro_rules! unlink_actions {
                 }
             }
 
-            impl<R: ModelResource> BulkAction<R> for $bulk {
+            impl<R: ModelResource> BulkActionOf<R> for $bulk {
+                type Model = R::Model;
+                type User = R::User;
                 type Input = ();
 
                 fn definition(definition: ActionDefinition<R::Model>) -> ActionDefinition<R::Model> {
@@ -557,11 +664,22 @@ pub(crate) fn own_ability<A: ActionName + 'static>(takes_record: bool) -> Option
     PolicyAbility::authorize(A::OWNER, takes_record).filter(|_| !asks_the_policy(TypeId::of::<A>()))
 }
 
-// The renderer words a built-in by its name in the panel's catalog, so the server does too where it words one.
-pub(crate) fn builtin_label_key(name: &str) -> Option<&'static str> {
+// The renderer words a built-in with its default label by its name in the panel's catalog, so the server does too where
+// it words one.
+pub(crate) fn builtin_label_key(name: &str, label: &str) -> Option<&'static str> {
+    if name == <ReplicateAction as ActionName>::NAME {
+        return (label == "Duplicate").then_some("actions.replicate");
+    }
     let builtin = BuiltinActionName::ALL
         .into_iter()
         .find(|builtin| builtin.as_str() == name)?;
+    let is_default = match builtin {
+        BuiltinActionName::Create => label.starts_with("New "),
+        _ => label == default_label(name),
+    };
+    if !is_default {
+        return None;
+    }
     Some(match builtin {
         BuiltinActionName::Edit => "actions.edit",
         BuiltinActionName::View => "actions.view",

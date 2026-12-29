@@ -1,6 +1,7 @@
 use std::any::TypeId;
 use std::fmt;
 
+use laravel::db::Condition;
 use serde_json::Value;
 
 use super::Policy;
@@ -13,10 +14,12 @@ use crate::export::ExportSpec;
 use crate::form::FormSpec;
 use crate::i18n::Label;
 use crate::import::Importer;
+use crate::model_type::ModelType;
 use crate::navigation::NavigationParent;
 use crate::page::SubNavigationPage;
 use crate::panel::AbilityList;
 use crate::relation_manager::RelationManager;
+use crate::resource::engine::facts::RecordFacts;
 use crate::resource::engine::model::ModelFacts;
 use crate::resource::engine::writes::WriteFacts;
 use crate::resource::{Exposure, Labels, LensSpec, Revisions};
@@ -73,10 +76,15 @@ pub struct ResourceParts<U> {
     pub ai: Exposure,
     /// What the API opens.
     pub api: Exposure,
+    /// What the application's own code reaches: everything, as the records of a resource without pages read and take
+    /// them.
+    pub program: Exposure,
     /// The attributes that the edit page reads of a record, or `None` for all of them.
     pub edit_attributes: Option<Vec<&'static str>>,
-    /// Its model.
-    pub model: &'static ModelFacts,
+    /// How its records read, whatever holds them.
+    pub record: RecordFacts,
+    /// Its model, or `None` for records that a store holds.
+    pub model: Option<&'static ModelFacts>,
     /// How its writes go.
     pub writes: &'static WriteFacts,
     /// The resource's policy. A relation manager has none, and asks its related resource.
@@ -163,14 +171,16 @@ pub struct ResourceFacts {
     pub max_content_width: Option<Width>,
     /// Whether the form's actions stick to the bottom of the page.
     pub form_actions_are_sticky: bool,
+    /// Whether a record's pages lead to no previous or next record of the list.
+    pub without_record_navigation: bool,
     /// The delay, in milliseconds, after which the edit page saves a change.
     pub autosave: Option<u32>,
     /// The columns that a create must fill, which a form that creates records must have.
     pub required: Vec<&'static str>,
     /// The relationships of the form's selects, its links and its children, each with its related model.
-    pub relationships: Vec<(&'static str, TypeId)>,
+    pub relationships: Vec<(&'static str, ModelType)>,
     /// The relations that the infolist's entries read, each with its related model.
-    pub entry_relations: Vec<(&'static str, TypeId)>,
+    pub entry_relations: Vec<(&'static str, ModelType)>,
     /// The table's relationship filters.
     pub relation_filters: Vec<&'static str>,
     /// Its place in the navigation.
@@ -187,6 +197,8 @@ pub struct ResourceFacts {
     pub default_registration_slug: Option<String>,
     /// How a tenant owns its records.
     pub tenant_ownership: TenantOwnership,
+    /// The condition of the request's tenant's records, of a resource that tenants own.
+    pub tenant_condition: Option<fn() -> Condition>,
     /// Whether its pages need the tenant's subscription, unless the panel says.
     pub requires_tenant_subscription: Option<bool>,
     /// Whether it words the heading of a record's pages.
@@ -199,10 +211,31 @@ pub struct ResourceFacts {
     pub has_activity_log: bool,
     /// Whether its records have discussions.
     pub has_discussions: bool,
+    /// Whether Restore puts back the values that its records' timelines kept.
+    pub is_restorable: bool,
     /// Whether the development server describes it.
     pub has_development: bool,
     /// Reads the value that the create page's URL fills in a field, as its column's.
     pub decode: fn(&str, Value) -> Option<Value>,
+    /// What a record has beside its row in the list.
+    pub record_pages: RecordPages,
+    /// Whether it has pages: a resource that declares no form and no table has none, and reaches its users through
+    /// the HTTP API, the MCP server and the application's code alone.
+    pub has_pages: bool,
+}
+
+/// What a resource's record has beside its row in the list, which the abilities that a page shows follow. A resource
+/// may leave out a page, and a store the write that it can't serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordPages {
+    /// Its View page.
+    pub view: bool,
+    /// Its edit page.
+    pub edit: bool,
+    /// Its update, which an editable column runs without the edit page.
+    pub update: bool,
+    /// Its delete.
+    pub delete: bool,
 }
 
 /// Where the resource stands in the panel's navigation.

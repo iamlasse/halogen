@@ -1,3 +1,4 @@
+use halogen::action::{ActionGroup, Actions, DeleteAction, EditAction, ReplicateAction};
 use halogen::ai::AiAccess;
 use halogen::custom::CustomField;
 use halogen::entries::{
@@ -13,13 +14,14 @@ use halogen::table::{
     SelectFilter, Table, TextColumn, TextInputColumn, TextSize, ToggleColumn,
     UntranslatedFilter,
 };
-use halogen::{Color, HasColor, HasIcon, HasOptions, Icon};
+use halogen::{Color, Icon};
 use laravel::db::Builder;
+use laravel::model::joined;
 use laravel::validation::Rule;
 
 use crate::admin::Department;
 use crate::admin::plugins::{ReorderPoint, ReorderPoints};
-use crate::models::{Category, Product, ProductPolicy, ProductStatus, Tag, User};
+use crate::models::{Category, Product, ProductPolicy, ProductStatus, ProductTag, Tag};
 
 /// What `Derive::Slug` writes: lowercase letters, marks and digits of any script, between
 /// single dashes, as "Café Crème" gives `café-crème`.
@@ -44,7 +46,7 @@ impl halogen::ResourceHooks for ProductResource {
     fn form(form: Form<Product>) -> Form<Product> {
         use RichEditorTool::*;
 
-        form.components((Flex::new().from(ContainerSize::Xl3).schema((
+        form.components([Flex::new().from(ContainerSize::Xl3).schema((
             Group::new().schema((
                 Section::new("Details").columns(2).schema((
                     TextInput::new(Product::name).required().max_length(255),
@@ -54,12 +56,10 @@ impl halogen::ResourceHooks for ProductResource {
                         .max_length(255)
                         .regex(SLUG)
                         .unique(),
-                    //#region forms/translatable-fields/field
                     TextInput::new(Product::summary)
                         .translatable()
                         .max_length(160)
                         .column_span_full(),
-                    //#endregion forms/translatable-fields/field
                     RichEditor::new(Product::description)
                         .toolbar_buttons(&[
                             &[Bold, Italic, Link],
@@ -92,14 +92,14 @@ impl halogen::ResourceHooks for ProductResource {
                         .min_value(0)
                         .default(0)
                         .suffix("units"),
-                    //#region plugins/build/reorder-point-field
+                    //#region extending/build-a-plugin/reorder-point-field
                     ReorderPoint::related("reorder_below", (), ReorderPoints)
                         .label("Reorder below")
                         .helper_text("Units. Empty for the shop's threshold.")
                         .rule(Rule::min_value(1))
                         .visible_for(ProductPolicy::create)
                         .disabled_when(field(Product::status).eq("archived")),
-                    //#endregion plugins/build/reorder-point-field
+                    //#endregion extending/build-a-plugin/reorder-point-field
                 )),
                 Section::new("Media").schema((
                     FileUpload::new(Product::images)
@@ -128,17 +128,17 @@ impl halogen::ResourceHooks for ProductResource {
                 )),
                 Section::new("Search engines")
                     .collapsible()
-                    .schema((CodeEditor::new(Product::structured_data)
+                    .schema([CodeEditor::new(Product::structured_data)
                         .label("Structured data")
                         .language(Language::Json)
-                        .helper_text("JSON-LD that the product page adds to its own."),)),
+                        .helper_text("JSON-LD that the product page adds to its own.")]),
             )),
             Group::new().without_grow().schema((
                 Section::new("Status").schema((
                     ToggleButtons::new(Product::status)
-                        .options(ProductStatus::options())
-                        .colors(ProductStatus::colors())
-                        .icons(ProductStatus::icons())
+                        .enum_options()
+                        .enum_colors()
+                        .enum_icons()
                         .default(ProductStatus::Draft)
                         .grouped()
                         .hidden_label(),
@@ -153,12 +153,15 @@ impl halogen::ResourceHooks for ProductResource {
                     )
                     .label("Category")
                     .required(),
+                    //#region forms/relationship-select/pivot-data
                     Select::belongs_to_many(Product::tags, Tag::name)
                         .preload()
-                        .create_option_form(),
+                        .create_option_form()
+                        .pivot_data(joined!(ProductTag { curated: true })),
+                    //#endregion forms/relationship-select/pivot-data
                 )),
             )),
-        )),))
+        ))])
     }
 
     /// The product as the team reads it: what the store shows, what it costs the shop,
@@ -187,8 +190,8 @@ impl halogen::ResourceHooks for ProductResource {
                 .column_span_full(),
             TextEntry::new(Product::status)
                 .badge()
-                .labels(ProductStatus::options())
-                .colors(ProductStatus::colors()),
+                .enum_labels()
+                .enum_colors(),
             IconEntry::new(Product::featured)
                 .boolean()
                 .labels([(true, "On the home page"), (false, "Not featured")]),
@@ -270,20 +273,18 @@ impl halogen::ResourceHooks for ProductResource {
                     .label("Comes in")
                     .copyable()
                     .wrap(),
-                SelectColumn::new(Product::status)
-                    .options(ProductStatus::options())
-                    .sortable(),
+                SelectColumn::new(Product::status).enum_options().sortable(),
                 ToggleColumn::new(Product::featured)
                     .on_icon(Icon::Star)
                     .on_color(Color::Warning),
             ))
-            .groups((halogen::table::Group::relationship(
+            .groups([halogen::table::Group::relationship(
                 Product::category,
                 Category::name,
             )
-            .collapsible(),))
+            .collapsible()])
             .filters((
-                SelectFilter::new(Product::status).options(ProductStatus::options()),
+                SelectFilter::new(Product::status).enum_options(),
                 SelectFilter::relationship(Product::category, Category::name)
                     .label("Category"),
                 //#region forms/translatable-fields/filter
@@ -294,10 +295,28 @@ impl halogen::ResourceHooks for ProductResource {
                 QueryFilter::new("low_stock")
                     .label("Low stock")
                     .toggle()
-                    .query_with(|query: Builder<Product>, _user: &User| {
-                        query.filter(Product::stock.lt(10))
-                    }),
+                    .scope(|query: Builder<Product>| query.filter(Product::stock.lt(10))),
             ))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.group(
+            ActionGroup::new()
+                .add::<EditAction>()
+                .add_with::<ReplicateAction>(|definition| {
+                    definition
+                        .label("Duplicate as a variant")
+                        .mutate_record_data_with(|data, product: &Product| {
+                            data.insert(
+                                Product::slug,
+                                format!("{}-variant", product.slug),
+                            );
+                            data.insert(Product::sku, format!("{}-V", product.sku));
+                            data.insert(Product::status, ProductStatus::Draft);
+                        })
+                })
+                .add::<DeleteAction>(),
+        )
     }
 
     /// AI clients read the catalog and edit a product, such as its reorder point.

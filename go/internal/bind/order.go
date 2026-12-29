@@ -16,16 +16,19 @@ import (
 // value, the count of a relationship, a named sort, a column's values in an order of their own, or a column.
 type orderTerm struct {
 	sql    string
+	args   []any
 	sub    *db.Query
 	count  string
 	named  func(query rows.Rows, descending bool) rows.Rows
 	column string
 	values []any
 
-	// The join that sql reads, if any.
-	join *orderJoin
+	// The joins that sql or column reads.
+	joins []*orderJoin
 
 	descending bool
+	// Whether a row may have no value of it.
+	nullable bool
 	// Where the rows without a value of sql go, when the engine would put them at the other end: nulls first or nulls
 	// last.
 	nulls string
@@ -39,7 +42,7 @@ type orderJoin struct {
 
 func (j *orderJoin) read(terms []orderTerm) []orderTerm {
 	for i := range terms {
-		terms[i].join = j
+		terms[i].joins = []*orderJoin{j}
 	}
 
 	return terms
@@ -50,11 +53,12 @@ func (j *orderJoin) read(terms []orderTerm) []orderTerm {
 func joined(q *db.Query, terms []orderTerm) (*db.Query, bool) {
 	var aliases []string
 	for _, term := range terms {
-		if term.join == nil || slices.Contains(aliases, term.join.alias) {
-			continue
+		for _, join := range term.joins {
+			if !slices.Contains(aliases, join.alias) {
+				aliases = append(aliases, join.alias)
+				q = q.LeftJoinSub(join.sub, join.alias, join.alias+"."+join.key, "=", join.column)
+			}
 		}
-		aliases = append(aliases, term.join.alias)
-		q = q.LeftJoinSub(term.join.sub, term.join.alias, term.join.alias+"."+term.join.key, "=", term.join.column)
 	}
 
 	return q, len(aliases) > 0
@@ -68,7 +72,7 @@ func ordered(q rows.Rows, terms []orderTerm) rows.Rows {
 		}
 		switch {
 		case term.sql != "":
-			q = q.OrderByRaw(strings.TrimSpace(term.sql + " " + direction.String() + " " + term.nulls))
+			q = q.OrderByRaw(strings.TrimSpace(term.sql+" "+direction.String()+" "+term.nulls), term.args...)
 		case term.sub != nil && term.descending:
 			q = q.OrderBySubDesc(term.sub)
 		case term.sub != nil:
@@ -91,11 +95,18 @@ func ordered(q rows.Rows, terms []orderTerm) rows.Rows {
 
 // The terms from the other end, which only those by a column or an expression have, and not a search's ranks.
 func reversed(terms []orderTerm) ([]orderTerm, bool) {
+	if slices.ContainsFunc(terms, func(term orderTerm) bool {
+		return term.isRank() || term.sub != nil || term.count != "" || term.named != nil || term.values != nil
+	}) {
+		return nil, false
+	}
+
+	return fromEnd(terms), true
+}
+
+func fromEnd(terms []orderTerm) []orderTerm {
 	backward := slices.Clone(terms)
 	for i, term := range terms {
-		if term.join != nil && term.join.alias == rankedAlias || term.sub != nil || term.count != "" || term.named != nil || term.values != nil {
-			return nil, false
-		}
 		backward[i].descending = !term.descending
 		switch term.nulls {
 		case "nulls first":
@@ -105,7 +116,11 @@ func reversed(terms []orderTerm) ([]orderTerm, bool) {
 		}
 	}
 
-	return backward, true
+	return backward
+}
+
+func (t orderTerm) isRank() bool {
+	return slices.ContainsFunc(t.joins, func(join *orderJoin) bool { return join.alias == rankedAlias })
 }
 
 // OrderBy orders q's records by column, a column of text that may hold
@@ -149,11 +164,12 @@ func relatedTerms(d db.Dialect, column RelatedColumn, o ordering, descending boo
 // An engine reads its own order of the missing values from an index, so a term says where they go only when o asks for
 // the other end. MySQL and MariaDB can't say it, and order by whether a value is missing first.
 func sqlTerms(d db.Dialect, sql string, o ordering, descending bool) []orderTerm {
-	term := orderTerm{sql: sql, descending: descending}
+	term := orderTerm{sql: sql, descending: descending, nullable: o.nullable}
 	switch {
 	case !o.nullable || dialect.NullsFirst(d, descending) == o.nullsFirst:
 	case !dialect.PlacesNulls(d):
-		return []orderTerm{{sql: sql + " is null", descending: o.nullsFirst}, term}
+		// Parenthesized for a comparison, since x = y is null reads as (x = y) is null.
+		return []orderTerm{{sql: "(" + sql + " is null)", descending: o.nullsFirst}, term}
 	case o.nullsFirst:
 		term.nulls = "nulls first"
 	default:
@@ -171,14 +187,14 @@ const (
 // Its columns have names of their own, so that a raw condition on the list names only the list's columns.
 func (c RelatedColumn) join() *orderJoin {
 	return &orderJoin{
-		sub:    db.Table(c.Table).Select(c.Key+" as "+relatedKey, c.Column+" as "+relatedValue),
+		sub:    c.shown().Select(relatedAlias+"."+c.Key+" as "+relatedKey, relatedAlias+"."+c.Column+" as "+relatedValue),
 		alias:  c.Name(),
 		key:    relatedKey,
 		column: c.Owner + "." + c.ForeignKey,
 	}
 }
 
-// One related record's rows stay together, since two related records may share a label.
+// One related record's rows stay together, since two related records may share a label, and so do the rows that show none.
 func (t *Table) groupTerms(d db.Dialect, group Group, descending bool) []orderTerm {
 	column := TableOf(t.Model) + "." + group.Column
 	var terms []orderTerm
@@ -194,14 +210,15 @@ func (t *Table) groupTerms(d db.Dialect, group Group, descending bool) []orderTe
 	}
 	if group.Related != nil {
 		terms = append(terms, relatedTerms(d, *group.Related, t.relatedOrdering(group.Name, *group.Related), descending)...)
-		return append(terms, orderTerm{column: column, descending: descending})
+		join := group.Related.join()
+		return append(terms, join.read([]orderTerm{{column: join.alias + "." + relatedKey, descending: descending, nullable: true}})...)
 	}
 
 	return append(terms, columnTerms(d, column, t.ordering(group.Column, group.Column), descending)...)
 }
 
 // A translatable column orders by its value in locale, the request's content locale, with the records without one apart.
-func (t *Table) sortTerms(d db.Dialect, level schema.SortLevel, locale string, filtered map[string]*db.Query) []orderTerm {
+func (t *Table) sortTerms(d db.Dialect, level schema.SortLevel, locale string, totals Totals) []orderTerm {
 	if named, ok := t.NamedSorts[level.Name]; ok {
 		return []orderTerm{{named: named.Order, descending: level.Descending}}
 	}
@@ -213,7 +230,10 @@ func (t *Table) sortTerms(d db.Dialect, level schema.SortLevel, locale string, f
 		return sqlTerms(d, text, o, level.Descending)
 	}
 	if relation, ok := t.Counts[level.Name]; ok {
-		return []orderTerm{{sub: filtered[level.Name], count: relation, descending: level.Descending}}
+		return []orderTerm{{sub: totals.Values[level.Name], count: relation, descending: level.Descending}}
+	}
+	if total, ok := t.total(level.Name); ok {
+		return t.totalTerms(d, total, totals.Related[level.Name], level.Descending)
 	}
 	if related, ok := t.Related[level.Name]; ok {
 		if t.Cursor {

@@ -46,6 +46,23 @@ func (is issue) preheaders() *db.JSON[any] {
 	return new(db.NewJSON[any](lines))
 }
 
+// What the newsletter's provider reported of The Forge's first three issues:
+// the addresses that took each, the readers who opened it and the addresses
+// that refused it. The third tracks no opens, and the fourth waits for its
+// report.
+var deliveries = []models.Delivery{
+	{Delivered: 482, Opened: 213, Bounced: 6},
+	{Delivered: 488, Opened: 197, Bounced: 4},
+	{Delivered: 491, Opened: 0, Bounced: 3},
+}
+
+// The readers whom each of The Forge's sent issues went to, whose addresses
+// took the email or refused it, and The Anvil's when its first issue went
+// out.
+var issueReaders = []int32{488, 492, 494, 495}
+
+const anvilReaders int32 = 45
+
 var issues = []issue{
 	{"Rust 1.92 lands", "Plus: a year of Rust in production", "Thêm: một năm chạy Rust trong sản xuất", "The release we've been waiting for is here.", "Rust 1.92: what changed", ""},
 	{"Faster queries, fewer indexes", "Our PostgreSQL workshop, written up", "Ghi chép buổi workshop PostgreSQL của chúng tôi", "Bring a slow query to our next workshop.", "", "Hands-on PostgreSQL tuning"},
@@ -137,11 +154,21 @@ func audience(ctx context.Context) error {
 			SentAt:        sentAt,
 			CreatedAt:     at(ctx, written, 1, 0),
 		}
+		if i < len(issueReaders) {
+			created.Readers, created.Reached = new(issueReaders[i]), new(issueReaders[i])
+		}
 		if err := leadWith(ctx, &created, is); err != nil {
 			return err
 		}
 		if err := model.Create(ctx, &created); err != nil {
 			return err
+		}
+		if i < len(deliveries) {
+			delivery := deliveries[i]
+			delivery.IssueID = created.ID
+			if err := model.Create(ctx, &delivery); err != nil {
+				return err
+			}
 		}
 		if status == models.IssueStatusScheduled {
 			next = &created
@@ -169,6 +196,7 @@ func audience(ctx context.Context) error {
 		if sent {
 			created.Status = models.IssueStatusSent
 			created.SentAt = new(at(ctx, -14, 1, 0))
+			created.Readers, created.Reached = new(anvilReaders), new(anvilReaders)
 			created.CreatedAt = at(ctx, -17, 1, 0)
 		}
 		if err := leadWith(ctx, &created, is); err != nil {
@@ -233,11 +261,35 @@ func planningThread(ctx context.Context, next *models.Issue) error {
 	return err
 }
 
+// How many readers join on a day, by how long ago it was in the 28 days between
+// two issues: most as one goes out and readers pass it on, and some more with a
+// big story.
+var signUps = [28]int{5, 2, 1, 0, 2, 2, 1, 0, 0, 1, 4, 2, 1, 1, 0, 1, 1, 1, 3, 1, 0, 1, 1, 0, 2, 3, 4, 5}
+
+// How many days ago each of 500 readers joined, the newest first: fewer the
+// longer ago.
+func joinedDaysAgo() []int {
+	days := []int{}
+	for day := 1; len(days) < 500; day++ {
+		for range (signUps[day%28]*(730-day) + 365) / 730 {
+			days = append(days, day)
+		}
+	}
+
+	return days
+}
+
 // Most are subscribed, and the newest are last.
 func subscribers(ctx context.Context, publication int64, count int) []models.Subscriber {
 	rows := make([]models.Subscriber, count)
+	daysAgo := joinedDaysAgo()
 	for index := range rows {
-		first, last := firstNames[index%20], lastNames[index/20]
+		// Past the first 40, whom the HTTP cases find by name, the names come in no order.
+		named := index
+		if index >= 40 {
+			named = 40 + (index-40)*187%460
+		}
+		first, last := firstNames[named%20], lastNames[named/20]
 		status := models.SubscriberStatusSubscribed
 		switch {
 		case index%10 == 1:
@@ -254,7 +306,7 @@ func subscribers(ctx context.Context, publication int64, count int) []models.Sub
 				interests = append(interests, edition.Key)
 			}
 		}
-		joined := at(ctx, -365+(index*365)/500, index%14+1, index%60)
+		joined := at(ctx, -daysAgo[499-index], index%14+1, index%60)
 		row := models.Subscriber{
 			PublicationID: publication,
 			Email:         fmt.Sprintf("%s.%s@example.net", strings.ToLower(first), strings.ToLower(last)),

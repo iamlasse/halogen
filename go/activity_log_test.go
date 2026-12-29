@@ -23,6 +23,7 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/schema"
+	"halogenhq.dev/halogen/table"
 )
 
 // A log that keeps its entries elsewhere than in a table, oldest first.
@@ -63,10 +64,19 @@ func (m *memoryLog) Timeline(_ context.Context, record halogen.ActivityRecord, p
 func (m *memoryLog) List(_ context.Context, query halogen.ActivityQuery) ([]halogen.StoredActivity[staffer], error) {
 	entries := m.newest(func(entry halogen.StoredActivity[staffer]) bool {
 		return entry.Panel == query.Panel && (slices.Contains(query.Resources, entry.Resource) || query.WithoutRecord && entry.Resource == "") &&
-			(len(query.Events) == 0 || slices.Contains(query.Events, entry.Event)) && (query.Before == "" || entry.ID < query.Before)
+			(len(query.Events) == 0 || slices.Contains(query.Events, entry.Event)) && !slices.Contains(query.WithoutEvents, entry.Event) &&
+			(query.RecordKey == "" || entry.RecordKey == query.RecordKey) &&
+			(query.Search == "" || entry.RecordKey == query.Search || strings.Contains(strings.ToLower(entry.RecordTitle), strings.ToLower(query.Search))) &&
+			(query.Before == "" || entry.ID < query.Before)
 	})
 
 	return entries[:min(query.Limit, len(entries))], nil
+}
+
+func (m *memoryLog) Find(_ context.Context, panel string, ids []string) ([]halogen.StoredActivity[staffer], error) {
+	return m.newest(func(entry halogen.StoredActivity[staffer]) bool {
+		return entry.Panel == panel && slices.Contains(ids, entry.ID)
+	}), nil
 }
 
 func (m *memoryLog) Actors(context.Context, string) ([]staffer, error) {
@@ -76,6 +86,8 @@ func (m *memoryLog) Actors(context.Context, string) ([]staffer, error) {
 func (m *memoryLog) Prune(context.Context, string, time.Time) (int64, error) { return 0, nil }
 
 func (m *memoryLog) HasTable(context.Context) (bool, error) { return true, nil }
+
+func (m *memoryLog) HasRecordTitle(context.Context) (bool, error) { return true, nil }
 
 func TestTheActivityPageTakesItsSlugOnceThePanelShowsIt(t *testing.T) {
 	panel := func() *halogen.Panel[staffer] {
@@ -129,6 +141,107 @@ func TestAPanelShowsTheHistoryThatTheHostsOwnLogKeepsToWhomItsRecordsShow(t *tes
 	editor.Get("/admin/activity?filter[event][]=updated").AssertOK().
 		AssertPropCount("records.data", 1).
 		AssertProp("records.data.0.record_key", "hanoi.png")
+}
+
+func TestTheActivityPageLeavesOutTheRecordsWhoseHistoryThePolicyWithholds(t *testing.T) {
+	log := &memoryLog{}
+	policy := clippingPolicy()
+	policy.ViewActivity = func(c *clipping) auth.Ability[staffer] {
+		if c.Name == "hanoi.png" {
+			return staffersOnly()
+		}
+		return editorsOnly()
+	}
+	store := editableClippings{clippings: clippings{rows: []clipping{{Name: "hanoi.png"}, {Name: "hue.png"}}}, versions: map[string]string{}}
+	panel := halogen.NewPanel("admin", staffersOnly).Renderer(halogentest.NewFixtureRenderer()).
+		ActivityLog(log).ActivityLogPage(staffersOnly).
+		Resources(clippingResource(store).Policy(policy).WithoutCreatePage().RecordActions(action.NewEditAction()).EditHeaderActions().ViewHeaderActions())
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
+	for range 30 {
+		for _, name := range []string{"hanoi.png", "hue.png"} {
+			if err := log.Record(t.Context(), halogen.Activity{Actor: "1", Panel: "/admin", Resource: "clippings", RecordKey: name, Event: "updated"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for _, reader := range []struct {
+		id    int64
+		sizes []int
+		seen  []string
+	}{
+		{1, []int{25, 25, 10}, []string{"hanoi.png", "hue.png"}},
+		{2, []int{25, 5, 0}, []string{"hanoi.png"}},
+	} {
+		var seen []string
+		for i, size := range reader.sizes {
+			rows := client.ActingAs(&staffer{ID: reader.id}).Get(fmt.Sprintf("/admin/activity?page=%d", i+1)).AssertOK().Prop[[]map[string]any]("records.data")
+			if len(rows) != size {
+				t.Errorf("page %d of staffer %d has %d entries, not %d", i+1, reader.id, len(rows), size)
+			}
+			for _, row := range rows {
+				seen = append(seen, row["record_key"].(string))
+			}
+		}
+		slices.Sort(seen)
+		if seen = slices.Compact(seen); !slices.Equal(seen, reader.seen) {
+			t.Errorf("staffer %d reads the entries of %q", reader.id, seen)
+		}
+	}
+	client.ActingAs(&staffer{ID: 2}).Get("/admin/clippings/hue.png").AssertOK()
+}
+
+func TestTheActivityLogKeepsNoTitleThatIsAPassword(t *testing.T) {
+	log := &memoryLog{}
+	store := editableClippings{clippings: clippings{rows: []clipping{{Name: "hanoi.png", Note: "Old Quarter"}}}, versions: map[string]string{"hanoi.png": "7:1024"}}
+	resource := clippingResource(store).WithoutCreatePage().RecordActions(action.NewEditAction()).EditHeaderActions().ViewHeaderActions().
+		RecordTitleAttribute(func(c *clipping) *string { return &c.Note }).
+		Form(func(c *clipping) *form.Form { return form.New(form.NewTextInput(&c.Note).Password()) })
+	panel := halogen.NewPanel("admin", staffersOnly).Renderer(halogentest.NewFixtureRenderer()).ActivityLog(log).Resources(resource)
+	laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}}).ActingAs(&staffer{ID: 1}).
+		From("/admin/clippings/hanoi.png/edit").WithoutRedirects().
+		PatchJSON("/admin/clippings/hanoi.png", map[string]any{"note": "Hoan Kiem", "version": "7:1024"}).AssertFound()
+
+	if len(log.entries) != 1 || log.entries[0].RecordTitle != "" {
+		t.Errorf("the save left %+v", log.entries)
+	}
+}
+
+func TestTheActivityPageNamesARecordOnlyToWhoMaySeeItsTitle(t *testing.T) {
+	for name, titled := range map[string]func(*halogen.StoreResource[clipping, staffer]) *halogen.StoreResource[clipping, staffer]{
+		"attribute": func(r *halogen.StoreResource[clipping, staffer]) *halogen.StoreResource[clipping, staffer] {
+			return r.RecordTitleAttribute(func(c *clipping) *string { return &c.Note })
+		},
+		"function": func(r *halogen.StoreResource[clipping, staffer]) *halogen.StoreResource[clipping, staffer] {
+			return r.RecordTitleFunc(func(_ context.Context, c *clipping) string { return c.Note + " (" + c.Name + ")" })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := &memoryLog{}
+			store := editableClippings{clippings: clippings{rows: []clipping{{Name: "hanoi.png", Note: "Old Quarter"}}}, versions: map[string]string{"hanoi.png": "7:1024"}}
+			resource := titled(clippingResource(store).WithoutCreatePage().RecordActions(action.NewEditAction()).EditHeaderActions().ViewHeaderActions().
+				Form(func(c *clipping) *form.Form { return form.New(form.NewTextInput(&c.Note).VisibleFor(editorsOnly)) }))
+			panel := halogen.NewPanel("admin", staffersOnly).Renderer(halogentest.NewFixtureRenderer()).
+				ActivityLog(log).ActivityLogPage(staffersOnly).Resources(resource)
+			client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
+			editor, writer := client.ActingAs(&staffer{ID: 1}), client.ActingAs(&staffer{ID: 2})
+
+			editor.From("/admin/clippings/hanoi.png/edit").WithoutRedirects().
+				PatchJSON("/admin/clippings/hanoi.png", map[string]any{"note": "Hoan Kiem", "version": "7:1024"}).AssertFound()
+			if len(log.entries) != 1 || !strings.HasPrefix(log.entries[0].RecordTitle, "Hoan Kiem") {
+				t.Fatalf("the save left %+v", log.entries)
+			}
+			title := log.entries[0].RecordTitle
+			editor.Get("/admin/activity").AssertOK().AssertProp("records.data.0.record", title).AssertProp("records.data.0.record_kind", "Clipping")
+			editor.Get("/admin/activity?search=KIEM").AssertOK().AssertPropCount("records.data", 1)
+			hidden := writer.Get("/admin/activity").AssertOK().AssertProp("records.data.0.record", "hanoi.png")
+			if strings.Contains(hidden.Body, "Hoan Kiem") {
+				t.Error("the page names the record to a reader whom the title is hidden from")
+			}
+			writer.Get("/admin/activity?search=KIEM").AssertOK().AssertPropCount("records.data", 0)
+			writer.Get("/admin/activity?search=hanoi.png").AssertOK().AssertPropCount("records.data", 1)
+		})
+	}
 }
 
 // A store that tells a record that is gone from one that the user may not see.
@@ -191,7 +304,7 @@ func TestTheLogKeepsTheRunsOnNoRecordAndTheEntriesOfARecordThatIsGone(t *testing
 	for _, row := range rows {
 		shown = append(shown, fmt.Sprint(row["label"], " ", row["record_key"]))
 	}
-	if want := []string{"Deleted gone.png", "Reset <nil>", "Sweep <nil>"}; !reflect.DeepEqual(shown, want) {
+	if want := []string{"Deleted gone.png", "Ran Reset <nil>", "Ran Sweep <nil>"}; !reflect.DeepEqual(shown, want) {
 		t.Errorf("the Activity page lists %q", shown)
 	}
 }
@@ -245,6 +358,13 @@ func TestARecordPagesSaveIsItsRecordsUpdateWhichEachReaderSeesAsItsPagesShowThem
 		Form(func(c *captionData) *form.Form { return form.New(form.NewTextInput(&c.Note).VisibleFor(editorsOnly)) }).
 		MountFunc(func(_ context.Context, _ *staffer, c *clipping) (*captionData, error) {
 			return &captionData{Note: c.Note}, nil
+		}).
+		HeadingFunc(func(ctx context.Context, _ *staffer, c *clipping, _ *captionData) string {
+			address, err := panels.NewRecordPage[captionData, clipping]("Review").URL(ctx, c)
+			if err != nil {
+				return err.Error()
+			}
+			return address
 		})
 	resource := clippingResource(store).WithoutCreatePage().RecordActions(action.NewEditAction()).EditHeaderActions().
 		RecordSubNavigation(panels.NewSubNavigation[clipping]().View().Edit().Page(caption).Page(review))
@@ -253,6 +373,7 @@ func TestARecordPagesSaveIsItsRecordsUpdateWhichEachReaderSeesAsItsPagesShowThem
 	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
 	editor, writer := client.ActingAs(&staffer{ID: 1}), client.ActingAs(&staffer{ID: 2})
 
+	editor.Get("/admin/clippings/hue.png/review").AssertOK().AssertProp("page.title", "http://example.com/admin/clippings/hue.png/review")
 	for name, note := range map[string]string{"hanoi.png": "Old Quarter at dusk", "hue.png": "Citadel at noon"} {
 		editor.From("/admin/clippings/"+name+"/caption").WithoutRedirects().
 			PatchJSON("/admin/clippings/"+name+"/caption", map[string]any{"note": note, "credit": "Lan"}).AssertFound()
@@ -412,5 +533,44 @@ func TestAnActionsOwnChangesFollowItsFormsInTheLogUnderTheirLabels(t *testing.T)
 	}
 	if key.Label != "Licence key" || key.Masked == nil || !*key.Masked || string(key.Old) != "null" || string(key.New) != "null" {
 		t.Errorf("the timeline shows the licence key's change as %+v", key)
+	}
+}
+
+func TestARestorableResourceKeepsItsActivityLog(t *testing.T) {
+	message := boot(t, halogen.NewPanel("admin", everyone).Renderer(halogentest.NewFixtureRenderer()).
+		Resources(panels.NewResource[post]().Policy(open[post]()).Restorable().WithoutActivityLog().
+			Form(func(p *post) *form.Form { return form.New(form.NewTextInput(&p.Title)) }).
+			Table(func(p *post) *table.Table { return table.New(table.NewTextColumn(&p.Title)) })))
+	if !strings.Contains(message, "posts resource: its Restorable puts back values that the activity log kept, which its WithoutActivityLog leaves out: remove one of them") {
+		t.Errorf("the boot fails with %s", message)
+	}
+}
+
+func TestARecordPagesURLIsUnderTheResourceThatListsIt(t *testing.T) {
+	panels := halogen.For[staffer]()
+	store := editableClippings{clippings: clippings{rows: []clipping{{Name: "hanoi.png"}}}, versions: map[string]string{"hanoi.png": "7"}}
+	review := func() *halogen.RecordPage[captionData, clipping, staffer] {
+		page := panels.NewRecordPage[captionData, clipping]("Review").
+			Form(func(c *captionData) *form.Form { return form.New(form.NewTextInput(&c.Note)) }).
+			MountFunc(func(context.Context, *staffer, *clipping) (*captionData, error) { return &captionData{}, nil })
+		return page.HeadingFunc(func(ctx context.Context, _ *staffer, c *clipping, _ *captionData) string {
+			address, err := page.URL(ctx, c)
+			if err != nil {
+				return err.Error()
+			}
+			return address
+		})
+	}
+	listing := func(slug string) *halogen.StoreResource[clipping, staffer] {
+		policy := clippingPolicy()
+		policy.Owner = slug
+		return clippingResource(store).Slug(slug).Policy(policy).WithoutCreatePage().RecordActions(action.NewEditAction()).EditHeaderActions().
+			RecordSubNavigation(panels.NewSubNavigation[clipping]().View().Edit().Page(review()))
+	}
+	panel := halogen.NewPanel("admin", staffersOnly).Renderer(halogentest.NewFixtureRenderer()).Resources(listing("clippings"), listing("archive"))
+	member := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}}).ActingAs(&staffer{ID: 1})
+
+	for _, page := range []string{"/admin/clippings/hanoi.png/review", "/admin/archive/hanoi.png/review"} {
+		member.Get(page).AssertOK().AssertProp("page.title", "http://example.com"+page)
 	}
 }

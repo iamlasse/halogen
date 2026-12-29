@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { SavedView, SavedViews, TableLayout } from '@halogenhq/core';
 import { router } from '@inertiajs/react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SavedViewsMenu } from '@/components/table/saved-views-menu';
 
@@ -34,6 +34,7 @@ async function open(props: Partial<Parameters<typeof SavedViewsMenu>[0]> = {}) {
     render(
         <SavedViewsMenu
             views={views}
+            shown={undefined}
             url="/admin/posts"
             base="/admin/posts"
             layout={layout}
@@ -46,6 +47,12 @@ async function open(props: Partial<Parameters<typeof SavedViewsMenu>[0]> = {}) {
 }
 
 describe('SavedViewsMenu', () => {
+    it('says that there is none in an empty state', async () => {
+        await open({ views: { views: [], canShare: true } });
+        const empty = screen.getByText('No saved views yet');
+        expect(empty.closest('[data-halogen-empty-state]')).not.toBeNull();
+    });
+
     it("applies a view's query and layout", async () => {
         const onApply = vi.fn();
         const onLayout = vi.fn();
@@ -58,16 +65,27 @@ describe('SavedViewsMenu', () => {
     });
 
     it("names the view that the list shows, and offers its owner's changes", async () => {
-        await open({ url: '/admin/posts?filter[stage]=draft&page=2' });
+        await open({ shown: { view: views.views[0], isEdited: false } });
         expect(screen.getByRole('button', { name: 'Views: Drafts' })).toBeTruthy();
         expect(await screen.findByRole('menuitem', { name: 'Rename…' })).toBeTruthy();
-        expect(screen.getByRole('menuitem', { name: 'Stop opening the list with this view' })).toBeTruthy();
+        expect(screen.getByRole('menuitem', { name: 'Remove default' })).toBeTruthy();
         expect(screen.getByRole('menuitem', { name: 'Share with the team' })).toBeTruthy();
         expect(screen.queryByRole('menuitem', { name: 'Save a copy…' })).toBeNull();
     });
 
+    it('marks a view that the list has changed since, which its name opens again', async () => {
+        const onApply = vi.fn();
+        await open({ shown: { view: views.views[0], isEdited: true }, onApply });
+        const trigger = screen.getByRole('button', { name: 'Views: Drafts, Edited' });
+        expect(within(trigger).getByText('Edited')).not.toBeNull();
+        const drafts = await screen.findByRole('menuitemradio', { name: /^Drafts/ });
+        expect(drafts.getAttribute('aria-checked')).toBe('false');
+        await act(async () => fireEvent.click(drafts));
+        expect(onApply).toHaveBeenCalledOnce();
+    });
+
     it('lets others copy a shared view, but not change it', async () => {
-        await open({ url: '/admin/posts?sort=-published_at' });
+        await open({ shown: { view: views.views[1], isEdited: false } });
         expect(await screen.findByRole('menuitem', { name: 'Save a copy…' })).toBeTruthy();
         expect(screen.queryByRole('menuitem', { name: 'Rename…' })).toBeNull();
         expect(screen.queryByRole('menuitem', { name: 'Delete…' })).toBeNull();
@@ -76,7 +94,7 @@ describe('SavedViewsMenu', () => {
     it("saves the list's query, without its page, and layout as a view that reloads the views alone", async () => {
         const visit = vi.spyOn(router, 'visit').mockImplementation(() => {});
         await open({ url: '/admin/posts?search=rust&page=3' });
-        await act(async () => fireEvent.click(await screen.findByRole('menuitem', { name: 'Save as a view…' })));
+        await act(async () => fireEvent.click(await screen.findByRole('menuitem', { name: 'Save view…' })));
         fireEvent.input(await screen.findByRole('textbox', { name: 'Name' }), { target: { value: 'Rust' } });
         fireEvent.click(screen.getByRole('checkbox', { name: 'Share with the team' }));
         await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));

@@ -18,12 +18,13 @@ import (
 	"halogenhq.dev/halogen/accounts"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
-	"halogenhq.dev/halogen/react"
+	"halogenhq.dev/halogen/mcp"
 	"halogenhq.dev/halogen/schema"
 
 	"demo/admin"
 	"demo/models"
 	"demo/policies"
+	"demo/renderers"
 	"demo/resources"
 	"demo/themes/forge"
 )
@@ -43,22 +44,23 @@ type (
 const Path = "/write"
 
 // Panel returns the portal, in Vietnamese, or in English for a writer who
-// chooses it in the user menu, which keeps the choice on their account, with
-// its own words from the Portal catalog. It has no login page of its own:
+// chooses it in the user menu, which keeps the choice on their account. It has no login page of its own:
 // writers log in on the magazine's login page, /login, which links new
 // freelance writers to the portal's sign-up, whose own link to log in leads
 // back there. A writer works under each publication they write for and
 // starts on their drafts, as /write/forge/drafts, and a freelance writer
 // whom no editor added to one yet reads that they wait for an editor. The
-// portal's few pages fit in a row of the top bar, with the staff's Calendar
-// in the portal's words, whose meetups writers pitch around.
+// portal's few pages fit in a row of the top bar, with the community's
+// meetups, which writers pitch around. A writer's AI
+// client reads their drafts and the meetups through the portal's MCP server, with a token
+// from their portal profile that the newsroom refuses.
 func Panel() *halogen.Panel[models.User] {
-	renderer := react.New()
+	renderer := renderers.Chosen()
 	drafts := Drafts()
 
 	return halogen.NewPanel("write", policies.ViewPortal).
 		Path(Path).
-		Renderer(renderer).
+		Renderer(renderer.Renderer).
 		Favicon("/favicon.ico").
 		// A staff writer works in both panels, and tells the portal by its
 		// blue.
@@ -66,17 +68,21 @@ func Panel() *halogen.Panel[models.User] {
 		WithoutLogin().
 		Registration(accounts.NewRegistration(signUpForm, registerContributor)).
 		EmailVerification().
+		// A writer keeps their byline and their AI access on their portal
+		// profile, where a freelance writer deletes their account.
+		Profile(ProfilePage()).
+		AccountDeletionFor(policies.DeleteOwnPortalAccount).
+		OnAccountDeletion(func(ctx context.Context, user *models.User) error { return user.HandOverPosts(ctx) }).
 		Tenant[models.Publication]().
 		// The portal has no dashboard: a writer comes to write.
 		HomeURLFunc(func(ctx context.Context, _ *models.User) (string, error) { return drafts.IndexURL(ctx) }).
 		Locale("vi").
 		Locales("vi", "en").
 		// A tenant is a publication, in English as in Vietnamese.
-		Translations("en", resources.English).
-		Translations("vi", resources.Vietnamese).
+		Translations("en", resources.OverridesEn).
+		Translations("vi", resources.OverridesVi).
 		LocaleFunc(locale).
 		OnLocaleChanged(saveLocale).
-		Catalog(Words).
 		Timezone("Asia/Ho_Chi_Minh").
 		TopNavigation().
 		// Browsers revalidate the portal's pages, and keep no copy of a
@@ -84,14 +90,15 @@ func Panel() *halogen.Panel[models.User] {
 		Middleware(middleware.CacheHeaders{Private: true, NoCache: true}).
 		AuthMiddleware(middleware.CacheHeaders{Private: true, NoStore: true}).
 		DatabaseTransactions().
-		Resources(drafts).
-		CustomPages(halogen.NewCustomPage(admin.CalendarPage{}).
-			Title(Words.Label(PortalMeetupCalendar)).
-			NavigationLabel(Words.Label(PortalMeetups)).
-			NavigationIcon(schema.IconCalendar).
-			NavigationBadgeFunc(admin.WeekBadge(Words.Label(PortalMeetupsThisWeek)))).
-		AssetModules(halogen.NewAssetModule(renderer, "/build/halogen-extensions/extensions.js").Pages("Calendar")).
-		Theme("/build/halogen/theme.css").
+		// A writer who lets an AI client such as Claude Code read their
+		// drafts and the meetups, and nothing else of the magazine, connects it to the
+		// portal's MCP server with a token from their portal profile. The
+		// tokens share the newsroom's table, and each panel accepts its own
+		// alone: a staff writer keeps one for each.
+		AccessTokens(admin.AccessTokens).
+		MCP(mcp.New()).
+		Resources(drafts, Meetups()).
+		Theme(renderer.Theme).
 		ThemePreset(forge.Theme())
 }
 
@@ -116,8 +123,8 @@ type byline struct {
 
 func signUpForm(p *byline) *form.Form {
 	return form.New(
-		form.NewCallout(Words.Label(PortalSignUpHeading)).Description(Words.Label(PortalSignUpNotice)).Status(schema.StatusInfo),
-		form.NewTextInput(&p.Name).Label("Họ và tên").Required().MaxLength(255).Autocomplete(schema.AutocompleteName).Autofocus().HelperText(Words.Label(PortalSignUpByline)),
+		form.NewCallout("Write for us").Description("Once you verify your email address, an editor adds you to the publications you write for").Status(schema.StatusInfo),
+		form.NewTextInput(&p.Name).Label("Họ và tên").Required().MaxLength(255).Autocomplete(schema.AutocompleteName).Autofocus().HelperText("Shown under your articles"),
 		form.NewTextInput(&p.Email).Label("Địa chỉ email").Email().Required().MaxLength(255).Autocomplete(schema.AutocompleteUsername),
 	).Columns(1)
 }

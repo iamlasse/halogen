@@ -2,7 +2,7 @@ package halogen
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +14,7 @@ import (
 	"halogenhq.dev/halogen/ai"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/httpapi"
+	"halogenhq.dev/halogen/internal/maintenance"
 	"halogenhq.dev/halogen/internal/oauth"
 	"halogenhq.dev/halogen/schema"
 )
@@ -22,8 +23,8 @@ const (
 	apiPath = "/api"
 	// RFC 9728, section 3.1: the well-known path precedes the resource's own.
 	protectedResourcePath = "/.well-known/oauth-protected-resource"
-	// The limit per address, which the limits per user narrow once the credential is read (D49).
-	apiPerAddress = 600
+	// The limit per network, which the limits per user narrow once the credential is read (D49).
+	apiPerNetwork = 600
 )
 
 // The API's own paths beat a resource's, so a resource that the API opens takes none of them as its slug.
@@ -58,7 +59,8 @@ func (p *panel) apiRoutes(route *routing.Router) {
 		Middleware(middleware.ThrottlePerMinute(60).WithBucket("halogen.api-metadata")).Limits(web.Limits{Body: oauthBody})
 	api := routes.Middleware(
 		web.MiddlewareFunc(httpapi.Problems),
-		middleware.ThrottlePerMinute(apiPerAddress).WithBucket("halogen.api"),
+		middleware.ThrottlePerMinute(apiPerNetwork).WithBucket("halogen.api"),
+		web.MiddlewareFunc(maintenance.Report),
 		web.MiddlewareFunc(p.authenticateAPI),
 	).Limits(web.Limits{Body: programBody, Fields: web.NoLimit})
 	// Named at its root, which an OAuth token of a tenant's API is bound to.
@@ -70,7 +72,7 @@ func (p *panel) apiRoutes(route *routing.Router) {
 
 // The API's root under the request's tenant, such as /admin/forge/api.
 func (p *panel) apiRoot(r *web.Request) string {
-	return p.basePath() + p.tenantPath(r) + apiPath
+	return p.base(r) + apiPath
 }
 
 func (p *panel) apiMetadataURL(r *web.Request) string {
@@ -85,11 +87,8 @@ func (p *panel) showAPIMetadata(r *web.Request) *web.Response {
 }
 
 // RFC 6750's challenge, which leads a script to the API's metadata.
-func (p *panel) apiChallenge(r *web.Request, failure, detail string) *web.Response {
-	challenge := fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", p.apiMetadataURL(r), ai.ScopeRead)
-	if failure != "" {
-		challenge += fmt.Sprintf(", error=%q", failure)
-	}
+func (p *panel) apiChallenge(r *web.Request, failure, detail, description string) *web.Response {
+	challenge := bearerChallenge(p.apiMetadataURL(r), failure, description)
 
 	return web.Fail(&web.Error{Status: http.StatusUnauthorized, Message: detail, Header: http.Header{"WWW-Authenticate": {challenge}}})
 }
@@ -101,18 +100,21 @@ func (p *panel) apiChallenge(r *web.Request, failure, detail string) *web.Respon
 func (p *panel) authenticateAPI(r *web.Request, next web.Next) *web.Response {
 	bearer := r.BearerToken()
 	if bearer == "" {
-		return p.apiChallenge(r, "", "Send a personal access token or an OAuth access token in an `Authorization: Bearer` header.")
+		return p.apiChallenge(r, "", "Send a personal access token or an OAuth access token in an `Authorization: Bearer` header.", "")
 	}
 	audience, err := p.calledURL(r, tokenServerAPI)
 	if err != nil {
 		return web.Fail(err)
 	}
 	caller, err := p.callerOf(r, bearer, audience)
+	if errors.Is(err, ai.ErrTokenWithoutPanel) {
+		return p.apiChallenge(r, "invalid_token", tokenWithoutPanel, tokenWithoutPanel)
+	}
 	if err != nil {
 		return web.Fail(err)
 	}
 	if caller == nil {
-		return p.apiChallenge(r, "invalid_token", "The credential is unknown, expired, revoked or for another server: send a token that works here.")
+		return p.apiChallenge(r, "invalid_token", "The credential is unknown, expired, revoked or for another server: send a token that works here.", "")
 	}
 	r = r.WithContext(withOrigin(r.Context(), Origin{Kind: schema.ActivityOriginKindAPI, Client: caller.client, Token: caller.token}))
 	denied := func() {
@@ -181,7 +183,7 @@ func (p *panel) serveAPI(r *web.Request) *web.Response {
 	if !ok {
 		return web.Abort(http.StatusNotFound)
 	}
-	exposure := place.resource.exposures[bind.InterfaceAPI]
+	exposure := place.resource.resolved.exposures[bind.InterfaceAPI]
 	switch rest := place.rest; {
 	case len(rest) == 0:
 		return p.apiCollection(r, place)
@@ -201,7 +203,7 @@ func (p *panel) apiResources() []*resource {
 	var served []*resource
 	seen := make(map[*resource]bool)
 	for _, resource := range p.resources {
-		if resource.exposures[bind.InterfaceAPI].IsOpen() && !seen[resource.registered()] {
+		if resource.resolved.exposures[bind.InterfaceAPI].IsOpen() && !seen[resource.registered()] {
 			seen[resource.registered()] = true
 			served = append(served, resource)
 		}
@@ -233,7 +235,7 @@ func (p *panel) apiPlaceOf(segments []string) (apiPlace, bool) {
 		return apiPlace{}, false
 	}
 	top, served := p.apiServed(segments[0], "")
-	ownAction := served && len(segments) == 3 && segments[1] == "actions" && top.exposures[bind.InterfaceAPI].HasActions()
+	ownAction := served && len(segments) == 3 && segments[1] == "actions" && top.resolved.exposures[bind.InterfaceAPI].HasActions()
 	if len(segments) >= 3 && !ownAction {
 		if child, ok := p.apiServed(segments[2], segments[0]); ok {
 			return apiPlace{resource: child, parentKey: segments[1], rest: segments[3:]}, true
@@ -248,7 +250,7 @@ func (p *panel) apiPlaceOf(segments []string) (apiPlace, bool) {
 
 func (p *panel) apiHasActions() bool {
 	return slices.ContainsFunc(p.resources, func(resource *resource) bool {
-		return resource.exposures[bind.InterfaceAPI].HasActions()
+		return resource.resolved.exposures[bind.InterfaceAPI].HasActions()
 	})
 }
 

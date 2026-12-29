@@ -3,6 +3,9 @@ package schema
 // TextFormat is how a text column or entry formats its value, which [TextColumn] and [TextEntry]
 // share.
 type TextFormat struct {
+	// Avatar is whether the initials of the person that the value names show before it, in a tone that
+	// the name picks.
+	Avatar *bool `json:"avatar,omitzero"`
 	// Badge is whether the value shows as a badge.
 	Badge *bool `json:"badge,omitzero"`
 	// Bulleted is whether a list shows one item per line, each after a bullet.
@@ -40,8 +43,12 @@ type TextFormat struct {
 	LineClamp *int `json:"lineClamp,omitzero"`
 	// List is whether a list shows one item per line, rather than separated by commas.
 	List *bool `json:"list,omitzero"`
+	// NameOf shows the name of the code that the value holds, such as "Vietnam" for `VN`.
+	NameOf CodeKind `json:"nameOf,omitzero"`
 	// Numeric shows a number in the viewer's locale, or an amount of money in a currency.
 	Numeric *NumberFormat `json:"numeric,omitzero"`
+	// Phone shows a phone number that the value holds in E.164 in this format, with a link that calls it.
+	Phone PhoneFormat `json:"phone,omitzero"`
 	// Prefix is text before the value, such as a currency sign.
 	Prefix *string `json:"prefix,omitzero"`
 	// Separator is the text that splits a text value into the items of a list, as in `","`.

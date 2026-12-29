@@ -88,7 +88,14 @@ async fn a_script_can_t_sort_filter_or_group_posts_by_their_fees(app: Applicatio
     let admin = staff(Role::Admin).await?;
     let api = app.halogen().tenant(&forge).api(&admin);
 
-    for query in ["sort=fee", "filter%5Bfee%5D=100", "group=fee", "read=archive"] {
+    for query in [
+        "sort=fee",
+        "filter%5Bfee%5D=100",
+        "group=fee",
+        "tab=archive",
+        "lens=archive",
+        "tab=drafts&lens=by-editors",
+    ] {
         let response = api.request(Method::GET, &format!("/posts?{query}")).await;
         response.assert_problem_status(422);
         let problem = response.json();
@@ -175,6 +182,35 @@ async fn the_seo_script_rewrites_a_title_only_over_the_version_it_read(app: Appl
     assert_eq!(
         Post::find_or_fail(post.id).await?.seo_title.as_deref(),
         Some("Rust 1.92: what changes")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_write_token_reads_no_post_through_its_write(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let post = published("Rust 1.92 lands", &section("News").await?, 0).await?;
+    let api = app.halogen().tenant(&forge).api(&editor).scopes([Scope::Write]);
+    let stale = api
+        .patch::<PostResource>(post.id, json!({ "seo_title": "Rust 1.92" }))
+        .header("if-match", "\"another\"")
+        .await;
+    stale.assert_status(412);
+    assert!(stale.json().get("record").is_none(), "{}", stale.text());
+    assert!(!stale.text().contains("Rust 1.92 lands"), "{}", stale.text());
+
+    // The answer's `ETag` lets the script write again.
+    let etag = stale.header("etag").expect("the post's ETag").to_owned();
+    let saved = api
+        .patch::<PostResource>(post.id, json!({ "seo_title": "Rust 1.92" }))
+        .header("if-match", &etag)
+        .await;
+    saved.assert_successful();
+    assert!(!saved.text().contains("Rust 1.92 lands"), "{}", saved.text());
+    assert_eq!(
+        Post::find_or_fail(post.id).await?.seo_title.as_deref(),
+        Some("Rust 1.92")
     );
     Ok(())
 }

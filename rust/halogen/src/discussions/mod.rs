@@ -18,6 +18,9 @@
 //!     pub user_id: Option<i64>,
 //!     pub body: String,
 //!     pub mentions: Json<Vec<serde_json::Value>>,
+//!     pub answers_id: Option<Ulid>,
+//!     pub answer_status: Option<String>,
+//!     pub answer_read: Option<Json<serde_json::Value>>,
 //!     pub edited_at: Option<Timestamp>,
 //!     pub deleted_at: Option<Timestamp>,
 //!     pub created_at: Timestamp,
@@ -70,10 +73,12 @@
 //!
 //! `halogen:prune` deletes the messages of the records that no longer exist.
 
+pub(crate) mod answers;
 pub(crate) mod context;
 pub(crate) mod markdown;
 pub(crate) mod mentions;
 pub(crate) mod notifications;
+mod prompt;
 pub(crate) mod store;
 
 use std::sync::Arc;
@@ -82,17 +87,19 @@ use laravel::broadcast::{self, Broadcast, Channel};
 use laravel::mail::Address;
 use serde::{Deserialize, Serialize};
 
+pub use self::answers::AnswerDiscussion;
 pub(crate) use self::context::{DiscussionKey, RecordDiscussion};
 pub use self::notifications::{
     DiscussionChannel, DiscussionDelivery, DiscussionNotification, DiscussionReason, SendDiscussionEmail,
 };
 use self::store::UserDiscussions;
-pub use self::store::{ContextRef, NewMessage, StoredMessage};
-use crate::panel::AnyPanel;
+pub use self::store::{ContextRef, NewAnswer, NewMessage, StoredAnswer, StoredMessage};
+use crate::panel::{AnyPanel, RowsPlace};
 
 pub(crate) struct Discussions<U> {
     pub(crate) store: Arc<dyn UserDiscussions<U>>,
     pub(crate) notify: Arc<dyn Fn(Vec<U>, DiscussionDelivery) -> crate::resource::BoxFuture<'static, ()> + Send + Sync>,
+    pub(crate) preferred_locale: fn(&U) -> Option<String>,
     pub(crate) mail: Option<DiscussionMail<U>>,
 }
 
@@ -101,6 +108,7 @@ impl<U> Clone for Discussions<U> {
         Self {
             store: Arc::clone(&self.store),
             notify: Arc::clone(&self.notify),
+            preferred_locale: self.preferred_locale,
             mail: self.mail.clone(),
         }
     }
@@ -139,21 +147,35 @@ impl Broadcast for DiscussionChanged {
 }
 
 pub(crate) async fn announce<U>(panel: &AnyPanel<U>, channel: Option<&str>, message: &str) {
-    let Some(channel) = channel.filter(|_| panel.http.broadcasting) else {
-        return;
-    };
-    let changed = DiscussionChanged {
-        channel: channel.to_owned(),
-        message: message.to_owned(),
-    };
-    if let Err(error) = broadcast::event(changed).to_others().await {
+    if let Some(changed) = DiscussionChanged::on(panel, channel, message)
+        && let Err(error) = broadcast::event(changed).to_others().await
+    {
         laravel::report(error);
+    }
+}
+
+// From a job, whose change reaches the user who asked too.
+async fn announce_to_all<U>(panel: &AnyPanel<U>, channel: Option<&str>, message: &str) {
+    if let Some(changed) = DiscussionChanged::on(panel, channel, message)
+        && let Err(error) = broadcast::event(changed).await
+    {
+        laravel::report(error);
+    }
+}
+
+impl DiscussionChanged {
+    fn on<U>(panel: &AnyPanel<U>, channel: Option<&str>, message: &str) -> Option<Self> {
+        let channel = channel.filter(|_| panel.http.broadcasting)?;
+        Some(Self {
+            channel: channel.to_owned(),
+            message: message.to_owned(),
+        })
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct PruneDiscussions {
-    panel: String,
+    place: RowsPlace,
     store: Arc<dyn store::KeepDiscussions>,
     resources: Vec<(String, Arc<dyn ExistingKeys>)>,
 }
@@ -184,7 +206,7 @@ impl PruneDiscussions {
             })
             .collect();
         Some(Self {
-            panel: panel.path.to_string(),
+            place: panel.rows_place(),
             store,
             resources,
         })
@@ -193,12 +215,12 @@ impl PruneDiscussions {
     pub(crate) async fn prune(&self) -> laravel::Result<u64> {
         let mut deleted = 0;
         for (slug, resource) in &self.resources {
-            let keys = self.store.keys(&self.panel, slug).await?;
+            let keys = self.store.keys(self.place.key(), slug).await?;
             for chunk in keys.chunks(PRUNE_CHUNK) {
                 let existing = resource.existing(chunk).await?;
                 let gone: Vec<String> = chunk.iter().filter(|key| !existing.contains(key)).cloned().collect();
                 if !gone.is_empty() {
-                    deleted += self.store.forget(&self.panel, slug, &gone).await?;
+                    deleted += self.store.forget(self.place.key(), slug, &gone).await?;
                 }
             }
         }

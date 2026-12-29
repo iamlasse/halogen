@@ -33,6 +33,24 @@ test('the top bar opens the palette, which finds a post by its title, and Enter 
         await page.keyboard.press('ArrowDown');
     }
     await page.keyboard.press('Enter');
-    await page.waitForURL(/\/admin\/forge\/posts\/\d+$/);
+    await page.waitForURL(/\/admin\/forge\/posts\/\d+\/edit$/);
     await expect(page.getByRole('heading', { level: 1 })).toContainText('React 19 in practice');
+});
+
+test('the first word typed after the shortcut reaches the palette whole', async ({ page }) => {
+    // As soon as the page shows. An idle network says nothing here: it comes while a slow device still draws the page.
+    await page.goto('/admin/forge/posts', { waitUntil: 'commit' });
+    await page.getByRole('heading', { level: 1 }).waitFor();
+    await page.keyboard.press('ControlOrMeta+k');
+    await page.keyboard.type('rust', { delay: 60 });
+    await expect(palette(page).getByRole('combobox')).toHaveValue('rust');
+});
+
+test('the palette ends within the window of a phone held sideways', async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto('/admin/forge/posts');
+    await page.getByRole('button', { name: /^Search/ }).click();
+    const last = palette(page).getByRole('option').last();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toBeInViewport({ ratio: 1 });
 });

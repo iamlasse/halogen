@@ -1,9 +1,9 @@
-//! The samples of docs/rust/tables/reordering.md.
+//! The samples of docs/tables/reordering.md.
 
 pub mod make_table_reorderable {
     //#region tables/reordering/1
     use halogen::form::{Form, TextInput};
-    use halogen::table::{SortDirection, Table, TextColumn};
+    use halogen::table::{Table, TextColumn};
 
     use crate::models::{Category, CategoryPolicy};
 
@@ -14,14 +14,12 @@ pub mod make_table_reorderable {
     )]
     impl halogen::ResourceHooks for CategoryResource {
         fn form(form: Form<Category>) -> Form<Category> {
-            form.components((TextInput::new(Category::name).required(),))
+            form.components([TextInput::new(Category::name).required()])
         }
 
         fn table(table: Table<Category>) -> Table<Category> {
             table
-                .columns((TextColumn::new(Category::name),))
-                .without_pagination()
-                .default_sort(Category::position, SortDirection::Asc)
+                .columns([TextColumn::new(Category::name)])
                 .reorderable(Category::position)
         }
     }
@@ -53,9 +51,7 @@ pub mod count_positions_down {
 
     fn table(table: Table<Category>) -> Table<Category> {
         table
-            .columns((TextColumn::new(Category::name),))
-            .without_pagination()
-            .default_sort(Category::position, SortDirection::Desc)
+            .columns([TextColumn::new(Category::name)])
             .reorderable(Category::position)
             .reorder_direction(SortDirection::Desc)
     }
@@ -63,25 +59,36 @@ pub mod count_positions_down {
 }
 
 pub mod run_code_around_write {
-    //#region tables/reordering/4
     use halogen::Notification;
     use halogen::form::{Form, TextInput};
-    use halogen::table::{SortDirection, Table, TextColumn};
+    use halogen::table::{Table, TextColumn};
 
     use crate::models::{Category, CategoryPolicy, User};
 
     #[halogen::resource(model = Category, policy = CategoryPolicy)]
     impl halogen::ResourceHooks for CategoryResource {
         fn form(form: Form<Category>) -> Form<Category> {
-            form.components((TextInput::new(Category::name),))
+            form.components([TextInput::new(Category::name)])
         }
         fn table(table: Table<Category>) -> Table<Category> {
             table
-                .columns((TextColumn::new(Category::name),))
-                .without_pagination()
-                .default_sort(Category::position, SortDirection::Asc)
+                .columns([TextColumn::new(Category::name)])
                 .reorderable(Category::position)
         }
+        //#region tables/reordering/4
+        async fn before_reorder(
+            categories: &[Category],
+            _user: &User,
+        ) -> laravel::Result<()> {
+            match categories.first() {
+                Some(first) if first.parent_id.is_some() => Err(laravel::abort_with(
+                    403,
+                    "The store's menu opens with a top-level category.",
+                )),
+                _ => Ok(()),
+            }
+        }
+
         async fn after_reorder(
             categories: &[Category],
             _user: &User,
@@ -92,8 +99,8 @@ pub mod run_code_around_write {
             }
             Ok(())
         }
+        //#endregion tables/reordering/4
     }
-    //#endregion tables/reordering/4
 }
 
 pub mod show_same_order_store {

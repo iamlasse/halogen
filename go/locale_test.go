@@ -21,16 +21,15 @@ import (
 )
 
 type member struct {
-	ID       int64  `json:"id"`
-	Email    string `json:"email"`
-	Timezone string `json:"timezone"`
+	ID           int64  `json:"id"`
+	Email        string `json:"email"`
+	Timezone     string `json:"timezone"`
+	NumberLocale string `json:"numberLocale"`
 }
 
 func (m member) AuthIdentifier() string    { return strconv.FormatInt(m.ID, 10) }
 func (m member) AuthPassword() string      { return "" }
 func (m member) AuthRememberToken() string { return "" }
-
-const vietnamese = `{"auth.login.fields.password": "Mật khẩu", "resources.created": "Đã tạo."}`
 
 // The panel reads dates in Hanoi's time unless the member sets their own zone.
 func languagesClient(t *testing.T, configure func(panel *halogen.Panel[member]) *halogen.Panel[member]) *laraveltest.Client {
@@ -38,7 +37,6 @@ func languagesClient(t *testing.T, configure func(panel *halogen.Panel[member]) 
 	renderer := halogentest.NewFixtureRenderer()
 	panel := halogen.NewPanel("admin", func() auth.Ability[member] { return func(context.Context, *member) error { return nil } }).
 		Renderer(renderer).
-		Translations("vi", []byte(vietnamese)).
 		LocaleFunc(func(r *web.Request, _ *member) (string, error) { return r.Header.Get("Accept-Language"), nil }).
 		Timezone("Asia/Ho_Chi_Minh").
 		TimezoneFunc(func(m *member) string { return m.Timezone })
@@ -76,13 +74,13 @@ func TestAPageSpeaksTheLocaleThatLocaleFuncPicks(t *testing.T) {
 		AssertProp("panel.timezone", "Asia/Ho_Chi_Minh").
 		AssertProp("form.components.1.label", "Mật khẩu")
 	messages := loadCatalog(t, client, page.Prop[string]("panel.catalogUrl"))
-	if messages["resources.created"] != "Đã tạo." || messages["resources.saved"] != "Saved." {
+	if messages["resources.created"] != "Đã tạo" || messages["resources.saved"] != "Đã lưu" {
 		t.Errorf("the catalog holds %q and %q", messages["resources.created"], messages["resources.saved"])
 	}
 
 	english := client.WithHeader("Accept-Language", "fr").Get("/admin/login").AssertOK()
 	english.AssertProp("panel.locale", "en").AssertProp("form.components.1.label", "Password")
-	if got := loadCatalog(t, client, english.Prop[string]("panel.catalogUrl"))["resources.created"]; got != "Created." {
+	if got := loadCatalog(t, client, english.Prop[string]("panel.catalogUrl"))["resources.created"]; got != "Created" {
 		t.Errorf("a French browser reads %q", got)
 	}
 }
@@ -90,16 +88,15 @@ func TestAPageSpeaksTheLocaleThatLocaleFuncPicks(t *testing.T) {
 func TestTheBrowserKeepsTheMessagesUntilOneChanges(t *testing.T) {
 	url := func(translations string) (*laraveltest.Client, string) {
 		client := languagesClient(t, func(panel *halogen.Panel[member]) *halogen.Panel[member] {
-			return panel.Translations("en", []byte(translations))
+			return panel.Translations("vi", []byte(translations))
 		})
 
 		return client, client.WithHeader("Accept-Language", "vi").Get("/admin/login").AssertOK().Prop[string]("panel.catalogUrl")
 	}
 	client, shipped := url(`{}`)
-	_, reworded := url(`{"resources.saved": "Kept."}`)
-	// vi has no message of its own for it, so en's is in its module.
+	_, reworded := url(`{"resources.saved": "Đã lưu thay đổi."}`)
 	if !strings.HasPrefix(shipped, "/admin/lang/vi.js?id=") || shipped == reworded {
-		t.Errorf("the module is at %s, and at %s once a message of en changes", shipped, reworded)
+		t.Errorf("the module is at %s, and at %s once a message of vi changes", shipped, reworded)
 	}
 
 	client.Get(shipped).AssertOK().
@@ -120,6 +117,21 @@ func TestAPanelWritesNumbersInItsFormattingLocale(t *testing.T) {
 		AssertProp("panel.formattingLocale", "en-GB")
 }
 
+func TestAMembersNumberFormatOverridesThePanelsOnlyForAValidTag(t *testing.T) {
+	client := languagesClient(t, func(panel *halogen.Panel[member]) *halogen.Panel[member] {
+		return panel.FormattingLocale("en-GB").FormattingLocaleFunc(func(_ *web.Request, user *member) (string, error) {
+			if user == nil {
+				return "", nil
+			}
+			return user.NumberLocale, nil
+		})
+	})
+	client.ActingAs(&member{ID: 1, NumberLocale: "de-DE"}).WithHeader("Accept-Language", "vi").Get("/admin").AssertOK().
+		AssertProp("panel.locale", "vi").AssertProp("panel.formattingLocale", "de-DE")
+	client.ActingAs(&member{ID: 2, NumberLocale: "de_DE"}).WithHeader("Accept-Language", "vi").Get("/admin").AssertOK().
+		AssertProp("panel.locale", "vi").AssertProp("panel.formattingLocale", "en-GB")
+}
+
 func TestAMemberReadsDatesInTheirOwnTimeZone(t *testing.T) {
 	client := languagesClient(t, func(panel *halogen.Panel[member]) *halogen.Panel[member] { return panel })
 
@@ -133,20 +145,18 @@ func TestAMemberReadsDatesInTheirOwnTimeZone(t *testing.T) {
 
 func TestAPanelRefusesItsLanguagesProblemsAtOnce(t *testing.T) {
 	err := boot(t, halogen.NewPanel("admin", everyone).
-		Locale("fr").
-		Translations("vi", []byte(`{"resources.creatd": "Đã tạo."}`)).
+		Locale("v i").
+		Translations("vi", []byte(`{"resources.creatd": "Đã tạo"}`)).
 		Translations("v i", []byte(`{}`)).
 		Translations("pt-BR", []byte(`{}`)).
 		Timezone("Mars/Olympus").
-		FormattingLocale("vi_VN").
-		Catalog(i18n.NewCatalog("forge", "calendar").Messages("en", []byte(`{"calendar": "Calendar"}`))))
+		FormattingLocale("vi_VN"))
 	for _, want := range []string{
 		`halogen: the admin panel: the vi translations name messages that Halogen doesn't have: "resources.creatd"`,
 		`halogen: the admin panel: "v i" isn't a language tag, such as "vi" or "pt-BR"`,
-		`halogen: the admin panel: the panel's locale "fr" has no messages: add them with Translations("fr", ...)`,
+		`halogen: the admin panel: the panel's locale: "v i" isn't a BCP 47 language tag, such as "vi" or "vi-VN"`,
 		`halogen: the admin panel: the panel's time zone: "Mars/Olympus" isn't a time zone of the IANA database, such as "Asia/Ho_Chi_Minh"`,
 		`halogen: the admin panel: the panel's formatting locale: "vi_VN" isn't a BCP 47 language tag, such as "vi" or "vi-VN"`,
-		`halogen: the admin panel: the forge catalog has no pt-BR messages, a locale of the panel: add them with Messages("pt-BR", ...)`,
 	} {
 		if !strings.Contains(err, want) {
 			t.Errorf("the boot doesn't say %s:\n%s", want, err)
@@ -157,11 +167,9 @@ func TestAPanelRefusesItsLanguagesProblemsAtOnce(t *testing.T) {
 func TestAPanelRefusesLocalesThatItCantOffer(t *testing.T) {
 	err := boot(t, halogen.NewPanel("admin", everyone).
 		Locale("vi").
-		Translations("vi", []byte(vietnamese)).
 		Locales("en", "fr", "vi_VN"))
 	for _, want := range []string{
 		`halogen: the admin panel: the panel's locales: "vi_VN" isn't a BCP 47 language tag`,
-		`halogen: the admin panel: the user menu's locale "fr" has no messages: add them with Translations("fr", ...)`,
 		`halogen: the admin panel: the panel's locales ["en" "fr" "vi_VN"] leave out its own locale "vi": add it to Locales`,
 	} {
 		if !strings.Contains(err, want) {
@@ -178,7 +186,6 @@ func switcherClient(t *testing.T) (*laraveltest.Client, map[int64]string) {
 		Renderer(renderer).
 		Locale("vi").
 		Locales("vi", "en").
-		Translations("vi", []byte(vietnamese)).
 		OnLocaleChanged(func(_ context.Context, m *member, locale string) error {
 			saved[m.ID] = locale
 			return nil
@@ -208,7 +215,7 @@ func TestTheUserMenuSwitchesToALocaleThatItOffers(t *testing.T) {
 
 	guest.From("/admin/login").PutJSON("/admin/locale", map[string]string{"locale": "fr"}).
 		AssertUnprocessable().
-		AssertInvalidMessage("locale", "Choose one of the panel's languages.")
+		AssertInvalidMessage("locale", "Choose a language from the list")
 	guest.From("/admin/login").PutJSON("/admin/locale", map[string]string{}).AssertUnprocessable().AssertInvalid("locale")
 
 	client.ActingAs(&member{ID: 7}).From("/admin").WithoutRedirects().Put("/admin/locale", url.Values{"locale": {"en"}}).
@@ -224,7 +231,6 @@ func TestChosenLocaleReadsTheSwitchersCookie(t *testing.T) {
 	panel := halogen.NewPanel("admin", func() auth.Ability[member] { return func(context.Context, *member) error { return nil } }).
 		Renderer(renderer).
 		Locales("en", "vi").
-		Translations("vi", []byte(vietnamese)).
 		LocaleFunc(func(r *web.Request, _ *member) (string, error) {
 			chosen = append(chosen, i18n.ChosenLocale(r))
 			return i18n.ChosenLocale(r), nil

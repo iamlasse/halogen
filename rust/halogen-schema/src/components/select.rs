@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{FieldBase, is_false};
@@ -47,6 +49,8 @@ pub struct Select {
     /// The fields whose values the options depend on, which the renderer loads them for from the
     /// field-options endpoint.
     pub options_from: Option<OptionsFrom>,
+    /// The codes that are the options, such as every country's.
+    pub options_source: Option<OptionsSource>,
     /// Whether the server finds the options as the user types, from the field-options endpoint's
     /// `?search=`, rather than the select holding them. With `optionsFrom`, each search carries the
     /// values of those fields as `parent`, the select offers nothing while one of them has no value,
@@ -55,26 +59,15 @@ pub struct Select {
     pub search_results: bool,
     /// How long, in milliseconds, the user's typing pauses before a search goes to the server.
     pub search_debounce: Option<u32>,
-    /// The text shown while the first options load, in place of the catalog's.
-    pub loading_message: Option<String>,
-    /// The text shown while a search runs, in place of the catalog's.
-    pub searching_message: Option<String>,
-    /// The text shown when a search finds no option, in place of the catalog's.
-    pub no_search_results_message: Option<String>,
-    /// The text shown when there is no option to choose at all, in place of the catalog's.
-    pub no_options_message: Option<String>,
-    /// The text that invites the user to type, shown while the search is empty, in place of the
+    /// The text shown when there is no option to choose, or a search finds none, in place of the
     /// catalog's.
-    pub search_prompt: Option<String>,
+    pub empty_message: Option<String>,
     /// Whether the user can't go back to no choice once one is made, even on a nullable column.
     #[serde(default, skip_serializing_if = "is_false")]
     pub without_selectable_placeholder: bool,
     /// The side that the list opens on. Without one, it opens below, or above where there is no room
     /// below.
     pub position: Option<SelectPosition>,
-    /// Whether an option's label that is wider than the list is cut short rather than wrapped.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub without_option_label_wrapping: bool,
     /// Text shown before the select.
     pub prefix: Option<String>,
     /// Text shown after the select.
@@ -99,9 +92,32 @@ pub struct Select {
     /// filters and tabs, which the field's table endpoint serves.
     #[serde(default, skip_serializing_if = "is_false")]
     pub table_select: bool,
+    /// The modals that the record select of a polymorphic relation opens for each of its types, by the
+    /// morph name that the type field holds: the select offers the chosen type's alone, and its
+    /// option-form and table endpoints take the type as `parent`. A type that offers the user none is
+    /// left out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub type_modals: BTreeMap<String, OptionModals>,
 }
 
 builtin!(Select);
+
+/// The modals that a [`Select`] opens for one type of a polymorphic relation, as its own
+/// `create_option_form`, `edit_option_form` and `table_select` do for its one related model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionModals {
+    /// Whether the user may create a record of the type in a modal, through its resource's form, and
+    /// choose it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub create_option_form: bool,
+    /// Whether the user may edit the chosen record of the type in a modal, through its resource's form.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edit_option_form: bool,
+    /// Whether the user may choose from the type's resource's table in a modal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub table_select: bool,
+}
 
 /// The side that the list of a [`Select`] opens on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +139,35 @@ pub enum OptionsFrom {
     Field(String),
     /// The names of the fields, in order.
     Fields(Vec<String>),
+}
+
+/// The codes of a standard that a [`Select`] offers. The renderer names each in the viewer's language
+/// and sorts them by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionsSource {
+    /// The standard that the codes come from.
+    pub kind: CodeKind,
+    /// The codes that the select offers. The value may be another that the server takes, such as a
+    /// time zone's former name, which the renderer names too.
+    pub codes: Vec<String>,
+    /// Those of `codes` that show first, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred: Vec<String>,
+}
+
+/// The standard that a code comes from. The renderer writes the code's name in the viewer's language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CodeKind {
+    /// A name of the IANA time zone database, such as `Asia/Ho_Chi_Minh`, shown with its offset from
+    /// UTC.
+    TimeZone,
+    /// A two-letter country code of ISO 3166-1, such as `VN`.
+    Country,
+    /// A three-letter currency code of ISO 4217, such as `VND`.
+    Currency,
+    /// A BCP 47 language tag, such as `vi` or `pt-BR`.
+    Language,
 }
 
 /// Options of a [`Select`] or a [`CheckboxList`](super::CheckboxList) shown under a heading.
@@ -148,7 +193,9 @@ pub struct SelectOption {
     pub icon: Option<Icon>,
     /// The URL of the image before the label, such as a person's avatar.
     pub image: Option<String>,
-    /// The value of the option that this one sits under in a tree, or none at the tree's root.
+    /// The value of the option that this one sits under: in a tree, its parent's, or none at the tree's
+    /// root, and among the option labels of a list's items, the type of a polymorphic relation's record,
+    /// since records of two types may share a key.
     pub parent: Option<String>,
 }
 
@@ -207,7 +254,7 @@ pub struct OptionForm {
     /// The route key of the record that the form edits, which its file fields upload for, or none
     /// for a create.
     pub record_key: Option<String>,
-    /// The labels of the records that the edited record's relationship fields have chosen.
+    /// The labels of the choices that the form starts with: the edited record's, or a create's defaults.
     #[serde(default)]
     pub option_labels: crate::props::OptionLabels,
     /// The URLs of the files that the edited record's file fields hold.
@@ -217,6 +264,10 @@ pub struct OptionForm {
     /// original names where the field keeps them.
     #[serde(default)]
     pub download_urls: crate::props::FileUrls,
+    /// The files of the edited record's `openable` fields that the user may open, for the renderer to show
+    /// over the page. Absent where no field is `openable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_details: Option<crate::props::FileDetailsByPath>,
 }
 
 /// The table that a [`Select`] with `table_select` opens in a modal: the related resource's schema, as
@@ -305,10 +356,9 @@ mod tests {
                 ..SelectOption::new("7", "Ann")
             }],
             search_debounce: Some(500),
-            no_search_results_message: Some("No reviewers found.".into()),
+            empty_message: Some("No reviewers found.".into()),
             without_selectable_placeholder: true,
             position: Some(SelectPosition::Top),
-            without_option_label_wrapping: true,
             prefix_icon: Some(Icon::User),
             create_option_form: true,
             table_select: true,
@@ -327,7 +377,6 @@ mod tests {
         assert_eq!(reviewer["searchDebounce"], 500);
         assert_eq!(reviewer["position"], "top");
         assert_eq!(reviewer["withoutSelectablePlaceholder"], true);
-        assert_eq!(reviewer["withoutOptionLabelWrapping"], true);
         assert_eq!(reviewer["createOptionForm"], true);
         assert_eq!(reviewer["tableSelect"], true);
         assert!(reviewer.get("editOptionForm").is_none());

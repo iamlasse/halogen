@@ -18,7 +18,7 @@ use crate::notification::Notification;
 use crate::relation_manager::{HeaderActions, RelationManagers};
 use crate::resource::{Lens, RecordLessPage, ResourceConfiguration};
 use crate::schema::PageHeading;
-use crate::store::resource::StoreResource;
+use crate::store::declaration::StoreResource;
 use crate::table::Table;
 use crate::widgets::Widgets;
 use crate::{ModelResource, ResourcePage, SubNavigation};
@@ -29,11 +29,11 @@ use crate::{ModelResource, ResourcePage, SubNavigation};
 /// #[halogen::resource(model = Post, policy = PostPolicy)]
 /// impl halogen::ResourceHooks for PostResource {
 ///     fn form(form: Form<Post>) -> Form<Post> {
-///         form.components((TextInput::new(Post::title).required(),))
+///         form.components([TextInput::new(Post::title).required()])
 ///     }
 ///
 ///     fn table(table: Table<Post>) -> Table<Post> {
-///         table.columns((TextColumn::new(Post::title).searchable(),))
+///         table.columns([TextColumn::new(Post::title).searchable()])
 ///     }
 ///
 ///     async fn before_save(post: &Post, _input: &(), user: &User) -> laravel::Result<()> {
@@ -48,18 +48,32 @@ use crate::{ModelResource, ResourcePage, SubNavigation};
 /// `rules` for the columns and relations they name. Any method that isn't a hook belongs in an `impl`
 /// of its own.
 ///
+/// A resource that declares neither `form` nor `table` has no pages, and reaches its users through
+/// the HTTP API, the MCP server and the application's code alone. Its records read as the type that
+/// `representation = ..` names, and a write takes the whole of its `input = ..`, which validates
+/// itself and fills the record:
+///
+/// ```ignore
+/// #[halogen::resource(model = Webhook, policy = WebhookPolicy, representation = WebhookView, input = WebhookInput)]
+/// impl halogen::ResourceHooks for WebhookResource {
+///     fn api() -> ApiAccess<Self> {
+///         ApiAccess::read().create().update().delete()
+///     }
+/// }
+/// ```
+///
 /// Each create and save hook runs inside the write's transaction, when the write has one, and its
 /// error halts the write. Read the [resource guide](https://halogenhq.dev/rust/docs/0.x/resources/lifecycle-hooks)
 /// for when each one runs.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a resource",
     label = "no `impl halogen::ResourceHooks` for this type",
-    note = "add `#[halogen::resource(model = .., policy = ..)]` to an `impl halogen::ResourceHooks for {Self}` block \
-            with `fn form` and `fn table`"
+    note = "add `#[halogen::resource(model = .., policy = ..)]` to an `impl halogen::ResourceHooks for {Self}` block"
 )]
 pub trait ResourceHooks: ModelResource + Sized {
     /// The extra input that the form sends beside its model's columns, as `input = PostInput`
-    /// declares it, which the create and save hooks take. `()` without one.
+    /// declares it, which the create and save hooks take, or the whole input of a resource without
+    /// pages. `()` without one.
     type Input: Input;
 
     /// The configuration of each registration of the resource, as `configuration = Shelf` declares
@@ -71,11 +85,16 @@ pub trait ResourceHooks: ModelResource + Sized {
     /// which `navigation_badge` takes. `()` for a resource that isn't nested.
     type Parent: Send + Sync + 'static;
 
-    /// The create and edit form, built on `form`.
-    fn form(form: Form<Self::Model>) -> Form<Self::Model>;
+    /// The create and edit form, built on `form`. Without it, a resource with a `table` has a form
+    /// without fields, as one whose records no one types.
+    fn form(form: Form<Self::Model>) -> Form<Self::Model> {
+        form
+    }
 
-    /// The list's table, built on `table`.
-    fn table(table: Table<Self::Model>) -> Table<Self::Model>;
+    /// The list's table, built on `table`, which a resource with pages declares.
+    fn table(table: Table<Self::Model>) -> Table<Self::Model> {
+        table
+    }
 
     /// The list's table of the registration that `configuration` configures, built on `table`, as an
     /// archive leaves out the tabs of the whole shelf. The resource's `table` by default.
@@ -118,6 +137,7 @@ pub trait ResourceHooks: ModelResource + Sized {
     /// Narrows every query of the resource to the records that `user`, or a guest with `None`,
     /// reaches, under the registration's `configuration`. A resource that no guest reaches returns
     /// [`reaches_nothing`](crate::reaches_nothing) for `None`. Every record by default.
+    #[doc(alias = "get_eloquent_query")]
     fn query(
         query: Builder<Self::Model>,
         user: Option<&Self::User>,
@@ -150,18 +170,20 @@ pub trait ResourceHooks: ModelResource + Sized {
         actions
     }
 
-    /// The actions in the edit page's header. Without it, the header shows View and Delete, and a
-    /// simple resource's edit modal shows none.
+    /// The actions in the edit page's header. Without it, the header shows Delete, and View
+    /// unless `record_sub_navigation` lists the View page. A simple resource's edit modal shows none.
     fn edit_header_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
     }
 
-    /// The actions in the View page's header. Without it, the header shows Edit.
+    /// The actions in the View page's header. Without it, the header shows Edit,
+    /// unless `record_sub_navigation` lists the edit page.
     fn view_header_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
     }
 
     /// The relation managers under the record's form, as tabs. None by default.
+    #[doc(alias = "get_relations")]
     fn relation_managers(managers: RelationManagers<Self>) -> RelationManagers<Self> {
         managers
     }
@@ -181,10 +203,10 @@ pub trait ResourceHooks: ModelResource + Sized {
         widgets
     }
 
-    /// What the resource opens to AI, such as the clients of the panel's MCP server: its reads under
-    /// the policies by default.
+    /// What the resource opens to AI, the assistant and the clients of the panel's MCP server: nothing
+    /// by default. `AiAccess::read()` opens its reads under the policies.
     fn ai() -> AiAccess<Self> {
-        AiAccess::read()
+        AiAccess::undeclared()
     }
 
     /// What the resource opens to the panel's HTTP API: nothing by default.
@@ -283,7 +305,8 @@ pub trait ResourceHooks: ModelResource + Sized {
         async { Ok(()) }
     }
 
-    /// Runs before the user puts `records` in a reorderable table's order.
+    /// Runs before the user puts `records` in a reorderable table's order: every record of the resource's
+    /// scope, or in a tree those under the one parent, which already has the record that moved there.
     fn before_reorder(records: &[Self::Model], user: &Self::User) -> impl Future<Output = laravel::Result<()>> + Send {
         let _ = (records, user);
         async { Ok(()) }
@@ -330,9 +353,10 @@ pub trait ResourceHooks: ModelResource + Sized {
     /// the resource creates through its model, and the default is never called.
     fn create_record(
         data: FormData<Self::Model>,
+        input: &Self::Input,
         user: &Self::User,
     ) -> impl Future<Output = laravel::Result<Self::Model>> + Send {
-        let _ = (data, user);
+        let _ = (data, input, user);
         async {
             Err(laravel::Error::msg(
                 "the resource creates its records through its model",
@@ -345,9 +369,10 @@ pub trait ResourceHooks: ModelResource + Sized {
     fn save_record(
         record: Self::Model,
         data: FormData<Self::Model>,
+        input: &Self::Input,
         user: &Self::User,
     ) -> impl Future<Output = laravel::Result<Self::Model>> + Send {
-        let _ = (data, user);
+        let _ = (data, input, user);
         async move { Ok(record) }
     }
 
@@ -390,13 +415,13 @@ pub trait ResourceHooks: ModelResource + Sized {
     }
 
     /// The toast once `record` is created, or `None` for no toast. Without it, the page toasts
-    /// "Created.".
+    /// "Created".
     fn created_notification(record: &Self::Model) -> Option<Notification> {
         let _ = record;
         None
     }
 
-    /// The toast once `record` is saved, or `None` for no toast. Without it, the page toasts "Saved.".
+    /// The toast once `record` is saved, or `None` for no toast. Without it, the page toasts "Saved".
     fn saved_notification(record: &Self::Model) -> Option<Notification> {
         let _ = record;
         None
@@ -420,7 +445,8 @@ pub trait ResourceHooks: ModelResource + Sized {
         Vec::new()
     }
 
-    /// Where `record`'s result leads, in place of its edit or View page. `None` by default.
+    /// Where `record`'s result leads, in place of its edit or View page. `None` by default, which leaves out
+    /// a record without either page.
     fn global_search_result_url(record: &Self::Model) -> Option<String> {
         let _ = record;
         None
@@ -438,11 +464,11 @@ pub trait ResourceHooks: ModelResource + Sized {
 /// #[halogen::relation_manager(relationship = User::posts)]
 /// impl halogen::RelationManagerHooks for PostsRelationManager {
 ///     fn form(form: Form<Post>) -> Form<Post> {
-///         form.components((TextInput::new(Post::title).required(),))
+///         form.components([TextInput::new(Post::title).required()])
 ///     }
 ///
 ///     fn table(table: Table<Post>) -> Table<Post> {
-///         table.columns((TextColumn::new(Post::title),))
+///         table.columns([TextColumn::new(Post::title)])
 ///     }
 /// }
 /// ```
@@ -450,7 +476,7 @@ pub trait ResourceHooks: ModelResource + Sized {
 /// The attribute declares `Owner`, the model of `relationship`, `Input` from `input = ..` and
 /// `JoinRow` from `join_row_form`, each `()` without it. The manager's records are the related
 /// model's resource's, whose query narrows them and whose titles and pages they take, so the manager
-/// has neither. Read the [relation managers guide](https://halogenhq.dev/rust/docs/0.x/resources/relation-managers).
+/// has neither. Read the [relation managers guide](https://halogenhq.dev/rust/docs/0.x/resources/managing-relationships).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a relation manager",
     label = "no `impl halogen::RelationManagerHooks` for this type",
@@ -464,8 +490,8 @@ pub trait RelationManagerHooks: ModelResource + Sized {
     /// The model that owns the related records: `User` in `relationship = User::posts`.
     type Owner: Send + Sync + 'static;
 
-    /// The join row of a `#[belongs_to_many]` relation, whose fields `join_row_form` lays out. `()`
-    /// without one.
+    /// The join row of a `#[belongs_to_many]`, `#[morph_to_many]` or `#[morphed_by_many]` relation,
+    /// whose fields `join_row_form` lays out. `()` without one.
     type JoinRow: Send + Sync + 'static;
 
     /// The form of the create and edit modals, built on `form`.
@@ -495,7 +521,7 @@ pub trait RelationManagerHooks: ModelResource + Sized {
         action
     }
 
-    /// The actions of each row. Without it, a row shows Edit and Delete.
+    /// The actions of each row. Without it, a row's menu shows Edit and Delete.
     fn record_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
     }
@@ -505,7 +531,8 @@ pub trait RelationManagerHooks: ModelResource + Sized {
         actions
     }
 
-    /// The actions in the tab's header. Without it, the header shows Create.
+    /// The actions in the tab's header. Without it, the header shows Create, or nothing for a
+    /// `#[has_many_through]` relation, which only reads.
     fn header_actions(actions: HeaderActions<Self>) -> HeaderActions<Self> {
         actions
     }
@@ -516,7 +543,7 @@ pub trait RelationManagerHooks: ModelResource + Sized {
         async { Ok(None) }
     }
 
-    /// Whether the tab shows for `owner`. Always by default.
+    /// Whether the tab, or the relation's page, shows for `owner`. Always by default.
     fn is_visible(owner: &Self::Owner) -> bool {
         let _ = owner;
         true
@@ -605,9 +632,10 @@ pub trait RelationManagerHooks: ModelResource + Sized {
     /// the manager creates through the relation, and the default is never called.
     fn create_record(
         data: FormData<Self::Model>,
+        input: &Self::Input,
         user: &Self::User,
     ) -> impl Future<Output = laravel::Result<Self::Model>> + Send {
-        let _ = (data, user);
+        let _ = (data, input, user);
         async {
             Err(laravel::Error::msg(
                 "the relation manager creates its records through its relation",
@@ -620,9 +648,10 @@ pub trait RelationManagerHooks: ModelResource + Sized {
     fn save_record(
         record: Self::Model,
         data: FormData<Self::Model>,
+        input: &Self::Input,
         user: &Self::User,
     ) -> impl Future<Output = laravel::Result<Self::Model>> + Send {
-        let _ = (data, user);
+        let _ = (data, input, user);
         async move { Ok(record) }
     }
 
@@ -644,14 +673,14 @@ pub trait RelationManagerHooks: ModelResource + Sized {
     }
 
     /// The toast once `record` is created, or `None` for no toast. Without it, the modal toasts
-    /// "Created.".
+    /// "Created".
     fn created_notification(record: &Self::Model) -> Option<Notification> {
         let _ = record;
         None
     }
 
     /// The toast once `record` is saved, or `None` for no toast. Without it, the modal toasts
-    /// "Saved.".
+    /// "Saved".
     fn saved_notification(record: &Self::Model) -> Option<Notification> {
         let _ = record;
         None
@@ -664,11 +693,11 @@ pub trait RelationManagerHooks: ModelResource + Sized {
 /// #[halogen::resource(store = MediaStore, policy = MediaPolicy)]
 /// impl halogen::StoreHooks for MediaResource {
 ///     fn form(form: Form<Media>) -> Form<Media> {
-///         form.components((TextInput::new(Media::name).required(),))
+///         form.components([TextInput::new(Media::name).required()])
 ///     }
 ///
 ///     fn table(table: Table<Media>) -> Table<Media> {
-///         table.columns((TextColumn::new(Media::name),))
+///         table.columns([TextColumn::new(Media::name)])
 ///     }
 /// }
 /// ```
@@ -677,7 +706,7 @@ pub trait RelationManagerHooks: ModelResource + Sized {
 /// its resource has every hook of [`ResourceHooks`] but those that read a model's table, such as
 /// `query`, and those that write in its place. A store has no transaction: a hook that fails before
 /// the write stops it, and one that fails after leaves the record as the store wrote it. Read the
-/// [record stores guide](https://halogenhq.dev/rust/docs/0.x/resources/record-stores).
+/// [record stores guide](https://halogenhq.dev/rust/docs/0.x/resources/custom-data-sources).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a resource over a record store",
     label = "no `impl halogen::StoreHooks` for this type",
@@ -706,7 +735,7 @@ pub trait StoreHooks: StoreResource {
         Rules::new()
     }
 
-    /// The actions of each row. Without it, Edit and Delete, as far as the store writes.
+    /// The actions of each row. Without it, a row's menu shows Edit and Delete, as far as the store writes.
     fn record_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
     }
@@ -726,13 +755,14 @@ pub trait StoreHooks: StoreResource {
         actions
     }
 
-    /// The edit page's header actions. Without it, View and Delete, and a simple resource's edit modal
-    /// shows none.
+    /// The edit page's header actions. Without it, Delete, and View unless `record_sub_navigation`
+    /// lists the View page. A simple resource's edit modal shows none.
     fn edit_header_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
     }
 
-    /// The View page's header actions. Without it, Edit.
+    /// The View page's header actions. Without it, Edit, unless `record_sub_navigation` lists the edit
+    /// page.
     fn view_header_actions(actions: Actions<Self>) -> Actions<Self> {
         actions
     }
@@ -752,10 +782,10 @@ pub trait StoreHooks: StoreResource {
         widgets
     }
 
-    /// What the resource opens to AI, such as the clients of the panel's MCP server: its reads under
-    /// the policies by default.
+    /// What the resource opens to AI, the assistant and the clients of the panel's MCP server: nothing
+    /// by default. `AiAccess::read()` opens its reads under the policies.
     fn ai() -> AiAccess<Self> {
-        AiAccess::read()
+        AiAccess::undeclared()
     }
 
     /// What the resource opens to the panel's HTTP API: nothing by default.
@@ -887,13 +917,13 @@ pub trait StoreHooks: StoreResource {
     }
 
     /// The toast once `record` is created, or `None` for no toast. Without it, the page toasts
-    /// "Created.".
+    /// "Created".
     fn created_notification(record: &Self::Model) -> Option<Notification> {
         let _ = record;
         None
     }
 
-    /// The toast once `record` is saved, or `None` for no toast. Without it, the page toasts "Saved.".
+    /// The toast once `record` is saved, or `None` for no toast. Without it, the page toasts "Saved".
     fn saved_notification(record: &Self::Model) -> Option<Notification> {
         let _ = record;
         None

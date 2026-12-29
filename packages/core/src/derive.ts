@@ -46,6 +46,7 @@ const SEPARATOR = /[\p{White_Space}_-]/u;
 
 // The server's slug rule, so that a slug the browser derives is the one the server would: letters and digits of any
 // script in lowercase, with one `-` for each run of whitespace, `-` and `_` between them, and `@` as the word `at`.
+/** @internal */
 export function slug(text: string): string {
     let slug = '';
     let separates = false;
@@ -61,12 +62,12 @@ export function slug(text: string): string {
     return slug;
 }
 
-// The first letters of a name's first two words, which an avatar without a picture shows.
+// The first letters of a name's first two words, which an avatar without a picture shows. `avatarClass` colors it.
 export function initials(name: string): string {
     return name
         .split(/\p{White_Space}+/u)
         .filter(Boolean)
         .slice(0, 2)
-        .map((part) => part[0].toUpperCase())
+        .map((part) => String.fromCodePoint(part.codePointAt(0)!).toUpperCase())
         .join('');
 }

@@ -1,0 +1,15 @@
+{
+  "title": "Reference",
+  "pages": [
+    "commands",
+    "configuration",
+    "panel-methods",
+    "resource-methods",
+    "method-names",
+    "databases",
+    "events",
+    "error-messages",
+    "filament-map",
+    "glossary"
+  ]
+}

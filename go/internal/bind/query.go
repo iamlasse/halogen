@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 
+	"go.laravel.com/date"
+
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -14,6 +16,8 @@ const (
 	// As in filter[name][a][b].
 	maxFilterDepth = 16
 )
+
+var calendarViews = []schema.CalendarView{schema.CalendarViewMonth, schema.CalendarViewWeek, schema.CalendarViewDay, schema.CalendarViewAgenda}
 
 // ParseQuery returns the list's query that rawQuery, a query string without
 // its ?, asks of table, as contract/v1/query.schema.json reads it: search,
@@ -24,7 +28,8 @@ const (
 // what it finds by relevance; filter[name], filter[name][] and
 // filter[name][field], its filters' values, or else their defaults while
 // the query string sets none of them, which an empty filter[] does; tab,
-// one of its tabs, or else its default tab or its first; page, or cursor
+// one of its tabs, or else its default tab or its first; layout, a layout
+// that it offers, with its limits[value], or its calendar and date; page, or cursor
 // for a table that pages by cursor; per_page, one of its page sizes; and
 // total, what the list counted before. It ignores empty values, and leaves
 // out what the table doesn't allow.
@@ -35,7 +40,9 @@ func ParseQuery(rawQuery string, table *Table) schema.TableQuery {
 		Sort:          []schema.SortLevel{},
 	}
 	setsFilters, setsGroup := false, false
-	var tab, page, perPage, total string
+	limits := map[string]int64{}
+	var tab, page, perPage, total, day string
+	var calendar schema.CalendarView
 	for pair := range strings.SplitSeq(rawQuery, "&") {
 		escapedKey, escapedValue, _ := strings.Cut(pair, "=")
 		key, err := url.QueryUnescape(escapedKey)
@@ -51,7 +58,7 @@ func ParseQuery(rawQuery string, table *Table) schema.TableQuery {
 		}
 		switch key {
 		case "search":
-			if len(table.Searchable)+len(table.SearchRelated) > 0 || table.SearchQuery != nil {
+			if table.IsSearchable() {
 				query.Search = &value
 			}
 		case "sort":
@@ -73,9 +80,21 @@ func ParseQuery(rawQuery string, table *Table) schema.TableQuery {
 			total = value
 		case "tab":
 			tab = value
+		case "layout":
+			if layout := schema.ListLayout(value); table.offers(layout) {
+				query.Layout = layout
+			}
+		case "calendar":
+			calendar = schema.CalendarView(value)
+		case "date":
+			day = value
 		default:
 			if brackets, ok := strings.CutPrefix(key, "filter"); ok {
 				readFilterKey(query.Filters, brackets, value)
+			} else if name, ok := strings.CutPrefix(key, "limits["); ok {
+				if limit, err := strconv.ParseInt(value, 10, 64); err == nil && limit > 0 && len(limits) < maxFilterValues {
+					limits[strings.TrimSuffix(name, "]")] = limit
+				}
 			} else if name, ok := strings.CutPrefix(key, "search_columns["); ok {
 				name = strings.TrimSuffix(name, "]")
 				if _, individual := table.Individual[name]; individual {
@@ -119,20 +138,69 @@ func ParseQuery(rawQuery string, table *Table) schema.TableQuery {
 	if open, ok := table.OpenTab(tab); ok {
 		query.Tab = &open.Name
 	}
+	if number, err := strconv.ParseInt(page, 10, 64); err == nil && number >= 0 {
+		query.Page = &number
+	}
 	if !table.Cursor {
-		number, _ := strconv.ParseInt(page, 10, 64)
-		query.Page = new(max(number, 1))
 		if counted, err := strconv.ParseInt(total, 10, 64); err == nil && counted >= 0 {
 			query.Total = &counted
 		}
 	}
-	size, _ := strconv.Atoi(perPage)
-	if !slices.Contains(table.PageSizes, size) {
-		size = table.PageSizes[0]
+	if size, err := strconv.ParseInt(perPage, 10, 64); err == nil && size >= 0 {
+		if !slices.Contains(table.PageSizes, int(size)) {
+			size = int64(table.PageSizes[0])
+		}
+		query.PerPage = &size
 	}
-	query.PerPage = new(int64(size))
+	// A layout groups and pages the records its own way.
+	if query.Layout != "" {
+		query.Group, query.Page, query.Total, query.Cursor = nil, nil, nil, nil
+	}
+	switch {
+	case query.Layout == schema.ListLayoutBoard && len(limits) > 0:
+		query.Limits = limits
+	case query.Layout == schema.ListLayoutCalendar:
+		query.Calendar = table.Calendar.View
+		if slices.Contains(calendarViews, calendar) {
+			query.Calendar = calendar
+		}
+		if parsed, err := date.Parse(day); err == nil {
+			query.Date = parsed.String()
+		}
+	}
 
 	return query
+}
+
+// JoinSize returns the page sizes with size among them, before the first
+// that is larger.
+func JoinSize[S ~int | ~int64](sizes []S, size S) []S {
+	if slices.Contains(sizes, size) {
+		return sizes
+	}
+	at := slices.IndexFunc(sizes, func(offered S) bool { return offered > size })
+	if at < 0 {
+		at = len(sizes)
+	}
+
+	return slices.Insert(slices.Clone(sizes), at, size)
+}
+
+// PageSize returns the size of the page that query asks for, or else the
+// table's default.
+func (t *Table) PageSize(query schema.TableQuery) int {
+	if query.PerPage == nil {
+		return t.PageSizes[0]
+	}
+
+	return int(*query.PerPage)
+}
+
+// IsUntouched reports whether query asks for every record in the table's own
+// order.
+func (t *Table) IsUntouched(query schema.TableQuery) bool {
+	return query.Search == nil && len(query.SearchColumns) == 0 && len(query.Filters) == 0 && query.Tab == nil &&
+		query.Group == nil && query.Layout == "" && slices.Equal(query.Sort, t.defaultSort())
 }
 
 func (t *Table) defaultSort() []schema.SortLevel {
@@ -190,27 +258,66 @@ func (t *Table) OpenTab(name string) (Tab, bool) {
 	return t.Tabs[0], true
 }
 
-// filter[status][]=a or filter[status][0]=a adds to a list, and a key that doesn't close or goes too deep is ignored.
-func readFilterKey(filters map[string]schema.FilterValue, brackets, value string) {
+// FindsLike reports whether the list finds the same records by search as
+// searched does by terms: in the same columns, by the same words.
+func (t *Table) FindsLike(search string, searched Searched, terms string) bool {
+	own := t.Searched()
+
+	return t.SearchQuery == nil && own.Mode == searched.Mode && slices.Equal(own.names(), searched.names()) && slices.Equal(own.words(search), searched.words(terms))
+}
+
+func (s Searched) names() []string {
+	names := slices.Clone(s.Columns)
+	for _, column := range s.Related {
+		names = append(names, column.Name())
+	}
+
+	return slices.Compact(slices.Sorted(slices.Values(names)))
+}
+
+// QueryOfAll returns the query string that opens the list on every record
+// that search finds: with the filters cleared when some have a default, and
+// on the first tab that keeps every record when the one that it opens on
+// doesn't. It returns false when each tab leaves some out.
+func (t *Table) QueryOfAll(search string) (string, bool) {
+	query := url.Values{"search": {search}}
+	if slices.ContainsFunc(t.Filters, func(filter Filter) bool { return filter.Default != nil }) {
+		query.Set("filter[]", "")
+	}
+	if open, ok := t.OpenTab(""); ok && len(open.Constraints) > 0 {
+		index := slices.IndexFunc(t.Tabs, func(tab Tab) bool { return len(tab.Constraints) == 0 })
+		if index < 0 {
+			return "", false
+		}
+		query.Set("tab", t.Tabs[index].Name)
+	}
+
+	return query.Encode(), true
+}
+
+// filter[status][]=a or filter[status][0]=a adds to a list, and a key that doesn't close or goes too deep is ignored. It tells whether filters took the value.
+func readFilterKey(filters map[string]schema.FilterValue, brackets, value string) bool {
 	var keys []string
 	rest := brackets
 	for strings.HasPrefix(rest, "[") {
 		key, after, ok := strings.Cut(rest[1:], "]")
 		if !ok {
-			return
+			return false
 		}
 		keys = append(keys, key)
 		rest = after
 	}
 	if len(keys) == 0 || rest != "" || keys[0] == "" || len(keys)-1 > maxFilterDepth {
-		return
+		return false
 	}
 	name, path := keys[0], keys[1:]
 	current := filters[name]
 	if count(current) >= maxFilterValues {
-		return
+		return false
 	}
 	filters[name] = put(current, path, value)
+
+	return true
 }
 
 func put(slot schema.FilterValue, path []string, value string) schema.FilterValue {

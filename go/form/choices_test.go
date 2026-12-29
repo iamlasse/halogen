@@ -18,6 +18,8 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/langtest"
+	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -29,6 +31,7 @@ type issue struct {
 	Channels    db.JSON[[]string]          `json:"channels"`
 	Keywords    *string                    `json:"keywords"`
 	Sources     db.JSON[map[string]string] `json:"sources"`
+	Links       db.JSON[[][2]string]       `json:"links"`
 	AccentColor *string                    `json:"accent_color"`
 	SendAt      *string                    `json:"send_at"`
 	LaunchAt    *time.Time                 `json:"launch_at"`
@@ -90,7 +93,7 @@ func TestAChoiceTakesOnlyItsEnabledOptions(t *testing.T) {
 		return form.New(
 			form.NewRadio(&i.Status).
 				Options(form.Option("draft", "Draft"), form.Option("sent", "Sent")).
-				DisabledOptionsFunc(func(status string) bool { return status == "sent" }),
+				DisabledOptionsFunc(func(_ context.Context, status string) bool { return status == "sent" }),
 			form.NewCheckboxList(&i.Channels).Options(form.Option("web", "Website"), form.Option("print", "Print")),
 		)
 	})
@@ -107,8 +110,85 @@ func TestAChoiceTakesOnlyItsEnabledOptions(t *testing.T) {
 	}
 }
 
+func TestABooleanChoiceTakesOnlyItsEnabledAnswer(t *testing.T) {
+	isTrue := func(_ context.Context, value string) bool { return value == "true" }
+	for name, test := range map[string]struct {
+		build     func(i *issue) *form.Form
+		takesTrue bool
+	}{
+		"radio": {build: func(i *issue) *form.Form {
+			return form.New(form.NewRadio(&i.TrackOpens).Boolean().DisabledOptionsFunc(isTrue))
+		}},
+		"toggle buttons": {build: func(i *issue) *form.Form {
+			return form.New(form.NewToggleButtons(&i.TrackOpens).Boolean().DisabledOptionsFunc(isTrue))
+		}},
+		"nothing disabled": {takesTrue: true, build: func(i *issue) *form.Form {
+			return form.New(form.NewRadio(&i.TrackOpens).Boolean())
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := mustBindIssue(t, test.build).Inputs[0]
+			if got := messages(t, input, true); (len(got) == 0) != test.takesTrue {
+				t.Errorf("true answers %v", got)
+			}
+			if got := messages(t, input, false); len(got) != 0 {
+				t.Errorf("false is refused: %v", got)
+			}
+		})
+	}
+}
+
 // A reader who isn't an editor may not choose print.
 type editorKey struct{}
+
+func mayNotSend(ctx context.Context, status string) bool {
+	return status == "sent" && ctx.Value(editorKey{}) == nil
+}
+
+func TestAChoiceDisablesTheOptionsThatTheRequestsUserMayNotChoose(t *testing.T) {
+	draft, sent, lost := form.Option("draft", "Draft"), form.Option("sent", "Sent"), form.Option("lost", "Lost")
+	writer, editor := t.Context(), context.WithValue(t.Context(), editorKey{}, true)
+	for name, test := range map[string]struct {
+		build            func(i *issue) form.Component
+		writers, editors []any
+	}{
+		"a select": {func(i *issue) form.Component {
+			return form.NewSelect(&i.Status).Options(draft).OptionGroups(form.NewOptionGroup("Closed", sent, lost)).DisabledOptions("lost").DisabledOptionsFunc(mayNotSend)
+		}, []any{"sent", "lost"}, []any{"lost"}},
+		"a radio": {func(i *issue) form.Component {
+			return form.NewRadio(&i.Status).Options(draft, sent).DisabledOptionsFunc(mayNotSend)
+		}, []any{"sent"}, nil},
+		"toggle buttons": {func(i *issue) form.Component {
+			return form.NewToggleButtons(&i.Status).Options(draft, sent).DisabledOptionsFunc(mayNotSend)
+		}, []any{"sent"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bound := mustBindIssue(t, func(i *issue) *form.Form { return form.New(test.build(i)) })
+			for ctx, disabled := range map[context.Context][]any{writer: test.writers, editor: test.editors} {
+				shown, err := bind.Adjust(ctx, bound.Adjustments, bound.Schema)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := component(t, bind.Form{Schema: shown}, 0)["disabledOptions"].([]any); !slices.Equal(got, disabled) {
+					t.Errorf("the field disables %v, not %v", got, disabled)
+				}
+				for _, status := range []string{"draft", "sent", "lost"} {
+					target := struct {
+						Value string `json:"value"`
+					}{status}
+					invalid, err := validation.Validate(ctx, &target, rule.Field(&target.Value, bound.Inputs[0].Rules...))
+					if err != nil {
+						t.Fatal(err)
+					}
+					offered := status != "lost" && !slices.Contains(disabled, any(status))
+					if got := len(invalid.Messages("value")) == 0; got != offered {
+						t.Errorf("the field takes %s: %v, not %v", status, got, offered)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestACheckboxListDisablesTheOptionsThatTheRequestsUserMayNotCheck(t *testing.T) {
 	bound := mustBindIssue(t, func(i *issue) *form.Form {
@@ -196,6 +276,10 @@ func TestAChoiceRefusesWhatItsColumnCantHold(t *testing.T) {
 			func(i *issue) *form.Form { return form.New(form.NewSeparatedTagsInput(&i.Keywords, " ")) },
 			"must hold more than whitespace",
 		},
+		"only suggested tags with no suggestion": {
+			func(i *issue) *form.Form { return form.New(form.NewTagsInput(&i.Channels).WithoutNewTags()) },
+			"the channels tags input takes only the tags that it suggests, and suggests none",
+		},
 		"a radio without options": {
 			func(i *issue) *form.Form { return form.New(form.NewRadio(&i.Status)) },
 			"the status radio names no source of options: call Options, EnumOptions or Boolean",
@@ -222,6 +306,43 @@ func TestAChoiceRefusesWhatItsColumnCantHold(t *testing.T) {
 				t.Errorf("the error is %v, not one that says %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestAChoiceStartsWithAnOptionThatItCanChoose(t *testing.T) {
+	email, sms := form.Option("email", "Email"), form.Option("sms", "SMS")
+	for name, test := range map[string]struct {
+		build func(i *issue, start string) form.Component
+		field string
+	}{
+		"a select": {func(i *issue, start string) form.Component {
+			return form.NewSelect(&i.Status).Options(email, sms).DisabledOptions("sms").Default(start)
+		}, "status"},
+		"a select of several": {func(i *issue, start string) form.Component {
+			return form.NewSelect(&i.Channels).Multiple().Options(email).Default([]string{"email", start})
+		}, "channels"},
+		"a radio": {func(i *issue, start string) form.Component {
+			return form.NewRadio(&i.Status).Options(email).Default(start)
+		}, "status"},
+		"toggle buttons": {func(i *issue, start string) form.Component {
+			return form.NewToggleButtons(&i.Status).Options(email).Default(start)
+		}, "status"},
+		"a checkbox list": {func(i *issue, start string) form.Component {
+			return form.NewCheckboxList(&i.Channels).Options(email).Default("email", start)
+		}, "channels"},
+	} {
+		for start, want := range map[string]string{
+			"email": "",
+			"sms":   "the " + test.field + ` field starts with "sms", which is none of the options that it can choose: add the option, or start with another`,
+		} {
+			got := ""
+			if _, err := bindIssue(t, func(i *issue) *form.Form { return form.New(test.build(i, start)) }); err != nil {
+				_, got, _ = strings.Cut(err.Error(), ": ")
+			}
+			if got != want {
+				t.Errorf("%s that starts with %s: %q, not %q", name, start, got, want)
+			}
+		}
 	}
 }
 
@@ -384,6 +505,33 @@ func TestPairsAndListsInAJSONColumnBindAsTheirValues(t *testing.T) {
 	}
 }
 
+func TestPairsInAListKeepTheirOrder(t *testing.T) {
+	bound := mustBindIssue(t, func(i *issue) *form.Form {
+		return form.New(form.NewKeyValue(&i.Links).WithoutReorderingButtons(), form.NewKeyValue(&i.Sources))
+	})
+	if props := component(t, bound, 0); props["reorderable"] != true || props["withoutReorderingButtons"] != true {
+		t.Errorf("the list's pairs reorder with %v", props)
+	}
+	if props := component(t, bound, 1); props["reorderable"] != nil {
+		t.Errorf("a map's pairs reorder with %v", props["reorderable"])
+	}
+	if got := string(bound.Inputs[0].Default); got != "[]" {
+		t.Errorf("the list starts as %s", got)
+	}
+	pairs := [][2]string{{"Docs", "https://laravel.com"}, {"API", "https://api.laravel.com"}}
+	column := reflect.New(reflect.TypeFor[db.JSON[[][2]string]]()).Elem()
+	if err := bound.Inputs[0].Dehydrate(reflect.ValueOf(pairs), column); err != nil {
+		t.Fatal(err)
+	}
+	if got := column.Interface().(db.JSON[[][2]string]).V; !reflect.DeepEqual(got, pairs) {
+		t.Errorf("the pairs are written as %v", got)
+	}
+	_, err := bindIssue(t, func(i *issue) *form.Form { return form.New(form.NewKeyValue(&i.Sources).WithoutReorderingButtons()) })
+	if err == nil || !strings.Contains(err.Error(), "whose pairs keep no order") {
+		t.Errorf("a map leaves out buttons that it hasn't: %v", err)
+	}
+}
+
 type section struct {
 	ID       int64    `json:"id"`
 	Name     string   `json:"name"`
@@ -393,7 +541,7 @@ type section struct {
 
 func TestATreeSelectLeavesOutTheRecordOfItsOwnModelAlone(t *testing.T) {
 	probe, s := bind.NewProbe[section]()
-	bound, err := form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, "name", "parent_id").IgnoreRecord()).BindForm(probe)
+	bound, err := form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, &s.Parent.Name, &s.Parent.ParentID).IgnoreRecord()).BindForm(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +549,7 @@ func TestATreeSelectLeavesOutTheRecordOfItsOwnModelAlone(t *testing.T) {
 		t.Errorf("the tree's relationship ignores the record: %v", got)
 	}
 	probe, st := bind.NewProbe[story]()
-	_, err = form.New(form.NewTreeSelect(&st.AuthorID, &st.Author, "name", "id").IgnoreRecord()).BindForm(probe)
+	_, err = form.New(form.NewTreeSelect(&st.AuthorID, &st.Author, &st.Author.Name, &st.Author.ID).IgnoreRecord()).BindForm(probe)
 	if err == nil || !strings.Contains(err.Error(), "drop IgnoreRecord") {
 		t.Errorf("a tree of another model ignores the record with %v", err)
 	}
@@ -409,7 +557,7 @@ func TestATreeSelectLeavesOutTheRecordOfItsOwnModelAlone(t *testing.T) {
 
 func TestARelationshipSelectLeavesOutTheRecordOfItsOwnModelAlone(t *testing.T) {
 	probe, s := bind.NewProbe[section]()
-	bound, err := form.New(form.NewSelect(&s.ParentID).Relationship(&s.Parent, "name").IgnoreRecord()).BindForm(probe)
+	bound, err := form.New(form.NewSelect(&s.ParentID).Relationship(&s.Parent, &s.Parent.Name).IgnoreRecord()).BindForm(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +565,7 @@ func TestARelationshipSelectLeavesOutTheRecordOfItsOwnModelAlone(t *testing.T) {
 		t.Errorf("the select's relationship ignores the record: %v", got)
 	}
 	probe, st := bind.NewProbe[story]()
-	_, err = form.New(form.NewSelect(&st.AuthorID).Relationship(&st.Author, "name").IgnoreRecord()).BindForm(probe)
+	_, err = form.New(form.NewSelect(&st.AuthorID).Relationship(&st.Author, &st.Author.Name).IgnoreRecord()).BindForm(probe)
 	if err == nil || !strings.Contains(err.Error(), "drop IgnoreRecord") {
 		t.Errorf("a select of another model ignores the record with %v", err)
 	}
@@ -440,24 +588,21 @@ func TestToggleButtonsOfSeveralOptionsTakeAListColumn(t *testing.T) {
 type channel string
 
 const (
-	channelEmail          channel = "email"
-	channelSMS            channel = "sms"
-	channelSMSDescription channel = "sms_description"
+	channelEmail channel = "email"
+	channelSMS   channel = "sms"
 )
 
-var channels = i18n.NewCatalog("channels", channelEmail, channelSMS, channelSMSDescription).
-	Messages("en", []byte(`{"email": "Email", "sms": "Text message", "sms_description": "To a phone."}`)).
-	Messages("vi", []byte(`{"email": "Thư điện tử", "sms": "Tin nhắn", "sms_description": "Đến điện thoại."}`))
+var channels = langtest.Words{"Email": "Thư điện tử", "Text message": "Tin nhắn", "To a phone.": "Đến điện thoại."}
 
 func (c channel) Label() i18n.Label {
-	return channels.Label(c)
+	return i18n.LabelOf(map[channel]string{channelEmail: "Email", channelSMS: "Text message"}[c])
 }
 
 func TestOptionsFromACatalogReadInEachRequest(t *testing.T) {
 	bound := mustBindIssue(t, func(i *issue) *form.Form {
 		return form.New(
-			form.NewSelect(&i.Status).EnumOptions(channelEmail, channelSMS).Descriptions(map[string]i18n.Label{"sms": channels.Label(channelSMSDescription)}),
-			form.NewCheckboxList(&i.Channels).Options(form.Option("email", channels.Label(channelEmail)), form.Option("sms", channels.Label(channelSMS))),
+			form.NewSelect(&i.Status).EnumOptions(channelEmail, channelSMS).Descriptions(map[string]i18n.Label{"sms": i18n.LabelOf("To a phone.")}),
+			form.NewCheckboxList(&i.Channels).Options(form.Option("email", i18n.LabelOf("Email")), form.Option("sms", i18n.LabelOf("Text message"))),
 		)
 	})
 	labels := func(at bind.Form, i int) []string {
@@ -477,7 +622,7 @@ func TestOptionsFromACatalogReadInEachRequest(t *testing.T) {
 	if got := slices.Concat(labels(bound, 0), labels(bound, 1)); !slices.Equal(got, []string{"Email", "Text message", "To a phone.", "Email", "Text message"}) {
 		t.Errorf("the options at boot are %q", got)
 	}
-	adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), "vi"), bound.Adjustments, bound.Schema)
+	adjusted, err := bind.Adjust(channels.In(t, "vi"), bound.Adjustments, bound.Schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,11 +634,9 @@ func TestOptionsFromACatalogReadInEachRequest(t *testing.T) {
 }
 
 func TestMarkdownFromACatalogRendersInEachRequestAsSafely(t *testing.T) {
-	hints := i18n.NewCatalog("hints", "imported").
-		Messages("en", []byte(`{"imported": "Set on **import**"}`)).
-		Messages("vi", []byte(`{"imported": "Đặt khi **nhập**<script>alert(1)</script>"}`))
+	hints := langtest.Words{"Set on **import**": "Đặt khi **nhập**<script>alert(1)</script>"}
 	bound := mustBindIssue(t, func(i *issue) *form.Form {
-		return form.New(form.NewTextInput(&i.Slug).Hint(form.Markdown(hints.Label("imported"))).HelperText(form.Markdown("Use **https**.")))
+		return form.New(form.NewTextInput(&i.Slug).Hint(form.Markdown("Set on **import**")).HelperText(form.Markdown("Use **https**.")))
 	})
 	html := func(components []schema.Component, prop string) string {
 		var html string
@@ -505,7 +648,7 @@ func TestMarkdownFromACatalogRendersInEachRequestAsSafely(t *testing.T) {
 	if got := html(bound.Schema.Components, "hintHtml"); got != "Set on <strong>import</strong>" {
 		t.Errorf("the hint at boot is %q", got)
 	}
-	adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), "vi"), bound.Adjustments, bound.Schema)
+	adjusted, err := bind.Adjust(hints.In(t, "vi"), bound.Adjustments, bound.Schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +663,7 @@ func TestMarkdownFromACatalogRendersInEachRequestAsSafely(t *testing.T) {
 
 func TestMergeTagsFromACatalogReadInEachRequest(t *testing.T) {
 	bound := mustBindIssue(t, func(i *issue) *form.Form {
-		return form.New(form.NewRichEditor(&i.Slug).MergeTags(form.Option("channel", channels.Label(channelEmail)), form.Option("first_name", "First name")))
+		return form.New(form.NewRichEditor(&i.Slug).MergeTags(form.Option("channel", i18n.LabelOf("Email")), form.Option("first_name", "First name")))
 	})
 	tags := func(components []schema.Component) []schema.MergeTag {
 		var tags []schema.MergeTag
@@ -532,7 +675,7 @@ func TestMergeTagsFromACatalogReadInEachRequest(t *testing.T) {
 	if got, want := tags(bound.Schema.Components), []schema.MergeTag{{Name: "channel", Label: "Email"}, {Name: "first_name", Label: "First name"}}; !slices.Equal(got, want) {
 		t.Errorf("the merge tags at boot are %+v, not %+v", got, want)
 	}
-	adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), "vi"), bound.Adjustments, bound.Schema)
+	adjusted, err := bind.Adjust(channels.In(t, "vi"), bound.Adjustments, bound.Schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,11 +684,41 @@ func TestMergeTagsFromACatalogReadInEachRequest(t *testing.T) {
 	}
 }
 
+type note struct {
+	Text string `json:"text"`
+}
+
+func TestCustomBlocksFromACatalogReadInEachRequest(t *testing.T) {
+	notes := func(context.Context, *note) ([]form.Component, error) { return nil, nil }
+	bound := mustBindIssue(t, func(i *issue) *form.Form {
+		return form.New(form.NewRichEditor(&i.Slug).
+			CustomBlock(form.NewCustomBlock("email", i18n.LabelOf("Email"), notes)).
+			CustomBlock(form.NewCustomBlock("note", "Note", notes)))
+	})
+	blocks := func(components []schema.Component) []schema.RichEditorBlock {
+		var blocks []schema.RichEditorBlock
+		if err := json.Unmarshal(components[0].Props["customBlocks"], &blocks); err != nil {
+			t.Fatal(err)
+		}
+		return blocks
+	}
+	if got, want := blocks(bound.Schema.Components), []schema.RichEditorBlock{{ID: "email", Label: "Email"}, {ID: "note", Label: "Note"}}; !slices.Equal(got, want) {
+		t.Errorf("the custom blocks at boot are %+v, not %+v", got, want)
+	}
+	adjusted, err := bind.Adjust(channels.In(t, "vi"), bound.Adjustments, bound.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := blocks(adjusted.Components), []schema.RichEditorBlock{{ID: "email", Label: "Thư điện tử"}, {ID: "note", Label: "Note"}}; !slices.Equal(got, want) {
+		t.Errorf("the custom blocks in vi are %+v, not %+v", got, want)
+	}
+}
+
 func TestAnOptionGroupsHeadingAndEnumOptionsFromACatalogReadInEachRequest(t *testing.T) {
 	bound := mustBindIssue(t, func(i *issue) *form.Form {
 		return form.New(
 			form.NewSelect(&i.Status).OptionGroups(
-				form.NewOptionGroup(channels.Label(channelEmail)).EnumOptions(channelEmail),
+				form.NewOptionGroup("Email").EnumOptions(channelEmail),
 				form.NewOptionGroup("Phone", form.Option("call", "Call")).EnumOptions(channelSMS),
 			),
 		)
@@ -567,7 +740,7 @@ func TestAnOptionGroupsHeadingAndEnumOptionsFromACatalogReadInEachRequest(t *tes
 	if got := headings(bound); !slices.Equal(got, []string{"Email:", "Email", "Phone:", "Call", "Text message"}) {
 		t.Errorf("the groups at boot are %q", got)
 	}
-	adjusted, err := bind.Adjust(i18n.WithLocale(context.Background(), "vi"), bound.Adjustments, bound.Schema)
+	adjusted, err := bind.Adjust(channels.In(t, "vi"), bound.Adjustments, bound.Schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,5 +748,70 @@ func TestAnOptionGroupsHeadingAndEnumOptionsFromACatalogReadInEachRequest(t *tes
 	vi.Schema = adjusted
 	if got := headings(vi); !slices.Equal(got, []string{"Thư điện tử:", "Thư điện tử", "Phone:", "Call", "Tin nhắn"}) {
 		t.Errorf("the groups in vi are %q", got)
+	}
+}
+
+func TestAChoiceTakesNoBlankTextAndAnEmptyOneChoosesNothing(t *testing.T) {
+	a, none := form.Option("a", "A"), form.Option("", "None")
+	for name, test := range map[string]struct {
+		field func(i *issue) *form.Form
+		// What a null and an empty text make of the column, or nothing where they fail.
+		nothing, empty string
+	}{
+		"a select": {func(i *issue) *form.Form { return form.New(form.NewSelect(&i.Keywords).Options(a)) }, "null", "null"},
+		"a radio":  {func(i *issue) *form.Form { return form.New(form.NewRadio(&i.Keywords).Options(a)) }, "null", "null"},
+		"toggle buttons": {
+			func(i *issue) *form.Form { return form.New(form.NewToggleButtons(&i.Keywords).Options(a)) }, "null", "null",
+		},
+		"a select of codes": {
+			func(i *issue) *form.Form { return form.New(form.NewLanguageSelect(&i.Keywords)) }, "null", "null",
+		},
+		"an icon picker": {
+			func(i *issue) *form.Form { return form.New(form.NewIconPicker(&i.Keywords)) }, "null", "null",
+		},
+		"an option for none": {
+			func(i *issue) *form.Form { return form.New(form.NewSelect(&i.Keywords).Options(none, a)) }, "null", `""`,
+		},
+		"a column that isn't nullable": {
+			func(i *issue) *form.Form { return form.New(form.NewSelect(&i.Status).Options(a)) }, "", "",
+		},
+		"a yes or no that isn't nullable": {
+			func(i *issue) *form.Form { return form.New(form.NewSelect(&i.TrackOpens).Boolean()) }, "", "",
+		},
+		"an option for none on a column that isn't nullable": {
+			func(i *issue) *form.Form { return form.New(form.NewSelect(&i.Status).Options(none, a)) }, `""`, `""`,
+		},
+	} {
+		inputs := mustBindIssue(t, test.field).Inputs
+		column := inputs[0].Field.Column
+		for _, operation := range []schema.Operation{schema.OperationCreate, schema.OperationEdit} {
+			for sent, want := range map[string]string{"null": test.nothing, `""`: test.empty, `"  "`: "", "": ""} {
+				submitted := validate.Form{Inputs: inputs, Operation: operation, Values: map[string]jsontext.Value{}, Whole: true}
+				if sent != "" {
+					submitted.Values[column] = jsontext.Value(sent)
+				}
+				checked, err := validate.Check(t.Context(), submitted)
+				// The column's own default, or the boot's check, gives a create that leaves it out a value.
+				if sent == "" {
+					if err != nil || operation == schema.OperationEdit && len(checked.Written) > 0 {
+						t.Errorf("%s writes %v of a write that leaves it out on %s, with %v", name, checked.Written, operation, err)
+					}
+					continue
+				}
+				if want == "" {
+					if err == nil {
+						t.Errorf("%s takes %q on %s", name, sent, operation)
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("%s refuses %q on %s: %v", name, sent, operation, err)
+					continue
+				}
+				if written, err := json.Marshal(checked.Wire.Elem().Field(0).Interface()); err != nil || string(written) != want {
+					t.Errorf("%s makes %s of %q on %s, want %s, with %v", name, written, sent, operation, want, err)
+				}
+			}
+		}
 	}
 }

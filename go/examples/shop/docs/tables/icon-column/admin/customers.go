@@ -1,6 +1,5 @@
 package admin
 
-//#region tables/icon-column/15
 import (
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/form"
@@ -11,8 +10,7 @@ import (
 	"shop/policies"
 )
 
-// Customers lists each customer's name beside a small icon for each way
-// they agreed to be contacted.
+// Customers shows each preferred contact channel as a small icon.
 func Customers() *halogen.Resource[models.Customer, models.User] {
 	return panels.NewResource[models.Customer]().
 		Policy(halogen.Policy[models.Customer, models.User]{
@@ -26,24 +24,17 @@ func Customers() *halogen.Resource[models.Customer, models.User] {
 			return form.New(form.NewTextInput(&c.Name).Required().MaxLength(255))
 		}).
 		Table(func(c *models.Customer) *table.Table {
-			return table.New(
-				table.NewTextColumn(&c.Name).Searchable(),
-				table.NewIconColumn(&c.ContactChannels).
-					Label("Reach by").
-					Icons(channelIcons()...).
-					Size(schema.IconSizeSM),
-			)
+			return table.New(contactColumn(c))
 		})
 }
 
-// channelIcons are the icons of the contact channels.
-func channelIcons() []schema.ValueIcon {
-	icons := make([]schema.ValueIcon, 0, len(models.ContactChannels))
-	for _, channel := range models.ContactChannels {
-		icons = append(icons, table.ValueIcon(channel, channel.Icon()))
-	}
+//#region tables/icon-column/15
 
-	return icons
+func contactColumn(c *models.Customer) *table.IconColumn {
+	return table.NewIconColumn(&c.ContactChannels).
+		Label("Reach by").
+		EnumIcons(models.ContactChannels...).
+		Size(schema.IconSizeSM)
 }
 
 //#endregion tables/icon-column/15
@@ -57,7 +48,7 @@ func ViaTable(c *models.Customer) *table.Table {
 		table.NewTextColumn(&c.Name),
 		table.NewIconColumn(&c.ContactChannels).
 			Label("Via").
-			Icons(channelIcons()...).
+			EnumIcons(models.ContactChannels...).
 			Size(schema.IconSize2XL).
 			Width("1%").
 			Wrap(),
@@ -69,6 +60,7 @@ func ViaTable(c *models.Customer) *table.Table {
 // OrderedTable shows whether each customer has placed an order.
 func OrderedTable(c *models.Customer) *table.Table {
 	return table.New(
+		table.NewTextColumn(&c.Name),
 		//#region tables/icon-column/17
 		table.NewExistsIconColumn(&c.Orders).Label("Has ordered"),
 		//#endregion tables/icon-column/17

@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use super::content;
+use super::{content, infolist_content};
 use crate::i18n::Label;
 use crate::schema::{self, Color, ColumnSpan, Responsive, Visibility};
 
@@ -36,7 +36,7 @@ impl<M> std::fmt::Debug for Text<M> {
 }
 
 impl<M> Text<M> {
-    /// Text that reads `content`: words, or a catalog's key, which reads in the request's locale.
+    /// Text that reads `content`, which reads in the request's locale.
     pub fn new(content: impl Into<Label>) -> Self {
         Self {
             spec: TextSpec {
@@ -72,6 +72,7 @@ impl TextSpec {
 }
 
 content!(Text, TextSpec, "text");
+infolist_content!(Text);
 
 /// An icon among a form's components, in the muted text's color unless [`color`](Self::color) sets
 /// one. It is decorative unless [`label`](Self::label) says what it means.
@@ -148,6 +149,7 @@ impl IconSpec {
 }
 
 content!(Icon, IconSpec, "icon");
+infolist_content!(Icon);
 
 /// An image among a form's components. It fills its column unless [`width`](Self::width) sets its
 /// size. [`new`](Self::new) takes its text alternative, and [`decorative`](Self::decorative) makes
@@ -185,8 +187,7 @@ impl<M> std::fmt::Debug for Image<M> {
 }
 
 impl<M> Image<M> {
-    /// The image at `url`, which `alt` describes for those who can't see it: words, or a catalog's
-    /// key, which reads in the request's locale.
+    /// The image at `url`, which `alt` describes for those who can't see it, which reads in the request's locale.
     pub fn new(url: impl Into<String>, alt: impl Into<Label>) -> Self {
         Self::with_alt(url.into(), Some(alt.into()))
     }
@@ -241,6 +242,7 @@ impl ImageSpec {
 }
 
 content!(Image, ImageSpec, "image");
+infolist_content!(Image);
 
 /// A bulleted list of lines among a form's components, such as the steps that a page asks for.
 ///
@@ -270,8 +272,7 @@ impl<M> std::fmt::Debug for UnorderedList<M> {
 }
 
 impl<M> UnorderedList<M> {
-    /// A list of `items`, in order, each words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog).
+    /// A list of `items`, in order.
     pub fn new<I: Into<Label>>(items: impl IntoIterator<Item = I>) -> Self {
         Self {
             spec: UnorderedListSpec {
@@ -299,6 +300,7 @@ impl UnorderedListSpec {
 }
 
 content!(UnorderedList, UnorderedListSpec, "list");
+infolist_content!(UnorderedList);
 
 #[cfg(test)]
 mod tests {

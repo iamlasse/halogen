@@ -9,6 +9,7 @@ import (
 	"maps"
 
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -18,11 +19,14 @@ import (
 // *action.ClientAction, which the browser runs alone. The form binds it over
 // its model.
 type Action interface {
-	BindFormAction(probe *bind.Probe) (bind.FormAction, error)
+	formActionBinder
 }
 
-// actionWords word, by name, the texts of the form actions that a catalog
-// gives, in each request's locale.
+// Its own name keeps the binder's type out of the documentation.
+type formActionBinder = bind.FormActionBinder[*State]
+
+// actionWords word, by name, the texts of the form actions in
+// each request's language.
 type actionWords map[string]func(ctx context.Context, action *schema.Action)
 
 func (w actionWords) add(action bind.FormAction) actionWords {
@@ -75,14 +79,14 @@ func bindActions(probe *bind.Probe, column string, actions []Action) ([]schema.F
 	var bound []schema.FormAction
 	var words actionWords
 	var problems []error
-	for i, action := range actions {
-		form, err := action.BindFormAction(probe)
+	for _, action := range actions {
+		form, err := action.BindFormAction(probe, runState)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("action %d: %w", i+1, err))
+			problems = append(problems, err)
 			continue
 		}
 		if form.Section != "" {
-			problems = append(problems, fmt.Errorf("action %d saves a section: put it in a section's FooterActions", i+1))
+			problems = append(problems, fmt.Errorf("the %s action saves a section: put it in a section's FooterActions", form.Section))
 			continue
 		}
 		form.Field = column
@@ -106,7 +110,7 @@ type Actions struct {
 //	form.NewActions(action.NewFormAction(CheckLinks{}))
 func NewActions(actions ...Action) *Actions {
 	a := &Actions{actions: actions}
-	a.self = a
+	a.self, a.site = a, callsite.Here()
 
 	return a
 }
@@ -142,7 +146,7 @@ type fieldActions struct {
 
 // HintAction adds an action next to the field's hint, such as one that
 // shortens its value.
-func (f *field[F]) HintAction(action Action) F {
+func (f *field[Self]) HintAction(action Action) Self {
 	f.actions.hint = append(f.actions.hint, action)
 
 	return f.self
@@ -162,7 +166,7 @@ func (a *fieldActions) apply(probe *bind.Probe, column string, base *schema.Fiel
 	} {
 		bound, words, err := bindActions(probe, column, place.actions)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("%s's %s actions: %w", column, place.what, err))
+			problems = append(problems, callsite.Within(column+"'s "+place.what+" actions", err))
 		}
 		*place.bound = bound
 		if len(words) > 0 && a.words == nil {
@@ -175,7 +179,7 @@ func (a *fieldActions) apply(probe *bind.Probe, column string, base *schema.Fiel
 }
 
 // props returns the field's actions as each request reads them, from those
-// of component, or nil when no catalog words any.
+// of component, or nil when none has words.
 func (a *fieldActions) props(component *schema.Component) (func(ctx context.Context) map[string]any, error) {
 	if len(a.words) == 0 {
 		return nil, nil
@@ -202,12 +206,10 @@ func (a *fieldActions) props(component *schema.Component) (func(ctx context.Cont
 	}, nil
 }
 
-// BindState runs run on a form's state on operation's page, values by column
-// as the browser holds them, over probe, the form's model, and returns what
-// it changed. A form action runs on it.
-func BindState(ctx context.Context, probe *bind.Probe, operation schema.Operation, values map[string]jsontext.Value, run func(state *State) error) (schema.FormStatePatch, error) {
-	state := &State{operation: operation, values: values, probe: probe}
-	if err := run(state); err != nil {
+// A form action and a live field's AfterStateUpdated run on the state.
+func runState(ctx context.Context, probe *bind.Probe, operation schema.Operation, values map[string]jsontext.Value, hook func(ctx context.Context, state *State) error) (schema.FormStatePatch, error) {
+	state := newState(operation, probe, values)
+	if err := hook(ctx, state); err != nil {
 		return schema.FormStatePatch{}, err
 	}
 	if err := errors.Join(state.problems...); err != nil {

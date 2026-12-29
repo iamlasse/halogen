@@ -1,13 +1,16 @@
 package form
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 
@@ -18,26 +21,33 @@ import (
 )
 
 // TagsInput is a field that collects tags, each typed and added on its own,
-// into a list column, or into a text column that stores them joined by a
-// separator.
+// into a list column, into a text column that stores them joined by a
+// separator, or into the rows of its own that a related value keeps.
 type TagsInput struct {
 	field[*TagsInput]
 	textCleaning[*TagsInput]
 	textKeys
 
-	separator              string
-	separated              bool
-	suggestions            []string
-	tagPrefix              string
-	tagSuffix              string
-	splitKeys              []schema.SplitKey
-	color                  schema.Color
-	minItems               int
-	maxItems               int
-	processing             int
-	tagRules               []validation.Rule
-	reorderable            bool
-	reorderableWithButtons bool
+	separator                string
+	separated                bool
+	related                  bind.RelatedValue
+	relatedProblems          func() []string
+	search                   RelatedSearcher
+	searchDebounce           time.Duration
+	suggestions              []string
+	withoutNewTags           bool
+	newTagsFor               *bind.Ability
+	emptyMessage             string
+	tagPrefix                string
+	tagSuffix                string
+	splitKeys                []schema.SplitKey
+	color                    schema.Color
+	minItems                 *int
+	maxItems                 *int
+	processing               int
+	tagRules                 []validation.Rule
+	reorderable              bool
+	withoutReorderingButtons bool
 }
 
 // NewTagsInput returns an input of the tags that the list column of field
@@ -65,11 +75,92 @@ func NewSeparatedTagsInput[V any](field *V, separator string) *TagsInput {
 	return t
 }
 
-// Suggestions offers tags as the user types, who may still add others.
+// NewRelatedTagsInput returns an input of the tags that value, a
+// [RelatedValue] over records of the model M, keeps in rows of its own, over
+// field, a pointer to a list of strings of the probe that no column holds,
+// tagged db:"-", such as a plugin's table of tags:
+//
+//	form.NewRelatedTagsInput[models.Meetup](&m.Topics, topics)
+//
+// The value loads, checks and saves the field as for [NewRelatedCustomField],
+// in the save's transaction. A value that is a [RelatedSearcher] also
+// suggests tags as the user types. The Value of each option that it finds is
+// a tag, and its Label isn't shown.
+func NewRelatedTagsInput[M any](field *[]string, value RelatedValue[M, []string]) *TagsInput {
+	t := NewTagsInput(field)
+	t.column = func(probe *bind.Probe) (bind.Field, error) { return probe.ResolveRelated(field) }
+	t.related = relatedOf[M, []string]{value}
+	t.search, _ = value.(RelatedSearcher)
+	if checked, ok := value.(interface{ Problems() []string }); ok {
+		t.relatedProblems = checked.Problems
+	}
+
+	return t
+}
+
+// Suggestions offers tags as the user types, who may still add others,
+// unless WithoutNewTags.
 func (t *TagsInput) Suggestions(suggestions ...string) *TagsInput {
 	t.suggestions = append(t.suggestions, suggestions...)
 
 	return t
+}
+
+// WithoutNewTags takes only the tags that the input suggests, and those that
+// the record holds already. The input says so while the user types, and the
+// panel refuses any other tag. An input that suggests none fails to boot.
+func (t *TagsInput) WithoutNewTags() *TagsInput {
+	t.withoutNewTags, t.newTagsFor = true, nil
+
+	return t
+}
+
+// NewTagsFor lets only the users whom ability allows, a policy's function
+// without a record, add a tag that the input doesn't suggest. For any other
+// user, the input is one WithoutNewTags:
+//
+//	form.NewTagsInput(&p.Tags).Suggestions("go", "rust").NewTagsFor(policies.CreateTags)
+func (t *TagsInput) NewTagsFor[U any, A ~func() auth.Ability[U]](ability A) *TagsInput {
+	t.withoutNewTags, t.newTagsFor = false, bind.AbilityOf(ability)
+
+	return t
+}
+
+// EmptyMessage replaces the text shown when no suggested tag matches what
+// the user typed, who may add no other.
+func (t *TagsInput) EmptyMessage[T i18n.Words](message T) *TagsInput {
+	var key *i18n.Label
+	t.emptyMessage, key = messages.WordsOf(message)
+	t.set("emptyMessage", key)
+
+	return t
+}
+
+// SearchDebounce waits for the user to stop typing for wait before a search
+// asks the server, in place of the renderer's wait.
+func (t *TagsInput) SearchDebounce(wait time.Duration) *TagsInput {
+	t.searchDebounce = wait
+
+	return t
+}
+
+func (t *TagsInput) suggested() *bind.Tags {
+	return &bind.Tags{Suggested: t.suggestions, WithoutNew: t.withoutNewTags, NewFor: t.newTagsFor}
+}
+
+func (t *TagsInput) requestOwnProps() func(ctx context.Context) (map[string]any, error) {
+	if t.newTagsFor == nil {
+		return nil
+	}
+
+	return func(ctx context.Context) (map[string]any, error) {
+		takesNew, err := t.suggested().TakesNew(ctx)
+		if err != nil || takesNew {
+			return nil, err
+		}
+
+		return map[string]any{"withoutNewTags": true}, nil
+	}
 }
 
 // TagPrefix shows text before each tag in its chip, which the value doesn't
@@ -106,16 +197,16 @@ func (t *TagsInput) Color(color schema.Color) *TagsInput {
 	return t
 }
 
-// MinItems requires at least count tags, when any is added.
+// MinItems requires at least count tags.
 func (t *TagsInput) MinItems(count int) *TagsInput {
-	t.minItems = count
+	t.minItems = new(count)
 
 	return t
 }
 
 // MaxItems lets the user add at most count tags.
 func (t *TagsInput) MaxItems(count int) *TagsInput {
-	t.maxItems = count
+	t.maxItems = new(count)
 
 	return t
 }
@@ -128,14 +219,7 @@ func (t *TagsInput) MaxItemsForProcessing(count int) *TagsInput {
 	return t
 }
 
-// WithoutMaxItemsForProcessing reads a request however many tags it holds.
-func (t *TagsInput) WithoutMaxItemsForProcessing() *TagsInput {
-	t.processing = 0
-
-	return t
-}
-
-// TagRules adds Laravel for Go's validation rules, which run on each tag:
+// TagRules adds Laravel Go's validation rules, which run on each tag:
 //
 //	form.NewTagsInput(&p.Tags).TagRules(rule.Max(20))
 func (t *TagsInput) TagRules(rules ...validation.Rule) *TagsInput {
@@ -152,10 +236,11 @@ func (t *TagsInput) Reorderable() *TagsInput {
 	return t
 }
 
-// ReorderableWithButtons also gives each chip buttons that move it back and
-// forth.
-func (t *TagsInput) ReorderableWithButtons() *TagsInput {
-	t.reorderable, t.reorderableWithButtons = true, true
+// WithoutReorderingButtons leaves out the buttons that move each chip of a
+// Reorderable input back and forth, so that its handle
+// alone moves it.
+func (t *TagsInput) WithoutReorderingButtons() *TagsInput {
+	t.withoutReorderingButtons = true
 
 	return t
 }
@@ -169,7 +254,7 @@ func (t *TagsInput) Default(tags ...string) *TagsInput {
 }
 
 func (t *TagsInput) bind(probe *bind.Probe) (schema.Component, []bind.Input, error) {
-	column, err := probe.Resolve(t.ptr)
+	column, err := t.columnOf(probe)
 	if err != nil {
 		return schema.Component{}, nil, err
 	}
@@ -183,16 +268,23 @@ func (t *TagsInput) bind(probe *bind.Probe) (schema.Component, []bind.Input, err
 	case !t.separated && !bind.IsList(column.Type):
 		problems = append(problems, fmt.Errorf("the %s tags input collects a list, which its column, of type %s, can't hold: use a list column, such as a db.JSON[[]string], or NewSeparatedTagsInput", column.Column, column.Type))
 	}
+	if t.relatedProblems != nil {
+		for _, problem := range t.relatedProblems() {
+			problems = append(problems, fmt.Errorf("the %s field: %s", column.Column, problem))
+		}
+	}
+	if (t.withoutNewTags || t.newTagsFor != nil) && len(t.suggestions) == 0 && t.search == nil {
+		problems = append(problems, fmt.Errorf("the %s tags input takes only the tags that it suggests, and suggests none: call Suggestions, or keep its tags in a related value that is a form.RelatedSearcher", column.Column))
+	}
+	problems = append(problems, t.newTagsFor.Problem("the "+column.Column+" field's NewTagsFor"))
 	var own []validation.Rule
-	if t.processing > 0 {
-		own = append(own, itemsCap{max: t.processing})
-	}
+	own = append(own, itemsCap{max: t.processing})
 	own = append(own, rule.List)
-	if t.minItems > 0 {
-		own = append(own, rule.Min(t.minItems))
+	if t.minItems != nil {
+		own = append(own, rule.Min(*t.minItems))
 	}
-	if t.maxItems > 0 {
-		own = append(own, rule.Max(t.maxItems))
+	if t.maxItems != nil {
+		own = append(own, rule.Max(*t.maxItems))
 	}
 	if len(t.tagRules) > 0 {
 		own = append(own, rule.Each(t.tagRules...))
@@ -216,19 +308,28 @@ func (t *TagsInput) bind(probe *bind.Probe) (schema.Component, []bind.Input, err
 		SplitKeys:   t.splitKeys,
 		Suggestions: t.suggestions,
 	}
-	for value, text := range map[**string]string{&tags.Separator: t.separator, &tags.TagPrefix: t.tagPrefix, &tags.TagSuffix: t.tagSuffix} {
+	for value, text := range map[**string]string{&tags.Separator: t.separator, &tags.TagPrefix: t.tagPrefix, &tags.TagSuffix: t.tagSuffix, &tags.EmptyMessage: t.emptyMessage} {
 		if text != "" {
 			*value = new(text)
 		}
 	}
-	if t.minItems > 0 {
-		tags.MinItems = new(t.minItems)
+	tags.MinItems = t.minItems
+	tags.MaxItems = t.maxItems
+	setFlags(map[**bool]bool{
+		&tags.Reorderable:              t.reorderable,
+		&tags.WithoutReorderingButtons: t.withoutReorderingButtons,
+		&tags.SearchResults:            t.search != nil,
+		&tags.WithoutNewTags:           t.withoutNewTags,
+	})
+	if t.searchDebounce > 0 {
+		tags.SearchDebounce = new(t.searchDebounce.Milliseconds())
 	}
-	if t.maxItems > 0 {
-		tags.MaxItems = new(t.maxItems)
-	}
-	setFlags(map[**bool]bool{&tags.Reorderable: t.reorderable, &tags.ReorderableWithButtons: t.reorderableWithButtons})
 	input := resolved.input
+	input.Tags = t.suggested()
+	input.RelatedValue = t.related
+	if t.search != nil {
+		input.Options, input.OptionLabels = searchedBy(t.search)
+	}
 	input.Wire = reflect.TypeFor[[]string]()
 	input.Clean = t.cleaner(false, false)
 	input.Dehydrate = t.dehydrate

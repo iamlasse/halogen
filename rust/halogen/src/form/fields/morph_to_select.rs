@@ -124,13 +124,13 @@ where
 
 impl<M, T, K> MorphToSelect<M, T, K> {
     /// Sets the label of the relation, which names its two selects together and the search of its
-    /// records, as words or a key of the application's [`Catalog`](crate::i18n::Catalog).
+    /// records.
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.spec.record.field.set_label(label.into());
         self
     }
 
-    /// Text shown in the empty search of the records, words or a catalog's key.
+    /// Text shown in the empty search of the records.
     pub fn placeholder(mut self, placeholder: impl Into<Label>) -> Self {
         self.spec.record.field.set_placeholder(placeholder.into());
         self
@@ -283,7 +283,8 @@ impl FormComponentSpec for MorphToSelectSpec {
 
     fn to_schema_for(&self, access: &FieldAccess) -> Option<schema::Component> {
         let kind = self.kind.to_schema_for(access)?;
-        let record = self.record.to_schema_for(access)?;
+        let mut record = self.record.to_schema_for(access)?;
+        access.show_type_modals(&self.record.field, &mut record.props);
         Some(self.to_builtin(kind, record).into())
     }
 
@@ -341,15 +342,24 @@ impl<R: Model> MorphToSelectType<R> {
         }
     }
 
-    /// Sets the label that the user picks the type by, as words or a key of the application's
-    /// [`Catalog`](crate::i18n::Catalog).
+    /// Sets the label that the user picks the type by.
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.label = Some(label.into());
         self
     }
 
-    /// Narrows the records that the type offers, and that a write may choose, with `modify`, as
-    /// [`Select::query_with`] does.
+    /// Narrows the records that the type offers, and that a write may choose, as [`Select::scope`] does.
+    /// Beside [`query_with`](Self::query_with), both apply, in the order of the calls.
+    pub fn scope<F>(mut self, scope: F) -> Self
+    where
+        F: Fn(Builder<R>) -> Builder<R> + Send + Sync + 'static,
+    {
+        self.options.set_scope(scope);
+        self
+    }
+
+    /// Narrows the records for the panel's user, as [`Select::query_with`] does.
+    /// Beside [`scope`](Self::scope), both apply, in the order of the calls.
     pub fn query_with<U, F>(mut self, modify: F) -> Self
     where
         U: Send + Sync + 'static,
@@ -392,6 +402,28 @@ impl<R: Model> MorphToSelectType<R> {
     /// Loads at most `limit` options at a time, rather than [`OPTIONS_LIMIT`].
     pub fn options_limit(mut self, limit: u64) -> Self {
         self.options.set_limit(limit);
+        self
+    }
+
+    /// Lets the user create a record of the type in a modal while the type is chosen, through its resource's
+    /// form, which the resource's policy authorizes and its write path saves, and choose it, as
+    /// [`Select::create_option_form`] does for a select of one related model.
+    pub fn create_option_form(mut self) -> Self {
+        self.options.set_create_option_form();
+        self
+    }
+
+    /// Lets the user edit the chosen record of the type in a modal, as
+    /// [`Select::edit_option_form`] does.
+    pub fn edit_option_form(mut self) -> Self {
+        self.options.set_edit_option_form();
+        self
+    }
+
+    /// Lets the user choose a record of the type from its resource's table in a modal, with its search, sort,
+    /// filters and tabs, as [`Select::table_select`] does.
+    pub fn table_select(mut self) -> Self {
+        self.options.set_table_select();
         self
     }
 }
@@ -497,13 +529,16 @@ mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
+    use laravel::db::Json;
     use laravel::model::{MorphTo, MorphType, model, morph};
-    use laravel::validation::ValidationError;
+    use laravel::validation::{InvalidInput, ValidationError};
+    use serde::Deserialize;
     use serde_json::json;
 
     use super::*;
-    use crate::form::Form;
+    use crate::action::{Input, InputField};
     use crate::form::fields::repeater::{ItemsAre, check_item_form};
+    use crate::form::{Form, Repeater, SelectModals};
 
     #[model]
     pub struct Article {
@@ -568,6 +603,47 @@ mod tests {
             Err(ValidationError::Invalid(invalid)) => invalid.errors().values().flatten().cloned().collect(),
             Err(error) => panic!("validation failed to run: {error:?}"),
         }
+    }
+
+    #[test]
+    fn a_type_opens_its_modals_while_it_is_chosen_for_a_user_whom_they_are_granted() {
+        let select = MorphToSelect::<Newsletter, _, _>::new(
+            Newsletter::lead_type,
+            Newsletter::lead_id,
+            (
+                MorphToSelectType::new(Article::title)
+                    .table_select()
+                    .create_option_form(),
+                MorphToSelectType::new(LiveStream::name),
+            ),
+        );
+        let morph = select.spec.record.field.morph().expect("the record select's types");
+        let article = Value::String(Article::META.morph.to_owned());
+        let options = morph.of(Some(&article)).expect("the article type");
+        assert!(options.has_table_select() && options.has_create_option_form() && !options.has_edit_option_form());
+        let stream = Value::String(LiveStream::META.morph.to_owned());
+        assert!(!morph.of(Some(&stream)).expect("the stream type").opens_modals());
+
+        // The schema shows what the access grants, as it does a select's own modals.
+        let mut access = FieldAccess::default();
+        assert!(
+            select.spec.to_schema_for(&access).unwrap().props["children"][1]
+                .get("typeModals")
+                .is_none()
+        );
+        let granted = SelectModals {
+            create_option_form: false,
+            edit_option_form: false,
+            table_select: true,
+        };
+        access.grant_type_modals("lead_id", Article::META.morph, granted);
+        access.grant_type_modals("lead_id", LiveStream::META.morph, SelectModals::default());
+        let schema = serde_json::to_value(select.spec.to_schema_for(&access).unwrap()).unwrap();
+        assert_eq!(
+            schema["children"][1]["typeModals"],
+            json!({ (Article::META.morph): { "tableSelect": true } })
+        );
+        assert_eq!(access.type_modals("lead_id", Article::META.morph), granted);
     }
 
     #[test]
@@ -677,11 +753,109 @@ mod tests {
         assert_eq!(written(json!({ "lead_type": "article" }), None), "invalid");
     }
 
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Pick {
+        #[serde(default)]
+        lead_type: Option<MorphType<Leadable>>,
+        #[serde(default)]
+        lead_id: Option<i64>,
+    }
+
+    impl Pick {
+        const LEAD_TYPE: InputField<Self, Option<MorphType<Leadable>>> = InputField::new("lead_type");
+        const LEAD_ID: InputField<Self, Option<i64>> = InputField::new("lead_id");
+    }
+
+    impl Input for Pick {}
+
+    impl FormValue for Pick {
+        type Input = Self;
+
+        fn decode(value: Value) -> Option<Self> {
+            serde_json::from_value(value).ok()
+        }
+
+        fn encode(input: Self) -> Value {
+            serde_json::to_value(input).unwrap()
+        }
+    }
+
+    struct Picks;
+
+    impl ModelColumn<Newsletter> for Picks {
+        type Value = Json<Vec<Pick>>;
+
+        fn name(&self) -> &'static str {
+            "picks"
+        }
+    }
+
+    fn picks(stream: MorphToSelectType<LiveStream>) -> Repeater<Newsletter, Pick> {
+        Repeater::new(Picks).schema(|item| {
+            item.components((MorphToSelect::new(
+                Pick::LEAD_TYPE,
+                Pick::LEAD_ID,
+                (MorphToSelectType::new(Article::title), stream),
+            ),))
+        })
+    }
+
     #[test]
-    #[should_panic(expected = "the `lead_id` field of the `links` repeater's items can't be a `MorphToSelect`'s")]
-    fn a_lists_items_dont_hold_one() {
+    fn a_lists_items_hold_one_whose_type_and_key_each_item_checks() {
+        let form = Form::<Newsletter>::new().components((picks(MorphToSelectType::new(LiveStream::name)),));
+        let lead = Form::<Newsletter>::new().components((lead(),));
+        check_item_form(&lead.spec, "`newsletters` repeater's items", ItemsAre::Records);
+        let item_errors = |input: Value| {
+            let Value::Object(input) = input else { unreachable!() };
+            let validated = form.spec.validate(Operation::Edit, input, None, |_| -> Rule {
+                unreachable!("no field is unique")
+            });
+            let mut validation = pin!(validated);
+            let Poll::Ready(result) = validation.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("validation waited");
+            };
+            let error = result.expect_err("the input is invalid");
+            let invalid = error.downcast_ref::<InvalidInput>().expect("field errors");
+            invalid.errors().clone().into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            item_errors(json!({ "picks": [
+                { "lead_type": "article", "lead_id": 3 },
+                { "lead_type": "live_stream", "lead_id": null },
+            ] })),
+            [(
+                "picks.1.lead_id".to_owned(),
+                vec!["The lead field is required when lead type is present.".to_owned()]
+            )]
+        );
+        assert_eq!(
+            item_errors(json!({ "picks": [{ "lead_type": "banner", "lead_id": 3 }] })),
+            [(
+                "picks.0.lead_type".to_owned(),
+                vec!["The selected lead type is invalid.".to_owned()]
+            )]
+        );
+        let schema = serde_json::to_value(form.spec.to_schema()).unwrap();
+        let record = &schema["components"][0]["children"][0]["children"][1];
+        assert_eq!(
+            (&record["name"], &record["optionsFrom"], &record["searchResults"]),
+            (&json!("lead_id"), &json!("lead_type"), &json!(true))
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the `lead_id` field of the `picks` repeater's items can't be a select with a table to choose from"
+    )]
+    fn a_lists_items_open_no_table_of_a_type() {
+        let _ = picks(MorphToSelectType::new(LiveStream::name).table_select());
+    }
+
+    #[test]
+    #[should_panic(expected = "the `lead_id` field of the `newsletter` relation's record can't be a `MorphToSelect`'s")]
+    fn a_related_records_layout_holds_none() {
         let form = Form::<Newsletter>::new().components((lead(),));
-        check_item_form(&form.spec, "`links` repeater's items", ItemsAre::Record);
+        check_item_form(&form.spec, "`newsletter` relation's record", ItemsAre::Record);
     }
 
     #[test]

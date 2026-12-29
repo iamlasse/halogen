@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use laravel::db::{self, AssertSqlSafe, Builder, Connection, Expr, col, raw};
+use laravel::db::{self, AssertSqlSafe, Builder, Condition, Connection, Expr, col, raw};
 use laravel::pagination::{CursorPaginator, Paginator, SimplePaginator};
 use serde_json::Value;
 
@@ -48,11 +48,21 @@ impl Listing<'_> {
         Ok((self.of_keys(&keys).await?, page))
     }
 
+    // The first `limit` records, of those that `condition` keeps when it is given.
+    pub(super) async fn first(&self, condition: Option<Condition>, limit: u64) -> laravel::Result<Records> {
+        let matching = self.matching.clone().filter_some(condition);
+        self.window(matching, &self.sort, 0, limit).await
+    }
+
     // `limit` records after the first `offset` in `sort`, the list's order or its reverse. An order that joins a table
     // sorts the keys alone, and their records are read after it: MySQL and MariaDB write the rows of such a join to a
     // temporary table before they sort them, with every column that the query selects.
     async fn read(&self, sort: &Sort<'_>, offset: u64, limit: u64) -> laravel::Result<Records> {
-        let ordered = sort.apply(self.matching.clone())?.offset(offset).limit(limit);
+        self.window(self.matching.clone(), sort, offset, limit).await
+    }
+
+    async fn window(&self, matching: ModelQuery, sort: &Sort<'_>, offset: u64, limit: u64) -> laravel::Result<Records> {
+        let ordered = sort.apply(matching)?.offset(offset).limit(limit);
         if !sort.joins() {
             return ordered.get().await;
         }
@@ -72,16 +82,16 @@ impl Listing<'_> {
 pub(super) async fn by_keys(model: &ModelFacts, query: ModelQuery, keys: &[Value]) -> laravel::Result<Records> {
     let wanted: Vec<Expr> = keys.iter().filter_map(|key| model.decode_key(key)).collect();
     if wanted.is_empty() {
-        return Ok(model.no_records());
+        return Ok(model.record().no_records());
     }
     let found = query.filter(model.key_column().is_in(wanted)).get().await?;
     let mut indexes = HashMap::with_capacity(found.len());
     for (index, record) in found.iter("").enumerate() {
-        indexes.insert(model.key_text(&model.key_of(&record)?), index);
+        indexes.insert(model.record().key_text(&model.record().key_of(&record)?), index);
     }
     let order: Vec<usize> = keys
         .iter()
-        .filter_map(|key| indexes.remove(&model.key_text(key)))
+        .filter_map(|key| indexes.remove(&model.record().key_text(key)))
         .collect();
     Ok(found.arranged(&order))
 }
@@ -184,7 +194,7 @@ async fn window(
             records.reverse();
             records
         }
-        None if total == 0 => listing.model.no_records(),
+        None if total == 0 => listing.model.record().no_records(),
         None => listing.read(sort, offset, per_page).await?,
     };
     Ok(numbered(records, total, per_page, page))

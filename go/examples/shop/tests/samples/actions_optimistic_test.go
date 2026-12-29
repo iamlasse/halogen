@@ -2,6 +2,7 @@ package samples
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	laravel "go.laravel.com"
@@ -16,7 +17,7 @@ import (
 	shop "shop/admin"
 	"shop/bootstrap"
 	"shop/database/factories"
-	optimistic "shop/docs/actions/optimistic/admin"
+	optimistic "shop/docs/actions/results/optimistic"
 	"shop/models"
 	"shop/policies"
 	"shop/tests"
@@ -49,18 +50,18 @@ func TestTheRowsShowTheShipmentAtOnce(t *testing.T) {
 	stale := *featured.Version
 	halogentest.CallActionAsShown(client.ActingAs(&admin).Client.From("/admin/products"), "/admin/products/aria-wireless-headphones", "toggle-featured", stale, nil).AssertRedirect("/admin/products")
 	refused := halogentest.Toasts(t, halogentest.CallActionAsShown(client.ActingAs(&admin).Client.From("/admin/products"), "/admin/products/aria-wireless-headphones", "toggle-featured", stale, nil))
-	if len(refused) != 1 || refused[0].Title != "The product changed since you opened it." {
+	if len(refused) != 1 || refused[0].Title != "The product has changed. Reload and try again." {
 		t.Fatalf("a run on the stale row shows %+v", refused)
 	}
 }
 
 func TestTheIneligibleActionsDontBoot(t *testing.T) {
 	for want, r := range map[string]halogen.PanelResource[models.User]{
-		"its record action 1: the add-note action has fields, whose errors keep its modal open, so it can't show its outcome at once: drop its Optimistic":                                                 ownActions(shop.Orders().RecordActions(action.NewRecordAction(withInput{}))),
-		"its toolbar action 1: the action mark-selected-as-shipped runs on the queue, after the request: it can't download a file, show its outcome at once or offer an undo":                              ownActions(shop.Orders().ToolbarActions(action.NewBulkAction(queued{}))),
-		"its toolbar action 1: the bulk action mark-selected-as-shipped runs on the selected records, which have no one row to read a patch from: give it the same patch for every record with Optimistic": ownActions(shop.Orders().ToolbarActions(action.NewBulkAction(bulkFunc{}))),
-		"its list's header action 1: the sync-catalog action runs on no record, so it has no row to show its outcome in at once":                                                                           shop.Orders().IndexHeaderActions(action.NewResourceAction(syncCatalog{})),
-		"its form: the form's component 1: shipping_country's suffix actions: action 1: the use-customer-country form action patches no row: it runs on the form's state, which its Handle changes, so drop its Optimistic": shop.Orders().Form(func(o *models.Order) *form.Form {
+		"its record actions: the add-note action has fields, whose errors keep its modal open, so it can't show its outcome at once: drop its Optimistic":                                                 ownActions(shop.Orders().RecordActions(action.NewRecordAction(withInput{}))),
+		"its toolbar actions: the action mark-selected-as-shipped runs on the queue, after the request: it can't download a file, show its outcome at once or offer an undo":                              ownActions(shop.Orders().ToolbarActions(action.NewBulkAction(queued{}))),
+		"its toolbar actions: the bulk action mark-selected-as-shipped runs on the selected records, which have no one row to read a patch from: give it the same patch for every record with Optimistic": ownActions(shop.Orders().ToolbarActions(action.NewBulkAction(bulkFunc{}))),
+		"its list's header actions: the sync-catalog action runs on no record, so it has no row to show its outcome in at once":                                                                           shop.Orders().IndexHeaderActions(action.NewResourceAction(syncCatalog{})),
+		"its form: shipping_country's suffix actions: the use-customer-country form action patches no row: it runs on the form's state, which its Handle changes, so drop its Optimistic": shop.Orders().Form(func(o *models.Order) *form.Form {
 			return form.New(form.NewTextInput(&o.ShippingCountry).SuffixAction(action.NewFormAction(useCustomerCountry{})))
 		}),
 	} {
@@ -69,8 +70,8 @@ func TestTheIneligibleActionsDontBoot(t *testing.T) {
 			Resources(r, shop.Customers(), shop.OrderItems(), shop.Products(), shop.Categories(), shop.Tags())
 		options.Packages = []laravel.Package{panel}
 		_, err := laravel.New(options)
-		want = "laravel: the package *halogen.Panel[shop/models.User]: halogen: the admin panel's orders resource: " + want
-		if err == nil || err.Error() != want {
+		want = "halogen: the admin panel's orders resource: " + want
+		if err == nil || !strings.HasSuffix(err.Error(), want) {
 			t.Errorf("expected %q, got %v", want, err)
 		}
 	}

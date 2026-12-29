@@ -1,7 +1,6 @@
 //! A Hanoi newsroom with staff away from it: the panel speaks the staff member's language, or else
-//! the browser's, with the demo's Vietnamese messages (`src/admin/mod.rs`,
-//! `resources/lang/halogen/vi.json`), and shows times in Hanoi's zone or in the staff member's own,
-//! which its pages share for the renderer to format them in.
+//! the browser's, with the newsroom's wording over Halogen's messages. It shows times in Hanoi's
+//! zone or in the staff member's own.
 
 use app::admin::resources::{CategoryResource, StaffResource, SubscriberResource};
 use app::models::{Category, Role, User};
@@ -84,9 +83,8 @@ async fn a_page_names_its_locale_and_the_module_of_its_messages(app: Application
         .strip_prefix("export default ")
         .and_then(|rest| rest.strip_suffix(";\n"));
     let messages: serde_json::Value = serde_json::from_str(messages.expect("a default export"))?;
-    assert_eq!(messages["resources.created"], "Đã tạo.");
-    // A message that the Vietnamese catalog leaves out keeps its English one.
-    assert_eq!(messages["table.filters.indicator"], ":label: :value");
+    assert_eq!(messages["resources.created"], "Đã tạo");
+    assert_eq!(messages["tenancy.menu.label"], "Chuyển ấn phẩm");
 
     // Linh Tran reads English, in which a tenant is a publication too.
     let linh = create!(User::factory().has(User::publications, &forge).admin() { locale: "en" }).await?;
@@ -137,7 +135,7 @@ async fn a_guest_gets_the_browsers_language(app: Application) -> laravel::Result
     response.assert_unprocessable();
     assert_eq!(
         response.json()["errors"]["email"][0],
-        "Thông tin đăng nhập không khớp với dữ liệu của chúng tôi."
+        "Thông tin đăng nhập không đúng. Kiểm tra rồi thử lại."
     );
     Ok(())
 }
@@ -152,14 +150,12 @@ async fn a_sign_up_sheet_imported_in_vietnamese_reports_in_it(app: Application) 
         .tenant(&forge)
         .import::<SubscriberResource>("Email,First name\r\nlan@example.com,Lan\r\n", ImportMapping::new())
         .acting_as_past_challenge(&moderator)
+        .from(&app.halogen().tenant(&forge).index_url::<SubscriberResource>())
         .follow_redirects()
         .await
         .assert_halogen()
-        .flash("toasts.0.title", "Đã bắt đầu nhập")
-        .flash(
-            "toasts.0.body",
-            "Đang nhập 1 dòng. Bạn sẽ nhận được thông báo khi hoàn tất.",
-        );
+        .equals("queuedRuns.0.notification.title", "Đã nhập xong")
+        .equals("queuedRuns.0.notification.body", "Đã nhập 1 dòng.");
     // Vietnamese has no plural, so one row reads as any other count does.
     notifications.assert_database_notification_sent::<Notification>(&moderator, |notification| {
         notification.title == "Đã nhập xong" && notification.body.as_deref() == Some("Đã nhập 1 dòng.")
@@ -173,7 +169,7 @@ async fn a_sign_up_sheet_imported_in_vietnamese_reports_in_it(app: Application) 
 fn the_vietnamese_catalog_words_every_message_of_halogens() {
     let read = |json: &str| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).unwrap();
     let english = read(include_str!("../../../../../packages/core/lang/en.json"));
-    let vietnamese = read(include_str!("../../resources/lang/halogen/vi.json"));
+    let vietnamese = read(include_str!("../../../../../packages/core/lang/vi.json"));
     let missing: Vec<&String> = english
         .keys()
         .filter(|key| !vietnamese.contains_key(*key))
@@ -182,15 +178,11 @@ fn the_vietnamese_catalog_words_every_message_of_halogens() {
             None => true,
         })
         .collect();
-    assert!(missing.is_empty(), "resources/lang/halogen/vi.json lacks {missing:?}");
-    // The attribute map names the Forge's own columns, which Halogen's catalog doesn't hold.
-    let unknown: Vec<&String> = vietnamese
-        .keys()
-        .filter(|key| !english.contains_key(*key) && !key.starts_with("validation.attributes."))
-        .collect();
+    assert!(missing.is_empty(), "packages/core/lang/vi.json lacks {missing:?}");
+    let unknown: Vec<&String> = vietnamese.keys().filter(|key| !english.contains_key(*key)).collect();
     assert!(
         unknown.is_empty(),
-        "resources/lang/halogen/vi.json words messages Halogen doesn't have: {unknown:?}"
+        "packages/core/lang/vi.json words messages Halogen doesn't have: {unknown:?}"
     );
 }
 

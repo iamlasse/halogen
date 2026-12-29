@@ -1,11 +1,14 @@
+use std::collections::HashSet;
+
 use laravel::validation::{self, InvalidInput, Rule, Rules};
 use serde_json::{Map, Value};
 
+use super::field_rules::Others;
 use super::{RuleKind, Wording};
 use crate::form::expr::FieldStates;
 use crate::form::translatable;
 use crate::form::with_attribute;
-use crate::form::{Field, FieldAccess, FormSpec, Operation};
+use crate::form::{Field, FieldAccess, FormSpec, OUTER, Operation};
 use crate::schema::ContentLocale;
 use crate::table::option_text;
 
@@ -19,6 +22,7 @@ impl FormSpec {
         self.extend_rules(
             Rules::new(),
             operation,
+            &Map::new(),
             &FieldStates::default(),
             |name| Some(unique(name)),
             &Wording::english(),
@@ -30,21 +34,31 @@ impl FormSpec {
         &self,
         rules: Rules,
         operation: Operation,
+        input: &Map<String, Value>,
         states: &FieldStates,
         mut unique: impl FnMut(&'static str) -> Option<R>,
         wording: &Wording,
     ) -> Rules {
+        let others = Others {
+            input,
+            numbers: self
+                .fields()
+                .filter(|field| field.field_rules().is_number())
+                .map(Field::name)
+                .collect(),
+        };
         self.fields()
             .filter(|field| !field.is_hidden_on(operation) && !states.is_excluded(field.name()))
             .fold(rules, |rules, field| {
                 let name = field.name();
-                let required = field.is_required_on(operation) || states.is_required(name);
+                let required =
+                    field.is_required_on(operation) || states.is_required(name) || field.lacks(input.get(name));
                 let field_rules = field.field_rules();
                 if field.is_translatable() {
                     return locale_rules(rules, field, required, wording);
                 }
                 let rules = rules
-                    .field(name, field_rules.rules(required, Some(wording)))
+                    .field(name, field_rules.rules(required, Some(wording), Some(&others)))
                     .label(name, field_rules.attribute(&field.label()));
                 let rules = if field_rules.each.is_empty() {
                     rules
@@ -96,7 +110,7 @@ impl FormSpec {
     ) -> laravel::Result<()> {
         let wording = Wording::current().await;
         let mut errors = match self
-            .extend_rules(rules, operation, states, |name| Some(unique(name)), &wording)
+            .extend_rules(rules, operation, input, states, |name| Some(unique(name)), &wording)
             .validate(input)
             .await
         {
@@ -106,7 +120,8 @@ impl FormSpec {
         };
         self.check_translations(input, &mut errors, &wording);
         self.check_disabled_options(input, access, &mut errors, &wording);
-        self.resolve_items(operation, input, access, &mut errors).await?;
+        self.resolve_items(operation, states, input, access, &mut errors)
+            .await?;
         if errors.is_empty() { Ok(()) } else { Err(errors.into()) }
     }
 }
@@ -140,7 +155,7 @@ pub(crate) fn locale_rules_in(
         rules
             .field(
                 path.clone(),
-                field_rules.rules(required.contains(&locale.code), Some(wording)),
+                field_rules.rules(required.contains(&locale.code), Some(wording), None),
             )
             .label(path.clone(), format!("{attribute} ({})", locale.label))
             .nullable(path)
@@ -183,35 +198,23 @@ impl FormSpec {
         imported: &[String],
         wording: &Wording,
     ) -> laravel::Result<(FieldStates, Map<String, Value>)> {
-        self.check_items_for_processing(&input)?;
-        self.check_lists_for_processing(&input, wording)?;
+        self.resolve_with_open(operation, input, record, access, imported, &HashSet::new(), wording)
+    }
+
+    // `open` is what a save button left open (see `press`).
+    #[expect(clippy::too_many_arguments, reason = "the write path passes each of them")]
+    pub(crate) fn resolve_with_open(
+        &self,
+        operation: Operation,
+        input: Map<String, Value>,
+        record: Option<&Map<String, Value>>,
+        access: &FieldAccess,
+        imported: &[String],
+        open: &HashSet<&'static str>,
+        wording: &Wording,
+    ) -> laravel::Result<(FieldStates, Map<String, Value>)> {
+        let (states, values) = self.states(operation, &input, record, access, imported, open, wording)?;
         let fields: Vec<&Field> = self.fields().filter(|field| !field.is_hidden_on(operation)).collect();
-        let mut values = input.clone();
-        for field in &fields {
-            let start = match operation {
-                Operation::Create => access.default_of(field.name()).or(field.default_value()),
-                Operation::Edit | Operation::View => record.and_then(|record| record.get(field.name())),
-            };
-            if let Some(start) = start {
-                values.entry(field.name()).or_insert_with(|| start.clone());
-            }
-        }
-        let locked = |field: &Field| {
-            let is_imported = imported.iter().any(|name| name == field.name());
-            (!field.is_writable_on(operation) && !is_imported) || access.is_locked(field.name())
-        };
-        let states = FieldStates::resolve(&fields, &values, locked).map_err(|unsettled| {
-            let mut errors = InvalidInput::new();
-            for name in unsettled {
-                let label = fields
-                    .iter()
-                    .find(|field| field.name() == name)
-                    .map(|field| field.field_rules().attribute(&field.label()))
-                    .unwrap_or_default();
-                errors.add(name, with_attribute(&wording.message("validation.unsettled"), &label));
-            }
-            laravel::Error::from(errors)
-        })?;
         let written = match operation {
             Operation::Create => values,
             Operation::Edit | Operation::View => input,
@@ -228,4 +231,113 @@ impl FormSpec {
             .collect();
         Ok((states, values))
     }
+
+    // The states of the fields of `operation`'s page over `input`, and the values that the page then holds.
+    #[expect(clippy::too_many_arguments, reason = "the write path passes each of them")]
+    pub(crate) fn states(
+        &self,
+        operation: Operation,
+        input: &Map<String, Value>,
+        record: Option<&Map<String, Value>>,
+        access: &FieldAccess,
+        imported: &[String],
+        open: &HashSet<&'static str>,
+        wording: &Wording,
+    ) -> laravel::Result<(FieldStates, Map<String, Value>)> {
+        self.check_items_for_processing(input)?;
+        self.check_lists_for_processing(input, wording)?;
+        let fields: Vec<&Field> = self.fields().filter(|field| !field.is_hidden_on(operation)).collect();
+        let values = start_values(&fields, operation, input, record, access);
+        let locked = |field: &Field| {
+            let is_imported = imported.iter().any(|name| name == field.name());
+            (!field.is_writable_on(operation) && !is_imported) || access.is_locked(field.name())
+        };
+        let mut states = FieldStates::resolve_with_open(&fields, &values, locked, open).map_err(|unsettled| {
+            let mut errors = InvalidInput::new();
+            for name in unsettled {
+                let label = fields
+                    .iter()
+                    .find(|field| field.name() == name)
+                    .map(|field| field.field_rules().attribute(&field.label()))
+                    .unwrap_or_default();
+                errors.add(name, with_attribute(&wording.message("validation.unsettled"), &label));
+            }
+            laravel::Error::from(errors)
+        })?;
+        states.around = self.values_around(&fields, &values, &states);
+        Ok((states, values))
+    }
+
+    // What the items of the form's lists read of it, once its own fields have settled.
+    fn values_around(
+        &self,
+        fields: &[&Field],
+        values: &Map<String, Value>,
+        states: &FieldStates,
+    ) -> Map<String, Value> {
+        let names = self.names_read_by_items();
+        let read: Map<String, Value> = names
+            .iter()
+            .map(|name| {
+                let value = values.get(*name).filter(|_| !states.is_excluded(name));
+                ((*name).to_owned(), value.cloned().unwrap_or_default())
+            })
+            .collect();
+        translatable::expression_values(fields.iter().copied(), &read)
+            .unwrap_or(read)
+            .into_iter()
+            .map(|(name, value)| (format!("{OUTER}{name}"), value))
+            .collect()
+    }
+
+    /// Whether a write of `input` requires the password of a user whom `access` asks for none, so that they confirm
+    /// that it's them instead.
+    pub(crate) fn requires_confirmation(
+        &self,
+        operation: Operation,
+        input: &Map<String, Value>,
+        record: Option<&Map<String, Value>>,
+        access: &FieldAccess,
+        open: &HashSet<&'static str>,
+    ) -> bool {
+        let confirmed = access.confirmed();
+        if confirmed.is_empty() {
+            return false;
+        }
+        let fields: Vec<&Field> = self.fields().filter(|field| !field.is_hidden_on(operation)).collect();
+        let mut values = start_values(&fields, operation, input, record, access);
+        values.retain(|name, _| !confirmed.contains(&name.as_str()));
+        let locked = |field: &Field| {
+            !field.is_writable_on(operation) || (access.is_locked(field.name()) && !confirmed.contains(&field.name()))
+        };
+        let Ok(states) = FieldStates::resolve_with_open(&fields, &values, locked, open) else {
+            return true;
+        };
+        fields.iter().any(|field| {
+            confirmed.contains(&field.name())
+                && !states.is_excluded(field.name())
+                && (field.is_required_on(operation) || states.is_required(field.name()))
+        })
+    }
+}
+
+// What the expressions read: the input, over what the operation's page starts with.
+fn start_values(
+    fields: &[&Field],
+    operation: Operation,
+    input: &Map<String, Value>,
+    record: Option<&Map<String, Value>>,
+    access: &FieldAccess,
+) -> Map<String, Value> {
+    let mut values = input.clone();
+    for field in fields {
+        let start = match operation {
+            Operation::Create => access.default_of(field.name()).or(field.default_value()),
+            Operation::Edit | Operation::View => record.and_then(|record| record.get(field.name())),
+        };
+        if let Some(start) = start {
+            values.entry(field.name()).or_insert_with(|| start.clone());
+        }
+    }
+    values
 }

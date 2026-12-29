@@ -1,29 +1,49 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { cn } from '@/lib/cn';
 
-// A region with nothing in it, which its icon, title and description name, and whose actions sit under them.
-const { titleAs = 'h2', class: className } = defineProps<{
-    icon?: boolean;
-    title: string;
+const {
+    size,
+    title,
+    titleAs = 'h2',
+    description,
+    class: className,
+} = defineProps<{
+    // `compact` in a small region, such as a side panel or a widget.
+    size?: 'compact';
+    title?: string;
     // `p` where a heading names the region already.
-    titleAs?: 'h2' | 'p';
+    titleAs?: 'h2' | 'h3' | 'p';
     description?: string;
     class?: HTMLAttributes['class'];
+}>();
+defineSlots<{
+    icon?: () => unknown;
+    title?: () => unknown;
+    description?: () => unknown;
+    actions?: () => unknown;
+    // What follows the actions, such as a render hook's content.
+    end?: () => unknown;
 }>();
 </script>
 
 <template>
-    <div data-halogen-empty-state="" :class="cn('empty-state', className)">
-        <div v-if="icon" data-empty-state-icon="" aria-hidden="true">
-            <slot name="icon" />
-        </div>
-        <div>
-            <component :is="titleAs" class="text-section-title">{{ title }}</component>
-            <p v-if="description" class="max-w-md text-sm text-pretty text-muted-foreground">{{ description }}</p>
-        </div>
-        <div v-if="$slots.actions" class="flex flex-wrap justify-center gap-2">
+    <Empty data-halogen-empty-state="" :class="cn(size !== 'compact' && 'py-12', className)">
+        <EmptyHeader>
+            <EmptyMedia v-if="$slots.icon" variant="icon" aria-hidden="true"><slot name="icon" /></EmptyMedia>
+            <EmptyTitle>
+                <component :is="titleAs">
+                    <slot name="title">{{ title }}</slot>
+                </component>
+            </EmptyTitle>
+            <EmptyDescription v-if="description || $slots.description">
+                <slot name="description">{{ description }}</slot>
+            </EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent v-if="$slots.actions" class="flex-row flex-wrap justify-center">
             <slot name="actions" />
-        </div>
-    </div>
+        </EmptyContent>
+        <slot name="end" />
+    </Empty>
 </template>

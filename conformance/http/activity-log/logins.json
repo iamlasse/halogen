@@ -1,0 +1,179 @@
+{
+    "$schema": "../case.schema.json",
+    "description": "The Activity page shows the logins and the logouts alone once its Logins filter asks for them, and with the other events that the filter by event chooses. With the filter at Hidden, a filter by event finds none of them.",
+    "persona": "admin",
+    "steps": [
+        {
+            "request": {
+                "method": "POST",
+                "path": "/admin/logout",
+                "json": {}
+            },
+            "response": {
+                "status": 302,
+                "redirect": "/admin/login"
+            }
+        },
+        {
+            "request": {
+                "method": "GET",
+                "path": "/admin/forge/activity",
+                "query": {
+                    "filter[logins]": "1"
+                }
+            },
+            "response": {
+                "status": 200,
+                "component": "Halogen/Activity/Index",
+                "props": {
+                    "resource": {
+                        "navigationLabel": "Activity",
+                        "modelLabel": "entry",
+                        "pluralModelLabel": "entries",
+                        "$etc": true
+                    },
+                    "records": {
+                        "data": [
+                            {
+                                "event": "logged_out",
+                                "label": "Logged out",
+                                "actor": "Linh Tran (Admin)",
+                                "record": null,
+                                "record_kind": null,
+                                "record_key": null,
+                                "$etc": true
+                            },
+                            {
+                                "event": "logged_out",
+                                "label": "Logged out",
+                                "actor": "Chi Vo (Moderator)",
+                                "record": null,
+                                "record_kind": null,
+                                "record_key": null,
+                                "$etc": true
+                            },
+                            {
+                                "event": "logged_in",
+                                "label": "Logged in",
+                                "actor": "Linh Tran (Admin)",
+                                "record": null,
+                                "record_kind": null,
+                                "record_key": null,
+                                "$etc": true
+                            }
+                        ],
+                        "$etc": true
+                    },
+                    "$etc": true
+                }
+            }
+        },
+        {
+            "request": {
+                "method": "GET",
+                "path": "/admin/forge/activity",
+                "query": {
+                    "filter[logins]": "0",
+                    "filter[event][]": "logged_out"
+                }
+            },
+            "response": {
+                "status": 200,
+                "component": "Halogen/Activity/Index",
+                "props": {
+                    "records": {
+                        "data": [],
+                        "$etc": true
+                    },
+                    "$etc": true
+                }
+            }
+        },
+        {
+            "request": {
+                "method": "GET",
+                "path": "/admin/forge/activity",
+                "query": {
+                    "filter[logins]": "1",
+                    "filter[event][]": "updated"
+                }
+            },
+            "response": {
+                "status": 200,
+                "component": "Halogen/Activity/Index",
+                "props": {
+                    "records": {
+                        "data": [],
+                        "$etc": true
+                    },
+                    "$etc": true
+                }
+            }
+        },
+        {
+            "request": {
+                "method": "GET",
+                "path": "/admin/forge/activity",
+                "query": {
+                    "filter[event][]": "logged_out"
+                }
+            },
+            "response": {
+                "status": 200,
+                "component": "Halogen/Activity/Index",
+                "props": {
+                    "records": {
+                        "data": [
+                            {
+                                "event": "logged_out",
+                                "label": "Logged out",
+                                "actor": "Linh Tran (Admin)",
+                                "record": null,
+                                "record_kind": null,
+                                "record_key": null,
+                                "$etc": true
+                            },
+                            {
+                                "event": "logged_out",
+                                "label": "Logged out",
+                                "actor": "Chi Vo (Moderator)",
+                                "record": null,
+                                "record_kind": null,
+                                "record_key": null,
+                                "$etc": true
+                            }
+                        ],
+                        "$etc": true
+                    },
+                    "$etc": true
+                }
+            }
+        },
+        {
+            "request": {
+                "method": "GET",
+                "path": "/admin/forge/activity",
+                "query": {
+                    "filter[logins]": "0",
+                    "filter[event][]": "page_saved"
+                }
+            },
+            "response": {
+                "status": 200,
+                "component": "Halogen/Activity/Index",
+                "props": {
+                    "records": {
+                        "data": [
+                            {
+                                "event": "page_saved",
+                                "$etc": true
+                            }
+                        ],
+                        "$etc": true
+                    },
+                    "$etc": true
+                }
+            }
+        }
+    ]
+}

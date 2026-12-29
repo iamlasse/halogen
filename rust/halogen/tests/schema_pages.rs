@@ -1,14 +1,16 @@
 //! The same schema pages in two panels. Usage has a heading, widgets and a paginated table,
 //! with its own slug and navigation in each panel. Greetings has a live field and a header
-//! action that only the contributors' panel registers.
+//! action that only the contributors' panel registers. Newsletter lists a resource's records under
+//! it, for a user who may list them, which no page of the reference app does.
 
 use halogen::action::{PageAction, PageActions};
 use halogen::entries::{Infolist, TextEntry};
-use halogen::form::{Form, FormState, TextInput};
+use halogen::form::{Form, FormState, Select, TextInput};
+use halogen::store::{Capability, RecordStore};
 use halogen::table::{SourcePage, SourceQuery, Table, TableSource, TextColumn};
 use halogen::testing::AssertableHalogenPage;
 use halogen::testing::prelude::*;
-use halogen::widgets::{Context, StatsOverviewWidget, Widget, Widgets};
+use halogen::widgets::{Context, StatsOverviewWidget, TableWidget, Widget, Widgets};
 use halogen::{
     Action, ActionDefinition, ActionResult, Icon, Input, Page, PageTable, Panel, PanelPage, Row, any_user, is_panel,
 };
@@ -73,14 +75,13 @@ impl TableSource<User> for Report {
             url: url.to_owned(),
             clicks: 1,
         });
-        Ok(SourcePage {
-            rows: rows
-                .into_iter()
+        Ok(SourcePage::new(
+            rows.into_iter()
                 .skip(usize::try_from(query.offset()).unwrap())
                 .take(usize::try_from(query.per_page).unwrap())
                 .collect(),
-            total: Some(3),
-        })
+        )
+        .total(3))
     }
 }
 
@@ -212,17 +213,14 @@ impl TableSource<User> for Inbox {
     type Row = Message;
 
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Message>> {
-        Ok(SourcePage {
-            rows: vec![Message {
-                id: 1,
-                sender: "mallory".to_owned(),
-                body: "<p>Hi</p><script>steal()</script><img src=x onerror=\"steal()\">".to_owned(),
-                signature: "**Mallory** <img src=x onerror=\"steal()\">".to_owned(),
-                spam_score: 93,
-                ip: "203.0.113.7".to_owned(),
-            }],
-            total: None,
-        })
+        Ok(SourcePage::new(vec![Message {
+            id: 1,
+            sender: "mallory".to_owned(),
+            body: "<p>Hi</p><script>steal()</script><img src=x onerror=\"steal()\">".to_owned(),
+            signature: "**Mallory** <img src=x onerror=\"steal()\">".to_owned(),
+            spam_score: 93,
+            ip: "203.0.113.7".to_owned(),
+        }]))
     }
 }
 
@@ -271,6 +269,111 @@ impl Page for Messages {
                 ))
                 .without_pagination(),
         ))
+    }
+}
+
+/// A subscriber to the newsletter.
+#[derive(Debug, Clone, PartialEq, Serialize, Row)]
+pub struct Subscriber {
+    #[row(key)]
+    email: String,
+}
+
+/// The newsletter's two subscribers.
+pub struct Subscribers;
+
+impl Subscribers {
+    fn all() -> Vec<Subscriber> {
+        ["ann@example.com", "bao@example.com"]
+            .map(|email| Subscriber {
+                email: email.to_owned(),
+            })
+            .to_vec()
+    }
+}
+
+impl TableSource<User> for Subscribers {
+    type Row = Subscriber;
+
+    const SORTABLE: &'static [&'static str] = &["email"];
+
+    async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Subscriber>> {
+        Ok(SourcePage::new(Self::all()).total(2))
+    }
+}
+
+impl RecordStore<User> for Subscribers {
+    const CAPABILITIES: &'static [Capability] = &[Capability::Find];
+
+    async fn find(&self, key: &str, _user: &User) -> laravel::Result<Option<Subscriber>> {
+        Ok(Self::all().into_iter().find(|subscriber| subscriber.email == key))
+    }
+}
+
+/// Only `USER` may list the subscribers.
+pub struct SubscriberPolicy;
+
+impl SubscriberPolicy {
+    pub fn view_any(user: &User) -> bool {
+        user.id == USER.id
+    }
+
+    pub fn create(_user: &User) -> bool {
+        false
+    }
+
+    pub fn update(_user: &User, _subscriber: &Subscriber) -> bool {
+        false
+    }
+
+    pub fn delete(_user: &User, _subscriber: &Subscriber) -> bool {
+        false
+    }
+}
+
+#[halogen::resource(
+    store = Subscribers,
+    policy = SubscriberPolicy,
+    user = User,
+    slug = "subscribers",
+    without_create_page,
+    without_edit_page
+)]
+impl halogen::StoreHooks for SubscriberResource {
+    fn form(form: Form<Subscriber>) -> Form<Subscriber> {
+        form.components((TextInput::new(Subscriber::email),))
+    }
+
+    fn table(table: Table<Subscriber>) -> Table<Subscriber> {
+        table.columns((TextColumn::new(Subscriber::email),))
+    }
+}
+
+/// A page that every user opens, with the subscribers under it for a user who may list them.
+struct Newsletter;
+
+impl PanelPage for Newsletter {
+    type User = User;
+    const SLUG: &'static str = "newsletter";
+
+    fn title() -> halogen::i18n::Label {
+        "Newsletter".into()
+    }
+}
+
+impl Page for Newsletter {
+    type Data = ();
+
+    async fn authorize(_user: &User) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    fn components(form: Form<()>) -> Form<()> {
+        form
+    }
+
+    fn table() -> Option<PageTable<User>> {
+        Some(PageTable::resource(TableWidget::<SubscriberResource>::new()))
     }
 }
 
@@ -354,16 +457,55 @@ impl PageAction<Greetings> for SendGreeting {
     }
 }
 
+/// Where a call takes place.
+#[derive(Input, Serialize, Deserialize)]
+struct Call {
+    timezone: String,
+}
+
+/// A page that mounts nothing, whose select starts on a zone that only its own function names.
+struct Calls;
+
+impl PanelPage for Calls {
+    type User = User;
+    const SLUG: &'static str = "calls";
+
+    fn title() -> halogen::i18n::Label {
+        "Calls".into()
+    }
+}
+
+impl Page for Calls {
+    type Data = Call;
+
+    async fn authorize(_user: &User) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    fn components(form: Form<Call>) -> Form<Call> {
+        form.components((Select::new(Call::timezone)
+            .search_results_with(|_search| async { Ok([("Asia/Ho_Chi_Minh", "Ho Chi Minh City")]) })
+            .option_label_with(|_zone: String| async { Ok(Some("Ho Chi Minh City")) })
+            .default("Asia/Ho_Chi_Minh"),))
+    }
+}
+
 fn panel() -> Panel<User> {
     Panel::new(any_user::<User>)
         .renderer::<Fixture>()
         .page::<Usage>()
         .page::<Greetings>()
         .page::<Messages>()
+        .page::<Calls>()
+        .resource::<SubscriberResource>()
+        .page::<Newsletter>()
 }
 
 fn create() -> Application {
     support::configure(panel())
+        .with_services(|app| {
+            app.instance(Subscribers);
+        })
         .with_providers(|providers| {
             providers.add(
                 Panel::new(any_user::<User>)
@@ -464,6 +606,37 @@ async fn a_page_has_its_users_heading_its_widgets_and_its_table(app: Application
         .equals("table.records.total", 3)
         .equals("table.records.data.0.url", "/a")
         .equals("table.records.data.1.url", "/b");
+}
+
+#[laravel::test(app = create)]
+async fn a_page_that_mounts_nothing_labels_its_defaults(app: Application) {
+    app.halogen()
+        .page::<Calls>()
+        .acting_as(&USER)
+        .await
+        .assert_ok()
+        .assert_halogen()
+        .equals("optionLabels.timezone", "Ho Chi Minh City");
+}
+
+#[laravel::test(app = create)]
+async fn a_pages_resource_table_shows_to_a_user_who_may_list_the_resource_alone(app: Application) {
+    app.halogen()
+        .page::<Newsletter>()
+        .acting_as(&USER)
+        .await
+        .assert_ok()
+        .assert_halogen()
+        .equals("table.resource.slug", "subscribers")
+        .has_count("table.records.data", 2);
+    app.halogen()
+        .page::<Newsletter>()
+        .acting_as(&support::WRITER)
+        .await
+        .assert_ok()
+        .assert_halogen()
+        .equals("page.title", "Newsletter")
+        .missing("table");
 }
 
 #[laravel::test(app = create)]

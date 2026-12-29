@@ -2,6 +2,7 @@ package halogen_test
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -62,9 +63,25 @@ func TestAProvidersResultsComeAsAGroupOfTheirOwnAfterTheResources(t *testing.T) 
 	help.AssertSearched(t, "post")
 }
 
-func TestAPaletteThatWaitsPastFiveSecondsStopsTheBoot(t *testing.T) {
-	message := boot(t, halogen.NewPanel("admin", everyone).GlobalSearchDebounce(6*time.Second))
-	if want := "halogen: the admin panel: GlobalSearchDebounce must be between zero and five seconds"; !strings.Contains(message, want) {
+type brokenHelp struct{ unsafeHelp }
+
+func (brokenHelp) Results(context.Context, *member, string) ([]halogen.GlobalSearchResult, error) {
+	var author *member
+	return []halogen.GlobalSearchResult{{Title: author.Email}}, nil
+}
+
+func TestASearchThatPanicsFailsItsRequestAlone(t *testing.T) {
+	panel := halogen.NewPanel("admin", func() auth.Ability[member] { return func(context.Context, *member) error { return nil } }).
+		Renderer(halogentest.NewFixtureRenderer()).
+		GlobalSearchProviders(brokenHelp{})
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}})
+
+	halogentest.GlobalSearch(client.ActingAs(&member{ID: 1}).Client, "/admin", "post").AssertStatus(http.StatusInternalServerError)
+}
+
+func TestAPaletteThatWaitsANegativeTimeStopsTheBoot(t *testing.T) {
+	message := boot(t, halogen.NewPanel("admin", everyone).GlobalSearchDebounce(-time.Second))
+	if want := "halogen: the admin panel: GlobalSearchDebounce cannot be negative"; !strings.Contains(message, want) {
 		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
 	}
 }

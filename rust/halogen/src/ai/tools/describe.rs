@@ -4,14 +4,14 @@ use serde_json::{Map, Value, json};
 
 use super::{Answer, Refusal, Toolbox, allowed, run_action, unknown_resource};
 use crate::ai::{Operation, Tool};
-use crate::records::Interface;
+use crate::records::{ActionTarget, Interface};
+use crate::resource::TableAnswer;
 use crate::schema::TableGroup;
 use crate::{PanelUser, Resource};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Arguments {
-    /// The resource slug from describe-resources.
     resource: Option<String>,
 }
 
@@ -80,43 +80,46 @@ pub(super) async fn call<U: PanelUser>(toolbox: &Toolbox<'_, U>, arguments: Argu
 }
 
 async fn describe<U: PanelUser>(toolbox: &Toolbox<'_, U>, resource: &dyn Resource<U>) -> Result<Value, Refusal> {
-    let schema = toolbox.records(resource).schema().await?;
+    let mut schema = toolbox.records(resource).schema().await?;
+    tell_related(toolbox, resource, &mut schema.filters).await?;
     let exposure = Interface::Ai.exposure(resource);
     let declared = resource.schema().declared();
     let related = toolbox.panel.related_resources(resource);
     let form = resource.schema().form_fields();
-    let fields: Vec<Value> = schema
-        .fields
-        .iter()
-        .map(|field| {
-            let morph = form
-                .iter()
-                .filter(|declared| declared.name() == field.name)
-                .find_map(|declared| declared.morph());
-            let related = related
-                .iter()
-                .find(|(column, _)| *column == field.name && morph.is_none())
-                .map(|(_, related)| related.identity().slug());
-            let mut described = json!({
-                "name": field.name,
-                "label": field.label,
-                "schema": field.schema,
-                "relatedResource": related,
-            });
-            if let Some(morph) = morph {
-                described["relatedResources"] = morph
-                    .types
-                    .iter()
-                    .filter_map(|(kind, options)| {
-                        let related = toolbox.panel.resource_of(options.model()?)?;
-                        Some(((*kind).to_owned(), Value::from(related.identity().slug())))
-                    })
-                    .collect::<Map<String, Value>>()
-                    .into();
+    let mut fields = Vec::with_capacity(schema.fields.len());
+    for field in &schema.fields {
+        let morph = form
+            .iter()
+            .filter(|declared| declared.name() == field.name)
+            .find_map(|declared| declared.morph());
+        let related = match related
+            .iter()
+            .find(|(column, _)| *column == field.name && morph.is_none())
+        {
+            Some((_, related)) => reached_slug(toolbox, *related).await?,
+            None => None,
+        };
+        let mut field_description = json!({
+            "name": field.name,
+            "label": field.label,
+            "schema": field.schema,
+            "relatedResource": related,
+        });
+        if let Some(morph) = morph {
+            let mut kinds = Map::new();
+            for (kind, options) in &morph.types {
+                let Some(related) = options.model().and_then(|model| toolbox.panel.resource_of(model)) else {
+                    continue;
+                };
+                if let Some(slug) = reached_slug(toolbox, &**related).await? {
+                    kinds.insert((*kind).to_owned(), Value::from(slug));
+                }
             }
-            described
-        })
-        .collect();
+            field_description["relatedResources"] = kinds.into();
+        }
+        fields.push(field_description);
+    }
+    let reached = run_action::reached(toolbox, resource).await?;
     let mut tools = Vec::new();
     for tool in Tool::ALL {
         if tool == Tool::SearchRecords && resource.global_search().is_none() {
@@ -124,12 +127,13 @@ async fn describe<U: PanelUser>(toolbox: &Toolbox<'_, U>, resource: &dyn Resourc
         }
         let reaches = match tool.operation() {
             Some(operation) => toolbox.can(resource, operation).await?.is_allowed(),
-            None => !run_action::reached(toolbox, resource).await?.is_empty(),
+            None => !reached.is_empty() || !super::relationships::reached(toolbox, resource).await?.is_empty(),
         };
         if reaches {
             tools.push(tool.name());
         }
     }
+    let relationships = relationships(toolbox, resource).await?;
     let parent = toolbox
         .panel
         .parent_of(resource)
@@ -152,34 +156,44 @@ async fn describe<U: PanelUser>(toolbox: &Toolbox<'_, U>, resource: &dyn Resourc
     } else {
         Value::Null
     };
-    let actions: Vec<Value> = schema
-        .actions
+    let actions: Vec<Value> = reached
         .iter()
         .map(|action| {
+            let tool = exposure
+                .action_tool(&action.name)
+                .filter(|_| action.target != ActionTarget::Records);
+            let input = match tool.and_then(|tool| tool.input.as_ref()) {
+                Some(mapping) => Some(mapping.schema()),
+                None => action.input.clone(),
+            };
             json!({
                 "name": action.name,
                 "label": action.label,
+                "description": tool.and_then(|tool| tool.description.as_deref()),
                 "runsOn": action.target.as_str(),
                 "destructive": action.is_destructive,
                 "confirms": action.needs_confirmation(),
                 "queued": action.is_queued,
                 "requiresVersion": action.requires_version,
-                "input": action.input,
+                "input": input,
             })
         })
         .collect();
-    let mut reads: Vec<Value> = declared
+    let tabs: Vec<Value> = declared
         .table
         .tabs
         .iter()
         .map(|tab| json!({ "name": tab.name, "label": tab.label }))
         .collect();
+    let mut lenses = Vec::new();
     for lens in resource.navigation().lenses() {
         if let Some(shown) = resource.lens(lens.name()) {
-            let schema = toolbox.records(&*shown).schema().await?;
-            reads.push(json!({
+            let mut schema = toolbox.records(&*shown).schema().await?;
+            tell_related(toolbox, &*shown, &mut schema.filters).await?;
+            lenses.push(json!({
                 "name": lens.name(),
                 "label": lens.label(),
+                "columns": columns(&*shown, &schema.columns),
                 "filters": schema.filters,
                 "sorts": schema.sorts,
                 "groups": groups(&schema.groups),
@@ -187,16 +201,21 @@ async fn describe<U: PanelUser>(toolbox: &Toolbox<'_, U>, resource: &dyn Resourc
             }));
         }
     }
+    let title_attribute = declared
+        .record_title_attribute
+        .filter(|attribute| !exposure.excluded_fields().contains(&attribute.as_str()));
     Ok(json!({
         "resource": resource.identity().slug(),
         "label": resource.navigation().navigation_label(),
         "recordLabel": resource.identity().model_label(),
         "description": exposure.description(),
         "key": declared.record_route_key_name,
-        "titleAttribute": declared.record_title_attribute,
+        "titleAttribute": title_attribute,
         "parent": parent,
         "fields": fields,
-        "reads": reads,
+        "tabs": tabs,
+        "lenses": lenses,
+        "columns": columns(resource, &schema.columns),
         "filters": schema.filters,
         "sorts": schema.sorts,
         "groups": groups(&schema.groups),
@@ -204,8 +223,90 @@ async fn describe<U: PanelUser>(toolbox: &Toolbox<'_, U>, resource: &dyn Resourc
         "create": create,
         "update": update,
         "actions": actions,
+        "relationships": relationships,
         "tools": tools,
     }))
+}
+
+// The relations whose records run-action links and unlinks, with the actions that their managers offer and the join
+// row's values that an attach takes.
+async fn relationships<U: PanelUser>(
+    toolbox: &Toolbox<'_, U>,
+    resource: &dyn Resource<U>,
+) -> Result<Vec<Value>, Refusal> {
+    let mut relationships = Vec::new();
+    for registered in resource.schema().relation_managers() {
+        let manager = registered.manager();
+        let relation = manager.relationship();
+        if !toolbox
+            .can(resource, Operation::Relationship(relation))
+            .await?
+            .is_allowed()
+        {
+            continue;
+        }
+        let related = match toolbox.panel.resource_of(manager.related_model()) {
+            Some(related) => reached_slug(toolbox, &**related).await?,
+            None => None,
+        };
+        relationships.push(json!({
+            "name": relation,
+            "label": manager.title(),
+            "relatedResource": related,
+            "actions": manager.link_actions(),
+            "input": manager.join_row_schema(),
+        }));
+    }
+    Ok(relationships)
+}
+
+// Says of each filter of a relationship which resource's records its keys are, to a caller who may describe it.
+async fn tell_related<U: PanelUser>(
+    toolbox: &Toolbox<'_, U>,
+    resource: &dyn Resource<U>,
+    filters: &mut Value,
+) -> laravel::Result<()> {
+    for (filter, model) in resource.schema().filter_models() {
+        let Some(related) = toolbox.panel.resource_of(model) else {
+            continue;
+        };
+        let identity = related.identity();
+        if identity.record_key_name() != identity.record_route_key_name() || filters["properties"][filter].is_null() {
+            continue;
+        }
+        if let Some(slug) = reached_slug(toolbox, &**related).await? {
+            filters["properties"][filter]["description"] = format!("The key of a `{slug}` record.").into();
+        }
+    }
+    Ok(())
+}
+
+// The slug of `related` to a caller who may describe it, as describe-resources lists it: naming a resource that they
+// can't describe would disclose it.
+async fn reached_slug<'r, U: PanelUser>(
+    toolbox: &Toolbox<'_, U>,
+    related: &'r dyn Resource<U>,
+) -> laravel::Result<Option<&'r str>> {
+    let slug = related.identity().slug();
+    if !toolbox.reachable().any(|resource| resource.identity().slug() == slug) {
+        return Ok(None);
+    }
+    let decision = toolbox.can(related, Operation::Describe).await?;
+    Ok(decision.is_allowed().then_some(slug))
+}
+
+// The columns of the list that `read` names, in the list's order. A screen names one by them: a program can't tell from
+// the fields whether a list shows an author as `user_id` or as `user__name`. The declared table leaves out the columns
+// that only some users see.
+fn columns<U>(resource: &dyn Resource<U>, read: &[&str]) -> Vec<Value> {
+    resource
+        .schema()
+        .table_schema_for(&TableAnswer::default())
+        .columns
+        .iter()
+        .filter(|column| read.contains(&column.name.as_str()))
+        .map(|column| json!({ "name": column.name, "label": column.label }))
+        .collect()
 }
 
 fn groups(groups: &[TableGroup]) -> Vec<Value> {

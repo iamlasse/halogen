@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"slices"
 
-	"go.laravel.com/auth"
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/i18n"
@@ -29,12 +28,12 @@ import (
 type CustomFilter[I any] struct {
 	filter
 
-	component  string
-	hostProps  any
-	query      *bind.Callback
-	scope      func(ctx context.Context, query rows.Rows, input *I) rows.Rows
-	indicators func(ctx context.Context, input *I) []*Indicator
-	problems   []error
+	component     string
+	hostProps     any
+	hostPropsFunc func(ctx context.Context) (any, error)
+	query         *bind.ValuedNarrowing[*I]
+	indicators    func(ctx context.Context, input *I) []*Indicator
+	problems      []error
 }
 
 // NewCustomFilter returns a filter named name, its key in ?filter[name]=,
@@ -46,7 +45,7 @@ type CustomFilter[I any] struct {
 //			return query.WhereIn("venue_id", venuesWithin(near.Venue, near.Km))
 //		})
 func NewCustomFilter[I any](name, component string) *CustomFilter[I] {
-	f := &CustomFilter[I]{filter: filter{name: name}, component: component}
+	f := &CustomFilter[I]{filter: newFilter(name), component: component}
 	if name == "" {
 		f.problems = append(f.problems, errors.New("a custom filter has no name, its key in ?filter[name]="))
 	}
@@ -64,16 +63,24 @@ func (f *CustomFilter[I]) Props(props any) *CustomFilter[I] {
 	return f
 }
 
+// PropsFunc computes the host's own props for the request on ctx, in place of
+// Props, such as from what [halogenhq.dev/halogen.PluginOf] gives. Its error
+// fails the request.
+func (f *CustomFilter[I]) PropsFunc(props func(ctx context.Context) (any, error)) *CustomFilter[I] {
+	f.hostPropsFunc = props
+
+	return f
+}
+
 // Bind reports props that don't encode.
 func (f *CustomFilter[I]) adjustment() bind.TableAdjustment {
 	adjustment := f.filter.adjustment()
-	_, adjustment.HostProps, _ = messages.Props(f.hostProps)
+	_, adjustment.HostProps, _ = messages.Props(f.hostProps, f.hostPropsFunc)
 
 	return adjustment
 }
 
-// Label sets the filter's label in place of the one its name gives: words,
-// or a catalog's label, which reads in the request's locale.
+// Label sets the filter's label in place of the one its name gives.
 func (f *CustomFilter[I]) Label[T i18n.Words](label T) *CustomFilter[I] {
 	f.label, f.labelKey = messages.WordsOf(label)
 
@@ -88,16 +95,22 @@ func (f *CustomFilter[I]) AlwaysVisible() *CustomFilter[I] {
 	return f
 }
 
+// Promoted shows the filter as a button of its own beside the list's search,
+// as a select filter's Promoted does.
+func (f *CustomFilter[I]) Promoted() *CustomFilter[I] {
+	f.promoted = true
+
+	return f
+}
+
 // QueryFunc sets what narrow returns from the list's query for the user and
 // the input that the filter's value decodes to, each field from its
 // ?filter[name][key]= as I's field of that JSON name takes it.
 //
-// The resource checks M and U against its own when the panel registers.
-func (f *CustomFilter[I]) QueryFunc[M any, U any](narrow func(ctx context.Context, query *model.Builder[M], user *U, input *I) *model.Builder[M]) *CustomFilter[I] {
-	f.query = &bind.Callback{Model: reflect.TypeFor[M](), User: reflect.TypeFor[U]()}
-	f.scope = func(ctx context.Context, query rows.Rows, input *I) rows.Rows {
-		return rows.Of(narrow(ctx, rows.Builder[M](query), auth.User[U](ctx), input))
-	}
+// The filter keeps no record for a guest. The resource checks M and U
+// against its own when the panel registers.
+func (f *CustomFilter[I]) QueryFunc[M any, U any](narrow func(ctx context.Context, query *model.Builder[M], user *U, input *I) (*model.Builder[M], error)) *CustomFilter[I] {
+	f.query = bind.ValuedQueryOf(narrow)
 
 	return f
 }
@@ -133,10 +146,10 @@ func (f *CustomFilter[I]) decode(value schema.FilterValue) (*I, bool) {
 
 func (f *CustomFilter[I]) bind(*bind.Probe) (schema.Filter, bind.Filter, error) {
 	problems := slices.Clone(f.problems)
-	if f.scope == nil {
+	if f.query == nil {
 		problems = append(problems, fmt.Errorf("the %s filter has no query: give it one with QueryFunc", f.name))
 	}
-	encoded, _, err := messages.Props(f.hostProps)
+	encoded, _, err := messages.Props(f.hostProps, f.hostPropsFunc)
 	if err != nil {
 		problems = append(problems, fmt.Errorf("the %s filter's props: %w", f.name, err))
 	}
@@ -147,6 +160,7 @@ func (f *CustomFilter[I]) bind(*bind.Probe) (schema.Filter, bind.Filter, error) 
 		Custom:    "filter",
 		Label:     base.Label,
 		Name:      base.Name,
+		Promoted:  base.Promoted,
 		Props:     encoded,
 	}
 	var filter schema.Filter
@@ -155,15 +169,15 @@ func (f *CustomFilter[I]) bind(*bind.Probe) (schema.Filter, bind.Filter, error) 
 		err = json.Unmarshal(shown, &filter)
 	}
 	problems = append(problems, err)
-	scope := f.scope
-	result := bind.Filter{Name: f.name, Input: reflect.TypeFor[I](), Query: f.query, WithoutQuery: scope == nil}
+	narrow := f.query
+	result := bind.Filter{Name: f.name, Input: reflect.TypeFor[I](), Callbacks: narrow.Callbacks(), WithoutQuery: narrow == nil}
 	result.Constrain = func(_ context.Context, value schema.FilterValue) ([]bind.Constraint, error) {
 		input, ok := f.decode(value)
-		if scope == nil || !ok {
+		if narrow == nil || !ok {
 			return nil, nil
 		}
 		return []bind.Constraint{{Op: bind.ConstraintScope, Scope: func(ctx context.Context, query rows.Rows) rows.Rows {
-			return scope(ctx, query, input)
+			return narrow.Apply(ctx, query, input)
 		}}}, nil
 	}
 	if f.indicators != nil {
@@ -173,7 +187,7 @@ func (f *CustomFilter[I]) bind(*bind.Probe) (schema.Filter, bind.Filter, error) 
 			if !ok {
 				return nil, nil
 			}
-			return chips(name, indicators(ctx, input), bind.ProbeOf(input))
+			return chips(ctx, name, indicators(ctx, input), bind.ProbeOf(input))
 		}
 	}
 

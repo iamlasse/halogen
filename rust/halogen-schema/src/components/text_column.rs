@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ColumnBase, ValueColor, ValueLabel, is_false, present};
+use super::{CodeKind, ColumnBase, PhoneFormat, ValueColor, ValueIcon, ValueLabel, is_false, present};
 use crate::{Color, Icon};
 
 /// A column that shows its value as text, or as a badge, a number in the viewer's locale and a
@@ -15,6 +15,9 @@ pub struct TextColumn {
     pub column: ColumnBase,
     /// How many characters show before the text is cut, with the whole text on hover.
     pub limit: Option<u32>,
+    /// Whether the initials of the person that the value names show before it, in a tone that the name picks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub avatar: bool,
     /// Whether a button copies the value to the clipboard.
     #[serde(default, skip_serializing_if = "is_false")]
     pub copyable: bool,
@@ -30,6 +33,10 @@ pub struct TextColumn {
     pub format: Option<DateFormat>,
     /// Shows a number in the viewer's locale, or an amount of money in a currency.
     pub numeric: Option<NumberFormat>,
+    /// Shows the name of the code that the value holds, such as "Vietnam" for `VN`.
+    pub name_of: Option<CodeKind>,
+    /// Shows a phone number that the value holds in E.164 in this format, with a link that calls it.
+    pub phone: Option<PhoneFormat>,
     /// Text before the value, such as a currency sign.
     pub prefix: Option<String>,
     /// Text after the value, such as a unit.
@@ -46,6 +53,9 @@ pub struct TextColumn {
     pub description: Option<String>,
     /// An icon before the value.
     pub icon: Option<Icon>,
+    /// The icons of the values, which win over `icon`: in the value's badge, or before a single value shown as text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icons: Vec<ValueIcon>,
     /// Whether long text wraps onto more lines, rather than staying on one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub wrap: bool,
@@ -105,19 +115,31 @@ pub struct TextColumn {
 
 builtin_column!(TextColumn);
 
-/// A summary of a [`TextColumn`]'s values, whose value a list's summaries carry under its `kind`,
-/// for the page, for all the matching records and for each group.
+/// A summary of a [`TextColumn`]'s or an [`IconColumn`](super::IconColumn)'s values, whose value a
+/// list's summaries carry under its `kind`, for the page, for all the matching records and for each
+/// group.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summarizer {
     /// What the summary computes, which also names its value.
     pub kind: SummaryKind,
-    /// What the summary's value is headed by, rather than the kind's own word.
+    /// Whether a `count` of an `IconColumn` counts the records of each value that the column draws
+    /// an icon for, which the summary's `icons` carries.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub icons: bool,
+    /// What the summary's value is headed by, rather than the kind's own word. A `custom` summary
+    /// always has one.
     pub label: Option<String>,
     /// The BCP 47 locale that writes the summary's value, as in `"vi-VN"`, rather than the column's
     /// or the panel's.
     pub locale: Option<String>,
+    /// The name of a `custom` summary, under which a list's summaries carry its value in `custom`.
+    pub name: Option<String>,
+    /// Whether a `custom` summary's value is text, which shows as it is, rather than a number or a
+    /// moment, which shows as the column writes its values.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plain: bool,
 }
 
 /// What a [`Summarizer`] computes over the values of its column.
@@ -132,6 +154,8 @@ pub enum SummaryKind {
     Count,
     /// The smallest and the largest value.
     Range,
+    /// A typed aggregate of the records that the host declares, which its `name` tells apart.
+    Custom,
 }
 
 impl SummaryKind {
@@ -142,6 +166,7 @@ impl SummaryKind {
             Self::Average => "average",
             Self::Count => "count",
             Self::Range => "range",
+            Self::Custom => "custom",
         }
     }
 }
@@ -230,7 +255,8 @@ pub enum DateFormat {
     /// time of day, as "18:30:00", as it is.
     #[serde(rename = "time")]
     TimeOnly,
-    /// How long ago the moment was, or how far ahead it is, as in "3 days ago".
+    /// How long ago the moment was, or how far ahead it is, as in "3 days ago". More than 30 days
+    /// away, it is the day, as in "Mar 4", with its year when it isn't this one.
     #[serde(rename = "since")]
     Since,
 }
@@ -252,6 +278,10 @@ pub struct NumberFormat {
     /// Whether the number shows in its short form, as in "1.2K" or "₫12M".
     #[serde(default, skip_serializing_if = "is_false")]
     pub compact: bool,
+    /// Whether the value counts the minor unit of its currency, as an amount stored in cents, which
+    /// ISO 4217 gives each currency. It takes no `divide_by`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub minor_units: bool,
 }
 
 #[cfg(test)]
@@ -273,12 +303,17 @@ mod tests {
                 value: json!("published"),
                 color: Color::Success,
             }],
+            icons: vec![ValueIcon {
+                value: json!("published"),
+                icon: Icon::Globe,
+            }],
             ..TextColumn::default()
         }));
         assert_eq!(status["component"], json!("TextColumn"));
         assert_eq!(status["badge"], json!(true));
         assert_eq!(status["color"], json!("gray"));
         assert_eq!(status["colors"], json!([{ "value": "published", "color": "success" }]));
+        assert_eq!(status["icons"], json!([{ "value": "published", "icon": "globe" }]));
         for absent in [
             "limit", "copyable", "format", "numeric", "labels", "default", "list", "tooltip",
         ] {

@@ -1,21 +1,13 @@
 <script setup lang="ts">
-import { isBlank, isObject, type KeyValueEntry } from '@halogenhq/core';
+import { isBlankText, keyValuePairs, type KeyValueEntry } from '@halogenhq/core';
 import { computed } from 'vue';
-import { valueText } from '@/components/columns/text-format';
-import Table from '@/components/ui/table/table.vue';
-import TableBody from '@/components/ui/table/table-body.vue';
-import TableCell from '@/components/ui/table/table-cell.vue';
-import TableHead from '@/components/ui/table/table-head.vue';
-import TableHeader from '@/components/ui/table/table-header.vue';
-import TableRow from '@/components/ui/table/table-row.vue';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useTranslator } from '@/lib/i18n';
 
-// The pairs of a record's object, in the small table that a key-value entry draws.
 const { component, value } = defineProps<{ component: KeyValueEntry; value: unknown }>();
 
 const t = useTranslator();
-
-const rows = computed(() => (isObject(value) ? Object.entries(value) : []));
+const rows = computed(() => keyValuePairs(value));
 </script>
 
 <template>
@@ -29,11 +21,11 @@ const rows = computed(() => (isObject(value) ? Object.entries(value) : []));
                 </TableRow>
             </TableHeader>
             <TableBody>
-                <TableRow v-for="[key, item] in rows" :key="key">
-                    <TableCell class="font-medium whitespace-normal">{{ key }}</TableCell>
-                    <TableCell class="whitespace-normal text-muted-foreground">
-                        {{ isBlank(item) ? '—' : valueText(item) }}
-                    </TableCell>
+                <TableRow v-for="([key, text], index) in rows" :key="`${index}:${key}`">
+                    <TableCell class="font-medium wrap-anywhere whitespace-normal"><bdi>{{ key }}</bdi></TableCell>
+                    <TableCell class="wrap-anywhere whitespace-normal text-muted-foreground"
+                        ><bdi>{{ isBlankText(text) ? '—' : text }}</bdi></TableCell
+                    >
                 </TableRow>
             </TableBody>
         </Table>

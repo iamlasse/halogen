@@ -29,6 +29,7 @@ type Resource[U, I any] interface {
 
 // ResourceAction is a resource's action that runs on no record.
 type ResourceAction[U, I any] struct {
+	actionBinding
 	trigger[*ResourceAction[U, I]]
 	modal[*ResourceAction[U, I]]
 
@@ -40,13 +41,12 @@ type ResourceAction[U, I any] struct {
 //	resource.IndexHeaderActions(action.NewResourceAction(SyncPartnerFeed{}))
 func NewResourceAction[U, I any](action Resource[U, I]) *ResourceAction[U, I] {
 	a := &ResourceAction[U, I]{action: action}
-	a.trigger.self, a.modal.self = a, a
+	a.trigger.self, a.modal.self, a.actionBinding = a, a, bind.PlacedAction(a.bindAction)
 
 	return a
 }
 
-// BindAction binds the action over its resource.
-func (a *ResourceAction[U, I]) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+func (a *ResourceAction[U, I]) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	bound, _, err := bindRecordLess[U, I](target, a.action, a.action.Definition)
 	if err != nil {
 		return bind.ActionItem{}, err
@@ -74,6 +74,7 @@ type Page[U, I any] interface {
 
 // PageAction is a custom page's header action.
 type PageAction[U, I any] struct {
+	actionBinding
 	trigger[*PageAction[U, I]]
 	modal[*PageAction[U, I]]
 
@@ -83,14 +84,12 @@ type PageAction[U, I any] struct {
 // NewPageAction returns the page action that action declares.
 func NewPageAction[U, I any](action Page[U, I]) *PageAction[U, I] {
 	a := &PageAction[U, I]{action: action}
-	a.trigger.self, a.modal.self = a, a
+	a.trigger.self, a.modal.self, a.actionBinding = a, a, bind.PlacedAction(a.bindAction)
 
 	return a
 }
 
-// BindAction binds the action over its page, whose target names its user
-// alone.
-func (a *PageAction[U, I]) BindAction(target bind.ActionTarget) (bind.ActionItem, error) {
+func (a *PageAction[U, I]) bindAction(target bind.ActionTarget) (bind.ActionItem, error) {
 	bound, _, err := bindRecordLess[U, I](target, a.action, a.action.Definition)
 	if err != nil {
 		return bind.ActionItem{}, err
@@ -131,9 +130,6 @@ func bindRecordLess[U, I any](target bind.ActionTarget, action recordLess[U, I],
 	if definition.requiresVersion {
 		return nil, nil, fmt.Errorf("the %s action runs on no record, so it has no record's version to require", bound.Schema.Name)
 	}
-	if definition.downloads {
-		return nil, nil, fmt.Errorf("the %s action runs on no record: only a record action downloads", bound.Schema.Name)
-	}
 	if bound.Modal != nil {
 		return nil, nil, fmt.Errorf("the %s action runs on no record, so its modal has no record to start from: set ModalHeading, ModalDescription and the fields' defaults instead", bound.Schema.Name)
 	}
@@ -155,7 +151,7 @@ func bindRecordLess[U, I any](target bind.ActionTarget, action recordLess[U, I],
 	bound.Authorizes(false, func(ctx context.Context, user *U, _ any) error { return action.Authorize(ctx, user) })
 	bound.Handle = func(ctx context.Context, _ any, input any) (*bind.Result, error) {
 		result, err := action.Handle(ctx, auth.User[U](ctx), input.(I))
-		return result.bound(), err
+		return result.bound(ctx), err
 	}
 
 	return bound, definition.inputs, nil

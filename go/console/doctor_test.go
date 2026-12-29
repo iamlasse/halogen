@@ -12,9 +12,9 @@ import (
 	"go.laravel.com/laraveltest"
 
 	"halogenhq.dev/halogen"
-	"halogenhq.dev/halogen/doctor"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/internal/advisories"
+	"halogenhq.dev/halogen/internal/doctor"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -29,7 +29,7 @@ func (uptime) Register(panel *halogen.Panel[operator]) {
 
 func TestTheDoctorPrintsThePanelsPluginsThemesAndIconSets(t *testing.T) {
 	panel := halogen.NewPanel[operator]("admin", func() auth.Ability[operator] { return func(context.Context, *operator) error { return nil } }).Renderer(halogentest.NewFixtureRenderer()).Plugins(uptime{}).
-		ThemePreset(halogen.NewTheme("soft-theme", 1, fstest.MapFS{"theme.css": {}})).
+		ThemePreset(halogen.NewTheme("soft-theme", 3, fstest.MapFS{"theme.css": {}})).
 		IconSet(halogen.NewIconSet("doctor-icons", []byte(`{"doctor-icons-mark": [["circle", {"cx": "12", "cy": "12", "r": "8"}]]}`)))
 	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{New[operator](), panel}}, laraveltest.FakeDisk("local"))
 
@@ -47,7 +47,7 @@ func TestTheDoctorPrintsThePanelsPluginsThemesAndIconSets(t *testing.T) {
 		AssertOutputContains(`"renderer": null`).
 		AssertOutputContains(`"settings": "none"`).
 		AssertOutputContains(`"id": "soft-theme",`).
-		AssertOutputContains(`"contract": 1`).
+		AssertOutputContains(`"contract": 3`).
 		AssertOutputContains(`"iconSets": [`).
 		AssertOutputContains(`"id": "doctor-icons"`)
 }

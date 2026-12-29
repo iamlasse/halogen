@@ -1,9 +1,9 @@
 import type { Scene } from './case.gen';
 
 // The entry `@halogenhq/conformance/scene`, which a binding's page imports without the suites and their test
-// framework. The scenes are generated from `conformance/corpus/case.schema.json` (`npm run case:types`): `CorpusScene`
-// holds those that the corpus renders, `PreviewScene` those that the element suite and the docs' previews render, and
-// `Scene` both.
+// framework: the scenes, and the page that each stands on. The scenes are generated from
+// `conformance/corpus/case.schema.json` (`npm run case:types`): `CorpusScene` holds those that the corpus renders,
+// `PreviewScene` those that the element suite and the docs' previews render, and `Scene` both.
 export type {
     ActionScene,
     CorpusScene,
@@ -14,6 +14,7 @@ export type {
     ListScene,
     MenuScene,
     NotificationScene,
+    PageScene,
     PreviewScene,
     RenderHookScene,
     ResourcePageScene,
@@ -21,6 +22,7 @@ export type {
     SceneProps,
     WidgetsScene,
 } from './case.gen';
+export { allowed, listProps, scenePage, type ScenePage } from './scene-page';
 export { isScene, sceneKind, type SceneKind, type ScenesByKind } from './scene-kind';
 
 export type Unmount = () => void | Promise<void>;

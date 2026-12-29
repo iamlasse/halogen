@@ -16,10 +16,10 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/names"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/rows"
-	"halogenhq.dev/halogen/internal/validate"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -35,6 +35,8 @@ type Definition[M, I any] struct {
 	modal[*Definition[M, I]]
 
 	name                 string
+	past                 string
+	pastKey              *i18n.Label
 	requiresConfirmation bool
 	destructive          bool
 	confirmPassword      bool
@@ -201,7 +203,8 @@ func (d *Definition[M, I]) RateLimitedNotificationFunc(notification func(wait ti
 // such as a statement that it writes as it streams. The run's request
 // checks and validates the input as any run does, then sends the browser to
 // a one-time link for the user, where the action runs and streams its file
-// while the page stays. Only a record action downloads.
+// while the page stays. A record action, a resource's, a page's and a
+// [NewBulkCollectionAction] download.
 func (d *Definition[M, I]) Downloads() *Definition[M, I] {
 	d.downloads = true
 
@@ -231,19 +234,17 @@ func (d *Definition[M, I]) KeyBindings(bindings ...KeyBinding) *Definition[M, I]
 	return d
 }
 
-// ModalHeadingFunc sets the modal's heading to the one that heading gives
-// the record that the modal opens on, which the page loads as it opens:
-// words, or a catalog's label, which reads in the request's locale.
+// ModalHeadingFunc sets the modal's heading to the one that heading gives the
+// record that the modal opens on, which the page loads as it opens.
 func (d *Definition[M, I]) ModalHeadingFunc[L i18n.Words](heading func(ctx context.Context, record *M) L) *Definition[M, I] {
 	d.modalHeading = func(ctx context.Context, record *M) string { return i18n.LabelOf(heading(ctx, record)).Message(ctx) }
 
 	return d
 }
 
-// ModalDescriptionFunc sets the text under the modal's heading to the one
-// that description gives the record that the modal opens on, such as the
-// headline that readers will see: words, or a catalog's label, which reads
-// in the request's locale.
+// ModalDescriptionFunc sets the text under the modal's heading to the one that
+// description gives the record that the modal opens on, such as the headline
+// that readers will see.
 //
 //	d.ModalDescriptionFunc(func(_ context.Context, post *models.Post) string {
 //		return "Readers see “" + post.Title + "” on the website."
@@ -277,7 +278,7 @@ func (d *Definition[M, I]) formActionProblem() string {
 	case d.withoutTransactions:
 		return "runs in no transaction already: remove its WithoutDatabaseTransactions"
 	case d.downloads:
-		return "downloads no file: only a record action downloads"
+		return "downloads no file: it runs on the form's state, so make it an action of the page"
 	case d.optimistic != nil || d.optimisticFunc != nil:
 		return "patches no row: it runs on the form's state, which its Handle changes, so drop its Optimistic"
 	case d.style.isSet() || d.countBadge != nil:
@@ -372,7 +373,9 @@ func (d *Definition[M, I]) bind(name string) (*bind.Action, error) {
 	if d.rateLimit != nil {
 		action.RateLimit = &bind.RateLimit{Limit: *d.rateLimit}
 		if notification := d.rateLimited; notification != nil {
-			action.RateLimit.Notification = func(wait time.Duration) schema.Notification { return notification(wait).Toast() }
+			action.RateLimit.Notification = func(ctx context.Context, wait time.Duration) schema.Notification {
+				return notification(wait).Toast(ctx)
+			}
 		}
 	} else if d.rateLimited != nil {
 		problems = append(problems, fmt.Errorf("the %s action has a RateLimitedNotificationFunc but no rate limit to go over: set its RateLimit", name))
@@ -381,17 +384,17 @@ func (d *Definition[M, I]) bind(name string) (*bind.Action, error) {
 	if d.schema != nil {
 		probe, in := bind.NewProbe[I]()
 		probe.AllowStepHooks()
-		bound, err := form.New(d.schema(in)...).BindForm(probe)
+		bound, err := bind.Declared(func() (bind.Form, error) { return form.New(d.schema(in)...).BindForm(probe) })
 		if err != nil {
-			problems = append(problems, fmt.Errorf("the %s action's modal: %w", name, err))
+			problems = append(problems, callsite.Within("the "+name+" action's modal", err))
 		}
 		if problem := bind.FormActionsProblem(bound.Actions, fmt.Sprintf("the %s action's modal", name)); problem != nil {
 			problems = append(problems, problem)
 		}
 		for _, problem := range bind.UniqueProblems(bound.Inputs) {
-			problems = append(problems, fmt.Errorf("the %s action's modal: %w", name, problem))
+			problems = append(problems, callsite.Within("the "+name+" action's modal", problem))
 		}
-		problems = append(problems, bind.ModalProblems(bound.Inputs, fmt.Sprintf("the %s action's modal", name))...)
+		problems = append(problems, bind.TableSelectProblems(bound.Inputs, fmt.Sprintf("the %s action's modal", name))...)
 		action.Schema.Schema, action.Adjustments, action.StepHooks, inputs = bound.Schema.Components, bound.Adjustments, bound.StepHooks, bound.Inputs
 	}
 	action.Inputs = inputs
@@ -423,13 +426,7 @@ func (d *Definition[M, I]) bind(name string) (*bind.Action, error) {
 		disabled := d.disabled
 		action.Disabled = func(_ context.Context, record any) bool { return disabled(rows.As[M](record)) }
 	}
-	action.Prepare = func(ctx context.Context, values map[string]jsontext.Value) (any, error) {
-		if len(inputs) == 0 {
-			return *new(I), nil
-		}
-
-		return validate.Input[I](ctx, values, inputs)
-	}
+	action.NewInput = func() any { return new(I) }
 	d.inputs = inputs
 
 	return action, errors.Join(problems...)

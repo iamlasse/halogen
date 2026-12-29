@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { errorId, type Slider } from '@halogenhq/core';
-import type { FormDataConvertible } from '@inertiajs/core';
 import {
     Slider as SliderRoot,
     SliderControl,
@@ -10,62 +9,46 @@ import {
     SliderValue,
 } from '@ui-sdk/vue/slider';
 import { computed } from 'vue';
-import FieldHeading from '@/components/fields/field-heading.vue';
-import FieldHelperText from '@/components/fields/field-helper-text.vue';
-import Field from '@/components/ui/field/field.vue';
-import FieldError from '@/components/ui/field/field-error.vue';
+import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
+import type { ControlEmits, ControlProps } from '@/components/fields/props';
+import { Field, FieldError } from '@/components/ui/field';
 import { useTranslator } from '@/lib/i18n';
 
-// A nullable column's empty value shows the thumbs at the ends until one moves. It composes UI SDK's slider parts in
-// the registry slider's look, since each thumb's range input needs a name of its own and the label sits above the
-// track.
-const { component, value, change, blur, id, ariaDescribedBy, error, disabled } = defineProps<{
-    component: Slider;
-    value: unknown;
-    change: (value: FormDataConvertible) => void;
-    blur?: () => void;
-    id: string;
-    ariaDescribedBy?: string;
-    error?: string;
-    disabled: boolean;
-}>();
-
+// A nullable column's empty value shows the thumbs at the ends until one moves. It composes UI SDK's slider parts in the
+// registry slider's look, since each thumb's range input needs a name of its own and the label sits above the track.
+const { component, value } = defineProps<ControlProps<Slider>>();
+const emit = defineEmits<ControlEmits>();
 const t = useTranslator();
 
-const { label, minValue, maxValue, step, range } = component;
-
-const shown = computed(() =>
-    range
-        ? Array.isArray(value) && value.length === 2
-            ? value.map(Number)
-            : [minValue, maxValue]
-        : typeof value === 'number'
-          ? value
-          : minValue,
-);
-const thumbs = computed(() =>
-    range ? [t('forms.fields.slider.low', { label }), t('forms.fields.slider.high', { label })] : [label],
-);
+const shown = computed(() => {
+    const { minValue, maxValue, range } = component;
+    if (range) return Array.isArray(value) && value.length === 2 ? value.map(Number) : [minValue, maxValue];
+    return typeof value === 'number' ? value : minValue;
+});
+const thumbs = computed(() => {
+    const { label, range } = component;
+    return range ? [t('forms.fields.slider.low', { label }), t('forms.fields.slider.high', { label })] : [label];
+});
 </script>
 
 <template>
-    <Field :data-invalid="!!error">
+    <Field :data-invalid="!!error" :data-disabled="disabled || undefined">
         <SliderRoot
-            :id
-            :value="shown as never"
-            :min="minValue"
-            :max="maxValue"
-            :step="step ?? undefined"
+            :id="id"
+            :value="shown"
+            :min="component.minValue"
+            :max="component.maxValue"
+            :step="component.step ?? undefined"
             :required="component.required"
-            :disabled
+            :disabled="disabled"
             :read-only="component.readOnly ?? undefined"
             thumb-alignment="edge"
             class="flex w-full flex-col gap-3"
-            @update:value="(next: unknown) => change(next as FormDataConvertible)"
-            @value-commit="blur?.()"
+            @value-change="(next) => emit('change', next)"
+            @value-commit="emit('blur')"
         >
             <div class="flex items-center justify-between gap-2">
-                <FieldHeading :component :id />
+                <FieldHeading :id="id" :component="component" />
                 <SliderValue class="text-sm text-muted-foreground tabular-nums" />
             </div>
             <SliderControl
@@ -81,11 +64,11 @@ const thumbs = computed(() =>
                     :aria-label="name"
                     :aria-describedby="ariaDescribedBy"
                     :data-invalid="error ? '' : undefined"
-                    class="relative block size-4 shrink-0 rounded-full border border-ring bg-background ring-ring/50 transition-shadow select-none hit-area hover:ring-3 focus-visible:ring-3 focus-visible:outline-hidden active:ring-3 data-disabled:pointer-events-none data-invalid:border-danger"
+                    class="relative block size-3 shrink-0 rounded-full border border-ring bg-white ring-ring/50 transition-[color,box-shadow] select-none after:absolute after:-inset-2 hover:ring-3 focus-visible:ring-3 focus-visible:outline-hidden active:ring-3 data-disabled:pointer-events-none data-invalid:border-destructive pointer-coarse:after:-inset-4"
                 />
             </SliderControl>
         </SliderRoot>
-        <FieldHelperText :component :id :value />
+        <FieldHelperText :id="id" :component="component" :value="value" />
         <FieldError :id="errorId(id)">{{ error }}</FieldError>
     </Field>
 </template>

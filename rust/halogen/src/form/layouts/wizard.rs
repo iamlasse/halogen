@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::{
     Layout, LayoutChild, LayoutChildSpec, Shown, children_actions, children_entries, children_fields,
-    children_restrictions, children_schema, children_steps, hide_children, visibility,
+    children_restrictions, children_schema, children_steps, children_visibilities, hide_children, visibility,
 };
 use crate::action::form_action::FormActionEntry;
 use crate::entries::EntrySpec;
@@ -25,8 +25,8 @@ use crate::schema::{self, ColumnSpan, Icon, Responsive, Visibility, names};
 /// Wizard::new()
 ///     .skippable_on(Operation::Edit)
 ///     .submit_label("Schedule the issue")
-///     .step(Step::new("Account").schema((TextInput::new(User::email).email().required(),)))
-///     .step(Step::new("Profile").schema((TextInput::new(User::name).required(),)))
+///     .step(Step::new("Account").schema([TextInput::new(User::email).email().required()]))
+///     .step(Step::new("Profile").schema([TextInput::new(User::name).required()]))
 /// ```
 ///
 /// It holds its steps' components as boxed `C`s: [`dyn FormComponent<M>`](crate::form::FormComponent) in a
@@ -229,14 +229,14 @@ impl<C: LayoutChild + ?Sized> std::fmt::Debug for Step<C> {
 }
 
 impl<C: LayoutChild + ?Sized> Step<C> {
-    /// A step labelled `label`, words or a catalog's key, which reads in the request's locale. Its
+    /// A step labelled `label`, which reads in the request's locale. Its
     /// key in the `step` query string is the label in `en` in kebab case, as `Event details` is
     /// `event-details`.
     pub fn new(label: impl Into<Label>) -> Self {
         let label = label.into();
         Self {
             spec: StepSpec {
-                name: label.text_in(crate::i18n::FALLBACK),
+                name: label.english(),
                 label,
                 description: None,
                 icon: None,
@@ -302,7 +302,7 @@ impl<M: 'static> Step<dyn FormComponent<M>> {
     ///
     /// ```ignore
     /// Step::new("Venue")
-    ///     .schema((Select::relationship(Meetup::venue_id, Venue::name).required(),))
+    ///     .schema([Select::relationship(Meetup::venue_id, Venue::name).required()])
     ///     .after_validation(async |state: &mut FormState<Meetup>, _: &User| {
     ///         if let Some(venue) = state.get(Meetup::venue_id).flatten() {
     ///             let venue = Venue::find_or_fail(venue).await?;
@@ -315,9 +315,9 @@ impl<M: 'static> Step<dyn FormComponent<M>> {
     /// It runs on the Precognition request that validates exactly the step's fields that the page
     /// shows the user, which "Next" sends: a step of one field that validates as the user leaves it
     /// runs it then too. `hook` sets only the fields that the user may change, and the save
-    /// validates every field again. Only the create and edit forms of a resource and a relation
-    /// manager run it: the panel refuses to boot with it in an action's modal, a page's form or the
-    /// form of a list's items. A user of another type than `hook` takes is a server error.
+    /// validates every field again. The create and edit forms of a resource and of a relation manager, an
+    /// action's modal and the form of a page that submits run it: the panel refuses to boot with it
+    /// anywhere else. A user of another type than `hook` takes is a server error.
     pub fn after_validation<U, F>(mut self, hook: F) -> Self
     where
         U: Send + Sync + 'static,
@@ -331,7 +331,9 @@ impl<M: 'static> Step<dyn FormComponent<M>> {
 
 impl StepSpec {
     fn restrictions(&self) -> Vec<Restriction<'_>> {
-        let own = self.shown.restriction(children_fields(&self.components));
+        let own = self
+            .shown
+            .restriction(children_fields(&self.components), children_entries(&self.components));
         own.into_iter().chain(children_restrictions(&self.components)).collect()
     }
 
@@ -414,6 +416,14 @@ impl FormComponentSpec for WizardSpec<dyn FormComponentSpec> {
             .collect()
     }
 
+    fn visibilities(&self) -> Vec<&Visibility> {
+        let steps = self.steps.iter().flat_map(|step| {
+            let own = &step.shown.visibility;
+            [own].into_iter().chain(children_visibilities(&step.components))
+        });
+        [&self.shown.visibility].into_iter().chain(steps).collect()
+    }
+
     fn form_actions(&self) -> Vec<&FormActionEntry> {
         self.steps
             .iter()
@@ -422,7 +432,7 @@ impl FormComponentSpec for WizardSpec<dyn FormComponentSpec> {
     }
 
     fn restrictions(&self) -> Vec<Restriction<'_>> {
-        let own = self.shown.restriction(self.fields());
+        let own = self.shown.restriction(self.fields(), self.entries());
         own.into_iter()
             .chain(self.steps.iter().flat_map(StepSpec::restrictions))
             .collect()

@@ -1,6 +1,8 @@
 package richtext
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -125,6 +127,57 @@ func Attach(format Format, content any, rules *Rules, base string, resolve Resol
 	return content
 }
 
+// Detach returns content without its attached images, which Attachments
+// lists. The images that hold no file stay.
+func Detach(format Format, content any, base string) any {
+	switch content := content.(type) {
+	case string:
+		switch format {
+		case FormatHTML:
+			return replaceImages(content, func(image html.Token) string {
+				if Attribute(image, "data-id") != "" {
+					return ""
+				}
+				return OpeningTag(image.Data, image.Attr)
+			})
+		case FormatMarkdown:
+			for _, destination := range markdownImages(content) {
+				if _, ok := markdownAttachment(destination, base); ok {
+					image := regexp.MustCompile(`!\[[^\]]*\]\(\s*<?` + regexp.QuoteMeta(destination) + `[^)]*\)`)
+					content = image.ReplaceAllString(content, "")
+				}
+			}
+			return content
+		}
+	case map[string]any:
+		if format == FormatDocument {
+			detachNodes(content, 0)
+		}
+	}
+
+	return content
+}
+
+func detachNodes(node map[string]any, depth int) {
+	children, ok := node["content"].([]any)
+	if !ok || depth > maxDepth {
+		return
+	}
+	node["content"] = slices.DeleteFunc(children, func(held any) bool {
+		child, ok := held.(map[string]any)
+		if !ok {
+			return false
+		}
+		if child["type"] == "image" {
+			attrs, _ := child["attrs"].(map[string]any)
+			_, attached := attrs["id"].(string)
+			return attached
+		}
+		detachNodes(child, depth+1)
+		return false
+	})
+}
+
 func attachHTML(content string, rules *Rules, resolve Resolve) string {
 	approved := map[string]bool{}
 	rewritten := rewriteImages(content, func(token *html.Token) {
@@ -163,6 +216,12 @@ func ShowMissingAttachments(content string, url func(path string) (string, error
 	return showAttachments(content, url, func(image *html.Token) bool { return Attribute(*image, "src") == "" })
 }
 
+// WithoutAttachments returns content, HTML, without the path of each attached
+// image's file.
+func WithoutAttachments(content string) string {
+	return rewriteImages(content, func(token *html.Token) { takeAttribute(token, "data-id") })
+}
+
 func showAttachments(content string, url func(path string) (string, error), shows func(image *html.Token) bool) (string, error) {
 	urls := map[string]string{}
 	var failed error
@@ -191,6 +250,13 @@ func eachImage(content string, visit func(token *html.Token)) {
 }
 
 func rewriteImages(content string, change func(token *html.Token)) string {
+	return replaceImages(content, func(image html.Token) string {
+		change(&image)
+		return OpeningTag(image.Data, image.Attr)
+	})
+}
+
+func replaceImages(content string, replace func(image html.Token) string) string {
 	var rewritten strings.Builder
 	tokens := html.NewTokenizer(strings.NewReader(content))
 	for {
@@ -208,8 +274,7 @@ func rewriteImages(content string, change func(token *html.Token)) string {
 			rewritten.WriteString(raw)
 			continue
 		}
-		change(&token)
-		rewritten.WriteString(OpeningTag(token.Data, token.Attr))
+		rewritten.WriteString(replace(token))
 	}
 }
 

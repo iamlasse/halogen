@@ -1,10 +1,10 @@
 // The Media library, a resource over the record store of the rich editor's folder: an editor opens it from the
 // Newsroom desk, finds the seeded photos of the Hanoi write-up by size and by name, renames one from its edit page and
 // back, and sees Delete ask first, while a writer gets the panel's 403. It leaves the seeded images as it found them.
-// The editor reads the panel in Vietnamese, so the panel's own words are the demo's `vi` catalog's.
+// The editor reads the panel in Vietnamese.
 import type { Page } from '@playwright/test';
 
-import { catalog } from './backend';
+import { catalog } from './forge';
 import { expect, navigation, records, signIn, test, toast } from './support';
 
 const vi = catalog('vi');
@@ -28,6 +28,8 @@ test('an editor browses, renames and deletes the images of the articles', async 
     // A rename from the image's edit page, which the list then shows, and back to its seeded name.
     const rename = async (from: string, to: string) => {
         await page.goto(`/admin/forge/media/${from}/edit`);
+        // The preview asks for the image by its name, which the save takes away.
+        await expect(page.getByRole('main').locator('form img')).toHaveJSProperty('complete', true);
         await page.getByLabel('Tên tệp', { exact: true }).fill(to);
         await page.getByRole('button', { name: vi['resources.form.save'], exact: true }).click();
         const saved = vi['resources.notifications.saved'].replace(':label', 'ảnh');
@@ -58,6 +60,6 @@ test("a writer gets the panel's 403 and no Media item", async ({ browser, errors
     errors.allow(/403/);
     const response = await page.goto('/admin/forge/media');
     expect(response?.status()).toBe(403);
-    await expect(page.getByRole('heading', { level: 1, name: 'Forbidden' })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1, name: 'No access' })).toBeVisible();
     await context.close();
 });

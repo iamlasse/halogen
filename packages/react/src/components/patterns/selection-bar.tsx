@@ -1,7 +1,8 @@
+import { announce } from '@ui-sdk/core';
 import { XIcon } from 'lucide-react';
+import { useEffect, useEffectEvent } from 'react';
 import { Toolbar, type ToolbarItem } from '@/components/patterns/toolbar';
-import { Button } from '@/components/ui/button';
-import { Separator } from '@/components/ui/separator';
+import { Button } from '@/components/patterns/button';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
@@ -22,27 +23,29 @@ export function SelectionBar({
     className?: string;
 }) {
     const t = useTranslator();
+    // A status that comes with its text says nothing. Its later changes speak for themselves.
+    const introduce = useEffectEvent(() => announce(count));
+    useEffect(() => introduce(), []);
     return (
-        <div role="region" aria-label={label} className={cn('selection-bar', className)}>
-            <span data-selection-count="" role="status">
+        <div role="region" aria-label={label} className={cn('flex min-w-0 items-center gap-2 text-sm', className)}>
+            <span role="status" className="min-w-0 truncate font-medium tabular-nums">
                 {count}
             </span>
             {selectAll && (
-                <Button
-                    variant="link"
-                    size="sm"
-                    className="relative hit-area h-control-sm text-primary-text link-underline"
-                    onClick={selectAll.onSelect}
-                >
+                <Button variant="link" size="sm" className="flex-none px-1" onClick={selectAll.onSelect}>
                     {selectAll.label}
                 </Button>
             )}
-            {actions.length > 0 && <Separator orientation="vertical" className="my-1.5" />}
-            <Toolbar items={actions} label={t('table.actions.open_bulk')} size="sm" className="flex-1" />
+            <Toolbar
+                items={actions}
+                label={t('table.actions.open_bulk')}
+                size="sm"
+                className="min-w-7 flex-1 justify-end gap-1"
+            />
             <Button
                 variant="ghost"
                 size="icon-sm"
-                className="relative hit-area size-control-sm"
+                className="flex-none"
                 aria-label={t('table.selection.clear')}
                 onClick={onClear}
             >

@@ -6,9 +6,9 @@ use laravel::str::Str;
 
 use super::edit;
 use super::make_plugin::{
-    CrateOptions, HALOGEN_MINOR, copies, copy_rustfmt, dependabot_with_ui, last_segment, part, repository_files,
-    ui_files,
+    CrateOptions, HALOGEN_MINOR, copy_rustfmt, dependabot_with_ui, last_segment, part, repository_files, ui_files,
 };
+use super::package_scripts::PackageScripts;
 use super::project::{Edit, Flags, Note, PANEL, Project, report};
 use super::unreleased::Unreleased;
 use crate::renderer::PanelRenderer;
@@ -63,14 +63,16 @@ pub(super) async fn make_theme(
 
 /// Writes the theme's entry under the project at `base`, from the `renderer`'s template, which imports
 /// the renderer's stylesheet, and loads the compiled theme in the panel unless it loads one already.
-fn make(base: &Path, renderer: &PanelRenderer, force: bool) -> Result<Vec<Note>, String> {
+pub(super) fn make(base: &Path, renderer: &PanelRenderer, force: bool) -> Result<Vec<Note>, String> {
     let project = Project { base };
     project.refuse_existing(ENTRY, force)?;
-    let build = format!("npx @tailwindcss/cli -i {ENTRY} -o {OUTPUT} --minify");
     let theme = project.render_for(
         renderer,
         "theme.css",
-        &[("stylesheet", renderer.stylesheet), ("build", &build)],
+        &[
+            ("stylesheet", renderer.stylesheet),
+            ("build", "npm run build:halogen-theme"),
+        ],
     );
     project.write(ENTRY, &theme)?;
     let mut notes = vec![Note::Done(format!("Created {ENTRY}."))];
@@ -87,13 +89,16 @@ fn make(base: &Path, renderer: &PanelRenderer, force: bool) -> Result<Vec<Note>,
     } else {
         notes.push(Note::Snippet(format!("Load the theme in the panel in {PANEL}"), call));
     }
-    notes.push(Note::Snippet(
-        "Install Tailwind beside the renderer's package, then compile the theme into the public directory".into(),
-        format!(
-            "npm install --save-dev tailwindcss @tailwindcss/cli {}\n{build}",
-            renderer.package
-        ),
-    ));
+    let build = format!("tailwindcss -i {ENTRY} -o {OUTPUT}");
+    let scripts = PackageScripts {
+        scripts: &[
+            ("build:halogen-theme", format!("{build} --minify")),
+            ("watch:halogen-theme", format!("{build} --watch")),
+        ],
+        build: Some("build:halogen-theme"),
+        packages: &["tailwindcss", "@tailwindcss/cli", renderer.package],
+    };
+    scripts.write(&project, &mut notes)?;
     Ok(notes)
 }
 
@@ -180,6 +185,9 @@ fn make_crate(
         // The check runs on every renderer's stylesheet.
         ("renderers", ""),
         ("mode", "\n      mode: theme"),
+        ("language", "rust"),
+        ("repository_url", options.repository_url()),
+        ("advisory_check", ""),
     ];
     let both = |crate_stub: &str, package_stub: &str, separator: &str| {
         format!(
@@ -190,13 +198,37 @@ fn make_crate(
     };
     let parts = [
         (
-            "readme_editions",
-            part(&project, "plugin.crate.readme.edition.md.stub", &values),
+            "readme_languages",
+            part(&project, "plugin.crate.readme.language.md.stub", &values),
         ),
-        ("frontend", part(&project, "plugin/readme.theme.md.stub", &values)),
-        ("dependabot_editions", dependabot_with_ui(&project, &values)),
         (
-            "compatibility_editions",
+            "contributing_tests",
+            part(&project, "plugin.crate.contributing.md.stub", &values),
+        ),
+        ("frontend", part(&project, "plugin/contributing.theme.md.stub", &values)),
+        (
+            "contributing_release",
+            both(
+                "plugin.crate.contributing.release.md.stub",
+                "plugin/theme.contributing.release.md.stub",
+                "\n",
+            ),
+        ),
+        (
+            "contributing_first_release",
+            both(
+                "plugin.crate.contributing.first-release.md.stub",
+                "plugin/theme.contributing.first-release.md.stub",
+                "\n",
+            ),
+        ),
+        (
+            "advisory_languages",
+            part(&project, "plugin.crate.security.md.stub", &values),
+        ),
+        ("dependabot_languages", dependabot_with_ui(&project, &values)),
+        (
+            "compatibility_languages",
             part(&project, "plugin.crate.compatibility.yml.stub", &values),
         ),
         (
@@ -211,10 +243,7 @@ fn make_crate(
             "release_jobs",
             both("plugin.crate.release.yml.stub", "plugin/theme.release.yml.stub", "\n\n"),
         ),
-        (
-            "copies",
-            copies(&project, "plugin/theme.package.copy.json.stub", &values),
-        ),
+        ("copies", part(&project, "plugin/theme.package.copy.json.stub", &values)),
     ];
     let values: Vec<_> = values
         .into_iter()
@@ -278,7 +307,7 @@ mod tests {
         // The renderer's template, with the command that builds it.
         let theme = project.read(ENTRY);
         assert!(theme.contains("@import '@halogenhq/fixture/app.css';"), "{theme}");
-        assert!(theme.contains(&format!("-i {ENTRY} -o {OUTPUT}")), "{theme}");
+        assert!(theme.contains("`npm run build:halogen-theme`"), "{theme}");
         assert!(project.read(PANEL).contains(
             "        .resource::<resources::PostResource>()\n        .theme(\"/build/halogen/theme.css\")\n"
         ));
@@ -339,7 +368,7 @@ mod tests {
             "pub struct Soft;",
             "impl Theme for Soft {",
             r#"const ID: &'static str = "soft-theme";"#,
-            "const CONTRACT: u32 = 1;",
+            "const CONTRACT: u32 = 3;",
             r#"const ASSETS: Embedded = laravel::embed!("dist");"#,
         ] {
             assert!(lib.contains(line), "{line}\n{lib}");
@@ -379,6 +408,17 @@ mod tests {
             readme.contains(".theme_preset::<halogen_soft_theme::Soft>()"),
             "{readme}"
         );
+        let contributing = project.read(&format!("{root}/CONTRIBUTING.md"));
+        for line in [
+            "The build copies `ui/src/` into `rust/dist/`.",
+            "**npm:** set the version in `ui/package.json`",
+            "npm publish --access public",
+        ] {
+            assert!(contributing.contains(line), "{line}\n{contributing}");
+        }
+        assert!(!contributing.contains("DATABASE_URL"), "{contributing}");
+        let security = project.read(&format!("{root}/SECURITY.md"));
+        assert!(!security.contains("halogen:doctor"), "{security}");
         let package = project.read(&format!("{root}/ui/README.md"));
         assert!(
             package.contains("@import '@halogenhq/fixture/app.css';\n@import 'halogen-soft-theme/theme.css';"),
@@ -418,13 +458,14 @@ mod tests {
             "  rust:\n    needs: check\n",
             "cargo publish",
             "  npm:\n    needs: check\n",
+            "package-manager-cache: false",
             "npm publish --access public",
         ] {
             assert!(release.contains(line), "{line}\n{release}");
         }
         let changelog = project.read(&format!("{root}/CHANGELOG.md"));
         assert!(changelog.ends_with("- The Soft theme.\n"), "{changelog}");
-        for file in [&manifest, &lib, &test, &readme] {
+        for file in [&manifest, &lib, &test, &readme, &contributing, &security, &package] {
             assert!(!file.contains("{{ "), "{file}");
         }
 

@@ -52,8 +52,7 @@ describe('MultiFactorAuthentication', () => {
                 })}
             />,
         );
-        expect(screen.getByText('This panel requires at least one of these.', { exact: false })).toBeTruthy();
-        expect(screen.getByText('1 recovery code left')).toBeTruthy();
+        expect(screen.getByText('Asks for a second step when you log in. Turn on at least one.')).toBeTruthy();
         expect(screen.getByRole('button', { name: 'New recovery codes' })).toBeTruthy();
         expect(screen.getAllByRole('button', { name: 'Turn on' })).toHaveLength(1);
         expect(screen.getByText('Laptop')).toBeTruthy();
@@ -70,23 +69,24 @@ describe('MultiFactorAuthentication', () => {
         for (const button of screen.getAllByRole('button')) expect(button.className).not.toContain('color-primary');
     });
 
-    it("is a section card as wide as the profile's others, named for the factors it groups", () => {
+    it('is a section named for the factors it groups', () => {
         render(<MultiFactorAuthentication state={state()} />);
-        const section = screen.getByRole('group', { name: 'Multi-factor authentication' });
+        const section = screen.getByRole('group', { name: 'Two-factor authentication' });
         expect(section.hasAttribute('data-halogen-section')).toBe(true);
-        expect(section.className.split(' ')).toContain('section-card');
-        expect(section.className).not.toContain('max-w-');
-        expect(section.querySelector('h2')!.classList).toContain('text-section-title');
     });
 
-    it("keeps a factor's icon beside its name on a phone, with its buttons under the text", () => {
+    it("hides a factor's icon from screen readers, and keeps its button with its name", () => {
         render(<MultiFactorAuthentication state={state()} />);
         const row = screen.getByText('Authenticator app').closest('[data-halogen-section] .divide-y > *')!;
-        expect(row.className.split(' ')).not.toContain('flex-col');
         const [mark, body] = [...row.children];
         expect(mark.getAttribute('aria-hidden')).toBe('true');
-        expect(body.className.split(' ')).toEqual(expect.arrayContaining(['flex-col', 'sm:flex-row']));
         expect(body.contains(screen.getByRole('button', { name: 'Set up' }))).toBe(true);
+    });
+
+    it('leaves its heading to the set-up page, which has the same one', () => {
+        render(<MultiFactorAuthentication state={state({ isRequired: true })} variant="flat" />);
+        expect(screen.queryByRole('heading')).toBeNull();
+        expect(screen.getByRole('button', { name: 'Set up' })).toBeTruthy();
     });
 
     it('leaves out recovery codes that the panel keeps users from replacing', () => {
@@ -124,7 +124,7 @@ describe('MultiFactorAuthentication', () => {
         expect(screen.queryByRole('alert')).toBeNull();
     });
 
-    it('turns a factor off and replaces the recovery codes without a code, which the confirm page asks for', () => {
+    it('turns a factor off and replaces the recovery codes without a code, which the confirm page asks for', async () => {
         const remove = vi.spyOn(router, 'delete').mockImplementation(() => {});
         const post = vi.spyOn(router, 'post').mockImplementation(() => {});
         render(
@@ -140,20 +140,26 @@ describe('MultiFactorAuthentication', () => {
         let dialog = screen.getByRole('alertdialog', { name: 'Turn off the authenticator app?' });
         expect(within(dialog).queryByLabelText('Code')).toBeNull();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }));
-        expect(remove).toHaveBeenLastCalledWith('/admin/multi-factor-authentication/app', expect.any(Object));
+        await waitFor(() =>
+            expect(remove).toHaveBeenLastCalledWith('/admin/multi-factor-authentication/app', expect.any(Object)),
+        );
 
         fireEvent.click(email);
         dialog = screen.getByRole('alertdialog', { name: 'Turn off email codes?' });
         fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }));
-        expect(remove).toHaveBeenLastCalledWith('/admin/multi-factor-authentication/email', expect.any(Object));
+        await waitFor(() =>
+            expect(remove).toHaveBeenLastCalledWith('/admin/multi-factor-authentication/email', expect.any(Object)),
+        );
 
         fireEvent.click(screen.getByRole('button', { name: 'New recovery codes' }));
         dialog = screen.getByRole('alertdialog', { name: 'New recovery codes' });
         fireEvent.click(within(dialog).getByRole('button', { name: 'New recovery codes' }));
-        expect(post).toHaveBeenCalledExactlyOnceWith(
-            '/admin/multi-factor-authentication/app/recovery-codes',
-            {},
-            expect.any(Object),
+        await waitFor(() =>
+            expect(post).toHaveBeenCalledExactlyOnceWith(
+                '/admin/multi-factor-authentication/app/recovery-codes',
+                {},
+                expect.any(Object),
+            ),
         );
     });
 
@@ -163,6 +169,17 @@ describe('MultiFactorAuthentication', () => {
         const dialog = screen.getByRole('dialog', { name: 'Recovery codes' });
         expect(dialog.textContent).toContain('aaaa-bbbb');
         expect(dialog.textContent).toContain('cccc-dddd');
+        fireEvent.click(screen.getByRole('button', { name: "I've saved them" }));
+        return waitFor(() => expect(screen.queryByRole('dialog', { name: 'Recovery codes' })).toBeNull());
+    });
+
+    it('keeps the recovery codes when a reload that carries no flash lands before the user saved them', () => {
+        page.flash = { recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] };
+        const { rerender } = render(<MultiFactorAuthentication state={state()} />);
+        // The navigation's badges reload right after the page, and their response flashes nothing.
+        page.flash = {};
+        rerender(<MultiFactorAuthentication state={state()} />);
+        expect(screen.getByRole('dialog', { name: 'Recovery codes' }).textContent).toContain('aaaa-bbbb');
         fireEvent.click(screen.getByRole('button', { name: "I've saved them" }));
         return waitFor(() => expect(screen.queryByRole('dialog', { name: 'Recovery codes' })).toBeNull());
     });

@@ -1,7 +1,10 @@
-// `@halogenhq/core/rows`: how the keyboard moves along a table's rows, on UI SDK's `createRovingFocus` and
-// `createFocusRecovery`. Only the table's chunk imports it, so the shell leaves it out.
+/** @module @internal */
 
-import { createFocusRecovery, createRovingFocus, definePrimitive } from '@ui-sdk/core';
+// `@halogenhq/core/rows`: how the keyboard moves along a table's rows, on UI SDK's `createRovingFocus` and
+// `createFocusRecovery`, with the keys that a board's cards share. Only the table's chunks and the shortcut sheet import
+// it, so the shell leaves it out.
+
+import { createFocusRecovery, createRovingFocus, definePrimitive, isRTL } from '@ui-sdk/core';
 import { matchesShortcut } from '@ui-sdk/core/shortcuts';
 
 // In UI SDK's shortcut syntax, several apart by spaces, as the shortcut sheet lists them.
@@ -14,9 +17,41 @@ export const ROW_KEYS = {
     select: 'space x',
 } as const;
 
+// The keys of a tree's rows beside `ROW_KEYS`, which swap right to left.
+export const TREE_KEYS = { open: 'right', close: 'left' } as const;
+
+// The arrows follow the screen, so a column to the left is on the left in every language.
+export const CARD_KEYS = { ...ROW_KEYS, left: 'left', right: 'right' } as const;
+
+// Presses the link as a mouse does: one that prefetches on the press follows the release, and ignores a click alone.
+function follow(link: HTMLElement | null) {
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+        link?.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    }
+}
+
+// Runs `key` where it selects or opens the record of `el`, a row or a card, and says whether `el` may move the focus
+// with it. The keys leave a field and an open popup alone: UI SDK renders a cell's popups, such as a select's list, in
+// place, so their keys bubble up. Home and End move only from `el` itself, since a control in it may take them.
+export function recordKeydown(event: KeyboardEvent, el: HTMLElement, arrows: string, toggle?: () => void): boolean {
+    const target = event.target as Element;
+    if (event.defaultPrevented || target.closest('input, textarea, select, [contenteditable], [popover]')) return false;
+    const onRecord = target === el;
+    const selects = matchesShortcut(event, 'x') || (onRecord && matchesShortcut(event, 'space'));
+    if (selects || (onRecord && matchesShortcut(event, ROW_KEYS.open))) {
+        event.preventDefault();
+        if (selects) toggle?.();
+        else follow(el.querySelector<HTMLElement>('a[href]'));
+        return false;
+    }
+    return onRecord || matchesShortcut(event, arrows);
+}
+
 export type RowsOptions = {
     // Selects or deselects the row, when it can be selected.
     onRowToggle?: (key: string) => void;
+    // Opens or closes the branch that a tree's row holds.
+    onBranchToggle?: (key: string, open: boolean) => void;
 };
 
 type RowsState = { focused: string | null };
@@ -28,11 +63,10 @@ type RowProps = {
     index: number;
 };
 
-// The rows are one tab stop, the row that last held the focus. The keys leave a field and an open popup alone: UI SDK
-// renders a cell's popups, such as a select's list, in place, so their keys bubble up through the row.
+// The rows are one tab stop, the row that last held the focus.
 export const rows = definePrimitive({
     name: 'rows',
-    options: { onRowToggle: 'callback' },
+    options: { onRowToggle: 'callback', onBranchToggle: 'callback' },
     state: (_options: RowsOptions): RowsState => ({ focused: null }),
     api: (context) => {
         const roving = createRovingFocus<RowsState, RowProps>(context, { slot: 'row', key: 'focused' });
@@ -45,20 +79,22 @@ export const rows = definePrimitive({
                 },
             }),
             keydown: (event: KeyboardEvent, row: HTMLElement, key: string) => {
-                const target = event.target as Element;
-                if (event.defaultPrevented || target.closest('input, textarea, select, [contenteditable], [popover]')) {
-                    return;
-                }
-                const onRow = target === row;
-                const select = matchesShortcut(event, 'x') || (onRow && matchesShortcut(event, 'space'));
-                if (select || (onRow && matchesShortcut(event, ROW_KEYS.open))) {
+                const arrows = `${ROW_KEYS.previous} ${ROW_KEYS.next}`;
+                const { onBranchToggle } = context.options();
+                const [open, close] = isRTL(row)
+                    ? [TREE_KEYS.close, TREE_KEYS.open]
+                    : [TREE_KEYS.open, TREE_KEYS.close];
+                if (
+                    onBranchToggle &&
+                    event.target === row &&
+                    row.hasAttribute('aria-expanded') &&
+                    matchesShortcut(event, `${open} ${close}`)
+                ) {
                     event.preventDefault();
-                    if (select) context.options().onRowToggle?.(key);
-                    else row.querySelector<HTMLElement>('a[href]')?.click();
+                    onBranchToggle(key, matchesShortcut(event, open));
                     return;
                 }
-                // Home and End move along the rows only from the row itself, since a control in it may take them.
-                if (onRow || matchesShortcut(event, `${ROW_KEYS.previous} ${ROW_KEYS.next}`))
+                if (recordKeydown(event, row, arrows, () => context.options().onRowToggle?.(key)))
                     roving.keydown(event, row);
             },
         };

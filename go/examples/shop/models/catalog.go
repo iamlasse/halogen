@@ -10,7 +10,7 @@ import (
 	"halogenhq.dev/halogen/schema"
 )
 
-//#region forms/builder/2
+//#region forms/repeater/builder-2
 
 // BannerBlock is a wide picture with a heading, which opens a category's
 // page.
@@ -49,7 +49,7 @@ const (
 	PageBlockProduct = "product"
 )
 
-//#endregion forms/builder/2
+//#endregion forms/repeater/builder-2
 
 // Category is a shelf of the catalog, under another one or at its top.
 type Category struct {
@@ -64,6 +64,8 @@ type Category struct {
 
 	// Color is the shelf's accent on the store's pages, as a CSS color.
 	Color *string `json:"color"`
+	// Icon is the shelf's icon in the store's menu, by its name.
+	Icon *string `json:"icon"`
 	// Image is the path of the shelf's banner on the public disk.
 	Image *string `json:"image"`
 	// Page is the category's page on the store, block by block.
@@ -197,12 +199,18 @@ type Product struct {
 	// rows hold: a checkbox list over a related value reads and writes them
 	// there, beside the Tags relationship.
 	TagSlugs []string `json:"tag_slugs,omitzero" db:"-"`
+	// TagNames are the names of the product's tags, which a tags input over a
+	// related value reads from the product_tag rows and writes there.
+	TagNames []string `json:"tag_names,omitzero" db:"-"`
+	// Certificates are the uploads that a product's form adds to its safety
+	// certificates, which a related value stores on a disk.
+	Certificates []string `json:"certificates,omitzero" db:"-"`
 
 	Category *Category `json:"category,omitzero" model:"belongs_to"`
 	Tags     []Tag     `json:"tags,omitzero" model:"belongs_to_many"`
-	//#region tutorial/orders/5
+	//#region getting-started/tutorial-orders/5
 	OrderItems []OrderItem `json:"order_items,omitzero" model:"has_many"`
-	//#endregion tutorial/orders/5
+	//#endregion getting-started/tutorial-orders/5
 	// OrderItemsExists is whether any order holds the product.
 	OrderItemsExists *bool `json:"order_items_exists,omitzero" model:"exists=order_items"`
 }
@@ -210,6 +218,13 @@ type Product struct {
 // RouteKeyName names a product in its URLs by its slug.
 func (Product) RouteKeyName() string {
 	return "slug"
+}
+
+// ProductTag is a product's tag, the row of product_tag that links them:
+// whether the team chose the tag on the product's form, which the store lists
+// first.
+type ProductTag struct {
+	Curated bool `json:"curated"`
 }
 
 // Tag is a label that the store's search and collections find products by,

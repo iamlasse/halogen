@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// JSONValue returns the type that t, Laravel for Go's db.JSON over a Go type,
+// JSONValue returns the type that t, Laravel Go's db.JSON over a Go type,
 // wraps, and whether t is one.
 func JSONValue(t reflect.Type) (reflect.Type, bool) {
 	if t.Kind() != reflect.Struct || t.PkgPath() != "go.laravel.com/db" || !strings.HasPrefix(t.Name(), "JSON[") {
@@ -38,4 +38,26 @@ func IsList(t reflect.Type) bool {
 	kind := ValueType(t).Kind()
 
 	return kind == reflect.Slice || kind == reflect.Array
+}
+
+// IsNames reports whether a column of type t holds the names of a list of
+// files by their paths.
+func IsNames(t reflect.Type) bool {
+	t = ValueType(t)
+	if inner, ok := JSONValue(t); ok {
+		t = inner
+	}
+
+	return t.Kind() == reflect.Map && t.Key().Kind() == reflect.String && t.Elem().Kind() == reflect.String
+}
+
+// IsCode reports whether a column of type t holds codes of a standard, such
+// as a country's: text or a list of it.
+func IsCode(t reflect.Type) bool {
+	t = ValueType(t)
+	if IsList(t) {
+		t = ValueType(t.Elem())
+	}
+
+	return t.Kind() == reflect.String
 }

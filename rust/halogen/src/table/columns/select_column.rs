@@ -7,11 +7,11 @@ use serde_json::{Map, Value};
 use super::{editable, editable_cell_state};
 use crate::PanelUser;
 use crate::form::{FormValue, OPTIONS_LIMIT};
-use crate::i18n::{CatalogLabels, Label};
+use crate::i18n::{KeyLabels, Label};
 use crate::model_column::{HasKey, KeyOf, ModelColumn, Searchable};
 use crate::options::{EnumColumn, enum_options};
 use crate::resource::{ErasedRecord, RecordFn, RecordOptions};
-use crate::schema::{self, CELL_STATES, Relationship, SelectOption};
+use crate::schema::{self, CELL_STATES, Color, Relationship, SelectOption};
 use crate::table::option_text;
 use crate::table::{Column, ColumnSpec, TableColumn, TableSpec, column};
 
@@ -30,14 +30,15 @@ pub struct SelectColumn<M, V> {
     model: PhantomData<fn() -> (M, V)>,
 }
 
-struct SelectColumnSpec {
+pub(crate) struct SelectColumnSpec {
     column: Column,
     builtin: schema::SelectColumn,
-    option_labels: CatalogLabels<String>,
+    option_labels: KeyLabels<String>,
     placeholder: Option<Label>,
     relationship: Option<RecordOptions>,
     disabled_options: Option<Box<DisabledOptionFn>>,
     disabled: Option<RecordFn<bool>>,
+    color: Option<RecordFn<Option<Color>>>,
 }
 
 impl<M, V> std::fmt::Debug for SelectColumn<M, V> {
@@ -61,11 +62,12 @@ impl<M, V: FormValue> SelectColumn<M, V> {
                     nullable: V::NULLABLE,
                     ..schema::SelectColumn::default()
                 },
-                option_labels: CatalogLabels::default(),
+                option_labels: KeyLabels::default(),
                 placeholder: None,
                 relationship: None,
                 disabled_options: None,
                 disabled: None,
+                color: None,
             },
             model: PhantomData,
         }
@@ -73,7 +75,7 @@ impl<M, V: FormValue> SelectColumn<M, V> {
 
     /// Sets the options as `(value, label)` pairs, shown in this order. A value serializes to a
     /// string or a number of the column's type, as in `[(Status::Draft, "Draft")]` or
-    /// `[(1, "Low"), (2, "High")]`. A label is words or a catalog's key, which reads in the request's
+    /// `[(1, "Low"), (2, "High")]`. A label reads in the request's
     /// locale.
     ///
     /// # Panics
@@ -83,7 +85,7 @@ impl<M, V: FormValue> SelectColumn<M, V> {
     pub fn options<O: Serialize, L: Into<Label>>(mut self, options: impl IntoIterator<Item = (O, L)>) -> Self {
         let name = self.spec.column.name();
         let mut choices: Vec<SelectOption> = Vec::new();
-        self.spec.option_labels = CatalogLabels::default();
+        self.spec.option_labels = KeyLabels::default();
         for (value, label) in options {
             let value = match serde_json::to_value(value) {
                 Ok(Value::String(text)) => text,
@@ -194,6 +196,17 @@ impl<M, V> SelectColumn<M, V> {
         self
     }
 
+    /// Shows a swatch of the color that `color` gives each record before its choice, as in
+    /// `color_with(|post: &Post| post.category.as_ref().and_then(Category::swatch))`. The list runs it
+    /// on the server, for each row, so the closure reads only what the resource's query loads.
+    pub fn color_with(mut self, color: impl Fn(&M) -> Option<Color> + Send + Sync + 'static) -> Self
+    where
+        M: 'static,
+    {
+        self.spec.color = Some(RecordFn::new(color));
+        self
+    }
+
     /// Keeps the user from going back to no choice once one is made, even on a nullable column.
     pub fn without_selectable_placeholder(mut self) -> Self {
         self.spec.builtin.without_selectable_placeholder = true;
@@ -204,8 +217,14 @@ impl<M, V> SelectColumn<M, V> {
 column!(SelectColumn<V>);
 editable!(SelectColumn);
 
-impl ColumnSpec for SelectColumnSpec {
-    fn to_schema(&self) -> schema::Column {
+impl<M, V> SelectColumn<M, V> {
+    pub(crate) fn into_select(self) -> SelectColumnSpec {
+        self.spec
+    }
+}
+
+impl SelectColumnSpec {
+    pub(crate) fn select_schema(&self) -> schema::SelectColumn {
         let disabled_options = match &self.disabled_options {
             Some(disabled) => self
                 .builtin
@@ -223,7 +242,13 @@ impl ColumnSpec for SelectColumnSpec {
             ..self.builtin.clone()
         };
         self.option_labels.relabel_options(&mut builtin.options);
-        builtin.into()
+        builtin
+    }
+}
+
+impl ColumnSpec for SelectColumnSpec {
+    fn to_schema(&self) -> schema::Column {
+        self.select_schema().into()
     }
 
     fn column(&self) -> &Column {
@@ -235,7 +260,15 @@ impl ColumnSpec for SelectColumnSpec {
     }
 
     fn cell_state(&self, record: &ErasedRecord<'_>) -> Option<schema::CellState> {
-        editable_cell_state(self.disabled.as_ref(), record)
+        let color = self.color.as_ref().and_then(|color| color.call(record));
+        let state = editable_cell_state(self.disabled.as_ref(), record);
+        if color.is_none() {
+            return state;
+        }
+        Some(schema::CellState {
+            color,
+            ..state.unwrap_or_default()
+        })
     }
 
     fn relationship(&self) -> Option<&RecordOptions> {
@@ -288,7 +321,7 @@ pub async fn label_related_cells<U: PanelUser>(
         }
         let labels: HashMap<String, String> = related
             .reads()
-            .record_options_for(user, options, &values)
+            .record_options_for(Some(user), options, &values)
             .await?
             .into_iter()
             .flatten()
@@ -320,6 +353,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::entries::tests::record;
     use crate::model_column::fixtures::{Post, User};
     use crate::options::fixtures::Status;
 
@@ -356,6 +390,26 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_takes_a_swatch_beside_its_disabled_state() {
+        let state =
+            |column: SelectColumn<Post, Status>| serde_json::to_value(column.spec.cell_state(&record(&Post))).unwrap();
+        let column = || SelectColumn::new(Stage).enum_options();
+        assert_eq!(
+            state(column().color_with(|_: &Post| Some(Color::Info))),
+            json!({ "color": "info" })
+        );
+        assert_eq!(
+            state(
+                column()
+                    .color_with(|_: &Post| Some(Color::Info))
+                    .disabled_with(|_: &Post| true)
+            ),
+            json!({ "color": "info", "disabled": true })
+        );
+        assert_eq!(state(column().color_with(|_: &Post| None)), Value::Null);
+    }
+
+    #[test]
     fn numbers_are_options_as_text() {
         let views = schema(SelectColumn::new(Post::VIEWS).options([(1, "One"), (2, "Two")]));
         assert_eq!(views["options"][0]["value"], json!("1"));
@@ -374,7 +428,11 @@ mod tests {
         let options = author.spec.relationship().expect("the related records");
         assert_eq!(options.title(), "name");
         assert_eq!(options.limit(), OPTIONS_LIMIT);
-        assert_eq!(options.model(), Some(std::any::TypeId::of::<User>()));
+        assert!(
+            options
+                .model()
+                .is_some_and(|model| model == std::any::TypeId::of::<User>())
+        );
         let author = schema(author);
         assert_eq!(author["relationship"], json!({ "titleAttribute": "name" }));
         assert_eq!(author["searchableOptions"], json!(true));

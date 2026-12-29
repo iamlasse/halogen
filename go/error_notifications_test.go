@@ -9,19 +9,21 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
+	"go.laravel.com/inertia"
 	"go.laravel.com/laraveltest"
+	"go.laravel.com/routing"
 	"go.laravel.com/web"
 	"go.laravel.com/webtest"
 
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest"
-	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/langtest"
 	"halogenhq.dev/halogen/internal/localize"
 )
 
 // debug sets APP_DEBUG.
-func preferencesFailing(t *testing.T, failure error, debug bool, configure func(*halogen.Panel[staffer]) *halogen.Panel[staffer]) *webtest.Client {
+func preferencesFailing(t *testing.T, failure error, debug bool, configure func(*halogen.Panel[staffer]) *halogen.Panel[staffer], words ...langtest.Words) *webtest.Client {
 	t.Helper()
 	renderer := halogentest.NewFixtureRenderer()
 	allowed := func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }
@@ -33,7 +35,11 @@ func preferencesFailing(t *testing.T, failure error, debug bool, configure func(
 	if debug {
 		env["APP_DEBUG"] = "true"
 	}
-	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}}, laraveltest.Env(env))
+	translations := langtest.Words{}
+	for _, given := range words {
+		translations = given
+	}
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}, Translations: translations.Files(t)}, laraveltest.Env(env))
 
 	return client.Client.NewBrowser().WithContext(func(ctx context.Context) context.Context { return auth.WithUser(ctx, &staffer{ID: 1}) })
 }
@@ -54,7 +60,7 @@ func TestAFailedSubmitGoesBackWithAToastInThePanelsWordingOfItsStatus(t *testing
 		title     string
 		body      any
 	}{
-		"a missing record":                 {web.Errorf(http.StatusNotFound, "Not Found"), false, asIs, "The record no longer exists, so nothing was saved.", nil},
+		"a missing record":                 {web.Errorf(http.StatusNotFound, "Not Found"), false, asIs, "The record no longer exists, so nothing was saved", nil},
 		"a missing record, worded":         {web.Errorf(http.StatusNotFound, "Not Found"), false, worded, "Gone", "Someone deleted it."},
 		"a server's error":                 {locked, false, asIs, "Something went wrong, so nothing was saved. Try again.", nil},
 		"a server's error, worded":         {locked, false, worded, "Broken", "We're on it."},
@@ -62,6 +68,7 @@ func TestAFailedSubmitGoesBackWithAToastInThePanelsWordingOfItsStatus(t *testing
 		"a conflict, in its own words":     {web.Errorf(http.StatusConflict, "Someone else saved first."), false, worded, "Someone else saved first.", nil},
 	} {
 		page := preferencesFailing(t, test.failure, test.debug, test.configure).
+			WithHeader("X-Request-Id", "edge-1").
 			From("/admin/preferences").
 			PatchJSON("/admin/preferences", map[string]any{"theme": "dark"}).
 			AssertOK().
@@ -71,6 +78,11 @@ func TestAFailedSubmitGoesBackWithAToastInThePanelsWordingOfItsStatus(t *testing
 			page.AssertFlashMissing("toasts.0.body")
 		} else {
 			page.AssertFlash("toasts.0.body", test.body)
+		}
+		if errors.Is(test.failure, locked) {
+			page.AssertFlash("toasts.0.requestId", "edge-1")
+		} else {
+			page.AssertFlashMissing("toasts.0.requestId")
 		}
 		if t.Failed() {
 			t.Fatalf("%s: the toast is wrong", name)
@@ -85,6 +97,26 @@ func TestAPanelWithoutErrorNotificationsAnswersAFailureAsTheFrameworkDoes(t *tes
 		From("/admin/preferences").
 		PatchJSON("/admin/preferences", map[string]any{"theme": "dark"}).
 		AssertStatus(http.StatusInternalServerError)
+}
+
+func TestAnErrorPageShowsTheIDOfARequestThatTheServerFailed(t *testing.T) {
+	renderer := halogentest.NewFixtureRenderer()
+	panel := halogen.NewPanel("admin", func() auth.Ability[staffer] { return func(context.Context, *staffer) error { return nil } }).
+		Renderer(renderer).
+		Routes(func(route *routing.Router) {
+			route.Get("/broken", func(*web.Request) *web.Response { return web.Fail(errors.New("the disk is full")) })
+			route.Get("/panics", func(*web.Request) *web.Response { panic("the disk is full") })
+			route.Get("/gone", func(*web.Request) *web.Response { return web.Abort(http.StatusGone) })
+			route.Get("/late", func(*web.Request) *web.Response {
+				return inertia.Render("Late", inertia.Props{"figures": func(context.Context) (int, error) { return 0, errors.New("the disk is full") }})
+			})
+		})
+	client := laraveltest.New(t, laravel.Options{Packages: []laravel.Package{panel}}, laraveltest.Env(map[string]string{"APP_DEBUG": "false"})).
+		WithHeader("X-Request-Id", "edge-1")
+	for _, path := range []string{"/admin/broken", "/admin/panics", "/admin/late"} {
+		client.Get(path).AssertStatus(http.StatusInternalServerError).AssertProp("requestId", "edge-1")
+	}
+	client.Get("/admin/gone").AssertStatus(http.StatusGone).AssertPropMissing("requestId")
 }
 
 func TestThePanelSharesItsErrorNotifications(t *testing.T) {
@@ -102,13 +134,11 @@ func TestThePanelSharesItsErrorNotifications(t *testing.T) {
 }
 
 func TestAnErrorNotificationReadsInTheLocaleOfTheRequestThatFails(t *testing.T) {
-	catalog := i18n.NewCatalog("app", "broken", "soon").
-		Messages("en", []byte(`{"broken": "Broken", "soon": "We're on it."}`)).
-		Messages("vi", []byte(`{"broken": "Có lỗi", "soon": "Chúng tôi đang xử lý."}`))
+	words := langtest.Words{"Broken": "Có lỗi", "We're on it.": "Chúng tôi đang xử lý."}
 	client := preferencesFailing(t, errors.New("the preferences table is locked"), false, func(panel *halogen.Panel[staffer]) *halogen.Panel[staffer] {
-		return panel.Locales("en", "vi").Translations("vi", []byte(vietnamese)).
-			ErrorNotification(http.StatusInternalServerError, catalog.Label("broken"), catalog.Label("soon"))
-	})
+		return panel.Locales("en", "vi").
+			ErrorNotification(http.StatusInternalServerError, "Broken", "We're on it.")
+	}, words)
 	for locale, want := range map[string][2]string{"en": {"Broken", "We're on it."}, "vi": {"Có lỗi", "Chúng tôi đang xử lý."}} {
 		browser := client.WithCookie(localize.Cookie, locale)
 		browser.Get("/admin/preferences").AssertOK().

@@ -153,6 +153,9 @@
                         "url",
                         "props"
                     ]
+                },
+                "props": {
+                    "$ref": "#/$defs/SceneProps"
                 }
             },
             "required": [
@@ -172,6 +175,9 @@
                     "description": "Each widget's data, by its name, its kind's own.",
                     "type": "object",
                     "tsType": "Record<string, unknown>"
+                },
+                "props": {
+                    "$ref": "#/$defs/SceneProps"
                 }
             },
             "required": [
@@ -197,6 +203,10 @@
                     "$ref": "../../contract/v1/records.schema.json#/$defs/ResourceRecord",
                     "tsType": "ResourceRecord",
                     "description": "The record that the form shows, as the page receives it."
+                },
+                "open": {
+                    "description": "The name of the field whose list the scene opens, such as a select's.",
+                    "type": "string"
                 },
                 "props": {
                     "$ref": "#/$defs/SceneProps"
@@ -311,8 +321,30 @@
                 "toasts"
             ]
         },
+        "PageScene": {
+            "description": "Any page that Halogen renders, by its Inertia component, in its own layout, but the error page, whose layout depends on who sees it. The props that the server sends it are its `props.page`, `url` among them where the page has one. It has no navigation or top bar unless its `panel` gives them.",
+            "type": "object",
+            "properties": {
+                "component": {
+                    "$ref": "../../contract/v1/schema.schema.json#/$defs/PageComponent",
+                    "tsType": "Exclude<PageComponent, 'Halogen/Error'>"
+                },
+                "address": {
+                    "description": "The page's address, `/admin` unless it says.",
+                    "type": "string"
+                },
+                "props": {
+                    "$ref": "#/$defs/SceneProps"
+                }
+            },
+            "required": [
+                "component",
+                "props"
+            ],
+            "additionalProperties": false
+        },
         "PreviewScene": {
-            "description": "A scene outside the corpus, which the element suite and the docs' previews render: a render hook's components, a custom page, an action's modal, the user and tenant menus, a resource's whole page and a notification's toasts.",
+            "description": "A scene outside the corpus, which the element suite and the docs' previews render: a render hook's components, a custom page, an action's modal, the user and tenant menus, a resource's whole page, any other page and a notification's toasts.",
             "oneOf": [
                 {
                     "$ref": "#/$defs/RenderHookScene"
@@ -328,6 +360,9 @@
                 },
                 {
                     "$ref": "#/$defs/ResourcePageScene"
+                },
+                {
+                    "$ref": "#/$defs/PageScene"
                 },
                 {
                     "$ref": "#/$defs/NotificationScene"
@@ -498,9 +533,20 @@
             ]
         },
         "SceneProps": {
-            "description": "The page's props beside a scene's schema, each a prop of the page that holds the scene, with the shape that the page's props give it: the entries' URLs, the labels of the options that a select shows, the errors of a failed save, what the form's actions that run on the server are for the user, and the endpoint that a live field sends the form's state to; for a list, what its query applies over the first page and the page size, the groups of its records, the summaries of its columns, the values of its lazy columns by route key, how many records each tab with a badge keeps, the numbered page that its records are, without its `data`, when they aren't all the records on one page, whether its search engine found more records than the list reads, and the user's saved views of it with whether they may share theirs; for a form that places the user's AI access, its state; and the render hooks' components that the panel shares, which render in the places of the parts that the scene draws.",
+            "description": "The page's props beside a scene's schema, each a prop of the page that holds the scene, with the shape that the page's props give it: the entries' URLs, the URLs of a form's files and of their downloads, the files that its fields open, the labels of the options that a select shows, the errors of a failed save, what the form's actions that run on the server are for the user, and the endpoint that a live field sends the form's state to; for a list, what its query applies over the first page and the page size, what its custom filters keep, the groups of its records, the columns of their board, the summaries of its columns, the values of its lazy columns by route key, how many records each tab with a badge keeps, the numbered page that its records are, without its `data`, when they aren't all the records on one page, whether its search engine found more records than the list reads, and the user's saved views of it with whether they may share theirs; for a form that places the user's AI access, its state; the render hooks' components that the panel shares, which render in the places of the parts that the scene draws; and any other prop of the page that the scene sets.",
             "type": "object",
             "properties": {
+                "page": {
+                    "description": "What the page that holds the scene has over the props that the scene gives it, each as the server sends it, with `panel`'s over the panel's, and the page's `url`.",
+                    "type": "object",
+                    "tsType": "Record<string, unknown>"
+                },
+                "press": {
+                    "description": "The accessible names, in `en`, of the buttons that the scene presses in order once it has drawn, such as `Filters`. The scene shows what the last one opens.",
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1
+                },
                 "aiAccess": {
                     "$ref": "../../contract/v1/pages.schema.json#/$defs/PagesShowProps/allOf/1/properties/aiAccess",
                     "tsType": "AiAccessState",
@@ -510,6 +556,21 @@
                     "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesViewProps/allOf/1/properties/entryUrls",
                     "tsType": "Record<string, string>",
                     "description": "The URLs that the entries link to, by name."
+                },
+                "fileUrls": {
+                    "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesEditProps/allOf/1/properties/fileUrls",
+                    "tsType": "FileUrls",
+                    "description": "The URLs of the files that the record's file fields hold."
+                },
+                "downloadUrls": {
+                    "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesEditProps/allOf/1/properties/downloadUrls",
+                    "tsType": "FileUrls",
+                    "description": "The URLs that download the files of the record's `downloadable` fields."
+                },
+                "fileDetails": {
+                    "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesEditProps/allOf/1/properties/fileDetails",
+                    "tsType": "FileDetailsByPath",
+                    "description": "The files that the record's `openable` fields open over the page."
                 },
                 "optionLabels": {
                     "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesEditProps/allOf/1/properties/optionLabels",
@@ -579,15 +640,42 @@
                         },
                         "tab": {
                             "$ref": "../../contract/v1/query.schema.json#/$defs/TableQuery/properties/tab"
+                        },
+                        "layout": {
+                            "$ref": "../../contract/v1/query.schema.json#/$defs/TableQuery/properties/layout"
+                        },
+                        "limits": {
+                            "$ref": "../../contract/v1/query.schema.json#/$defs/TableQuery/properties/limits"
+                        },
+                        "calendar": {
+                            "$ref": "../../contract/v1/query.schema.json#/$defs/TableQuery/properties/calendar"
+                        },
+                        "date": {
+                            "$ref": "../../contract/v1/query.schema.json#/$defs/TableQuery/properties/date"
                         }
                     },
                     "additionalProperties": false,
                     "tsType": "Partial<TableQuery>"
                 },
+                "filterIndicators": {
+                    "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesIndexProps/allOf/1/properties/filterIndicators",
+                    "tsType": "Record<string, FilterIndicator[]>",
+                    "description": "What the custom filters that the query sets keep, by filter name."
+                },
                 "groups": {
                     "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesIndexProps/allOf/1/properties/groups",
                     "tsType": "RecordGroup[]",
                     "description": "The groups of the page's records, in order."
+                },
+                "boardColumns": {
+                    "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesIndexProps/allOf/1/properties/boardColumns",
+                    "tsType": "BoardColumnRecords[]",
+                    "description": "The columns of the records' board, in order."
+                },
+                "recordParents": {
+                    "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesIndexProps/allOf/1/properties/recordParents",
+                    "tsType": "RecordParents | null",
+                    "description": "The parent of each record that has one, in a table that shows as a tree."
                 },
                 "pageSummaries": {
                     "$ref": "../../contract/v1/pages.schema.json#/$defs/ResourcesIndexProps/allOf/1/properties/pageSummaries",

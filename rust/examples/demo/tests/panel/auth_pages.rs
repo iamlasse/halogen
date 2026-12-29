@@ -9,8 +9,10 @@ use app::admin::profile::{Profile, ProfilePage};
 use app::models::{Role, User};
 use halogen::Status;
 use halogen::events::{EmailChangeRequested, EmailChangeReverted, EmailChanged};
+use halogen::mail::{EmailChangeNotice, EmailChangeVerification};
 use halogen::testing::assert_security_event;
 use halogen::testing::prelude::*;
+use laravel::auth::events::EmailVerified;
 use laravel::auth::{ResetPasswordEmail, VerificationEmail};
 use laravel::http::client::Attachment;
 use laravel::model::create;
@@ -21,9 +23,8 @@ use laravel::testing::{TestRequest, TestResponse};
 use laravel::{event, mail};
 use serde_json::json;
 
-const LINK_SENT: &str = "If an account matches, we've emailed it a link to reset its password.";
-const CHANGE_SENT: &str = "We've emailed a link to new@example.test. Your address changes once you open it.";
-const CHANGE_EXPIRED: &str = "This link is invalid or has expired.";
+const CHANGE_SENT: &str = "Open the link sent to new@example.test to finish the change";
+const CHANGE_EXPIRED: &str = "This link has expired. Change your address again.";
 
 /// The profile's input, in English.
 fn profile() -> FormData<Profile> {
@@ -96,7 +97,7 @@ async fn a_link_that_fails_to_queue_gets_the_answer_of_an_unknown_login(app: App
             .with_cookies_from(&response)
             .await
             .assert_halogen()
-            .assert_notified(Status::Success, LINK_SENT);
+            .assert_not_notified();
     }
     mail.assert_nothing_sent();
     Ok(())
@@ -118,7 +119,7 @@ async fn every_link_request_gets_the_same_answer_and_only_a_known_user_a_link(ap
             .with_cookies_from(&response)
             .await
             .assert_halogen()
-            .assert_notified(Status::Success, LINK_SENT);
+            .assert_not_notified();
     }
 
     let emails = mail.queued::<ResetPasswordEmail>();
@@ -133,6 +134,59 @@ async fn every_link_request_gets_the_same_answer_and_only_a_known_user_a_link(ap
         .equals("token", &emails[0].mailable().token)
         .equals("email", "ada@example.test")
         .equals("isExpired", false);
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_account_mail_is_in_its_readers_language(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let mail = mail::fake();
+    let minh = create!(User::factory().has(User::publications, &forge) { name: "Minh", email: "minh@example.test", locale: "vi" })
+        .await?;
+    let version = app.halogen::<User>().asset_version().await;
+
+    // From a browser in English, whose reader isn't logged in.
+    request_link(&app, &version, "minh@example.test", 1)
+        .await
+        .assert_redirect_to("/admin/forgot-password");
+    mail.assert_queued_where::<ResetPasswordEmail>(|email| {
+        email.subject() == "Đặt lại mật khẩu của bạn"
+            && email.html().is_some_and(|html| html.contains("Bảo lưu mọi quyền."))
+    });
+
+    let input = profile()
+        .set(Profile::name, "Minh")
+        .set(Profile::email, "new@example.test")
+        .set(Profile::current_password, Some("password".to_owned()));
+    app.halogen()
+        .tenant(&forge)
+        .submit::<ProfilePage>(input)
+        .acting_as_past_challenge(&minh)
+        .await
+        .assert_redirect_to("/admin/forge/profile");
+    mail.assert_queued_where::<EmailChangeVerification>(|email| {
+        email.has_to("new@example.test")
+            && email.subject() == "Xác minh địa chỉ email mới của bạn"
+            && email
+                .html()
+                .is_some_and(|html| html.contains("Mở liên kết bên dưới để dùng new@example.test"))
+    });
+    mail.assert_queued_where::<EmailChangeNotice>(|email| {
+        email.has_to("minh@example.test")
+            && email.subject() == "Địa chỉ email của bạn sắp thay đổi"
+            && email
+                .html()
+                .is_some_and(|html| html.contains("Liên kết này hết hạn sau 24 giờ."))
+    });
+
+    let uma =
+        create!(User::factory().has(User::publications, &forge).unverified() { email: "uma@example.test", locale: "vi" })
+            .await?;
+    visit(app.post("/admin/verify-email"), "/admin/verify-email", &version)
+        .acting_as_past_challenge(&uma)
+        .await
+        .assert_redirect_to("/admin/verify-email");
+    mail.assert_queued_where::<VerificationEmail>(|email| email.subject() == "Xác minh địa chỉ email của bạn");
     Ok(())
 }
 
@@ -266,7 +320,7 @@ async fn an_unverified_user_gets_the_prompt_from_every_panel_route(app: Applicat
         "/admin/forge/posts",
         "/admin/forge/posts/create",
         "/admin/forge/profile",
-        "/admin/forge/calendar",
+        "/admin/forge/meetups",
     ] {
         app.get(url)
             .acting_as_past_challenge(&uma)
@@ -335,6 +389,90 @@ async fn a_third_link_in_a_minute_is_throttled(app: Application) -> laravel::Res
         .await
         .assert_redirect_to("/admin");
     mail.assert_queued_times::<VerificationEmail>(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_verification_link_works_for_its_user_address_and_panel_alone(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let mail = mail::fake();
+    let events = event::fake();
+    let version = app.halogen::<User>().asset_version().await;
+    let invitee = || User::factory().has(User::publications, &forge).unverified();
+    let mut uma = create!(invitee() { role: Role::Author }).await?;
+    let bob = create!(invitee() { role: Role::Author }).await?;
+    visit(app.post("/admin/verify-email"), "/admin/verify-email", &version)
+        .acting_as_past_challenge(&uma)
+        .await
+        .assert_redirect_to("/admin/verify-email");
+    let link = mail.queued::<VerificationEmail>()[0].mailable().url.clone();
+    assert!(!link.contains(&uma.email), "{link}");
+
+    // A guest logs in first.
+    app.get(&link).await.assert_redirect_to("/admin/login");
+    let elsewhere = link.replace("/admin/", "/write/");
+    for (user, url) in [
+        (&bob, link.clone()),
+        (&uma, format!("{link}0")),
+        (&uma, elsewhere),
+        (&uma, "/admin/verify-email/verify".to_owned()),
+    ] {
+        let prompt = if url.contains("/write/") {
+            "/write/verify-email"
+        } else {
+            "/admin/verify-email"
+        };
+        app.get(&url)
+            .acting_as_past_challenge(user)
+            .await
+            .assert_redirect_to(prompt);
+    }
+    let address = uma.email.clone();
+    uma.update().email("uma@example.org".to_owned()).await?;
+    app.get(&link)
+        .acting_as_past_challenge(&uma)
+        .await
+        .assert_redirect_to("/admin/verify-email");
+    uma.update().email(address).await?;
+    assert!(User::find_or_fail(uma.id).await?.email_verified_at.is_none());
+    assert!(User::find_or_fail(bob.id).await?.email_verified_at.is_none());
+
+    app.travel(61.minutes());
+    app.get(&link)
+        .acting_as_past_challenge(&uma)
+        .await
+        .assert_redirect_to("/admin/verify-email");
+
+    visit(app.post("/admin/verify-email"), "/admin/verify-email", &version)
+        .acting_as_past_challenge(&uma)
+        .await
+        .assert_redirect_to("/admin/verify-email");
+    let link = mail.queued::<VerificationEmail>()[1].mailable().url.clone();
+    // Again once the address is verified, which changes nothing.
+    for _ in 0..2 {
+        let uma = User::find_or_fail(uma.id).await?;
+        let opened = app.get(&link).acting_as_past_challenge(&uma).follow_redirects().await;
+        opened.assert_ok();
+    }
+    assert!(User::find_or_fail(uma.id).await?.email_verified_at.is_some());
+    events.assert_dispatched_times::<EmailVerified<User>>(1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_seventh_opened_link_in_a_minute_is_throttled(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let uma = User::factory()
+        .has(User::publications, &forge)
+        .unverified()
+        .create()
+        .await?;
+    let open = || app.get("/admin/verify-email/verify").acting_as_past_challenge(&uma);
+
+    for _ in 0..6 {
+        open().await.assert_redirect_to("/admin/verify-email");
+    }
+    open().await.assert_status(429);
     Ok(())
 }
 
@@ -418,9 +556,9 @@ async fn a_new_email_needs_the_current_password_and_waits_for_its_link(app: Appl
             .acting_as_past_challenge(&ada)
     };
 
-    submit("new@example.test", None)
-        .await
-        .assert_invalid(&["current_password"]);
+    for email in ["taken@example.test", "new@example.test"] {
+        submit(email, None).await.assert_invalid(&["current_password"]);
+    }
     submit("new@example.test", Some("wrong"))
         .await
         .assert_invalid(&["current_password"]);
@@ -470,6 +608,32 @@ async fn a_new_email_needs_the_current_password_and_waits_for_its_link(app: Appl
         .await
         .assert_halogen()
         .assert_notified(Status::Danger, CHANGE_EXPIRED);
+    Ok(())
+}
+
+#[laravel::test]
+async fn both_links_of_an_email_change_opened_at_once_leave_the_old_address(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let mail = mail::fake();
+    let ada =
+        create!(User::factory().has(User::publications, &forge) { name: "Ada", email: "ada@example.test" }).await?;
+    let input = profile()
+        .set(Profile::name, "Ada")
+        .set(Profile::email, "stolen@example.test")
+        .set(Profile::current_password, Some("password".to_owned()));
+    app.halogen()
+        .tenant(&forge)
+        .submit::<ProfilePage>(input)
+        .acting_as_past_challenge(&ada)
+        .await
+        .assert_redirect_to("/admin/forge/profile");
+    let verify = mail.email_change_verification_url("stolen@example.test");
+    let revert = mail.email_change_revert_url(&ada);
+    let _ = tokio::join!(
+        async { app.get(verify.as_str()).acting_as_past_challenge(&ada).await },
+        async { app.get(revert.as_str()).await },
+    );
+    assert_eq!(User::find_or_fail(ada.id).await?.email, "ada@example.test");
     Ok(())
 }
 

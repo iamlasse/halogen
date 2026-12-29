@@ -9,6 +9,8 @@ import { english } from '@/test/catalog';
 afterEach(() => {
     cleanup();
     document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
 });
 
 const props = {

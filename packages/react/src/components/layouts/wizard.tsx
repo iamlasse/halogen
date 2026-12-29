@@ -1,20 +1,19 @@
 import type { FormStore, Operation, Step, Wizard } from '@halogenhq/core';
-import { stepper } from '@halogenhq/core/stepper';
 import { announce } from '@ui-sdk/core';
-import { createParts } from '@ui-sdk/react/primitive';
+import { Stepper, StepperItem, StepperList, StepperTrigger } from '@ui-sdk/react/stepper';
 import { CheckIcon } from 'lucide-react';
-import { Fragment, use, useId, useRef, useState, type ReactNode } from 'react';
-import { controlSurface } from '@/components/fields/control-state';
+import { Fragment, use, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { FormActionsBar } from '@/components/form/form-actions-bar';
 import { Icon } from '@/components/icon';
 import { WizardActions } from '@/components/layouts/wizard-actions';
 import { SubmitButton } from '@/components/submit-button';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
+import { useIsBelow } from '@/hooks/use-breakpoint';
 import { useFocusFirstError } from '@/hooks/use-focus-first-error';
 import { useQueryKey } from '@/hooks/use-query-key';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
-
-const parts = createParts(stepper, { root: 'ol', step: 'button' });
 
 type Props = {
     component: Wizard;
@@ -42,10 +41,10 @@ export function WizardLayout(props: Props) {
                     <section
                         key={step.key}
                         aria-labelledby={`${id}-${step.key}`}
-                        className="flex flex-col gap-sections py-sections first:pt-0 last:pb-0"
+                        className="flex flex-col gap-6 py-6 first:pt-0 last:pb-0"
                     >
                         <div>
-                            <h2 id={`${id}-${step.key}`} className="text-section-title">
+                            <h2 id={`${id}-${step.key}`} className="text-base font-medium">
                                 {step.label}
                             </h2>
                             {step.description && (
@@ -64,6 +63,7 @@ export function WizardLayout(props: Props) {
 function SteppedWizard({ component, operation, steps, renderStep, validate, validating, processing }: Props) {
     const t = useTranslator();
     const actions = use(WizardActions);
+    const phone = useIsBelow('sm');
     const keys = steps.map(({ step }) => step.key);
     const start = component.startStep && keys.includes(component.startStep) ? component.startStep : keys[0];
     const queried = useQueryKey('step', keys, { fallback: start });
@@ -78,6 +78,15 @@ function SteppedWizard({ component, operation, steps, renderStep, validate, vali
     const [checked, setChecked] = useState(validating);
     const body = useRef<HTMLDivElement>(null);
     useFocusFirstError(body, checking && validating, steps[index].errors > 0);
+
+    // A step takes its fields with it, and the first and the last one a button of the footer, so the focus that one of
+    // them held goes to the step that opens.
+    const shown = useRef(open);
+    useEffect(() => {
+        if (shown.current === open) return;
+        shown.current = open;
+        if (document.activeElement === document.body) body.current?.focus();
+    }, [open]);
 
     const go = (to: number) => {
         setOpen(keys[to]);
@@ -105,7 +114,26 @@ function SteppedWizard({ component, operation, steps, renderStep, validate, vali
             go(index + 1);
         }
     };
-    const last = index === steps.length - 1;
+    const back = index > 0 && (
+        <Button type="button" variant="outline" onClick={() => go(index - 1)}>
+            {t('forms.wizard.back')}
+        </Button>
+    );
+    const forward =
+        index === steps.length - 1 ? (
+            actions?.submit(component.submitLabel ?? undefined)
+        ) : (
+            // The form's default button, so that Enter in a field goes to the next step rather than saving.
+            <SubmitButton
+                pending={validating}
+                onClick={(event) => {
+                    event.preventDefault();
+                    next();
+                }}
+            >
+                {t('forms.wizard.next')}
+            </SubmitButton>
+        );
 
     return (
         <div className="flex flex-col gap-6">
@@ -116,20 +144,18 @@ function SteppedWizard({ component, operation, steps, renderStep, validate, vali
                 </p>
                 {/* The steps align at their tops, and each connector at the marks' middle, so that a step's errors
                     under its label never move the row. */}
-                <parts.Root
+                <Stepper
+                    linear={false}
+                    loop={false}
                     value={open}
-                    onValueChange={(key: string) => go(keys.indexOf(key))}
-                    className="hidden items-start gap-3 @2xl:flex"
+                    onValueChange={(key) => go(keys.indexOf(key!))}
+                    render={<StepperList className="hidden items-start gap-3 @2xl:flex" />}
                 >
                     {steps.map(({ step, errors }, position) => (
                         <Fragment key={step.key}>
                             {position > 0 && <li aria-hidden="true" className="mt-4 h-px min-w-4 flex-1 bg-border" />}
-                            <li className="min-w-0">
-                                <parts.Step
-                                    value={step.key}
-                                    disabled={position > reached}
-                                    className="flex min-w-0 items-center gap-2 rounded-md text-start focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-default"
-                                >
+                            <StepperItem value={step.key} disabled={position > reached} className="min-w-0">
+                                <StepperTrigger className="flex max-w-full min-w-0 items-center gap-2 rounded-md text-start focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-default">
                                     <StepMark
                                         icon={step.icon}
                                         position={position}
@@ -157,42 +183,41 @@ function SteppedWizard({ component, operation, steps, renderStep, validate, vali
                                             </span>
                                         )}
                                     </span>
-                                </parts.Step>
-                            </li>
+                                </StepperTrigger>
+                            </StepperItem>
                         </Fragment>
                     ))}
-                </parts.Root>
+                </Stepper>
             </nav>
-            <div key={open} ref={body}>
+            <div
+                key={open}
+                ref={body}
+                role="group"
+                aria-label={steps[index].step.label}
+                tabIndex={-1}
+                className="outline-none"
+            >
                 {renderStep(steps[index].step)}
             </div>
-            <div className="flex flex-wrap gap-2">
-                {index > 0 && (
-                    <Button
-                        type="button"
-                        variant="outline"
-                        className={cn('h-control', controlSurface)}
-                        onClick={() => go(index - 1)}
-                    >
-                        {t('forms.wizard.back')}
-                    </Button>
-                )}
-                {last ? (
-                    actions?.submit(component.submitLabel ?? undefined)
-                ) : (
-                    // The form's default button, so that Enter in a field goes to the next step rather than saving.
-                    <SubmitButton
-                        pending={validating}
-                        onClick={(event) => {
-                            event.preventDefault();
-                            next();
-                        }}
-                    >
-                        {t('forms.wizard.next')}
-                    </SubmitButton>
-                )}
-                {actions?.cancel}
-            </div>
+            {actions?.footer === undefined ? (
+                // On a desk the bar would be a card in the form's own.
+                <FormActionsBar sticky={phone}>
+                    {forward}
+                    {back}
+                    {actions?.cancel}
+                </FormActionsBar>
+            ) : (
+                actions.footer &&
+                // The footer is in the same form, so Enter in a field still presses the wizard's button.
+                createPortal(
+                    <>
+                        {actions.cancel}
+                        {back}
+                        {forward}
+                    </>,
+                    actions.footer,
+                )
+            )}
         </div>
     );
 }

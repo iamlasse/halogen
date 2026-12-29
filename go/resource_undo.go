@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"go.laravel.com/auth"
 	"go.laravel.com/cache"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/str"
 	"go.laravel.com/urls"
@@ -27,6 +29,10 @@ type pendingUndo struct {
 	Owner    string
 	Resource string
 	Records  []inverse
+	// Expires is when the toast's Undo ends.
+	Expires time.Time
+	// Origin is the assistant's call that offered it.
+	Origin undoOrigin `json:",omitzero"`
 }
 
 // Version is the record's after the run, so that the undo overwrites no later change.
@@ -59,12 +65,15 @@ func keepUndo(ctx context.Context, key string, changes []FieldChange) error {
 	previous := schema.ResourceRecord{}
 	for _, change := range changes {
 		// Undoing the edit that made a related record keeps the record, as no save deletes one.
-		if input, _ := run.resource.input(change.Field, schema.OperationEdit); editsRelated(input) && string(change.Old) == "null" {
+		input, _ := run.resource.input(change.Field, schema.OperationEdit)
+		if editsRelated(input) && string(change.Old) == "null" {
 			continue
 		}
-		if !bytes.Equal(change.Old, masked) && !bytes.Equal(change.New, masked) {
-			previous[change.Field] = change.Old
+		// A value whose passwords are masked or left out can't go back, since writing it would lose them.
+		if recordsPassword(input) || bytes.Contains(change.Old, masked) || bytes.Contains(change.New, masked) {
+			continue
 		}
+		previous[change.Field] = change.Old
 	}
 	if len(previous) == 0 {
 		return nil
@@ -91,7 +100,7 @@ func keepUndo(ctx context.Context, key string, changes []FieldChange) error {
 
 // An undo of the record's own columns holds though a related record changed since.
 func (r *resource) undoVersion(ctx context.Context, record any, previous schema.ResourceRecord) (schema.RecordVersion, error) {
-	if writesChildren(r.inputs, previous) {
+	if r.writesHashed(previous) {
 		return r.formVersion(ctx, record)
 	}
 
@@ -100,8 +109,27 @@ func (r *resource) undoVersion(ctx context.Context, record any, previous schema.
 
 func (r *resource) checksVersion() bool { return !r.withoutVersionCheck }
 
-func (pg *resourcePages) deletedToast(r *web.Request, key string) error {
-	toast := NewNotification(pg.panel.trans(r, "resources.deleted", nil)).Status(schema.StatusSuccess)
+// recordToast says what a write did to record, whose title it carries.
+func (pg *resourcePages) recordToast(r *web.Request, message string, record any) (*Notification, error) {
+	label := pg.resource.Labels().In(r).ModelLabel
+	toast := NewNotification(str.UpperFirst(pg.panel.trans(r, message, map[string]string{"label": label}))).Status(schema.StatusSuccess)
+	title, err := pg.resource.recordTitle(r, record)
+	if err != nil {
+		return nil, err
+	}
+	if title != "" {
+		toast.Body(title)
+	}
+
+	return toast, nil
+}
+
+func (pg *resourcePages) deletedToast(r *web.Request, key string, record any) error {
+	toast, err := pg.recordToast(r, "resources.notifications.deleted", record)
+	if err != nil {
+		return err
+	}
+
 	return pg.offerUndo(r, toast, []string{key}, true, pg.manager == nil)
 }
 
@@ -156,6 +184,10 @@ func (pg *resourcePages) offerReversal(r *web.Request, toast *Notification, key 
 		}
 		record, err := pg.resource.find(r, key)
 		if err != nil {
+			// The run took the record out of the user's reach, and has succeeded.
+			if web.StatusOf(err) == http.StatusNotFound {
+				return sendOriginal(r, toast)
+			}
 			return err
 		}
 		allowed, err := isAllowed(pg.offers(r, a, record))
@@ -169,7 +201,10 @@ func (pg *resourcePages) offerReversal(r *web.Request, toast *Notification, key 
 		if err != nil {
 			return err
 		}
-		return pg.sendUndo(r, toast, a.Schema.Name, a.Schema.Label, location)
+		if location, err = pg.keepReversal(r, key, a.Schema.Name, location); err != nil {
+			return err
+		}
+		return pg.sendUndo(r, toast, a.Schema.Name, a.Schema.Label, location, offersUntil(r))
 	}
 	return fmt.Errorf("the %s resource has no record action %s to undo the run", pg.resource.Labels().Slug, target.Name())
 }
@@ -181,15 +216,24 @@ func sendOriginal(ctx context.Context, toast *Notification) error {
 	return toast.Send(ctx)
 }
 
-func (pg *resourcePages) sendUndo(r *web.Request, toast *Notification, name, label, location string) error {
+func (pg *resourcePages) sendUndo(r *web.Request, toast *Notification, name, label, location string, expires time.Time) error {
 	if toast == nil {
 		toast = NewNotification(pg.panel.trans(r, "actions.done", nil)).Status(schema.StatusSuccess)
 	}
+	if collected, ok := r.Value(toastsKey{}).(*toasts); ok {
+		collected.undo = &schema.ToolUndo{Action: name, ExpiresAt: expires.UTC().Format(time.RFC3339)}
+	}
+
 	return toast.Persistent().Actions(NewNotificationAction(name).Label(label).RunURL(location).Close()).Send(r)
 }
 
 func (pg *resourcePages) offerUndo(r *web.Request, toast *Notification, keys []string, restore, direct bool) error {
-	if pg.manager != nil {
+	switch {
+	case pg.manager == nil:
+	case pg.manager.nested != nil:
+		// It is bound to the parent record, which the undo's URL names.
+		pg = &resourcePages{panel: pg.panel, resource: pg.resource}
+	default:
 		related, ok := pg.panel.resourceOf(pg.manager.relatedModel())
 		if !ok || related.isNested() {
 			return sendOriginal(r, toast)
@@ -201,7 +245,7 @@ func (pg *resourcePages) offerUndo(r *web.Request, toast *Notification, keys []s
 		return sendOriginal(r, toast)
 	}
 	run, _ := r.Value(undoKey{}).(collectingUndo)
-	pending := pendingUndo{Owner: auth.ID(r), Resource: pg.panel.base(r) + "/" + pg.resource.Labels().Slug}
+	pending := pendingUndo{Owner: auth.ID(r), Resource: pg.undoPlace(r), Expires: offersUntil(r), Origin: undoOriginOf(r)}
 	for _, key := range keys {
 		undo := run.changes[key]
 		if !restore && len(undo.Previous) == 0 {
@@ -251,7 +295,7 @@ func (pg *resourcePages) offerUndo(r *web.Request, toast *Notification, keys []s
 	if err != nil {
 		return err
 	}
-	return pg.sendUndo(r, toast, name, pg.panel.trans(r, label, nil), location)
+	return pg.sendUndo(r, toast, name, pg.panel.trans(r, label, nil), location, pending.Expires)
 }
 
 func (pg *resourcePages) undo(r *web.Request) *web.Response {
@@ -260,14 +304,29 @@ func (pg *resourcePages) undo(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
-	if !ok || pending.Owner != auth.ID(r) || pending.Resource != pg.panel.base(r)+"/"+pg.resource.Labels().Slug {
+	if !ok || pending.Owner != auth.ID(r) || pending.Resource != pg.undoPlace(r) {
 		return web.Abort(http.StatusNotFound)
 	}
-	if err := claimOnce(r, key, undoLifetime); err != nil {
+	if r.Method == http.MethodDelete {
+		if err := claimOnce(r, key, undoLifetime); err != nil {
+			return web.Fail(err)
+		}
+		return web.NoContent()
+	}
+	var answer *web.Response
+	if err := marking(r, pending.Origin, func(context.Context) error {
+		answer = pg.runUndo(r, key, pending)
+		return nil
+	}); err != nil {
 		return web.Fail(err)
 	}
-	if r.Method == http.MethodDelete {
-		return web.NoContent()
+
+	return answer
+}
+
+func (pg *resourcePages) runUndo(r *web.Request, key string, pending pendingUndo) *web.Response {
+	if err := claimOnce(r, key, undoLifetime); err != nil {
+		return web.Fail(err)
 	}
 	ctx, tell := gather(r)
 	defer tell()
@@ -277,12 +336,22 @@ func (pg *resourcePages) undo(r *web.Request) *web.Response {
 		transaction = func(ctx context.Context, write func(ctx context.Context) error) error { return write(ctx) }
 	}
 	var restored, kept, refused int
-	err = transaction(ctx, func(ctx context.Context) error {
+	var last any
+	var written *db.TransactionObserver
+	var marked bool
+	undone := func() schema.UndoneRun { return schema.UndoneRun{Restored: restored, Kept: kept, Refused: refused} }
+	err := transaction(ctx, func(ctx context.Context) error {
+		written, _ = db.ObserveTransaction(ctx)
 		for _, patch := range pending.Records {
-			err := transaction(ctx, func(ctx context.Context) error { return pg.putBack(ctx, patch) })
+			var record any
+			err := transaction(ctx, func(ctx context.Context) (err error) {
+				record, err = pg.putBack(ctx, patch)
+				return err
+			})
 			switch {
 			case err == nil:
 				restored++
+				last = record
 			case errors.As(err, new(*conflictError)):
 				kept++
 			case web.StatusOf(err) >= 400 && web.StatusOf(err) < 500:
@@ -291,16 +360,48 @@ func (pg *resourcePages) undo(r *web.Request) *web.Response {
 				return err
 			}
 		}
-		return nil
+		var err error
+		if marked, err = pg.panel.markUndone(r, ctx, pending.Origin, undone()); err != nil && pg.resource.isStored() {
+			// The store keeps what it put back.
+			r.Report(err)
+			return nil
+		}
+		return err
 	})
 	if err != nil {
+		// The user may try again what left nothing written.
+		if written == nil || !rolledBack(written) {
+			return web.Fail(err)
+		}
+		isKept, failed := giveBack(context.WithoutCancel(ctx), key, pending)
+		if failed != nil {
+			r.Report(failed)
+		}
+		if isKept {
+			err = keptUndoError{err}
+		}
 		return web.Fail(err)
+	}
+	if marked {
+		flashUndone(r, pending.Origin, undone())
 	}
 	title, status := "actions.undo.undone", schema.StatusSuccess
 	if restored == 0 {
 		title, status = "actions.undo.nothing", schema.StatusDanger
 	} else if kept+refused > 0 {
 		status = schema.StatusWarning
+	}
+	if restored == 1 && kept+refused == 0 {
+		message := "actions.undo.change_undone"
+		if len(pending.Records[0].Previous) == 0 {
+			message = "resources.notifications.restored"
+		}
+		toast, err := pg.recordToast(r, message, last)
+		if err != nil {
+			return web.Fail(err)
+		}
+		toast.send(r)
+		return web.Back()
 	}
 	toast := NewNotification(pg.panel.trans(r, title, nil)).Status(status)
 	var lines []string
@@ -323,31 +424,61 @@ func (pg *resourcePages) undo(r *web.Request) *web.Response {
 	return web.Back()
 }
 
-func (pg *resourcePages) putBack(ctx context.Context, patch inverse) error {
+// keptUndoError tells the toast that its Undo may run again.
+type keptUndoError struct{ error }
+
+func (e keptUndoError) Unwrap() error { return e.error }
+
+func (keptUndoError) Header() http.Header { return http.Header{"Halogen-Undo": {"kept"}} }
+
+func rolledBack(transaction *db.TransactionObserver) bool {
+	outcome, done := transaction.Outcome()
+
+	return done && outcome == db.TransactionRolledBack
+}
+
+// giveBack lets the undo that claimed key run again within the time that its toast gave it, and tells whether it may.
+func giveBack(ctx context.Context, key string, pending pendingUndo) (bool, error) {
+	left := pending.Expires.Sub(date.Now(ctx))
+	if left <= 0 {
+		return false, nil
+	}
+	if err := cache.Put(ctx, key, pending, left); err != nil {
+		return false, err
+	}
+	if err := cache.Forget(ctx, key+":claimed"); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+func (pg *resourcePages) putBack(ctx context.Context, patch inverse) (any, error) {
 	record, err := pg.resource.find(ctx, patch.Key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(patch.Previous) == 0 {
 		current, err := pg.resource.lockRecord(ctx, record)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		return pg.resource.restore(ctx, current)
+		return current, pg.resource.restore(ctx, current)
 	}
 	if err := pg.resource.authorize(ctx, schema.RecordAbilityUpdate, record); err != nil {
-		return err
+		return nil, err
 	}
 	// The form takes its own values back, not its columns'.
 	var changed []bind.Input
-	for _, input := range recordInputs(pg.resource.inputs) {
+	for _, input := range recordInputs(pg.resource.resolved.inputs) {
 		if _, ok := patch.Previous[input.Field.Column]; ok {
 			changed = append(changed, input)
 		}
 	}
-	if err := formatStates(changed, patch.Previous); err != nil {
-		return err
+	previous := maps.Clone(patch.Previous)
+	if err := formatStates(changed, previous); err != nil {
+		return nil, err
 	}
 
-	return pg.resource.update(ctx, record, write{kind: writeUndo, values: patch.Previous, version: patch.Version})
+	return record, pg.resource.update(ctx, record, write{kind: writeUndo, values: previous, version: patch.Version})
 }

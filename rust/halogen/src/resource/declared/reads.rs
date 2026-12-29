@@ -1,22 +1,52 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use laravel::pagination::Paginator;
 use serde_json::{Map, Value};
 
 use super::{DeclaredResource, ResourceReads};
 use crate::form::OPTIONS_LIMIT;
+use crate::form::item_passwords::leave_item_passwords_out;
+use crate::macro_support::table_for;
 use crate::resource::engine::aggregates::{Aggregated, Aggregation, aggregate};
-use crate::resource::engine::finders::{find_key, record_links, related_options, tree_node, viewable_records};
-use crate::resource::engine::list::{expansion, index, matching_keys, summaries, tab_counts};
-use crate::resource::engine::options::{can_choose, record_options, record_options_for};
-use crate::resource::{
-    BoxFuture, ErasedRecord, FormRecord, IndexRecords, Narrowing, RecordOptions, TableQuery, ViewedRecords,
+use crate::resource::engine::finders::{
+    find_key, page_links, peek_links, record_links, related_options, tree_takes, viewable_links, viewable_records,
 };
-use crate::schema::{self, props::ColumnSummaries};
-use crate::{PanelUser, Resource};
+use crate::resource::engine::list::{expansion, index, matching_keys, summaries, tab_counts, unread_filters};
+use crate::resource::engine::options::{can_choose, missing_keys, record_options, record_options_for, reported_titles};
+use crate::resource::engine::record_navigation::record_navigation;
+use crate::resource::{
+    BoxFuture, ErasedRecord, IndexRecords, Narrowing, PageReader, RecordAbility, RecordOptions,
+    ResourceAuthorization as _, ResourceSchema as _, Seen, TableQuery, ViewedRecords, changed_values,
+};
+use crate::schema::props::{ColumnSummaries, RecordNavigation};
+use crate::schema::{self, Operation};
+use crate::table::tree::Tree;
+use crate::{PanelUser, RecordLink, Resource};
+
+impl<U: PanelUser> DeclaredResource<'_, U> {
+    // Whether `user` may drag the records of the list's tree.
+    async fn moves_in_tree(&self, user: &U) -> laravel::Result<bool> {
+        if !self.table().has_tree() {
+            return Ok(false);
+        }
+        let table = table_for(self.table(), Some(user)).await?;
+        Ok(table.is_reorderable() && !table.is_read_only() && self.can_reorder(user).await?)
+    }
+
+    // An entry may show a list of the form's, whose items' passwords no page receives.
+    fn hide_item_passwords(&self, record: &mut Value) {
+        if let Value::Object(values) = record {
+            leave_item_passwords_out(self.parts.form.fields(), values);
+        }
+    }
+}
 
 impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
     fn route_key_of<'a>(&'a self, user: &'a U, key: &'a str) -> BoxFuture<'a, Option<String>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(None) });
+        }
         crate::resource::engine::finders::route_key_by_key(self.engine(Some(user)), key)
     }
 
@@ -26,10 +56,23 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         query: TableQuery,
         narrowing: Narrowing,
     ) -> BoxFuture<'a, IndexRecords> {
-        index(self.engine(user), query, narrowing)
+        Box::pin(async move {
+            let narrowing = match user {
+                Some(user) if narrowing.is_of_page() && self.moves_in_tree(user).await? => narrowing.moving_in_tree(),
+                _ => narrowing,
+            };
+            let mut index = index(self.engine(user), query, narrowing).await?;
+            self.add_to_index(user, &mut index).await?;
+            self.link_to_pages(&mut index)?;
+            Ok(index)
+        })
     }
 
-    fn tab_counts<'a>(&'a self, user: Option<&'a U>, tabs: Vec<String>) -> BoxFuture<'a, BTreeMap<String, u64>> {
+    fn tab_counts<'a>(
+        &'a self,
+        user: Option<&'a U>,
+        tabs: Vec<String>,
+    ) -> BoxFuture<'a, Option<BTreeMap<String, u64>>> {
         tab_counts(self.engine(user), tabs)
     }
 
@@ -62,16 +105,48 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         matching_keys(self.engine(Some(user)), query, except, limit)
     }
 
+    fn unread_filters<'a>(&'a self, user: &'a U, query: &'a TableQuery) -> BoxFuture<'a, Vec<String>> {
+        unread_filters(self.engine(Some(user)), query)
+    }
+
+    fn record_navigation<'a>(
+        &'a self,
+        user: Option<&'a U>,
+        key: Value,
+        query: TableQuery,
+        operation: Operation,
+    ) -> BoxFuture<'a, RecordNavigation> {
+        Box::pin(async move {
+            // A policy without `view` opens the View page to whom its `update` allows.
+            let ability = if operation == Operation::View && self.policy()?.declares_view {
+                RecordAbility::View
+            } else {
+                RecordAbility::Update
+            };
+            record_navigation(self.engine(user), key, query, ability).await
+        })
+    }
+
     fn view_record<'a>(
         &'a self,
         user: Option<&'a U>,
         key: &'a str,
         related: &'a [(&'a str, &'a dyn Resource<U>)],
-    ) -> BoxFuture<'a, FormRecord> {
-        if user.is_none() && self.parts.infolist.is_none() {
-            return Box::pin(async { Err(laravel::abort(403)) });
-        }
-        self.typed.view_record(self, user, key, related)
+    ) -> BoxFuture<'a, Seen<PageReader>> {
+        Box::pin(async move {
+            let mut record = self.typed.view_record(self, user, key, related).await?;
+            self.hide_item_passwords(&mut record.record);
+            if let Some(user) = user {
+                self.add_to_record_header(user, &mut record).await?;
+            }
+            // The page shows the infolist, or else the form, which the record's own holds where it has one.
+            let access = match (user, record.infolist.is_some() || record.locked_form.is_some()) {
+                (_, true) => None,
+                (Some(user), false) => Some(self.form_access(user).await?),
+                (None, false) => Some(Arc::new(self.guest_form_access().await?)),
+            };
+            Ok(Seen::page(record, access))
+        })
     }
 
     fn viewed_records<'a>(
@@ -95,7 +170,7 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
             };
             let records = records
                 .into_iter()
-                .map(|record| Ok((self.model.route_key_of(&record)?, record)));
+                .map(|record| Ok((self.record.route_key_of(&record)?, record)));
             Ok(Some(ViewedRecords {
                 records: records.collect::<laravel::Result<_>>()?,
                 is_complete,
@@ -103,8 +178,17 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         })
     }
 
-    fn edit_record<'a>(&'a self, user: &'a U, key: &'a str) -> BoxFuture<'a, FormRecord> {
-        self.typed.edit_record(self, user, key)
+    fn edit_record<'a>(&'a self, user: &'a U, key: &'a str) -> BoxFuture<'a, Seen<PageReader>> {
+        Box::pin(async move {
+            let mut record = self.typed.edit_record(self, user, key).await?;
+            self.hide_item_passwords(&mut record.record);
+            self.add_to_record_header(user, &mut record).await?;
+            let access = match record.locked_form {
+                Some(_) => None,
+                None => Some(self.form_access(user).await?),
+            };
+            Ok(Seen::page(record, access))
+        })
     }
 
     fn lazy_entries<'a>(
@@ -114,18 +198,28 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         section: &'a str,
         related: &'a [(&'a str, &'a dyn Resource<U>)],
     ) -> BoxFuture<'a, schema::EntryStates> {
-        self.typed.lazy_entries(self, user, key, section, related)
+        Box::pin(async move {
+            let mut states = self.typed.lazy_entries(self, user, key, section, related).await?;
+            leave_item_passwords_out(self.parts.form.fields(), &mut states.values);
+            Ok(states)
+        })
     }
 
     fn expansion<'a>(&'a self, user: Option<&'a U>, key: &'a str) -> BoxFuture<'a, Option<schema::EntryStates>> {
-        expansion(self.engine(user), key)
+        Box::pin(async move {
+            let mut states = expansion(self.engine(user), key).await?;
+            if let Some(states) = &mut states {
+                leave_item_passwords_out(self.parts.form.fields(), &mut states.values);
+            }
+            Ok(states)
+        })
     }
 
-    fn record_version(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<Value>> {
+    fn record_version<'a>(&'a self, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, Option<Value>> {
         if self.related_resource().is_some() {
-            return Ok(None);
+            return Box::pin(async { Ok(None) });
         }
-        self.edit_form().current_version(record)
+        Box::pin(async move { self.edit_form().current_version(record).await })
     }
 
     fn page_version<'a>(&'a self, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, Option<Value>> {
@@ -135,11 +229,25 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         Box::pin(async move { self.edit_form().page_version(record).await })
     }
 
+    fn changed_by_fill<'a>(
+        &'a self,
+        record: &'a ErasedRecord<'a>,
+        shown: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let edit = self.edit_form();
+            if !edit.writes.has_fill {
+                return Ok(Vec::new());
+            }
+            Ok(changed_values(shown, &edit.page_record(record).await?))
+        })
+    }
+
     fn record_attributes(&self, record: &ErasedRecord<'_>, names: &[&str]) -> laravel::Result<Map<String, Value>> {
         if self.related_resource().is_some() {
             return Ok(Map::new());
         }
-        let mut attributes = match self.parts.model.json(record)? {
+        let mut attributes = match self.parts.record.json(record)? {
             Value::Object(attributes) => attributes,
             _ => Map::new(),
         };
@@ -148,42 +256,14 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
     }
 
     fn find_key<'a>(&'a self, user: &'a U, column: &'a str, value: Value) -> BoxFuture<'a, Option<Value>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(None) });
+        }
         find_key(self.engine(Some(user)), column, value)
     }
 
     fn existing_keys<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, Vec<String>> {
         self.typed.existing_keys(keys)
-    }
-
-    fn relationship_options<'a>(
-        &'a self,
-        user: &'a U,
-        field: &'a str,
-        related: &'a dyn Resource<U>,
-        search: Option<&'a str>,
-        record: Option<&'a str>,
-    ) -> BoxFuture<'a, Vec<schema::SelectOption>> {
-        Box::pin(async move {
-            self.parts
-                .form
-                .relationship_options(user, field, related, search, record)
-                .await
-        })
-    }
-
-    fn relationship_options_for<'a>(
-        &'a self,
-        user: &'a U,
-        field: &'a str,
-        related: &'a dyn Resource<U>,
-        values: &'a [Value],
-    ) -> BoxFuture<'a, Vec<Option<schema::SelectOption>>> {
-        Box::pin(async move {
-            self.parts
-                .form
-                .relationship_options_for(user, field, related, values)
-                .await
-        })
     }
 
     fn relationship_filter_options(&self, relation: &str) -> Option<RecordOptions> {
@@ -203,20 +283,15 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         self.table().relationship_column_options(column)
     }
 
-    fn dependent_options<'a>(
-        &'a self,
-        field: &'a str,
-        parent: Value,
-    ) -> BoxFuture<'a, Option<Vec<schema::SelectOption>>> {
-        Box::pin(self.parts.form.dependent_options(field, parent))
-    }
-
     fn related_options<'a>(
         &'a self,
         user: &'a U,
         field: &'a str,
         record: Option<&'a str>,
     ) -> BoxFuture<'a, Option<schema::CheckboxListOptions>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(None) });
+        }
         related_options(self.engine(Some(user)), field, record)
     }
 
@@ -225,26 +300,83 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         user: &'a U,
         options: &'a RecordOptions,
     ) -> BoxFuture<'a, Paginator<schema::SelectOption>> {
+        // A store's records are no model's related records, so they are no relationship's options.
+        if self.parts.model.is_none() {
+            let page = Paginator::new(Vec::new(), 0, options.limit(), options.page());
+            return Box::pin(async move { Ok(page) });
+        }
         record_options(self.engine(Some(user)), options)
     }
 
     fn record_options_for<'a>(
         &'a self,
-        user: &'a U,
+        user: Option<&'a U>,
         options: &'a RecordOptions,
         keys: &'a [Value],
     ) -> BoxFuture<'a, Vec<Option<schema::SelectOption>>> {
-        record_options_for(self.engine(Some(user)), options, keys)
+        if self.parts.model.is_none() {
+            return Box::pin(async move { Ok(vec![None; keys.len()]) });
+        }
+        record_options_for(self.engine(user), options, keys)
+    }
+
+    fn reported_titles<'a>(&'a self, user: &'a U, keys: &'a [Value]) -> BoxFuture<'a, Vec<schema::SelectOption>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        reported_titles(self.engine(Some(user)), keys)
+    }
+
+    fn missing_keys<'a>(&'a self, keys: &'a [Value]) -> BoxFuture<'a, Vec<String>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        missing_keys(self.engine(None), keys)
     }
 
     fn can_choose<'a>(&'a self, user: &'a U, options: &'a RecordOptions, keys: &'a [String]) -> BoxFuture<'a, bool> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(false) });
+        }
         can_choose(self.engine(Some(user)), options, keys)
     }
 
     fn record_links<'a>(&'a self, user: &'a U, keys: &'a [Value]) -> BoxFuture<'a, Vec<Option<String>>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async move { Ok(vec![None; keys.len()]) });
+        }
+        record_links::<U>(self.engine(Some(user)), &self.parts.facts, keys)
+    }
+
+    fn viewable_links<'a>(&'a self, user: &'a U, keys: &'a [Value]) -> BoxFuture<'a, Vec<Option<RecordLink>>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async move { Ok(vec![None; keys.len()]) });
+        }
         Box::pin(async move {
             let declares_view = self.policy()?.declares_view;
-            record_links::<U>(self.engine(Some(user)), declares_view, self.parts.facts.is_simple, keys).await
+            let model_label = self.parts.labels.model_label.text();
+            viewable_links::<U>(
+                self.engine(Some(user)),
+                declares_view,
+                &self.parts.facts,
+                model_label,
+                keys,
+            )
+            .await
+        })
+    }
+
+    fn page_links<'a>(&'a self, user: &'a U, keys: &'a [String]) -> BoxFuture<'a, Vec<Option<String>>> {
+        page_links::<U>(self.engine(Some(user)), &self.parts.facts, keys)
+    }
+
+    fn peek_links<'a>(&'a self, user: &'a U, keys: &'a [Value]) -> BoxFuture<'a, Vec<Option<String>>> {
+        if self.parts.model.is_none() || !self.parts.facts.record_pages.view {
+            return Box::pin(async move { Ok(vec![None; keys.len()]) });
+        }
+        Box::pin(async move {
+            let declares_view = self.policy()?.declares_view;
+            peek_links::<U>(self.engine(Some(user)), declares_view, keys).await
         })
     }
 
@@ -253,13 +385,28 @@ impl<U: PanelUser> ResourceReads<U> for DeclaredResource<'_, U> {
         user: &'a U,
         keys: &'a [Value],
     ) -> BoxFuture<'a, Vec<Option<ErasedRecord<'static>>>> {
+        if self.parts.model.is_none() {
+            return Box::pin(async move { Ok(keys.iter().map(|_| None).collect()) });
+        }
         Box::pin(async move {
             let declares_view = self.policy()?.declares_view;
             viewable_records(self.engine(Some(user)), declares_view, keys).await
         })
     }
 
-    fn tree_node<'a>(&'a self, parent: &'a str, key: &'a Value) -> BoxFuture<'a, Option<(String, Value)>> {
-        tree_node(self.engine(None), parent, key)
+    fn tree_takes<'a>(
+        &'a self,
+        parent: &'static str,
+        record: Option<&'a str>,
+        above: &'a Value,
+    ) -> BoxFuture<'a, bool> {
+        if self.parts.model.is_none() {
+            return Box::pin(async { Ok(true) });
+        }
+        let tree = Tree {
+            parent,
+            max_depth: self.table().max_depth_of(parent),
+        };
+        Box::pin(async move { tree_takes(&*self.engine(None), tree, record, above).await })
     }
 }

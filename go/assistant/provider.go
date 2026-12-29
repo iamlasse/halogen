@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -9,10 +10,13 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"go.laravel.com/httpclient"
+
+	"halogenhq.dev/halogen/internal/optional"
 )
 
 // TextProvider runs one step of a model: it sends the step's request to the
@@ -216,25 +220,17 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	for _, part := range read.Content {
 		switch part.Type {
 		case "text":
-			m.Content = append(m.Content, TextPart{Text: deref(part.Text)})
+			m.Content = append(m.Content, TextPart{Text: optional.Value(part.Text)})
 		case "tool_call":
 			m.Content = append(m.Content, ToolCall{ID: part.ID, Name: part.Name, Arguments: part.Arguments})
 		case "tool_result":
-			m.Content = append(m.Content, ToolResult{ID: part.ID, Name: part.Name, Output: deref(part.Output), Failed: part.Failed, Denied: part.Denied})
+			m.Content = append(m.Content, ToolResult{ID: part.ID, Name: part.Name, Output: optional.Value(part.Output), Failed: part.Failed, Denied: part.Denied})
 		default:
 			return fmt.Errorf("a message's part of the type %q, which isn't text, tool_call or tool_result", part.Type)
 		}
 	}
 
 	return nil
-}
-
-func deref(text *string) string {
-	if text == nil {
-		return ""
-	}
-
-	return *text
 }
 
 // text joins a message's text parts.
@@ -479,7 +475,12 @@ func (w wire) failure(err error) error {
 	lost := unreached && !errors.Is(err, context.Canceled)
 	failed := &providerError{provider: w.provider, message: err.Error(), lost: lost}
 	if status, ok := errors.AsType[*httpclient.StatusError](err); ok {
-		failed.status, failed.message = status.Response.Status, errorMessage(status.Response.Body)
+		// The key goes before the body is cut, which could leave a part of it.
+		body := status.Response.Body
+		if w.key != "" {
+			body = bytes.ReplaceAll(body, []byte(w.key), []byte("[redacted]"))
+		}
+		failed.status, failed.message = status.Response.Status, errorMessage(body)
 	}
 	if w.key != "" {
 		failed.message = strings.ReplaceAll(failed.message, w.key, "[redacted]")
@@ -520,8 +521,15 @@ func streamError(message, fallback string) error {
 // errUnended is a stream that stops before the step ends.
 var errUnended = errors.New("the stream ended before the step did")
 
-// withoutKey is a provider as a log or a format shows it: its wire, its base URL
-// and its model, never its key.
+// withoutKey is a provider as a log, a span or a format shows it: its wire, its
+// base URL and its model, never its key, nor a gateway's credentials that the
+// URL's user, query or fragment may hold.
 func withoutKey(wire, baseURL, model string) string {
-	return fmt.Sprintf("%s(%s, %s)", wire, baseURL, model)
+	address, err := url.Parse(baseURL)
+	if err != nil {
+		return fmt.Sprintf("%s(%s)", wire, model)
+	}
+	address.User, address.RawQuery, address.Fragment = nil, "", ""
+
+	return fmt.Sprintf("%s(%s, %s)", wire, address, model)
 }

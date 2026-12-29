@@ -14,9 +14,9 @@ import (
 
 func TestATreeSelectNarrowsTheRecordsItOffersAndAWriteChooses(t *testing.T) {
 	probe, s := bind.NewProbe[section]()
-	bound, err := form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, "name", "parent_id").
-		QueryFunc(func(_ context.Context, query *model.Builder[section], _ *member) *model.Builder[section] {
-			return query.WhereNull("parent_id")
+	bound, err := form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, &s.Parent.Name, &s.Parent.ParentID).
+		QueryFunc(func(_ context.Context, query *model.Builder[section], _ *member) (*model.Builder[section], error) {
+			return query.WhereNull("parent_id"), nil
 		}),
 	).BindForm(probe)
 	if err != nil {
@@ -27,10 +27,18 @@ func TestATreeSelectNarrowsTheRecordsItOffersAndAWriteChooses(t *testing.T) {
 	}
 
 	probe, s = bind.NewProbe[section]()
-	_, err = form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, "name", "parent_id").
-		QueryFunc(func(_ context.Context, query *model.Builder[story], _ *member) *model.Builder[story] { return query }),
+	_, err = form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, &s.Parent.Name, &s.Parent.ParentID).
+		Scope(func(query *model.Builder[story]) *model.Builder[story] { return query }),
 	).BindForm(probe)
 	if err == nil || !strings.Contains(err.Error(), "narrows a query of form_test.story") {
 		t.Errorf("a query of another model binds with %v", err)
+	}
+}
+
+func TestATreeSelectRefusesANilQueryFunc(t *testing.T) {
+	probe, s := bind.NewProbe[section]()
+	_, err := form.New(form.NewTreeSelect(&s.ParentID, &s.Parent, &s.Parent.Name, &s.Parent.ParentID).QueryFunc[section, member](nil)).BindForm(probe)
+	if want := "the parent_id tree select's QueryFunc has a nil function"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("a nil QueryFunc binds with %v", err)
 	}
 }

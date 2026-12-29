@@ -26,31 +26,22 @@ async fn a_moderator_approves_a_comment_they_read_or_marks_it_in_one_click(app: 
         .acting_as_past_challenge(&moderator)
         .await
         .assert_halogen()
-        .equals("resource.table.recordActions.0.buttonGroup", true)
-        .equals("resource.table.recordActions.0.group.0.name", "approve")
-        .equals("resource.table.recordActions.0.group.0.view", "iconButton")
-        .equals("resource.table.recordActions.0.group.0.tooltip", "Show on the website")
-        .equals("resource.table.recordActions.0.group.0.requiresConfirmation", false)
-        .equals("resource.table.recordActions.0.group.0.keyBindings", "a")
-        .equals(
-            "resource.table.recordActions.0.group.0.modalSubmitActionLabel",
-            "Approve",
-        )
-        .equals("resource.table.recordActions.0.group.0.modalIconColor", "success")
-        .equals("resource.table.recordActions.0.group.0.recordModal", true)
-        .equals(
-            "resource.table.recordActions.0.group.0.modalContent.components.0.name",
-            "body",
-        )
+        .equals("resource.table.recordActions.0.name", "approve")
+        .equals("resource.table.recordActions.0.tooltip", "Show on the website")
+        .equals("resource.table.recordActions.0.requiresConfirmation", false)
+        .equals("resource.table.recordActions.0.keyBindings", "a")
+        .equals("resource.table.recordActions.0.modalSubmitActionLabel", "Approve")
+        .equals("resource.table.recordActions.0.modalIconColor", "success")
+        .equals("resource.table.recordActions.0.recordModal", true)
+        .equals("resource.table.recordActions.0.modalContent.components.0.name", "body")
         .assert_action_has_label::<MarkAsSpam>("Mark as spam")
         .assert_action_has_color::<MarkAsSpam>(Color::Warning)
-        .equals("resource.table.recordActions.0.group.1.view", "iconButton")
         .equals(
-            "resource.table.recordActions.0.group.1.tooltip",
+            "resource.table.recordActions.1.tooltip",
             "Hide from the website as spam",
         )
-        .equals("resource.table.recordActions.1.group.0.name", "edit")
-        .equals("resource.table.recordActions.1.group.1.name", "delete")
+        .equals("resource.table.recordActions.2.group.0.name", "edit")
+        .equals("resource.table.recordActions.2.group.1.name", "delete")
         .assert_record_action_visible::<Approve>(kind.id)
         .assert_record_action_visible::<MarkAsSpam>(kind.id);
 
@@ -73,7 +64,7 @@ async fn a_moderator_approves_a_comment_they_read_or_marks_it_in_one_click(app: 
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Comment approved.");
+        .assert_notified(Status::Success, "Comment approved");
     app.halogen()
         .tenant(&forge)
         .call_action::<CommentResource, MarkAsSpam>(rude.id, ())
@@ -82,7 +73,7 @@ async fn a_moderator_approves_a_comment_they_read_or_marks_it_in_one_click(app: 
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Comment marked as spam.");
+        .assert_notified(Status::Success, "Comment marked as spam");
     assert_eq!(Comment::find_or_fail(kind.id).await?.status, CommentStatus::Approved);
     assert_eq!(Comment::find_or_fail(rude.id).await?.status, CommentStatus::Spam);
 
@@ -182,7 +173,7 @@ async fn others_see_mark_as_spam_disabled_with_the_reason(app: Application) -> l
             .assert_record_action_hidden::<Approve>(comment.id)
             .assert_record_action_disabled::<MarkAsSpam>(
                 comment.id,
-                Some("Only moderators and editors moderate comments."),
+                Some("Only moderators and editors moderate comments"),
             );
         app.halogen()
             .tenant(&forge)
@@ -247,7 +238,7 @@ async fn the_bulk_group_moderates_the_selection(app: Application) -> laravel::Re
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Success, "Deleted 2.");
+        .assert_notified(Status::Success, "Deleted 2");
     for id in [second, third] {
         assert!(
             Comment::find_or_fail(id).await?.deleted_at.is_some(),
@@ -314,7 +305,7 @@ async fn the_row_shows_a_moderation_at_once_unless_the_run_is_refused(app: Appli
         .await;
     let page = queue.assert_halogen();
     let moderation = page
-        .prop("resource.table.recordActions.0.group")
+        .prop("resource.table.recordActions")
         .expect("the queue's moderation actions")
         .clone();
     assert_eq!(moderation[0]["optimistic"], json!({ "status": "approved" }));
@@ -347,7 +338,7 @@ async fn the_row_shows_a_moderation_at_once_unless_the_run_is_refused(app: Appli
         .follow_redirects()
         .await
         .assert_halogen()
-        .assert_notified(Status::Danger, "The comment changed since you opened it.");
+        .assert_notified(Status::Danger, "The comment has changed. Reload and try again.");
     assert_eq!(Comment::find_or_fail(comment.id).await?.status, CommentStatus::Spam);
 
     // A moderator moved to another desk while the queue was open is refused, and the page shows the

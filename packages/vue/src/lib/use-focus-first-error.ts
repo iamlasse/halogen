@@ -1,3 +1,4 @@
+import { focusError } from '@halogenhq/core/form-control';
 import { toValue, watch, type MaybeRefOrGetter } from 'vue';
 
 // Moves the focus to the first invalid control, in the order that the page shows them, once a request that checks the
@@ -11,12 +12,8 @@ export function useFocusFirstError(
         () => toValue(pending),
         (isPending, wasPending) => {
             if (isPending || !wasPending || !toValue(failed)) return;
-            // A field marks its control, or with a group such as a radio's, each of its controls, `aria-invalid`. A
-            // hidden or disabled one doesn't take the focus, so the next is tried.
-            for (const control of toValue(container)?.querySelectorAll<HTMLElement>('[aria-invalid="true"]') ?? []) {
-                control.focus();
-                if (document.activeElement === control) return;
-            }
+            const element = toValue(container);
+            if (element) focusError(element);
         },
         { flush: 'post' },
     );

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatDate } from './formatted-date';
+import { formatDate, formatDay } from './formatted-date';
 
 describe('formatDate', () => {
     it('writes a date in the locale it is given, whatever the browser’s', () => {
@@ -24,6 +24,31 @@ describe('formatDate', () => {
         expect(formatDate('2026-03-01T12:00:00Z', { format: 'since', now })?.text).toBe(
             new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-3, 'day'),
         );
+    });
+
+    it('counts a wall time from the offset that its zone has then, across a daylight saving change', () => {
+        const now = Date.parse('2026-04-07T08:00:00Z');
+        const since = (value: string) =>
+            formatDate(value, { format: 'since', locale: 'en', timeZone: 'America/New_York', now })?.text;
+        expect(since('2026-03-08T03:30:00')).toBe('Mar 8');
+        expect(since('2026-03-08T04:30:00')).toBe('4 weeks ago');
+    });
+
+    it('shows the day of a moment more than 30 days away, with its year when it isn’t this one', () => {
+        const now = Date.parse('2026-12-26T12:00:00Z');
+        const since = (value: string) =>
+            formatDate(value, { format: 'since', locale: 'en', timeZone: 'Asia/Ho_Chi_Minh', now })?.text;
+        expect(since('2026-11-26T12:00:00Z')).toBe('4 weeks ago');
+        expect(since('2026-11-26T11:59:59Z')).toBe('Nov 26');
+        expect(since('2026-11-11T20:00:00Z'), 'on the panel’s day').toBe('Nov 12');
+        expect(since('2026-11-11')).toBe('Nov 11');
+        expect(since('2026-11-11T23:30:00')).toBe('Nov 11');
+        expect(since('2025-12-01T12:00:00Z')).toBe('Dec 1, 2025');
+        expect(since('2027-01-25T12:00:00Z')).toBe('in 4 weeks');
+        expect(since('2027-03-01T12:00:00Z')).toBe('Mar 1, 2027');
+        expect(
+            formatDate('2026-11-11T20:00:00Z', { format: 'since', locale: 'vi', timeZone: 'UTC', now }),
+        ).toMatchObject({ text: '11 thg 11', machine: '2026-11-11T20:00:00.000Z' });
     });
 
     it('shows a moment in the time zone it is given, whatever the browser’s', () => {
@@ -86,5 +111,22 @@ describe('formatDate', () => {
 
     it('formats nothing that isn’t a date', () => {
         expect(formatDate('soon', { format: 'dateTime' })).toBeNull();
+    });
+});
+
+describe('formatDay', () => {
+    const zone = { locale: 'en', timeZone: 'Asia/Ho_Chi_Minh', now: Date.parse('2026-06-01T00:00:00Z') };
+
+    it('writes the year only when it is another one, on the day that the zone or the value names', () => {
+        expect(formatDay('2026-12-13T20:00:00Z', zone)?.text).toBe('Dec 14');
+        expect(formatDay('2026-12-13', zone)?.text).toBe('Dec 13');
+        expect(formatDay('2026-12-13T23:30:00', zone)?.text).toBe('Dec 13');
+        expect(formatDay('2027-01-02', zone)?.text).toBe('Jan 2, 2027');
+        expect(formatDay('2026-12-31T20:00:00Z', zone)?.text).toBe('Jan 1, 2027');
+    });
+
+    it('has none for a time of day', () => {
+        expect(formatDay('18:30:00', zone)).toBeNull();
+        expect(formatDay('soon', zone)).toBeNull();
     });
 });

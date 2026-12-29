@@ -2,6 +2,7 @@ import type { FormDataConvertible } from '@inertiajs/core';
 import type { Width } from './contract.gen';
 
 // A plugin's field takes the props of a built-in one.
+/** @internal */
 export type FieldProps<C> = {
     component: C;
     value: FormDataConvertible;
@@ -24,10 +25,15 @@ export type LayoutProps<Node = unknown> = {
     description?: string | Node;
     breadcrumbs?: BreadcrumbItem[];
     actions?: Node;
+    // Whether a phone keeps the actions in a bar at the bottom of its window rather than beside the title.
+    docksActions?: boolean;
     headerFilters?: Node;
     maxContentWidth?: Width | null;
+    // The width of the form that the page is, which its header shares.
+    formWidth?: Width;
 };
 
 // Inertia keeps a once prop, such as a resource page's `resource`, from the visit that sent it, so the page has it
 // though a later visit leaves it out.
+/** @internal */
 export type WithOnceProps<P, K extends keyof P> = P & { [Key in K]-?: NonNullable<P[Key]> };

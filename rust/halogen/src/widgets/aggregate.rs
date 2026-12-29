@@ -1,19 +1,23 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use laravel::db::{AssertSqlSafe, Builder, Decode, Driver, Expr, Row, col};
+use laravel::db::{AssertSqlSafe, Builder, Condition, Decode, Driver, Expr, Row, col};
 use laravel::model::Model;
 use laravel::numeric::Decimal;
-use laravel::time::{Timestamp, ToSpan, Weekday, civil, tz::TimeZone};
+use laravel::time::tz::{Offset, TimeZone};
+use laravel::time::{Span, Timestamp, ToSpan, Weekday, ZonedDateTime, civil};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::Stat;
-use crate::HasOptions;
+use super::stats::{ListLink, ListUrl};
+use super::{Context, Stat, Widget};
 use crate::form::to_wire;
-use crate::i18n::Label;
+use crate::i18n::{self, Label};
 use crate::model_column::{DateTime, HasKey, HasQuery, KeyOf, ModelColumn, Text};
+use crate::resource::ModelQuery;
 use crate::resource::{BoxFuture, Labels};
-use crate::schema::{Interval, StatComparison};
+use crate::schema::{Interval, StatComparison, StatRange};
+use crate::{HasOptions, ModelResource};
 
 /// A column type that a [`Stat`], a [`Trend`] or a [`Partition`] can add up, average, or take the
 /// smallest or largest value of: an integer, a float or a `Decimal`, or an `Option` of one.
@@ -48,6 +52,7 @@ impl<T: Summable> Summable for Option<T> {
 /// The kind of number an aggregate's value is, which says how the database's value is read and
 /// how the browser receives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Number {
     /// A whole number, read exactly whatever its size, and sent as a number, or as text past what
     /// a JavaScript number holds exactly (D1).
@@ -75,6 +80,7 @@ impl Number {
 
 /// What an aggregate computes over the rows of a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Function {
     /// How many rows there are.
     Count,
@@ -90,6 +96,7 @@ pub enum Function {
 
 /// An aggregate of a model's column, which [`Aggregates`] runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Aggregate {
     /// What it computes.
     pub function: Function,
@@ -122,7 +129,7 @@ impl Aggregate {
         }
     }
 
-    fn of<M, C>(function: Function, column: C) -> Self
+    pub(crate) fn of<M, C>(function: Function, column: C) -> Self
     where
         C: ModelColumn<M>,
         C::Value: Summable,
@@ -146,8 +153,9 @@ impl Aggregate {
 
 /// The rows of a [`Trend`]'s bucket, as [`Aggregates::trend`] reads them.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TrendRow {
-    /// The bucket's first moment, in UTC.
+    /// The bucket's start on the reader's clock.
     pub start: civil::DateTime,
     /// The aggregate's value over the bucket's rows.
     pub value: f64,
@@ -162,6 +170,7 @@ pub struct TrendRow {
 /// The related model's column that labels a [`Partition`]'s groups, as
 /// [`Aggregates::partition`] joins it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PartitionLabels {
     /// The related model's table.
     pub table: &'static str,
@@ -174,13 +183,64 @@ pub struct PartitionLabels {
 /// The dates that an aggregate's rows fall within: their `date` column is at `from` or later, and
 /// before `to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Within {
     /// The date column.
     pub date: &'static str,
     /// The first moment.
-    pub from: Timestamp,
+    pub from: Moment,
     /// The moment after the last, which no row reaches.
-    pub to: Timestamp,
+    pub to: Moment,
+}
+
+/// A moment as a date column holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Moment {
+    /// In a timestamp column.
+    Timestamp(Timestamp),
+    /// In a date and time column, by the clock of the panel's time zone.
+    DateTime(civil::DateTime),
+    /// In a date column, the first day of the panel's time zone that starts no earlier.
+    Date(civil::Date),
+}
+
+/// How a date column holds a moment, which [`Moment::of`] gives by the column's type.
+pub(crate) type Held = fn(&ZonedDateTime) -> laravel::Result<Moment>;
+
+impl Moment {
+    pub(crate) fn of<D: DateTime>(at: &ZonedDateTime) -> laravel::Result<Self> {
+        Ok(match (D::WITHOUT_TIME, D::WITHOUT_TIMEZONE) {
+            (true, _) if at.start_of_day()? == *at => Self::Date(at.date()),
+            (true, _) => Self::Date(at.date().tomorrow()?),
+            (false, true) => Self::DateTime(at.datetime()),
+            (false, false) => Self::Timestamp(at.timestamp()),
+        })
+    }
+}
+
+/// The buckets that a [`Trend`] reads its rows by.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Buckets {
+    /// The rows of the trend's range.
+    pub within: Within,
+    /// How long each bucket spans, never [`Interval::Week`], whose buckets Halogen adds up from their
+    /// days.
+    pub interval: Interval,
+    /// The stretches of the range, in their order, by whose offset from UTC the date column is
+    /// bucketed. There is none for a column without a time zone, whose value is on the reader's clock.
+    pub stretches: Vec<Stretch>,
+}
+
+/// A stretch of a trend's range over which the reader's clock keeps its offset from UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stretch {
+    /// The moment after its last.
+    pub until: Timestamp,
+    /// How many seconds the clock is ahead of UTC.
+    pub offset: i32,
 }
 
 /// A model whose queries Halogen's stats, trends and partitions aggregate. Every
@@ -199,27 +259,21 @@ pub trait Aggregates: HasQuery {
     /// number, or `null` when there is no row to add up.
     fn aggregate(query: Self::Query, aggregate: Aggregate, within: Option<Within>) -> BoxFuture<'static, Value>;
 
-    /// The value of `aggregate` over `query`'s rows whose `date` column is at `from` or later and
-    /// before `to`, per bucket of `interval`: each bucket that has a row, by its first moment in
-    /// UTC. `interval` is never [`Interval::Week`], whose buckets Halogen adds up from their days.
-    fn trend(
-        query: Self::Query,
-        aggregate: Aggregate,
-        date: &'static str,
-        interval: Interval,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> BoxFuture<'static, Vec<TrendRow>>;
+    /// The value of `aggregate` over `query`'s rows per bucket of `buckets`: each bucket that has a
+    /// row, by its start on the reader's clock.
+    fn trend(query: Self::Query, aggregate: Aggregate, buckets: Buckets) -> BoxFuture<'static, Vec<TrendRow>>;
 
     /// The value of `aggregate` over `query`'s rows per value of their `column`, a key of the related
-    /// model that `labels` names, as one `GROUP BY` that joins the related model: each group's label
-    /// and value, in the order of the labels. A row without a related record is left out.
+    /// model that `labels` names, as one `GROUP BY` that joins the related model: each group's key,
+    /// which `key` reads, its label and its value, in the order of the labels. A row without a related
+    /// record is left out.
     fn partition(
         query: Self::Query,
         aggregate: Aggregate,
         column: &'static str,
+        key: fn(&Row, usize) -> laravel::Result<Value>,
         labels: PartitionLabels,
-    ) -> BoxFuture<'static, Vec<(String, f64)>>;
+    ) -> BoxFuture<'static, Vec<(Value, String, f64)>>;
 
     /// The value of `aggregate` over `query`'s rows per value of their `column`, as one `GROUP BY`:
     /// each value that the rows hold, as a `K` that reads `null` (an `Option`), in no order.
@@ -232,6 +286,7 @@ pub trait Aggregates: HasQuery {
 
 /// The rows that hold one value of a column, as [`Aggregates::group`] reads them.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GroupRow<K> {
     /// The column's value.
     pub key: K,
@@ -279,72 +334,18 @@ impl<M: Model> Aggregates for M {
         aggregate_rows(table, dated(table, query, within), aggregate)
     }
 
-    fn trend(
-        query: Builder<M>,
-        aggregate: Aggregate,
-        date: &'static str,
-        interval: Interval,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> BoxFuture<'static, Vec<TrendRow>> {
-        let meta = M::META;
-        let (table, connection) = (meta.table, meta.connection);
-        let date_column = date;
-        let date = col(format!("{table}.{date}"));
-        let exact = is_exact_average(aggregate);
-        let (value, count) = measured(table, aggregate);
+    fn trend(query: Builder<M>, aggregate: Aggregate, buckets: Buckets) -> BoxFuture<'static, Vec<TrendRow>> {
+        let (table, connection) = (M::META.table, M::META.connection);
         Box::pin(async move {
-            let driver = match connection {
-                Some(name) => laravel::db::connection(name)?,
-                None => laravel::db::default_connection()?,
-            }
-            .driver();
-            let time = [
-                time_part(driver, table, date_column, "hour"),
-                time_part(driver, table, date_column, "minute"),
-            ];
-            // From the first bucket's start up to, and without, the end of the last, in UTC as
-            // Laravel stores times and its connections compare them, so that an index on the column
-            // finds the rows: the functions read only the buckets.
-            let query = query
-                .unordered()
-                .filter(date.clone().ge(from))
-                .filter(date.clone().lt(to))
-                .select_column(date.clone());
-            let rows = match aggregate.number {
-                Number::Float => buckets::<f64>(query, interval, time, date, value, count)
-                    .await?
-                    .into_iter()
-                    .map(|(start, value, count)| TrendRow {
-                        start,
-                        value: value.unwrap_or_default(),
-                        count: count as f64,
-                        sum: None,
-                    })
-                    .collect(),
-                Number::Integer | Number::Decimal => buckets::<Decimal>(query, interval, time, date, value, count)
-                    .await?
-                    .into_iter()
-                    .map(|(start, value, count)| {
-                        if exact {
-                            TrendRow {
-                                start,
-                                value: to_f64(decimal_average(value.clone(), count)),
-                                count: count as f64,
-                                sum: Some(value.unwrap_or_default()),
-                            }
-                        } else {
-                            TrendRow {
-                                start,
-                                value: to_f64(value),
-                                count: count as f64,
-                                sum: None,
-                            }
-                        }
-                    })
-                    .collect(),
+            let trended = Trended {
+                table,
+                aggregate,
+                buckets,
+                driver: driver_of(connection)?,
             };
-            Ok(rows)
+            let query = query.unordered().filter(trended.within()).select_column(trended.date());
+            let rows = trended.select(query, None).into_query().select().await?;
+            rows.iter().map(|row| trended.row(row, 0)).collect()
         })
     }
 
@@ -352,40 +353,38 @@ impl<M: Model> Aggregates for M {
         query: Builder<M>,
         aggregate: Aggregate,
         column: &'static str,
+        key: fn(&Row, usize) -> laravel::Result<Value>,
         labels: PartitionLabels,
-    ) -> BoxFuture<'static, Vec<(String, f64)>> {
+    ) -> BoxFuture<'static, Vec<(Value, String, f64)>> {
         let table = M::META.table;
-        let key = col(format!("{table}.{column}"));
+        let held = col(format!("{table}.{column}"));
         let label = col(format!("{}.{}", labels.table, labels.column));
         let related = col(format!("{}.{}", labels.table, labels.key));
-        let exact = is_exact_average(aggregate);
         let (value, count) = measured(table, aggregate);
         Box::pin(async move {
-            let query = query
+            let rows = query
                 .unordered()
-                .select_column(key.clone())
-                .join(labels.table, related.eq(key.clone()))
-                .group_by([key, label.clone()])
-                .order_by(label.clone().asc());
-            let groups = match aggregate.number {
-                Number::Float => groups::<f64>(query, label, value, count)
-                    .await?
-                    .into_iter()
-                    .map(|(label, value, _)| (label, value.unwrap_or_default()))
-                    .collect(),
-                Number::Integer | Number::Decimal => groups::<Decimal>(query, label, value, count)
-                    .await?
-                    .into_iter()
-                    .map(|(label, value, count)| {
-                        if exact {
-                            (label, to_f64(decimal_average(value, count)))
-                        } else {
-                            (label, to_f64(value))
-                        }
-                    })
-                    .collect(),
-            };
-            Ok(groups)
+                .select_column(held.clone())
+                .join(labels.table, related.eq(held.clone()))
+                .select((
+                    held.clone().alias("key"),
+                    label.clone().alias("label"),
+                    value.alias("aggregate"),
+                    count.alias("rows"),
+                ))
+                .group_by([held, label.clone()])
+                .order_by(label.asc())
+                .into_query()
+                .select()
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    let label = row.try_get::<Option<String>>(1)?.unwrap_or_default();
+                    let count = row.try_get::<Option<i64>>(3)?.unwrap_or_default();
+                    let (value, _) = read_measure(row, 2, aggregate, count)?;
+                    Ok((key(row, 0)?, label, value))
+                })
+                .collect()
         })
     }
 
@@ -422,7 +421,6 @@ pub(crate) fn grouped<M: Model, K: Send + 'static>(
     let table = M::META.table;
     let column = col(format!("{table}.{column}"));
     let (value, count) = measured(table, aggregate);
-    let exact = is_exact_average(aggregate);
     Box::pin(async move {
         let rows = query
             .unordered()
@@ -439,17 +437,7 @@ pub(crate) fn grouped<M: Model, K: Send + 'static>(
         rows.iter()
             .map(|row| {
                 let count = row.try_get::<Option<i64>>(2)?.unwrap_or_default();
-                let (value, sum) = match aggregate.number {
-                    Number::Float => (row.try_get::<Option<f64>>(1)?.unwrap_or_default(), None),
-                    Number::Integer | Number::Decimal => {
-                        let value = row.try_get::<Option<Decimal>>(1)?;
-                        if exact {
-                            (to_f64(decimal_average(value.clone(), count)), value)
-                        } else {
-                            (to_f64(value), None)
-                        }
-                    }
-                };
+                let (value, sum) = read_measure(row, 1, aggregate, count)?;
                 Ok(GroupRow {
                     key: key(row, 0)?,
                     value,
@@ -462,11 +450,25 @@ pub(crate) fn grouped<M: Model, K: Send + 'static>(
 }
 
 fn dated<Q>(table: &str, query: Builder<Q>, within: Option<Within>) -> Builder<Q> {
-    let Some(Within { date, from, to }) = within else {
-        return query;
-    };
+    match within {
+        Some(within) => query.filter(falls(table, within)),
+        None => query,
+    }
+}
+
+fn falls(table: &str, Within { date, from, to }: Within) -> Condition {
     let date = col(format!("{table}.{date}"));
-    query.filter(date.clone().ge(from)).filter(date.lt(to))
+    let since = match from {
+        Moment::Timestamp(from) => date.clone().ge(from),
+        Moment::DateTime(from) => date.clone().ge(from),
+        Moment::Date(from) => date.clone().ge(from),
+    };
+    let before = match to {
+        Moment::Timestamp(to) => date.lt(to),
+        Moment::DateTime(to) => date.lt(to),
+        Moment::Date(to) => date.lt(to),
+    };
+    since & before
 }
 
 // laravel-rust's `avg` casts to a float, which holds about 15 significant digits of an amount.
@@ -515,132 +517,238 @@ fn aggregate_rows<Q: 'static>(table: &str, query: Builder<Q>, aggregate: Aggrega
 }
 
 // `Expr` reads a date's calendar parts alone, so the driver's own function reads a time's.
-fn time_part(driver: Driver, table: &str, column: &str, part: &str) -> Expr {
-    let sql = match driver {
-        Driver::Postgres => format!("extract({part} from \"{table}\".\"{column}\")::integer"),
-        Driver::MySql | Driver::MariaDb => format!("{part}(`{table}`.`{column}`)"),
-        Driver::Sqlite => {
-            let format = if part == "hour" { "%H" } else { "%M" };
-            format!("cast(strftime('{format}', \"{table}\".\"{column}\") as integer)")
+fn hour(driver: Driver, at: Expr) -> Expr {
+    laravel::db::expr(match driver {
+        Driver::Postgres => laravel::db::raw!("extract(hour from {at})::integer"),
+        Driver::MySql | Driver::MariaDb => laravel::db::raw!("hour({at})"),
+        Driver::Sqlite => laravel::db::raw!("cast(strftime('%H', {at}) as integer)"),
+    })
+}
+
+fn minute(driver: Driver, at: Expr) -> Expr {
+    laravel::db::expr(match driver {
+        Driver::Postgres => laravel::db::raw!("extract(minute from {at})::integer"),
+        Driver::MySql | Driver::MariaDb => laravel::db::raw!("minute({at})"),
+        Driver::Sqlite => laravel::db::raw!("cast(strftime('%M', {at}) as integer)"),
+    })
+}
+
+// What `date` shows on the clock that `stretches` describe. An offset for each stretch reads alike on every engine, where
+// SQLite knows no zone by its name and MySQL only those that its server has loaded.
+fn on_clock(driver: Driver, date: Expr, stretches: &[Stretch]) -> Expr {
+    let Some((last, earlier)) = stretches.split_last() else {
+        return date;
+    };
+    let seconds = |stretch: &Stretch| {
+        let offset = stretch.offset;
+        let sql = match driver {
+            Driver::Postgres => format!("interval '{offset} seconds'"),
+            Driver::MySql | Driver::MariaDb => offset.to_string(),
+            Driver::Sqlite => format!("'{offset} seconds'"),
+        };
+        laravel::db::expr(laravel::db::raw!(AssertSqlSafe(sql)))
+    };
+    let offset = earlier.iter().rev().fold(seconds(last), |later, stretch| {
+        let (date, until, offset) = (date.clone(), stretch.until, seconds(stretch));
+        laravel::db::expr(laravel::db::raw!(
+            "case when {date} < {until} then {offset} else {later} end"
+        ))
+    });
+    laravel::db::expr(match driver {
+        Driver::Postgres => laravel::db::raw!("({date} + {offset})"),
+        Driver::MySql | Driver::MariaDb => laravel::db::raw!("({date} + interval ({offset}) second)"),
+        Driver::Sqlite => laravel::db::raw!("datetime({date}, {offset})"),
+    })
+}
+
+fn driver_of(connection: Option<&'static str>) -> laravel::Result<Driver> {
+    Ok(match connection {
+        Some(name) => laravel::db::connection(name)?,
+        None => laravel::db::default_connection()?,
+    }
+    .driver())
+}
+
+// An aggregate of a table's rows per bucket of their date column, as a trend's queries select it.
+struct Trended {
+    table: &'static str,
+    aggregate: Aggregate,
+    buckets: Buckets,
+    driver: Driver,
+}
+
+impl Trended {
+    fn date(&self) -> Expr {
+        col(format!("{}.{}", self.table, self.buckets.within.date))
+    }
+
+    fn within(&self) -> Condition {
+        falls(self.table, self.buckets.within)
+    }
+
+    // What the rows of a bucket share, which `row` reads back.
+    fn parts(&self) -> Vec<Expr> {
+        let at = on_clock(self.driver, self.date(), &self.buckets.stretches);
+        match self.buckets.interval {
+            Interval::Minute => vec![
+                at.clone().date(),
+                hour(self.driver, at.clone()),
+                minute(self.driver, at),
+            ],
+            Interval::Hour => vec![at.clone().date(), hour(self.driver, at)],
+            Interval::Day | Interval::Week => vec![at.date()],
+            Interval::Month => vec![at.clone().year(), at.month()],
+            Interval::Year => vec![at.year()],
         }
+    }
+
+    // `query`'s buckets: `of`, which tells several queries of one statement apart, then the bucket's parts, the
+    // aggregate's value and its count of rows. PostgreSQL takes a part that binds a moment twice for two, so the rows
+    // group by its name.
+    fn select(&self, query: Builder, of: Option<Expr>) -> Builder {
+        let parts = self.parts();
+        let names: Vec<_> = (0..parts.len()).map(|index| format!("part_{index}")).collect();
+        let (value, count) = measured(self.table, self.aggregate);
+        let selected: Vec<_> = of
+            .map(|of| of.alias("record"))
+            .into_iter()
+            .chain(
+                parts
+                    .into_iter()
+                    .zip(&names)
+                    .map(|(part, name)| part.alias(name.clone())),
+            )
+            .chain([value.alias("aggregate"), count.alias("rows")])
+            .collect();
+        query.select(selected).group_by(names)
+    }
+
+    // The bucket whose parts start at the column `at` of `row`.
+    fn row(&self, row: &Row, at: usize) -> laravel::Result<TrendRow> {
+        let start = match self.buckets.interval {
+            Interval::Minute => {
+                let (hour, minute) = (row.try_get::<i64>(at + 1)?, row.try_get::<i64>(at + 2)?);
+                row.try_get::<civil::Date>(at)?
+                    .at(hour.try_into()?, minute.try_into()?, 0, 0)
+            }
+            Interval::Hour => row
+                .try_get::<civil::Date>(at)?
+                .at(row.try_get::<i64>(at + 1)?.try_into()?, 0, 0, 0),
+            Interval::Day | Interval::Week => row.try_get::<civil::Date>(at)?.at(0, 0, 0, 0),
+            Interval::Month => {
+                let (year, month) = (row.try_get::<i64>(at)?, row.try_get::<i64>(at + 1)?);
+                civil::Date::new(year.try_into()?, month.try_into()?, 1)?.at(0, 0, 0, 0)
+            }
+            Interval::Year => civil::Date::new(row.try_get::<i64>(at)?.try_into()?, 1, 1)?.at(0, 0, 0, 0),
+        };
+        let value = at + self.parts().len();
+        let count = row.try_get::<Option<i64>>(value + 1)?.unwrap_or_default();
+        let (value, sum) = read_measure(row, value, self.aggregate, count)?;
+        Ok(TrendRow {
+            start,
+            value,
+            count: count as f64,
+            sum,
+        })
+    }
+}
+
+// The value that `measured` selected into the column `at` of `row`, with the exact sum of a `Decimal` average.
+fn read_measure(row: &Row, at: usize, aggregate: Aggregate, count: i64) -> laravel::Result<(f64, Option<Decimal>)> {
+    Ok(match aggregate.number {
+        Number::Float => (row.try_get::<Option<f64>>(at)?.unwrap_or_default(), None),
+        Number::Integer | Number::Decimal => {
+            let value = row.try_get::<Option<Decimal>>(at)?;
+            if is_exact_average(aggregate) {
+                (
+                    to_f64(decimal_average(value.clone(), count)),
+                    Some(value.unwrap_or_default()),
+                )
+            } else {
+                (to_f64(value), None)
+            }
+        }
+    })
+}
+
+/// The rows that a [`Trends`] reads: those of the model whose table is `table`, on its `connection`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrendTable {
+    pub(crate) table: &'static str,
+    pub(crate) connection: Option<&'static str>,
+}
+
+/// The last buckets of an aggregate over each of several queries of one table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Trends {
+    pub(crate) aggregate: Aggregate,
+    pub(crate) date: &'static str,
+    pub(crate) moment: Held,
+    pub(crate) interval: Interval,
+    pub(crate) last: u32,
+}
+
+// SQLite takes at most 500 queries in a compound one.
+const TREND_QUERIES: usize = 500;
+
+impl Trends {
+    /// The values of each of `queries`, in their order, which one statement reads for each `TREND_QUERIES` of them.
+    pub(crate) async fn of(self, table: TrendTable, queries: Vec<ModelQuery>) -> laravel::Result<Vec<Vec<f64>>> {
+        let calendar = Calendar {
+            interval: self.interval,
+            week_start: Weekday::Monday,
+        };
+        let span = calendar.span(Range::Last(self.last.max(1)), self.date, self.moment)?;
+        let trended = Trended {
+            table: table.table,
+            aggregate: self.aggregate,
+            buckets: span.buckets(),
+            driver: driver_of(table.connection)?,
+        };
+        let mut trends = Vec::with_capacity(queries.len());
+        let mut queries = queries.into_iter().peekable();
+        while queries.peek().is_some() {
+            let chunk: Vec<Builder> = queries
+                .by_ref()
+                .take(TREND_QUERIES)
+                .enumerate()
+                .map(|(index, query)| {
+                    let query = query.unordered().filter(trended.within()).select_column(trended.date());
+                    trended.select(query, Some(position(trended.driver, index)))
+                })
+                .collect();
+            let mut rows: Vec<Vec<TrendRow>> = vec![Vec::new(); chunk.len()];
+            for row in &laravel::db::union_all(chunk).into_query().select().await? {
+                let index = usize::try_from(row.try_get::<i64>(0)?)?;
+                rows[index].push(trended.row(row, 1)?);
+            }
+            for rows in rows {
+                let filled = span.fill(self.aggregate.function, &rows)?;
+                trends.push(filled.into_iter().map(|value| value.aggregate).collect());
+            }
+        }
+        Ok(trends)
+    }
+}
+
+// A number written into the statement, since a value bound into a selection has no type of its own.
+fn position(driver: Driver, index: usize) -> Expr {
+    let sql = match driver {
+        Driver::Postgres => format!("{index}::bigint"),
+        Driver::MySql | Driver::MariaDb | Driver::Sqlite => index.to_string(),
     };
     laravel::db::expr(laravel::db::raw!(AssertSqlSafe(sql)))
 }
 
-async fn buckets<T: Decode + Send + 'static>(
-    query: Builder,
-    interval: Interval,
-    time: [Expr; 2],
-    date: Expr,
-    value: Expr,
-    count: Expr,
-) -> laravel::Result<Vec<(civil::DateTime, Option<T>, i64)>> {
-    // Each bucket's parts, then the aggregate's value and its count of rows.
-    type Rows<K, T> = Vec<(K, Option<T>, Option<i64>)>;
-    type TwoPartRows<K, T> = Vec<(K, i64, Option<T>, Option<i64>)>;
-    type ThreePartRows<K, T> = Vec<(K, i64, i64, Option<T>, Option<i64>)>;
-    let (value, count) = (value.alias("aggregate"), count.alias("rows"));
-    let [hour, minute] = time;
-    let rows: Rows<civil::DateTime, T> = match interval {
-        Interval::Minute => {
-            let day = date.date();
-            let rows: ThreePartRows<civil::Date, T> = query
-                .select((
-                    day.clone().alias("bucket"),
-                    hour.clone().alias("hour"),
-                    minute.clone().alias("minute"),
-                    value,
-                    count,
-                ))
-                .group_by([day, hour, minute])
-                .get()
-                .await?;
-            rows.into_iter()
-                .map(|(day, hour, minute, value, count)| {
-                    Ok((day.at(hour.try_into()?, minute.try_into()?, 0, 0), value, count))
-                })
-                .collect::<laravel::Result<Vec<_>>>()?
-        }
-        Interval::Hour => {
-            let day = date.date();
-            let rows: TwoPartRows<civil::Date, T> = query
-                .select((day.clone().alias("bucket"), hour.clone().alias("hour"), value, count))
-                .group_by([day, hour])
-                .get()
-                .await?;
-            rows.into_iter()
-                .map(|(day, hour, value, count)| Ok((day.at(hour.try_into()?, 0, 0, 0), value, count)))
-                .collect::<laravel::Result<Vec<_>>>()?
-        }
-        Interval::Day | Interval::Week => {
-            let day = date.date();
-            let rows: Rows<civil::Date, T> = query
-                .select((day.clone().alias("bucket"), value, count))
-                .group_by([day])
-                .get()
-                .await?;
-            rows.into_iter()
-                .map(|(day, value, count)| (day.at(0, 0, 0, 0), value, count))
-                .collect()
-        }
-        Interval::Month => {
-            let (year, month) = (date.clone().year(), date.month());
-            let rows: TwoPartRows<i64, T> = query
-                .select((year.clone().alias("year"), month.clone().alias("month"), value, count))
-                .group_by([year, month])
-                .get()
-                .await?;
-            rows.into_iter()
-                .map(|(year, month, value, count)| {
-                    let day = civil::Date::new(year.try_into()?, month.try_into()?, 1)?;
-                    Ok((day.at(0, 0, 0, 0), value, count))
-                })
-                .collect::<laravel::Result<Vec<_>>>()?
-        }
-        Interval::Year => {
-            let year = date.year();
-            let rows: Rows<i64, T> = query
-                .select((year.clone().alias("year"), value, count))
-                .group_by([year])
-                .get()
-                .await?;
-            rows.into_iter()
-                .map(|(year, value, count)| {
-                    Ok((civil::Date::new(year.try_into()?, 1, 1)?.at(0, 0, 0, 0), value, count))
-                })
-                .collect::<laravel::Result<Vec<_>>>()?
-        }
-    };
-    Ok(rows
-        .into_iter()
-        .map(|(start, value, count)| (start, value, count.unwrap_or_default()))
-        .collect())
-}
-
-async fn groups<T: Decode + Send + 'static>(
-    query: Builder,
-    label: Expr,
-    value: Expr,
-    count: Expr,
-) -> laravel::Result<Vec<(String, Option<T>, i64)>> {
-    let rows: Vec<(Option<String>, Option<T>, Option<i64>)> = query
-        .select((label.alias("label"), value.alias("aggregate"), count.alias("rows")))
-        .get()
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(label, value, count)| (label.unwrap_or_default(), value, count.unwrap_or_default()))
-        .collect())
-}
-
-/// The aggregates of a query's rows that a [`Stat`] shows, which [`Stat::of`] starts: its label and
-/// comparison, then the aggregate as the terminal call, which runs it:
+/// The aggregates of a query's rows that a [`Stat`] shows, which [`Stat::of`] starts: its label,
+/// comparison and ranges, then the aggregate as the terminal call, which runs it:
 /// `Stat::of(Order::query()).label("Revenue").sum(Order::total).await?`.
 #[must_use = "a stat runs at its terminal call: `count`, `sum`, `avg`, `min` or `max`"]
 pub struct StatAggregate<M: HasQuery> {
     query: M::Query,
     label: Option<String>,
     comparison: Option<Comparison<M>>,
+    ranges: Option<Ranges>,
 }
 
 impl<M: HasQuery> std::fmt::Debug for StatAggregate<M> {
@@ -654,8 +762,14 @@ impl<M: HasQuery> std::fmt::Debug for StatAggregate<M> {
 
 struct Comparison<M: HasQuery> {
     date: &'static str,
-    days: u32,
+    moment: Held,
+    range: StatRange,
     copy: fn(&M::Query) -> M::Query,
+}
+
+struct Ranges {
+    offered: Vec<StatRange>,
+    picked: Option<StatRange>,
 }
 
 impl Stat {
@@ -667,12 +781,13 @@ impl Stat {
             query,
             label: None,
             comparison: None,
+            ranges: None,
         }
     }
 }
 
 impl<M: Aggregates> StatAggregate<M> {
-    /// The stat's label, words or a catalog's key in the request's locale, which defaults to the
+    /// The stat's label in the request's locale, which defaults to the
     /// column's name, or for a count, the model's in plural.
     pub fn label(mut self, label: impl Into<Label>) -> Self {
         self.label = Some(label.into().text());
@@ -690,9 +805,43 @@ impl<M: Aggregates> StatAggregate<M> {
     {
         self.comparison = Some(Comparison {
             date: date.name(),
-            days: days.max(1),
+            moment: Moment::of::<D::Value>,
+            range: StatRange::days(days.max(1)),
             copy: Clone::clone,
         });
+        self
+    }
+
+    /// Lets the viewer pick the range that the stat covers from `ranges`, in the order of its
+    /// picker, which reloads the widget with `{widget}[range]=7d`. The comparison of
+    /// [`compare_previous`](Self::compare_previous) follows the pick, and its days are the range
+    /// until the viewer picks one, so they are one of `ranges`. The stats of one overview that offer
+    /// ranges share the pick. A month, a quarter and a year start in the panel's
+    /// [time zone](crate::Panel::timezone).
+    ///
+    /// ```ignore
+    /// Stat::of(Subscriber::query())
+    ///     .compare_previous(Subscriber::created_at, 30)
+    ///     .ranges(context, [StatRange::days(7), StatRange::days(30), StatRange::MonthToDate])
+    ///     .count()
+    ///     .await?
+    /// ```
+    pub fn ranges<W: Widget + ?Sized>(
+        mut self,
+        context: &Context<'_, W>,
+        ranges: impl IntoIterator<Item = StatRange>,
+    ) -> Self {
+        let mut offered = Vec::new();
+        for range in ranges {
+            if !offered.contains(&range) {
+                offered.push(range);
+            }
+        }
+        let picked = context
+            .query_value("range")
+            .and_then(|range| range.parse().ok())
+            .filter(|range| offered.contains(range));
+        self.ranges = Some(Ranges { offered, picked });
         self
     }
 
@@ -755,51 +904,121 @@ impl<M: Aggregates> StatAggregate<M> {
             query,
             label: set,
             comparison,
+            ranges,
         } = self;
         let label = set.unwrap_or(label);
         Box::pin(async move {
-            let Some(Comparison { date, days, copy }) = comparison else {
+            let Some(Comparison {
+                date,
+                moment,
+                range,
+                copy,
+            }) = comparison
+            else {
+                if ranges.is_some() {
+                    return Err(laravel::Error::msg(format!(
+                        "the `{label}` stat offers ranges of the date that `compare_previous` names: give it one"
+                    )));
+                }
                 let value = M::aggregate(query, aggregate, None).await?;
                 return Ok(stat(label, zero_for_no_sum(aggregate, value)));
             };
-            let (value, comparison) = compared(aggregate, date, days, move |within| {
+            let (range, offered) = match ranges {
+                None => (range, Vec::new()),
+                Some(Ranges { offered, .. }) if !offered.contains(&range) => {
+                    return Err(laravel::Error::msg(format!(
+                        "the `{label}` stat covers {range} until the user picks a range, which isn't one of its \
+                         `ranges`: add it to them"
+                    )));
+                }
+                Some(Ranges { offered, picked }) => (picked.unwrap_or(range), offered),
+            };
+            let (value, comparison) = compared(aggregate, date, moment, range, move |within| {
                 M::aggregate(copy(&query), aggregate, Some(within))
             })
             .await?;
-            Ok(stat(label, value).comparison(comparison))
+            let stat = stat(label, value).comparison(comparison);
+            Ok(if offered.is_empty() {
+                stat
+            } else {
+                stat.ranged(range, offered)
+            })
         })
     }
 }
 
-// The value of `aggregate` over the rows whose `date` falls within the last `days`, and how it compares with its value
-// over the `days` before them, as `run` reads each.
+// The value of `aggregate` over the rows whose `date` falls within `range`, and how it compares with its value over the
+// span before it, as `run` reads each.
 pub(crate) async fn compared(
     aggregate: Aggregate,
     date: &'static str,
-    days: u32,
+    moment: Held,
+    range: StatRange,
     run: impl Fn(Within) -> BoxFuture<'static, Value>,
 ) -> laravel::Result<(Value, StatComparison)> {
-    let now = laravel::now().timestamp();
-    let start = now.checked_sub((i64::from(days) * 24).hours())?;
-    let before = start.checked_sub((i64::from(days) * 24).hours())?;
-    let previous = run(Within {
-        date,
-        from: before,
-        to: start,
-    })
-    .await?;
-    let value = run(Within {
-        date,
-        from: start,
-        to: now,
-    })
-    .await?;
+    let now = laravel::now().with_time_zone(i18n::timezone());
+    let periods = Periods::of(range, &now)?;
+    let within = |(from, to): (Timestamp, Timestamp)| -> laravel::Result<Within> {
+        let held = |at: Timestamp| moment(&at.to_zoned_datetime(now.time_zone().clone()));
+        Ok(Within {
+            date,
+            from: held(from)?,
+            to: held(to)?,
+        })
+    };
+    let previous = run(within(periods.previous)?).await?;
+    let value = run(within(periods.current)?).await?;
     let value = zero_for_no_sum(aggregate, value);
     let comparison = StatComparison {
         change: change(&value, &zero_for_no_sum(aggregate, previous)),
-        days,
+        days: periods.days,
     };
     Ok((value, comparison))
+}
+
+// What a stat's range covers up to now, and the span that it compares with: the days before its last days, or the same
+// stretch of the month, the quarter or the year before, which ends on the same day of it, or on its last day when that
+// is earlier, as March 31's ends on February 28. A month, a quarter and a year start at a midnight of now's zone.
+struct Periods {
+    current: (Timestamp, Timestamp),
+    previous: (Timestamp, Timestamp),
+    days: u32,
+}
+
+impl Periods {
+    fn of(range: StatRange, now: &ZonedDateTime) -> laravel::Result<Self> {
+        let end = now.timestamp();
+        Ok(match range {
+            StatRange::Days(days) => {
+                let window = (i64::from(days.get()) * 24).hours();
+                let start = end.checked_sub(window)?;
+                Self {
+                    current: (start, end),
+                    previous: (start.checked_sub(window)?, start),
+                    days: days.get(),
+                }
+            }
+            StatRange::MonthToDate => Self::to_date(now, now.date().first_of_month(), 1.month())?,
+            StatRange::QuarterToDate => {
+                let month = now.date().first_of_month();
+                let quarter = month.checked_sub(((month.month() - 1) % 3).months())?;
+                Self::to_date(now, quarter, 3.months())?
+            }
+            StatRange::YearToDate => Self::to_date(now, now.date().first_of_year(), 1.year())?,
+        })
+    }
+
+    fn to_date(now: &ZonedDateTime, first: civil::Date, back: Span) -> laravel::Result<Self> {
+        let midnight = |day: civil::Date| day.to_zoned_datetime(now.time_zone().clone());
+        Ok(Self {
+            current: (midnight(first)?.timestamp(), now.timestamp()),
+            previous: (
+                midnight(first.checked_sub(back)?)?.timestamp(),
+                now.checked_sub(back)?.timestamp(),
+            ),
+            days: (first.until(now.date())?.get_days() + 1).unsigned_abs(),
+        })
+    }
 }
 
 fn stat(label: String, value: Value) -> Stat {
@@ -817,7 +1036,7 @@ pub(crate) fn zero_for_no_sum(aggregate: Aggregate, value: Value) -> Value {
 
 fn change(value: &Value, previous: &Value) -> Option<f64> {
     let number = |value: &Value| value.as_f64().or_else(|| value.as_str()?.parse().ok());
-    let (value, previous) = (number(value).unwrap_or(0.0), number(previous)?);
+    let (value, previous) = (number(value)?, number(previous)?);
     (previous != 0.0).then(|| (value - previous) / previous.abs())
 }
 
@@ -826,15 +1045,18 @@ fn change(value: &Value, previous: &Value) -> Option<f64> {
 /// `Trend::of(Post::query(), Post::created_at).per(Interval::Week).last(8).count().await?`.
 ///
 /// Every bucket of the range has a value, `0` for one without rows, so that a chart's labels are
-/// evenly spaced. The buckets follow the date column's time in UTC, as laravel-rust writes it, and
+/// evenly spaced. A day, a week, a month and a year start at a midnight of the time zone that the page
+/// shows its dates in, as the ranges of a [`Stat`] do, whatever its offset from UTC is by then. They
 /// read alike on PostgreSQL, MySQL, MariaDB and SQLite.
 #[must_use = "a trend runs at its terminal call: `count`, `sum`, `avg`, `min` or `max`"]
 pub struct Trend<M: HasQuery> {
     query: M::Query,
     date: &'static str,
+    moment: Held,
     interval: Interval,
     week_start: Weekday,
     range: Range,
+    link: Option<LinkOf>,
     model: PhantomData<fn() -> M>,
 }
 
@@ -854,25 +1076,38 @@ enum Range {
 }
 
 /// A bucket of a [`Trend`]: when it starts, how long it spans, and the aggregate's value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct TrendValue {
-    /// The bucket's first moment, in UTC.
-    pub start: civil::DateTime,
+    /// The bucket's first moment, in the time zone that the page shows its dates in.
+    pub start: ZonedDateTime,
     /// How long the bucket spans.
     pub interval: Interval,
     /// The aggregate's value over the bucket's rows.
     pub aggregate: f64,
     /// Whether the bucket is still in progress, as today's is.
     pub partial: bool,
+    pub(super) link: Option<ListLink>,
 }
 
 impl TrendValue {
+    /// The bucket that starts at `start` and has ended.
+    pub const fn new(start: ZonedDateTime, interval: Interval, aggregate: f64) -> Self {
+        Self {
+            start,
+            interval,
+            aggregate,
+            partial: false,
+            link: None,
+        }
+    }
+
     /// The bucket's label, which a chart's renderer writes in the page's locale: its first day in
-    /// ISO 8601, as `2026-12-03`, or for a minute or an hour, its first moment, as
+    /// ISO 8601, as `2026-12-03`, or for a minute or an hour, its first moment in UTC, as
     /// `2026-12-03T10:00:00Z`.
     pub fn label(&self) -> String {
         match self.interval {
-            Interval::Minute | Interval::Hour => format!("{}Z", self.start.strftime("%Y-%m-%dT%H:%M:%S")),
+            Interval::Minute | Interval::Hour => self.start.timestamp().to_string(),
             _ => self.start.date().to_string(),
         }
     }
@@ -890,9 +1125,11 @@ impl<M: Aggregates> Trend<M> {
         Self {
             query,
             date: date.name(),
+            moment: Moment::of::<D::Value>,
             interval: Interval::Day,
             week_start: Weekday::Monday,
             range: Range::Last(30),
+            link: None,
             model: PhantomData,
         }
     }
@@ -919,6 +1156,16 @@ impl<M: Aggregates> Trend<M> {
     /// those days.
     pub fn between(mut self, from: civil::Date, to: civil::Date) -> Self {
         self.range = Range::Between(from.min(to), from.max(to));
+        self
+    }
+
+    /// Links each value to the list that `url` returns for its bucket, which a chart opens for a user
+    /// who may see that list. `url` takes the bucket's days as a [`DateFilter`](crate::table::DateFilter)
+    /// does, as `2026-12-01..2026-12-07`, or for a minute or an hour, its times, as
+    /// `2026-12-01T09:00..2026-12-01T09:59`, which a filter with a time takes:
+    /// `.url_with(|days| ListUrl::<PostResource>::new().filter(Post::created_at, days))`.
+    pub fn url_with<R: ModelResource>(mut self, url: impl Fn(&str) -> ListUrl<R> + Send + Sync + 'static) -> Self {
+        self.link = Some(link_of(url));
         self
     }
 
@@ -967,34 +1214,44 @@ impl<M: Aggregates> Trend<M> {
         let Self {
             query,
             date,
+            moment,
             interval,
             week_start,
             range,
+            link,
             ..
         } = self;
         let calendar = Calendar { interval, week_start };
-        Box::pin(calendar.values(range, aggregate.function, move |grain, from, to| {
-            M::trend(query, aggregate, date, grain, from, to)
-        }))
+        Box::pin(async move {
+            let span = calendar.span(range, date, moment)?;
+            let rows = M::trend(query, aggregate, span.buckets()).await?;
+            let mut values = span.fill(aggregate.function, &rows)?;
+            if let Some(link) = link {
+                for (value, days) in values.iter_mut().zip(span.filters()?) {
+                    value.link = Some(link(&days));
+                }
+            }
+            Ok(values)
+        })
     }
 }
 
-// The last `last` buckets of `interval`, weeks from Monday, as a `Trend` reads them, from the rows that `rows` reads.
+// The last `last` buckets of `interval` by `date`, weeks from Monday, as a `Trend` reads them, from the rows that `rows`
+// reads.
 pub(crate) async fn last_buckets(
     interval: Interval,
     last: u32,
+    date: (&'static str, Held),
     function: Function,
-    rows: impl FnOnce(Interval, Timestamp, Timestamp) -> BoxFuture<'static, Vec<TrendRow>>,
+    rows: impl FnOnce(Buckets) -> BoxFuture<'static, Vec<TrendRow>>,
 ) -> laravel::Result<Vec<TrendValue>> {
     let calendar = Calendar {
         interval,
         week_start: Weekday::Monday,
     };
-    calendar.values(Range::Last(last.max(1)), function, rows).await
-}
-
-fn utc(at: civil::DateTime) -> laravel::Result<Timestamp> {
-    Ok(TimeZone::UTC.to_timestamp(at)?)
+    let span = calendar.span(Range::Last(last.max(1)), date.0, date.1)?;
+    let rows = rows(span.buckets()).await?;
+    span.fill(function, &rows)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1003,24 +1260,84 @@ struct Calendar {
     week_start: Weekday,
 }
 
+// The buckets of a trend's range, whose starts are times on `clock`.
+struct CalendarSpan {
+    calendar: Calendar,
+    within: Within,
+    from: civil::DateTime,
+    to: civil::DateTime,
+    now: civil::DateTime,
+    zone: TimeZone,
+    clock: TimeZone,
+}
+
 impl Calendar {
-    // Every bucket of `range`, with the value of the rows that `rows` reads by the interval and between the moments that
-    // it is given.
-    async fn values(
+    fn span(self, range: Range, date: &'static str, moment: Held) -> laravel::Result<CalendarSpan> {
+        self.span_at(range, date, moment, laravel::now().timestamp(), i18n::timezone())
+    }
+
+    fn span_at(
         self,
         range: Range,
-        function: Function,
-        rows: impl FnOnce(Interval, Timestamp, Timestamp) -> BoxFuture<'static, Vec<TrendRow>>,
-    ) -> laravel::Result<Vec<TrendValue>> {
-        let now = laravel::now().datetime();
-        let (from, to) = self.range(range, now)?;
-        // A week's rows come by day, which `fill` adds up into the week that holds the day.
-        let grain = match self.interval {
-            Interval::Week => Interval::Day,
-            interval => interval,
+        date: &'static str,
+        moment: Held,
+        now: Timestamp,
+        zone: TimeZone,
+    ) -> laravel::Result<CalendarSpan> {
+        let first = |day: civil::Date| zone.to_timestamp(day.at(0, 0, 0, 0));
+        let anchor = match range {
+            Range::Last(_) => now,
+            Range::Between(from, _) => first(from)?,
         };
-        let rows = rows(grain, utc(from)?, utc(to)?).await?;
-        self.fill(function, from, to, now, &rows)
+        let clock = self.clock(&zone, anchor)?;
+        let now = clock.to_datetime(now);
+        let (from, to) = match range {
+            Range::Last(count) => {
+                let current = self.start(now);
+                let mut from = current;
+                for _ in 1..count {
+                    from = self.start(from.checked_sub(1.nanosecond())?);
+                }
+                (from, self.next(current)?)
+            }
+            Range::Between(from, to) if self.is_exact() => (
+                clock.to_datetime(first(from)?),
+                clock.to_datetime(first(to.tomorrow()?)?),
+            ),
+            Range::Between(from, to) => (self.start(from.at(0, 0, 0, 0)), to.tomorrow()?.at(0, 0, 0, 0)),
+        };
+        let held = |at: civil::DateTime| moment(&clock.to_timestamp(at)?.to_zoned_datetime(zone.clone()));
+        let within = Within {
+            date,
+            from: held(from)?,
+            to: held(to)?,
+        };
+        Ok(CalendarSpan {
+            calendar: self,
+            within,
+            from,
+            to,
+            now,
+            zone,
+            clock,
+        })
+    }
+
+    // Whether each bucket lasts as long as any other, where a change of the clocks makes a day longer or shorter.
+    fn is_exact(self) -> bool {
+        matches!(self.interval, Interval::Minute | Interval::Hour)
+    }
+
+    // The clock that shows midnight where a day starts. An hour starts where `zone` shows a whole one by its offset at
+    // `at`, so the hour that a change of the clocks repeats is two.
+    fn clock(self, zone: &TimeZone, at: Timestamp) -> laravel::Result<TimeZone> {
+        let length = match self.interval {
+            Interval::Minute => 60,
+            Interval::Hour => 3600,
+            _ => return Ok(zone.clone()),
+        };
+        let offset = zone.to_offset(at).seconds().rem_euclid(length);
+        Ok(TimeZone::fixed(Offset::from_seconds(offset)?))
     }
 
     fn start(self, at: civil::DateTime) -> civil::DateTime {
@@ -1051,44 +1368,101 @@ impl Calendar {
         };
         Ok(start.checked_add(step)?)
     }
+}
 
-    fn range(self, range: Range, now: civil::DateTime) -> laravel::Result<(civil::DateTime, civil::DateTime)> {
-        match range {
-            Range::Between(from, to) => Ok((self.start(from.at(0, 0, 0, 0)), to.tomorrow()?.at(0, 0, 0, 0))),
-            Range::Last(count) => {
-                let current = self.start(now);
-                let mut first = current;
-                for _ in 1..count {
-                    first = self.start(first.checked_sub(1.nanosecond())?);
-                }
-                Ok((first, self.next(current)?))
-            }
+impl CalendarSpan {
+    fn buckets(&self) -> Buckets {
+        Buckets {
+            within: self.within,
+            interval: match self.calendar.interval {
+                Interval::Week => Interval::Day,
+                interval => interval,
+            },
+            stretches: match (self.within.from, self.within.to) {
+                (Moment::Timestamp(from), Moment::Timestamp(to)) => stretches(&self.clock, from, to),
+                _ => Vec::new(),
+            },
         }
     }
 
-    fn fill(
-        self,
-        function: Function,
-        from: civil::DateTime,
-        to: civil::DateTime,
-        now: civil::DateTime,
-        rows: &[TrendRow],
-    ) -> laravel::Result<Vec<TrendValue>> {
+    // The start of the bucket that holds `row`. A column without a time zone gives a time of `zone`.
+    fn start(&self, row: &TrendRow) -> laravel::Result<civil::DateTime> {
+        let at = match self.within.from {
+            Moment::Timestamp(_) => row.start,
+            Moment::DateTime(_) | Moment::Date(_) => self.clock.to_datetime(self.zone.to_timestamp(row.start)?),
+        };
+        Ok(self.calendar.start(at))
+    }
+
+    // What a date filter takes to keep the rows of each bucket.
+    fn filters(&self) -> laravel::Result<Vec<String>> {
+        let mut filters = Vec::new();
+        let mut start = self.from;
+        while start < self.to {
+            let next = self.calendar.next(start)?;
+            filters.push(self.filter(start, next)?);
+            start = next;
+        }
+        Ok(filters)
+    }
+
+    // The first and the last day from `start` to `next`, or the first and the last minute.
+    fn filter(&self, start: civil::DateTime, next: civil::DateTime) -> laravel::Result<String> {
+        let until = next.min(self.to);
+        if !self.calendar.is_exact() {
+            return Ok(format!("{}..{}", start.date(), until.date().yesterday()?));
+        }
+        let shown = |at: civil::DateTime| -> laravel::Result<_> {
+            let at = self.zone.to_datetime(self.clock.to_timestamp(at)?);
+            Ok(at.strftime("%Y-%m-%dT%H:%M"))
+        };
+        Ok(format!("{}..{}", shown(start)?, shown(until.checked_sub(1.minute())?)?))
+    }
+
+    // Every bucket, with the value of its `rows`.
+    fn fill(&self, function: Function, rows: &[TrendRow]) -> laravel::Result<Vec<TrendValue>> {
+        let starts = rows
+            .iter()
+            .map(|row| self.start(row))
+            .collect::<laravel::Result<Vec<_>>>()?;
         let mut values = Vec::new();
-        let mut start = from;
-        while start < to {
-            let next = self.next(start)?;
-            let bucket = rows.iter().filter(|row| self.start(row.start) == start);
+        let mut start = self.from;
+        while start < self.to {
+            let next = self.calendar.next(start)?;
+            let bucket = rows
+                .iter()
+                .zip(&starts)
+                .filter_map(|(row, of)| (*of == start).then_some(row));
             values.push(TrendValue {
-                start,
-                interval: self.interval,
+                start: self.clock.to_timestamp(start)?.to_zoned_datetime(self.zone.clone()),
+                interval: self.calendar.interval,
                 aggregate: combine(function, bucket),
-                partial: start <= now && now < next,
+                partial: start <= self.now && self.now < next,
+                link: None,
             });
             start = next;
         }
         Ok(values)
     }
+}
+
+// The stretches from `from` to `to` over each of which `clock` keeps its offset, none for a clock that keeps to UTC.
+fn stretches(clock: &TimeZone, from: Timestamp, to: Timestamp) -> Vec<Stretch> {
+    let changes = clock.following(from).map(|change| change.timestamp());
+    let mut start = from;
+    let mut stretches: Vec<Stretch> = Vec::new();
+    for until in changes.take_while(|change| *change < to).chain([to]) {
+        let offset = clock.to_offset(start).seconds();
+        match stretches.last_mut() {
+            Some(last) if last.offset == offset => last.until = until,
+            _ => stretches.push(Stretch { until, offset }),
+        }
+        start = until;
+    }
+    if stretches.iter().all(|stretch| stretch.offset == 0) {
+        stretches.clear();
+    }
+    stretches
 }
 
 fn combine<'a>(function: Function, rows: impl Iterator<Item = &'a TrendRow>) -> f64 {
@@ -1110,6 +1484,8 @@ struct Bucket<'a> {
 }
 
 fn combined(function: Function, rows: &[Bucket<'_>]) -> f64 {
+    // One whose rows hold no value reads as 0, which would pass for the least or the greatest.
+    let rows: Vec<&Bucket<'_>> = rows.iter().filter(|row| row.count > 0.0).collect();
     if rows.is_empty() {
         return 0.0;
     }
@@ -1152,6 +1528,7 @@ pub struct Partition<M: HasQuery, K, L = ()> {
     column: &'static str,
     key: PhantomData<fn() -> K>,
     labels: L,
+    link: Option<LinkOf>,
 }
 
 impl<M: HasQuery, K, L> std::fmt::Debug for Partition<M, K, L> {
@@ -1165,11 +1542,24 @@ impl<M: HasQuery, K, L> std::fmt::Debug for Partition<M, K, L> {
 
 /// A group of a [`Partition`]: its label, and the aggregate's value over its rows.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct PartitionValue {
     /// The option's or the related record's label.
     pub label: String,
     /// The aggregate's value over the group's rows.
     pub aggregate: f64,
+    pub(super) link: Option<ListLink>,
+}
+
+impl PartitionValue {
+    /// The group labelled `label`.
+    pub fn new(label: impl Into<String>, aggregate: f64) -> Self {
+        Self {
+            label: label.into(),
+            aggregate,
+            link: None,
+        }
+    }
 }
 
 impl<M: Aggregates, K> Partition<M, K> {
@@ -1181,6 +1571,7 @@ impl<M: Aggregates, K> Partition<M, K> {
             column: column.name(),
             key: PhantomData,
             labels: (),
+            link: None,
         }
     }
 
@@ -1202,11 +1593,23 @@ impl<M: Aggregates, K> Partition<M, K> {
                 key: R::key(),
                 column: label.name(),
             },
+            link: self.link,
         }
     }
 }
 
-impl<M: Aggregates, K> Partition<M, K, PartitionLabels> {
+impl<M: Aggregates, K, L> Partition<M, K, L> {
+    /// Links each value to the list that `url` returns for its group, which a chart opens for a user
+    /// who may see that list. `url` takes the group's value as a filter does, an option's or a related
+    /// record's key: `.url_with(|status| ListUrl::<PostResource>::new().filter(Post::status, status))`.
+    /// "Other" leads nowhere.
+    pub fn url_with<R: ModelResource>(mut self, url: impl Fn(&str) -> ListUrl<R> + Send + Sync + 'static) -> Self {
+        self.link = Some(link_of(url));
+        self
+    }
+}
+
+impl<M: Aggregates, K: Decode + Serialize + Send + 'static> Partition<M, K, PartitionLabels> {
     /// The number of the query's rows per group.
     pub fn count(self) -> BoxFuture<'static, Vec<PartitionValue>> {
         self.run(Aggregate::count())
@@ -1249,12 +1652,17 @@ impl<M: Aggregates, K> Partition<M, K, PartitionLabels> {
     }
 
     fn run(self, aggregate: Aggregate) -> BoxFuture<'static, Vec<PartitionValue>> {
-        let groups = M::partition(self.query, aggregate, self.column, self.labels);
+        let groups = M::partition(self.query, aggregate, self.column, decoded::<K>, self.labels);
+        let link = self.link;
         Box::pin(async move {
             Ok(groups
                 .await?
                 .into_iter()
-                .map(|(label, aggregate)| PartitionValue { label, aggregate })
+                .map(|(key, label, aggregate)| PartitionValue {
+                    label,
+                    aggregate,
+                    link: link.as_ref().map(|link| link(&filter_text(&key))),
+                })
                 .collect())
         })
     }
@@ -1304,6 +1712,7 @@ impl<M: Aggregates, K: Grouped> Partition<M, K> {
 
     fn run(self, aggregate: Aggregate) -> BoxFuture<'static, Vec<PartitionValue>> {
         let rows = M::group::<Option<K>>(self.query, aggregate, self.column);
+        let link = self.link;
         Box::pin(async move {
             let rows = rows
                 .await?
@@ -1319,12 +1728,34 @@ impl<M: Aggregates, K: Grouped> Partition<M, K> {
                 .collect::<laravel::Result<Vec<_>>>()?;
             let named = K::GROUPS.named(|key| Box::pin(crate::panel::message(key))).await?;
             let (mut groups, other) = arranged(aggregate.function, rows, &named);
+            if let Some(link) = link {
+                for (group, (value, _)) in groups.iter_mut().zip(&named) {
+                    group.link = Some(link(&filter_text(value)));
+                }
+            }
             if let Some(aggregate) = other {
-                let label = crate::panel::message(OTHER).await?;
-                groups.push(PartitionValue { label, aggregate });
+                groups.push(PartitionValue::new(crate::panel::message(OTHER).await?, aggregate));
             }
             Ok(groups)
         })
+    }
+}
+
+type LinkOf = Box<dyn Fn(&str) -> ListLink + Send + Sync>;
+
+fn link_of<R: ModelResource>(url: impl Fn(&str) -> ListUrl<R> + Send + Sync + 'static) -> LinkOf {
+    Box::new(move |value| url(value).into_link())
+}
+
+fn decoded<K: Decode + Serialize>(row: &Row, index: usize) -> laravel::Result<Value> {
+    Ok(serde_json::to_value(K::decode(row, index)?)?)
+}
+
+// `value` as the query string carries it in a filter.
+fn filter_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(text) => Cow::Borrowed(text),
+        value => Cow::Owned(value.to_string()),
     }
 }
 
@@ -1342,6 +1773,7 @@ pub trait Grouped: Decode + Serialize + Send + 'static {
 
 /// The values of a [`Grouped`] column that name its groups, in their order.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Groups {
     /// The type's options as JSON, each with its label.
     Options(fn() -> Vec<(Value, String)>),
@@ -1390,7 +1822,7 @@ fn options_as_json<T: HasOptions + Serialize>() -> Vec<(Value, String)> {
 
 /// The most groups that a partition by a column's values shows, the last of them "Other" when the
 /// rows hold more values.
-pub const MAX_GROUPS: usize = 50;
+pub(crate) const MAX_GROUPS: usize = 50;
 
 /// The key of the label of the group of the rows that no other group of a partition holds.
 pub(crate) const OTHER: &str = "widgets.chart.other";
@@ -1405,10 +1837,7 @@ pub(crate) fn arranged(
     let shown = named.len().min(MAX_GROUPS - 1);
     let mut groups: Vec<PartitionValue> = named[..shown]
         .iter()
-        .map(|(_, label)| PartitionValue {
-            label: label.clone(),
-            aggregate: 0.0,
-        })
+        .map(|(_, label)| PartitionValue::new(label.clone(), 0.0))
         .collect();
     let mut rest = Vec::new();
     for row in rows {
@@ -1460,13 +1889,7 @@ mod tests {
 
     use super::*;
 
-    fn ready<T>(future: impl Future<Output = T>) -> T {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match std::pin::pin!(future).poll(&mut context) {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future isn't ready"),
-        }
-    }
+    use crate::ready::ready;
 
     struct GiftCard;
 
@@ -1512,14 +1935,7 @@ mod tests {
             Box::pin(async move { Ok(query.0) })
         }
 
-        fn trend(
-            _: GiftCards,
-            _: Aggregate,
-            _: &'static str,
-            _: Interval,
-            _: Timestamp,
-            _: Timestamp,
-        ) -> BoxFuture<'static, Vec<TrendRow>> {
+        fn trend(_: GiftCards, _: Aggregate, _: Buckets) -> BoxFuture<'static, Vec<TrendRow>> {
             Box::pin(async { Ok(Vec::new()) })
         }
 
@@ -1527,13 +1943,14 @@ mod tests {
             query: GiftCards,
             aggregate: Aggregate,
             column: &'static str,
+            _: fn(&Row, usize) -> laravel::Result<Value>,
             labels: PartitionLabels,
-        ) -> BoxFuture<'static, Vec<(String, f64)>> {
+        ) -> BoxFuture<'static, Vec<(Value, String, f64)>> {
             let label = format!(
                 "{:?} of {column} by {}.{}",
                 aggregate.function, labels.table, labels.column
             );
-            Box::pin(async move { Ok(vec![(label, query.0.as_f64().unwrap_or_default())]) })
+            Box::pin(async move { Ok(vec![(json!(1), label, query.0.as_f64().unwrap_or_default())]) })
         }
 
         fn group<K: Decode + Send + 'static>(
@@ -1602,7 +2019,50 @@ mod tests {
     #[test]
     fn a_comparison_spans_at_least_a_day() {
         let stat = Stat::of(GiftCards(json!(1))).compare_previous(SOLD_AT, 0);
-        assert_eq!(stat.comparison.map(|comparison| comparison.days), Some(1));
+        assert_eq!(
+            stat.comparison.map(|comparison| comparison.range),
+            Some(StatRange::days(1))
+        );
+    }
+
+    #[test]
+    fn a_date_column_starts_a_range_on_the_first_day_that_starts_within_it() {
+        let at = |text: &str| text.parse::<ZonedDateTime>().unwrap();
+        let day = |text: &str| Moment::of::<civil::Date>(&at(text)).unwrap();
+        assert_eq!(
+            day("2026-12-01T00:00:00-05:00[America/New_York]"),
+            Moment::Date(civil::date(2026, 12, 1))
+        );
+        assert_eq!(
+            day("2026-12-09T15:30:00-05:00[America/New_York]"),
+            Moment::Date(civil::date(2026, 12, 10))
+        );
+        assert_eq!(
+            Moment::of::<civil::DateTime>(&at("2026-12-01T00:00:00+07:00[Asia/Ho_Chi_Minh]")).unwrap(),
+            Moment::DateTime(civil::date(2026, 12, 1).at(0, 0, 0, 0))
+        );
+    }
+
+    // `conformance/vectors/stat-ranges.json` holds the spans that every language's stats compare alike.
+    #[test]
+    fn a_range_compares_with_the_span_before_it() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../conformance/vectors/stat-ranges.json"))
+                .expect("the range vectors are JSON");
+        let cases = vectors["cases"].as_array().expect("the range cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let text = |key: &str| case[key].as_str().expect("the moment and the range are text");
+            let now = text("now")
+                .parse::<Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(TimeZone::get(text("timezone")).unwrap());
+            let periods = Periods::of(text("range").parse().unwrap(), &now).unwrap();
+            let span = |(from, to): (Timestamp, Timestamp)| json!([from.to_string(), to.to_string()]);
+            assert_eq!(span(periods.previous), case["previous"], "{case}");
+            assert_eq!(span(periods.current), case["current"], "{case}");
+            assert_eq!(json!(periods.days), case["days"], "{case}");
+        }
     }
 
     #[test]
@@ -1615,10 +2075,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             groups,
-            [PartitionValue {
-                label: "Sum of category_id by gift_cards.name".into(),
-                aggregate: 3.0,
-            }]
+            [PartitionValue::new("Sum of category_id by gift_cards.name", 3.0)]
         );
     }
 
@@ -1628,14 +2085,8 @@ mod tests {
         assert_eq!(
             groups,
             [
-                PartitionValue {
-                    label: "Classic".into(),
-                    aggregate: 0.0,
-                },
-                PartitionValue {
-                    label: "Birthday".into(),
-                    aggregate: 0.0,
-                },
+                PartitionValue::new("Classic", 0.0),
+                PartitionValue::new("Birthday", 0.0)
             ]
         );
     }
@@ -1687,6 +2138,24 @@ mod tests {
         let (groups, other) = arranged(Function::Avg, rows, &named);
         assert_eq!(named_values(&groups), [("Yes", 2.0)]);
         assert_eq!(other, Some(5.5));
+    }
+
+    #[test]
+    fn a_part_without_a_value_is_neither_the_least_nor_the_greatest() {
+        let start = datetime(2026, 12, 1, 0, 0, 0, 0);
+        let empty = || group(Value::Null, 0.0, 0.0);
+        for (function, value) in [(Function::Min, 5.0), (Function::Max, -5.0)] {
+            assert_eq!(
+                combine(function, [row(start, 0.0, 0.0), row(start, value, 1.0)].iter()),
+                value
+            );
+            assert_eq!(combine(function, [row(start, 0.0, 0.0)].iter()), 0.0);
+            assert_eq!(
+                other(function, &[empty(), group(json!("sent"), value, 1.0)]),
+                Some(value)
+            );
+            assert_eq!(other(function, &[empty()]), None);
+        }
     }
 
     #[test]
@@ -1757,17 +2226,25 @@ mod tests {
         values.iter().map(TrendValue::label).collect()
     }
 
+    fn span(calendar: Calendar, range: Range, now: civil::DateTime) -> CalendarSpan {
+        let now = TimeZone::UTC.to_timestamp(now).unwrap();
+        calendar
+            .span_at(range, "sold_at", Moment::of::<Timestamp>, now, TimeZone::UTC)
+            .unwrap()
+    }
+
     #[test]
     fn every_bucket_of_the_range_has_a_value() {
         let rows = [
             row(datetime(2026, 12, 2, 0, 0, 0, 0), 3.0, 3.0),
             row(datetime(2026, 12, 4, 0, 0, 0, 0), 1.0, 1.0),
         ];
-        let (from, to) = (datetime(2026, 12, 1, 0, 0, 0, 0), datetime(2026, 12, 5, 0, 0, 0, 0));
-        let now = datetime(2026, 12, 4, 15, 0, 0, 0);
-        let values = calendar(Interval::Day)
-            .fill(Function::Count, from, to, now, &rows)
-            .unwrap();
+        let days = span(
+            calendar(Interval::Day),
+            Range::Last(4),
+            datetime(2026, 12, 4, 15, 0, 0, 0),
+        );
+        let values = days.fill(Function::Count, &rows).unwrap();
         let points: Vec<(String, f64, bool)> = values.iter().map(|v| (v.label(), v.aggregate, v.partial)).collect();
         assert_eq!(
             points,
@@ -1790,22 +2267,68 @@ mod tests {
         ];
         let now = datetime(2026, 12, 7, 9, 0, 0, 0);
 
-        let monday = week(Weekday::Monday);
-        let (from, to) = monday.range(Range::Last(2), now).unwrap();
-        assert_eq!(
-            (from, to),
-            (datetime(2026, 11, 30, 0, 0, 0, 0), datetime(2026, 12, 14, 0, 0, 0, 0))
-        );
-        let values = monday.fill(Function::Count, from, to, now, &rows).unwrap();
+        let monday = span(week(Weekday::Monday), Range::Last(2), now);
+        assert_eq!(monday.buckets().interval, Interval::Day);
+        let values = monday.fill(Function::Count, &rows).unwrap();
         assert_eq!(labels(&values), ["2026-11-30", "2026-12-07"]);
         assert_eq!(values.iter().map(|v| v.aggregate).collect::<Vec<_>>(), [3.0, 4.0]);
         assert_eq!(values.iter().map(|v| v.partial).collect::<Vec<_>>(), [false, true]);
 
-        let sunday = week(Weekday::Sunday);
-        let (from, to) = sunday.range(Range::Last(2), now).unwrap();
-        let values = sunday.fill(Function::Count, from, to, now, &rows).unwrap();
+        let sunday = span(week(Weekday::Sunday), Range::Last(2), now);
+        let values = sunday.fill(Function::Count, &rows).unwrap();
         assert_eq!(labels(&values), ["2026-11-29", "2026-12-06"]);
         assert_eq!(values.iter().map(|v| v.aggregate).collect::<Vec<_>>(), [2.0, 5.0]);
+    }
+
+    #[test]
+    fn a_clock_keeps_its_offset_over_each_stretch_of_the_range() {
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
+        let of = |zone: &str, from: &str, to: &str| {
+            stretches(&TimeZone::get(zone).unwrap(), at(from), at(to))
+                .iter()
+                .map(|stretch| (stretch.until.to_string(), stretch.offset))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of("America/New_York", "2026-03-01T05:00:00Z", "2026-12-01T05:00:00Z"),
+            [
+                ("2026-03-08T07:00:00Z".into(), -18_000),
+                ("2026-11-01T06:00:00Z".into(), -14_400),
+                ("2026-12-01T05:00:00Z".into(), -18_000),
+            ]
+        );
+        assert_eq!(
+            of("Asia/Kolkata", "2026-03-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+            [("2026-12-01T00:00:00Z".into(), 19_800)]
+        );
+        assert!(of("UTC", "2026-03-01T00:00:00Z", "2026-12-01T00:00:00Z").is_empty());
+    }
+
+    #[test]
+    fn a_column_without_a_time_zone_is_on_the_readers_clock() {
+        let at = "2026-11-30T21:20:00Z".parse::<Timestamp>().unwrap();
+        let zone = TimeZone::get("Asia/Kolkata").unwrap();
+        let span = |interval, moment| {
+            calendar(interval)
+                .span_at(Range::Last(2), "sold_at", moment, at, zone.clone())
+                .unwrap()
+        };
+
+        let days = span(Interval::Day, Moment::of::<civil::Date>).buckets();
+        assert_eq!(days.within.from, Moment::Date(date(2026, 11, 30)));
+        assert_eq!(days.within.to, Moment::Date(date(2026, 12, 2)));
+        assert!(days.stretches.is_empty());
+
+        let hours = span(Interval::Hour, Moment::of::<civil::DateTime>);
+        assert_eq!(
+            hours.buckets().within.from,
+            Moment::DateTime(datetime(2026, 12, 1, 1, 0, 0, 0))
+        );
+        let values = hours
+            .fill(Function::Count, &[row(datetime(2026, 12, 1, 2, 0, 0, 0), 5.0, 5.0)])
+            .unwrap();
+        assert_eq!(labels(&values), ["2026-11-30T19:30:00Z", "2026-11-30T20:30:00Z"]);
+        assert_eq!(values[1].aggregate, 5.0);
     }
 
     #[test]
@@ -1864,58 +2387,26 @@ mod tests {
     }
 
     #[test]
-    fn hours_and_minutes_are_labelled_by_their_first_moment_in_utc() {
-        let now = datetime(2026, 12, 7, 10, 42, 30, 0);
-        let hours = calendar(Interval::Hour);
-        let (from, to) = hours.range(Range::Last(3), now).unwrap();
-        let values = hours.fill(Function::Count, from, to, now, &[]).unwrap();
-        assert_eq!(
-            labels(&values),
-            ["2026-12-07T08:00:00Z", "2026-12-07T09:00:00Z", "2026-12-07T10:00:00Z"]
-        );
-
-        let minutes = calendar(Interval::Minute);
-        let (from, to) = minutes.range(Range::Last(2), now).unwrap();
-        let values = minutes
-            .fill(
-                Function::Count,
-                from,
-                to,
-                now,
-                &[row(datetime(2026, 12, 7, 10, 42, 0, 0), 5.0, 5.0)],
-            )
-            .unwrap();
-        assert_eq!(labels(&values), ["2026-12-07T10:41:00Z", "2026-12-07T10:42:00Z"]);
-        assert_eq!(values[1].aggregate, 5.0);
-    }
-
-    #[test]
     fn months_and_years_are_labelled_by_their_first_day() {
         let rows = [row(datetime(2026, 11, 1, 0, 0, 0, 0), 2.0, 2.0)];
         let now = datetime(2026, 12, 3, 0, 0, 0, 0);
-        let months = calendar(Interval::Month);
-        let (from, to) = months
-            .range(Range::Between(date(2026, 10, 15), date(2026, 12, 3)), now)
-            .unwrap();
-        let values = months.fill(Function::Count, from, to, now, &rows).unwrap();
+        let range = Range::Between(date(2026, 10, 15), date(2026, 12, 3));
+        let months = span(calendar(Interval::Month), range, now);
+        let values = months.fill(Function::Count, &rows).unwrap();
         assert_eq!(labels(&values), ["2026-10-01", "2026-11-01", "2026-12-01"]);
         assert_eq!(values[1].aggregate, 2.0);
         assert!(values[2].partial);
 
-        let years = calendar(Interval::Year);
-        let (from, to) = years.range(Range::Last(2), now).unwrap();
-        let values = years.fill(Function::Count, from, to, now, &[]).unwrap();
+        let years = span(calendar(Interval::Year), Range::Last(2), now);
+        let values = years.fill(Function::Count, &[]).unwrap();
         assert_eq!(labels(&values), ["2025-01-01", "2026-01-01"]);
     }
 
     #[test]
     fn a_range_of_days_past_holds_no_partial_bucket() {
-        let now = datetime(2026, 12, 7, 0, 0, 0, 0);
-        let days = calendar(Interval::Day);
-        let (from, to) = days
-            .range(Range::Between(date(2026, 11, 1), date(2026, 11, 3)), now)
-            .unwrap();
-        let values = days.fill(Function::Count, from, to, now, &[]).unwrap();
+        let range = Range::Between(date(2026, 11, 1), date(2026, 11, 3));
+        let days = span(calendar(Interval::Day), range, datetime(2026, 12, 7, 0, 0, 0, 0));
+        let values = days.fill(Function::Count, &[]).unwrap();
         assert_eq!(labels(&values), ["2026-11-01", "2026-11-02", "2026-11-03"]);
         assert!(values.iter().all(|value| !value.partial));
     }
@@ -1926,6 +2417,7 @@ mod tests {
         assert_eq!(change(&json!("50"), &json!("100")), Some(-0.5));
         assert_eq!(change(&json!(3), &json!(0)), None);
         assert_eq!(change(&json!(3), &Value::Null), None);
+        assert_eq!(change(&Value::Null, &json!(3)), None);
     }
 
     #[test]

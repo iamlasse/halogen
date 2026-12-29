@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 
+	"go.laravel.com/crypt"
 	"go.laravel.com/inertia"
 	"go.laravel.com/pagination"
 	"go.laravel.com/web"
@@ -25,14 +26,22 @@ func reloadKey(r *web.Request, list *bind.Table) string {
 	return values[len(values)-1]
 }
 
-// A table with translatable columns shows them in the page's content locale.
 func listQuery(r *web.Request, list *bind.Table) schema.TableQuery {
-	query := bind.ParseQuery(r.URL.RawQuery, list)
+	query := queryOf(r, r.URL.RawQuery, list)
 	if reloadKey(r, list) != "" {
 		query.Cursor = nil
 	}
+	return query
+}
+
+// A table with translatable columns shows them in the page's content locale.
+func queryOf(ctx context.Context, queryString string, list *bind.Table) schema.TableQuery {
+	query := bind.ParseQuery(queryString, list)
 	if len(list.Translatable) > 0 {
-		query.Locale = bind.ShownContentLocale(r)
+		query.Locale = bind.ShownContentLocale(ctx)
+	}
+	if query.Layout == schema.ListLayoutCalendar {
+		list.Calendar.Shown(ctx, &query)
 	}
 	return query
 }
@@ -46,9 +55,9 @@ func rowQuery(r *web.Request, list *bind.Table, query schema.TableQuery) schema.
 }
 
 func (r *resource) cursorPage(req *web.Request, listing bind.Listing, page pagination.Page, query schema.TableQuery) (*pagination.CursorPaginator[any], error) {
-	if key := reloadKey(req, &r.list); key != "" {
+	if key := reloadKey(req, &r.resolved.list); key != "" {
 		page.Cursor = pagination.Cursor{}
-		record, err := listing.Matching().FromRouteBy(req, key, r.routeKey)
+		record, err := listing.Matching().FromRouteBy(req, key, r.resolved.routeKey)
 		var items []any
 		if err == nil {
 			items = []any{record}
@@ -57,8 +66,60 @@ func (r *resource) cursorPage(req *web.Request, listing bind.Listing, page pagin
 		}
 		return pagination.NewCursor(items, page, pagination.Cursor{}, pagination.Cursor{}), nil
 	}
-	page.Cursor, _ = pagination.ParseCursor(optional.Value(query.Cursor))
-	return listing.CursorPage(req, page)
+	requested, cursor := r.openCursor(req, optional.Value(query.Cursor))
+	page.Cursor = cursor
+	found, err := listing.CursorPage(req, page)
+	if err != nil {
+		return nil, err
+	}
+	previous, err := r.sealCursor(req, found.PreviousCursor())
+	if err != nil {
+		return nil, err
+	}
+	next, err := r.sealCursor(req, found.NextCursor())
+	if err != nil {
+		return nil, err
+	}
+	page.Cursor = requested
+
+	return pagination.NewCursor(found.Items(), page, previous, next), nil
+}
+
+// A pageCursor is a list's cursor as it travels: sealed, for the list that gave it. The framework's own tells the values
+// that its record's order compares, which a list may mask or never show, and reads the records around any others that a
+// request writes in one.
+type pageCursor struct {
+	Panel    string
+	Resource string
+	Cursor   string
+}
+
+const sealedCursor = "sealed"
+
+func (r *resource) sealCursor(ctx context.Context, cursor pagination.Cursor) (pagination.Cursor, error) {
+	if cursor.IsZero() {
+		return cursor, nil
+	}
+	sealed, err := crypt.Encrypt(ctx, pageCursor{Panel: panelOf(ctx), Resource: r.labels.Slug, Cursor: cursor.String()})
+	if err != nil {
+		return pagination.Cursor{}, err
+	}
+
+	return pagination.Cursor{Values: map[string]any{sealedCursor: sealed}}, nil
+}
+
+// openCursor returns the cursor that text seals, with the one that it holds. Text that isn't a cursor of this list
+// reads as its first page.
+func (r *resource) openCursor(ctx context.Context, text string) (requested, opened pagination.Cursor) {
+	requested, _ = pagination.ParseCursor(text)
+	sealed, _ := requested.Values[sealedCursor].(string)
+	held, err := crypt.Decrypt[pageCursor](ctx, sealed)
+	if err != nil || held.Panel != panelOf(ctx) || held.Resource != r.labels.Slug {
+		return pagination.Cursor{}, pagination.Cursor{}
+	}
+	opened, _ = pagination.ParseCursor(held.Cursor)
+
+	return requested, opened
 }
 
 type scrollPage struct {
@@ -73,7 +134,7 @@ func (p scrollPage) ScrollMetadata() pagination.ScrollMetadata {
 
 func rowProps(page *pages.ResourcesIndex) []*inertia.Prop {
 	var props []*inertia.Prop
-	for _, prop := range []*inertia.Prop{page.Can, page.RecordURLs, page.RecordActions, page.BulkActions, page.RecordVersions, page.RecordIconNodes, page.Groups} {
+	for _, prop := range []*inertia.Prop{page.Can, page.RecordURLs, page.RecordActions, page.BulkActions, page.RecordVersions, page.RecordParents, page.RecordIconNodes, page.Groups} {
 		if prop != nil {
 			props = append(props, prop)
 		}

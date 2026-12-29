@@ -12,14 +12,14 @@ use laravel::workflow::{self, Resumed, Run, RunId, Status, Workflow};
 use serde_json::Value;
 
 use super::{PROGRESS_LIFETIME, QueuedImport};
-use crate::Notification;
+use crate::action::followed::{self, FollowedRun};
 use crate::events::{ImportEnd, ImportEnded, dispatch_security};
 use crate::export::owner_key;
 use crate::hash::{cache_key, stored_name};
 use crate::resource::BoxFuture;
 use crate::resource::key_segment;
 use crate::workplace::Workplace;
-use crate::{ModelResource, PanelUser};
+use crate::{ModelResource, Notification, PanelUser, schema};
 
 /// How many of an import's chunks one batch runs. The run waits once for each batch, so that an
 /// import of many chunks waits a few times rather than reading an inbox once for each chunk.
@@ -80,13 +80,13 @@ pub struct ImportedRow<'a> {
 
 /// How long a row of an import that resolves its record waits for another row of the same record,
 /// and holds the record's lock at most.
-pub const RECORD_LOCK_SECONDS: i64 = 60;
+pub(crate) const RECORD_LOCK_SECONDS: i64 = 60;
 
 /// The lock of the record whose `column` holds `value` among the records of the resource at `slug`,
 /// which a row of an import holds while it finds that record and updates or creates it: the rows of
 /// chunks that run at once, and of imports that overlap, take turns, so that two rows of one record
 /// create it once. Its name hashes the request's panel and tenant with the resource, the column and
-/// the value, as the Go edition's does. Take it before the row's transaction, which it outlives, since
+/// the value, as the Go implementation's does. Take it before the row's transaction, which it outlives, since
 /// a lock that a transaction on the cache's connection takes is invisible to other connections until
 /// the commit.
 ///
@@ -183,7 +183,8 @@ impl QueuedImport {
     }
 
     /// Tells of the end of an import whose `run` was cancelled, once the batch that it stopped has
-    /// finished: an [`ImportEnded`] event, with the rows written and refused by then.
+    /// finished: an [`ImportEnded`] event, with the rows written and refused by then, and the run's end
+    /// on the user's pages.
     ///
     /// # Errors
     ///
@@ -193,8 +194,33 @@ impl QueuedImport {
         let told = format!("halogen.import-cancelled.{}", self.id);
         if is_cancelled(run).await? && cache::add(&told, true, PROGRESS_LIFETIME).await? {
             self.tell_end::<U>(ImportEnd::Cancelled).await;
+            let panel = crate::panel::current::<U>().await?;
+            // The user cancelled it, so the pages tell them and their notifications don't.
+            let cancelled = Notification::new(panel.trans("imports.cancelled.title", &[]))
+                .body(panel.trans("imports.cancelled.body", &[]))
+                .status(schema::Status::Warning);
+            let run = FollowedRun {
+                is_cancelled: true,
+                ..self.followed().await?
+            };
+            followed::end::<U>(run, cancelled.into()).await;
         }
         Ok(())
+    }
+
+    /// The import as the pages of the user who asked for it follow it, with the share of its rows read.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the cache can't be read.
+    pub async fn followed(&self) -> laravel::Result<FollowedRun> {
+        Ok(FollowedRun {
+            id: self.id.clone(),
+            progress: Some(super::progress(&self.id, self.rows).await?),
+            is_cancelled: false,
+            owner: self.owner.clone(),
+            workplace: self.workplace.clone(),
+        })
     }
 
     // A chunk that has run left the file of its failures.
@@ -286,7 +312,7 @@ impl QueuedImport {
         run: &Run,
         user: &U,
         dispatch: &(dyn Fn(Range<u64>, usize) -> BoxFuture<'static, BatchId> + Send + Sync),
-        notify: &(dyn for<'n> Fn(&'n U, Notification) -> BoxFuture<'n, ()> + Send + Sync),
+        notify: &(dyn for<'n> Fn(&'n U, FollowedRun, Notification) -> BoxFuture<'n, ()> + Send + Sync),
     ) -> laravel::Result<()> {
         self.set_run_attributes(run);
         let batches = run.step("plan", async { Ok(self.batches()) }).await?;
@@ -300,7 +326,11 @@ impl QueuedImport {
         }
         run.step("finish", async {
             let notification = self.finish(user).await?;
-            notify(user, notification).await?;
+            let followed = FollowedRun {
+                progress: Some(100),
+                ..self.followed().await?
+            };
+            notify(user, followed, notification).await?;
             self.tell_end::<U>(ImportEnd::Finished).await;
             Ok(())
         })

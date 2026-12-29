@@ -1,11 +1,11 @@
 import { translator, type OauthAuthorizeProps, type SharedProps } from '@halogenhq/core';
+import { clientSite } from '@halogenhq/core/ai-access';
 import { router } from '@inertiajs/react';
 import { useId, useState } from 'react';
-import { controlSurface } from '@/components/fields/control-state';
 import { Narrowing, toggled } from '@/components/narrowing';
 import { SubmitButton } from '@/components/submit-button';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
     Field,
@@ -17,7 +17,6 @@ import {
     FieldSet,
 } from '@/components/ui/field';
 import AuthLayout from '@/layouts/auth-layout';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import type { PageLayout } from '@/types';
 
@@ -28,6 +27,7 @@ type Props = OauthAuthorizeProps;
 export default function Authorize(props: Props) {
     const { url, request, client, server, redirectUri, scopes, resources, tenantOptions } = props;
     const t = useTranslator();
+    const site = clientSite(client);
     const id = useId();
     const [ticked, setTicked] = useState(() => scopes.map((scope) => scope.scope));
     const [chosenResources, setChosenResources] = useState(() =>
@@ -47,21 +47,32 @@ export default function Authorize(props: Props) {
     const canAllow = ticked.length > 0 && chosenResources?.length !== 0 && chosenTenants?.length !== 0;
 
     return (
-        <div className="flex flex-col gap-6">
+        <>
             <div className="flex items-center gap-3">
                 <Avatar size="lg">
                     {client.logoUri && <AvatarImage src={client.logoUri} alt="" referrerPolicy="no-referrer" />}
                     <AvatarFallback>{client.name.slice(0, 2).toUpperCase()}</AvatarFallback>
                 </Avatar>
                 <div className="flex min-w-0 flex-col">
-                    <span className="font-medium">{client.name}</span>
-                    <span className="truncate text-sm text-muted-foreground">{client.host}</span>
+                    <span className="font-medium wrap-anywhere">{client.name}</span>
+                    {site ? (
+                        <a
+                            href={site}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="w-fit text-sm wrap-anywhere text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                        >
+                            {client.host}
+                        </a>
+                    ) : (
+                        <span className="text-sm wrap-anywhere text-muted-foreground">{client.host}</span>
+                    )}
                 </div>
             </div>
             <p className="text-sm text-muted-foreground">{t('oauth.consent.host', { host: client.host })}</p>
             <p className="text-sm text-muted-foreground">{t('oauth.consent.server', { server: server.label })}</p>
             <FieldGroup>
-                <FieldSet>
+                <FieldSet className="pointer-coarse:gap-6">
                     <FieldLegend variant="label">{t('oauth.consent.scopes')}</FieldLegend>
                     {scopes.map((scope) => (
                         <Field key={scope.scope} orientation="horizontal">
@@ -90,7 +101,6 @@ export default function Authorize(props: Props) {
                         chosen={chosenResources}
                         onChosen={setChosenResources}
                         disabled={pending !== undefined}
-                        className="grid gap-3 sm:grid-cols-2"
                     />
                 )}
                 {!!tenantOptions?.length && (
@@ -103,7 +113,6 @@ export default function Authorize(props: Props) {
                         chosen={chosenTenants}
                         onChosen={setChosenTenants}
                         disabled={pending !== undefined}
-                        className="grid gap-3 sm:grid-cols-2"
                     />
                 )}
             </FieldGroup>
@@ -111,12 +120,7 @@ export default function Authorize(props: Props) {
                 {t('oauth.consent.redirect', { uri: redirectUri })}
             </p>
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-                <Button
-                    variant="outline"
-                    className={cn('h-control', controlSurface)}
-                    disabled={pending !== undefined}
-                    onClick={() => answer(false)}
-                >
+                <Button variant="outline" disabled={pending !== undefined} onClick={() => answer(false)}>
                     {t('oauth.consent.deny')}
                 </Button>
                 <SubmitButton
@@ -127,7 +131,7 @@ export default function Authorize(props: Props) {
                     {t('oauth.consent.allow')}
                 </SubmitButton>
             </div>
-        </div>
+        </>
     );
 }
 

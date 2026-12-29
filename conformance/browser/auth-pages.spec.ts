@@ -4,34 +4,17 @@
 // verification pages. The links come from the emails that the `log` mailer writes to the server's stderr, in SERVER_LOG; the server
 // runs with `QUEUE_CONNECTION=sync` and `APP_URL` set to its own URL, for which the verification link is signed. It
 // adds a staff member whose email is unique to the run.
-import { readFileSync } from 'node:fs';
-
-import { audit, expect, signIn, submitLogin, test, toast } from './support';
-
-const serverLog = process.env.SERVER_LOG!;
-
-/** The links in the server's log that match `pattern`, oldest first. */
-function links(pattern: RegExp) {
-    const log = readFileSync(serverLog, 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
-    return [...log.matchAll(pattern)].map((match) => match[0].replaceAll('&amp;', '&'));
-}
-
-/** Waits for a link that matches `pattern` and that wasn't in the log before `count` links. */
-async function nextLink(pattern: RegExp, count: number) {
-    await expect.poll(() => links(pattern).length, { message: `a new link in ${serverLog}` }).toBeGreaterThan(count);
-    return links(pattern).at(-1)!;
-}
+import { audit, emailedLinks, expect, nextLink, signIn, submitLogin, test, toast } from './support';
 
 test("a new staff member's reset, verification and profile", async ({ page, browser, run }) => {
     const email = `auth-${run}@example.com`;
     const name = `Auth Tester ${run}`;
-    // The Go edition's panel with tenants puts the token first, as its guide says.
+    // The Go implementation's panel with tenants puts the token first, as its guide says.
     const resetLinks = new RegExp(
         `https?://[^\\s"'\\\\]+/admin/(?:reset-password/[^\\s"'\\\\]+|[^\\s"'\\\\/]+/reset-password\\?[^\\s"'\\\\]*)${encodeURIComponent(email)}`,
         'g',
     );
-    // The application's route, at the path that each edition's guide gives it.
-    const verifyLinks = /https?:\/\/[^\s"'\\]+\/(?:verify-email|email\/verify)\/\d+\/[^\s"'\\]+/g;
+    const verifyLinks = /https?:\/\/[^\s"'\\]+\/verify-email\/verify\?[^\s"'<\\]+/g;
 
     // An admin invites the staff member, whose email isn't verified, and who sets their password themselves.
     const admin = await browser.newPage();
@@ -46,15 +29,15 @@ test("a new staff member's reset, verification and profile", async ({ page, brow
     await page.goto('/admin/login');
     await page.getByRole('link', { name: 'Forgot password?' }).click();
     await page.waitForURL('/admin/forgot-password');
-    await page.getByRole('heading', { name: 'Forgot your password?' }).waitFor();
+    await page.getByRole('heading', { name: 'Forgot password' }).waitFor();
     await audit(page, 'the reset request');
-    const sentLinks = links(resetLinks).length;
+    const sentLinks = emailedLinks(resetLinks).length;
     await page.getByLabel('Email address').fill(email);
-    await page.getByRole('button', { name: 'Email password reset link' }).click();
-    await expect(
-        toast(page, "If an account matches, we've emailed it a link to reset its password."),
-        'the request shows the same toast whoever asks',
-    ).toBeVisible();
+    await page.getByRole('button', { name: 'Send reset link' }).click();
+    const answer = page.getByText(`If ${email} has an account, a reset link is on its way`);
+    await expect(answer, 'the answer takes the place of the form').toBeFocused();
+    await expect(page.getByRole('heading', { name: 'Check your email' })).toBeVisible();
+    await audit(page, 'the answer to a reset request');
 
     // The link sets a new password, then leads to the login page.
     const reset = await nextLink(resetLinks, sentLinks);
@@ -84,12 +67,9 @@ test("a new staff member's reset, verification and profile", async ({ page, brow
     // Every panel page leads an unverified user to the prompt.
     await page.goto('/admin/forge/posts?page=2');
     await page.waitForURL('/admin/verify-email');
-    const sentVerifications = links(verifyLinks).length;
-    await page.getByRole('button', { name: 'Resend verification email' }).click();
-    await expect(
-        toast(page, "We've emailed you a new verification link."),
-        'the prompt sends a new link',
-    ).toBeVisible();
+    const sentVerifications = emailedLinks(verifyLinks).length;
+    await page.getByRole('button', { name: 'Send again' }).click();
+    await expect(toast(page, 'New link sent'), 'the prompt sends a new link').toBeVisible();
 
     // The link verifies the address and brings the user back to the page they asked for.
     await page.goto(await nextLink(verifyLinks, sentVerifications));
@@ -104,27 +84,27 @@ test("a new staff member's reset, verification and profile", async ({ page, brow
     await passwordForm.getByLabel('Current password').fill('wrong-password');
     await passwordForm.getByLabel('New password').fill('third-password');
     await passwordForm.getByLabel('Confirm password').fill('third-password');
-    await passwordForm.getByRole('button', { name: 'Update password' }).click();
+    await passwordForm.getByRole('button', { name: 'Save changes' }).click();
     await passwordForm.getByText('The password is incorrect.').waitFor();
     await expect(passwordForm.getByLabel('New password'), 'a failed update clears the passwords').toHaveValue('');
     await passwordForm.getByLabel('Current password').fill('second-password');
     await passwordForm.getByLabel('New password').fill('third-password');
     await passwordForm.getByLabel('Confirm password').fill('third-password');
-    await passwordForm.getByRole('button', { name: 'Update password' }).click();
-    await toast(page, 'Password updated.').waitFor();
+    await passwordForm.getByRole('button', { name: 'Save changes' }).click();
+    await toast(page, 'Password updated').waitFor();
     await expect(page, 'an update stays on the profile').toHaveURL('/admin/forge/profile');
 
     // A new email needs the current password, and waits aside for the link that it sends to the new address, whose
     // opening makes the address the user's.
     const account = page.getByRole('group', { name: 'Account' });
     const newEmail = `moved-${email}`;
-    const changeLinks = /https?:\/\/[^\s"'\\]+\/admin\/email-change\/verify\?[^\s"'\\]+/g;
+    const changeLinks = /https?:\/\/[^\s"'\\]+\/admin\/email-change\/verify\?[^\s"'<\\]+/g;
     await account.getByLabel('Email', { exact: true }).fill(newEmail);
     await account.getByLabel('Current password').fill('third-password');
-    const sentToNew = links(changeLinks).length;
-    await page.getByRole('button', { name: 'Save changes' }).click();
-    await toast(page, `We've emailed a link to ${newEmail}. Your address changes once you open it.`).waitFor();
+    const sentToNew = emailedLinks(changeLinks).length;
+    await page.locator('form').filter({ has: account }).getByRole('button', { name: 'Save changes' }).click();
+    await toast(page, `Open the link sent to ${newEmail} to finish the change`).waitFor();
     await expect(account.getByLabel('Email', { exact: true }), 'the old address stays').toHaveValue(email);
     await page.goto(await nextLink(changeLinks, sentToNew));
-    await toast(page, `Your email address is now ${newEmail}.`).waitFor();
+    await toast(page, `Your email address is now ${newEmail}`).waitFor();
 });

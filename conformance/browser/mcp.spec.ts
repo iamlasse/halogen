@@ -11,8 +11,8 @@ import {
     type ElicitRequest,
 } from '@modelcontextprotocol/client';
 
-import { catalog } from './backend';
-import { appCode, expect, logInThroughForm, SECRETS, test, toast } from './support';
+import { catalog } from './forge';
+import { appCode, expect, logInThroughForm, SECRETS, STAFF, test, toast } from './support';
 
 type Question = ElicitRequest['params'];
 
@@ -42,7 +42,7 @@ async function call<T>(client: Client, name: string, args: Record<string, unknow
     return result.structuredContent as T;
 }
 
-test('an editor’s clients publish posts in review once he confirms each', async ({ baseURL, browser, errors, run }) => {
+test('an editor’s clients publish posts in review once he confirms each', async ({ baseURL, browser, run }) => {
     const context = await browser.newContext();
     const panel = await context.newPage();
     await logInThroughForm(panel, 'editor');
@@ -59,20 +59,14 @@ test('an editor’s clients publish posts in review once he confirms each', asyn
 
     await panel.goto('/admin/forge/profile');
     const name = `MCP client ${run}`;
-    const section = panel.getByRole('region', { name: 'Truy cập AI' });
+    const section = panel.getByRole('region', { name: 'Quyền truy cập của AI' });
     const modal = panel.getByRole('dialog', { name: 'Mã mới' });
     await section.getByRole('button', { name: 'Mã mới' }).click();
     await modal.getByLabel('Tên').fill(name);
-    const confirmation = panel.waitForResponse('**/admin/forge/access-tokens');
+    await modal.getByRole('checkbox', { name: 'Chạy thao tác' }).check();
     await modal.getByRole('button', { name: 'Tạo mã' }).click();
-    expect((await confirmation).status()).toBe(423);
-    errors.allow(/status of 423 \(Locked\)/);
-    await panel.waitForURL((url) => url.pathname === '/admin/confirm-password');
-    await panel.getByLabel('Mã', { exact: true }).fill(await appCode(SECRETS['editor@example.com']));
-    await panel.waitForURL((url) => url.pathname === '/admin/forge/profile');
-    await modal.getByLabel('Tên').fill(name);
-    await modal.getByRole('checkbox', { name: 'Thao tác' }).check();
-    await modal.getByRole('button', { name: 'Tạo mã' }).click();
+    const confirmation = panel.getByRole('dialog', { name: 'Xác nhận đó là bạn' });
+    await confirmation.getByLabel('Mã', { exact: true }).fill(appCode(SECRETS[STAFF.editor]));
     const created = panel.getByRole('dialog', { name: 'Đã tạo mã' });
     const token = await created.getByLabel('Mã', { exact: true }).inputValue();
     await created.getByRole('button', { name: 'Xong' }).click();
@@ -88,7 +82,7 @@ test('an editor’s clients publish posts in review once he confirms each', asyn
         expect.arrayContaining(['list-records', 'get-record', 'run-action']),
     );
     const inReview = async () => {
-        const list = { resource: 'posts', read: 'needs_review', search: run };
+        const list = { resource: 'posts', tab: 'needs_review', search: run };
         const { records } = await call<{ records: { key: string; title: string }[] }>(forms, 'list-records', list);
         return new Map(records.map((post) => [post.title, post.key]));
     };
@@ -116,10 +110,10 @@ test('an editor’s clients publish posts in review once he confirms each', asyn
     if (asked.mode !== 'url') throw new Error('A client that opens links alone was asked in a form.');
     await panel.goto(asked.url);
     const question = panel.getByRole('dialog', { name: 'Xuất bản' });
-    await expect(question.getByText(`Độc giả sẽ thấy “${inPanel}” trên trang web.`)).toBeVisible();
+    await expect(question).toBeVisible();
     expect([...(await inReview()).keys()]).toEqual([inPanel]);
     await question.getByRole('button', { name: 'Xuất bản', exact: true }).click();
-    await toast(panel, 'Đã xuất bản.', 'Thông báo').waitFor();
+    await toast(panel, 'Đã xuất bản', 'Thông báo').waitFor();
     expect((await inReview()).size).toBe(0);
 
     await panel.goto('/admin/forge/profile');

@@ -1,9 +1,9 @@
-use app::models::{ActivityEntry, Comment, CommentStatus, Post, Role, Stage};
+use app::models::{ActivityEntry, Comment, CommentStatus, Post, Role, Stage, Tag};
 use halogen::ai::Tool;
+use halogen::assistant::Role as Speaker;
 use halogen::schema::{ConversationPart, MessageStatus, Proposal, ToolOutput};
 use halogen::testing::prelude::*;
 use halogen::testing::{AssistantAnswer, Reply};
-use laravel::ai::Role as Speaker;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -13,7 +13,7 @@ use crate::support::{draft, forge, pending_comment, staff};
 use crate::version;
 
 /// The proposals of `answer` that wait for the user.
-fn proposals(answer: &AssistantAnswer) -> Vec<Proposal> {
+pub fn proposals(answer: &AssistantAnswer) -> Vec<Proposal> {
     answer
         .parts()
         .iter()
@@ -139,6 +139,45 @@ async fn an_approved_save_runs_once_as_the_user_via_the_assistant(app: Applicati
     assert_eq!(
         origin,
         json!({ "kind": "assistant", "conversation": assistant.conversation().unwrap() })
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_relationship_s_card_names_the_record_that_it_writes_to(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let post = draft(&editor, "Pinning in practice").await?;
+    let rust = create!(Tag {
+        publication: &forge,
+        name: "Rust",
+        handle: "rust"
+    })
+    .await?;
+    let _provider = app.fake_assistant().script([
+        Reply::call(
+            "run-action",
+            json!({
+                "resource": "posts",
+                "relationship": "tags",
+                "record": post.id,
+                "action": "attach",
+                "keys": [rust.id],
+            }),
+        ),
+        Reply::text("It waits for you."),
+    ]);
+    let asked = app
+        .halogen()
+        .tenant(&forge)
+        .assistant(&editor)
+        .send("Tag the pinning post")
+        .await;
+    asked.assert_status(MessageStatus::AwaitingApproval);
+    let proposal = &proposals(&asked)[0];
+    assert_eq!(
+        proposal.summary,
+        "Add existing “Rust” (Post “Pinning in practice”, Tags)"
     );
     Ok(())
 }
@@ -291,6 +330,40 @@ async fn an_approved_delete_of_a_record_changed_since_deletes_nothing(app: Appli
 }
 
 #[laravel::test]
+async fn an_approved_delete_whose_call_sent_a_null_version_runs_at_the_card_s(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let moderator = staff(Role::Moderator).await?;
+    let post = draft(&staff(Role::Author).await?, "Lifetimes in the wild").await?;
+    let comment = pending_comment(&post).await?;
+    let _provider = app.fake_assistant().script([
+        Reply::call(
+            "delete-record",
+            json!({ "resource": "comments", "key": comment.id, "version": null }),
+        ),
+        Reply::text("It changed under me."),
+    ]);
+    let assistant = app.halogen().tenant(&forge).assistant(&moderator);
+    let asked = assistant.send("Delete that comment").await;
+    asked.assert_status(MessageStatus::AwaitingApproval);
+
+    let mut decided = Comment::find_or_fail(comment.id).await?;
+    let next = decided.lock_version + 1;
+    decided
+        .update()
+        .status(CommentStatus::Approved)
+        .lock_version(next)
+        .await?;
+
+    assistant
+        .approve(&asked)
+        .await
+        .assert_status(MessageStatus::Completed)
+        .assert_tool_error(Tool::DeleteRecord, "Someone saved the record");
+    assert_eq!(Comment::find_or_fail(comment.id).await?.deleted_at, None);
+    Ok(())
+}
+
+#[laravel::test]
 async fn an_approved_run_over_a_post_changed_since_names_it_and_runs_on_none(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
     let editor = staff(Role::Editor).await?;
@@ -330,7 +403,7 @@ async fn an_approved_run_over_a_post_changed_since_names_it_and_runs_on_none(app
         .assert_status(MessageStatus::Completed)
         .assert_tool_error(
             Tool::RunAction,
-            "“Edited since” changed since it was read, so nothing ran.",
+            "“Edited since” changed since it was read, so nothing ran",
         );
     for post in &ready {
         assert!(!Post::find_or_fail(post.id).await?.published);
@@ -394,7 +467,7 @@ async fn an_approved_bulk_approval_leaves_a_comment_that_matched_since(app: Appl
             json!({
                 "resource": "comments",
                 "action": "approve-selected",
-                "selection": { "all": true, "read": "pending" },
+                "selection": { "all": true, "tab": "pending" },
             }),
         ),
         Reply::text("Approved."),
@@ -504,7 +577,7 @@ async fn a_proposal_lapses_after_an_hour(app: Application) -> laravel::Result<()
         .approve(&asked)
         .await
         .assert_status(MessageStatus::Completed)
-        .assert_tool_error(Tool::UpdateRecord, "lapsed");
+        .assert_tool_error(Tool::UpdateRecord, "request expired");
     assert_eq!(Post::find_or_fail(post.id).await?.title, "Unsafe, carefully");
     Ok(())
 }

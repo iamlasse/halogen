@@ -11,15 +11,16 @@ import (
 
 	"go.laravel.com/console"
 
-	"halogenhq.dev/halogen/doctor"
 	"halogenhq.dev/halogen/internal/advisories"
+	"halogenhq.dev/halogen/internal/doctor"
 )
 
 // doctorCommand is halogen:doctor, which checks each of the application's panels:
 // each resource against its model's table and its
 // policy, and the panel against the defaults that are unsafe outside local
 // development and the tables that its stores and imports need, and lists
-// its plugins, themes and icon sets. With --advisories it fetches the plugin
+// its plugins, themes and icon sets, and the words that each of its languages
+// lacks a translation of. With --advisories it fetches the plugin
 // directory's advisories, and warns about each plugin whose version one
 // names. It reports, and fails only with --strict, or when the advisories
 // can't be fetched.
@@ -81,9 +82,12 @@ func (d *doctorCommand) Run(ctx context.Context, c *console.Console) error {
 		c.Line(string(output))
 	} else {
 		printReports(c, reports.Panels)
-		if reports.Problems == 0 {
+		switch reports.Problems {
+		case 0:
 			c.Success("No problems found.")
-		} else {
+		case 1:
+			c.Warn("1 problem found.")
+		default:
 			c.Warnf("%d problems found.", reports.Problems)
 		}
 	}
@@ -139,6 +143,19 @@ func printReports(c *console.Console, reports []doctor.PanelReport) {
 			}
 			c.Table([]string{"Ability", "Policy method"}, rows)
 			findings(c, resource.Findings)
+			if len(resource.Growth) > 0 {
+				c.Infof("As `%s` grows", resource.Slug)
+				for _, advice := range resource.Growth {
+					c.Line(advice)
+				}
+			}
+		}
+		for _, untranslated := range report.Untranslated {
+			c.NewLine()
+			c.Infof("Words without a translation in `lang/%s.json`", strings.ReplaceAll(untranslated.Locale, "-", "_"))
+			for _, words := range untranslated.Words {
+				c.Line(words)
+			}
 		}
 		c.NewLine()
 	}
@@ -187,11 +204,11 @@ func advisoryLine(plugin doctor.Plugin, advisory doctor.Advisory) string {
 	return fmt.Sprintf("The `%s` plugin %s has a %s severity advisory, %s: %s. %s: %s", plugin.ID, *plugin.Version, advisory.Severity, advisory.ID, strings.TrimSuffix(advisory.Summary, "."), fix, advisory.URL)
 }
 
-func findings(c *console.Console, found []string) {
+func findings(c *console.Console, found []doctor.Finding) {
 	if len(found) == 0 {
 		c.Line("No problems found.")
 	}
 	for _, finding := range found {
-		c.Warn(finding)
+		c.Warn(finding.Text)
 	}
 }

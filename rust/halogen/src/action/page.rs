@@ -9,11 +9,12 @@ use serde_json::{Map, Value};
 
 use super::badges::ActionBadges;
 use super::record_less::{RecordLessAction, Runner};
-use super::run::ran_on_page;
+use super::run::{RunInput, assert_no_option_forms, ran_on_page};
 use super::trigger::{Trigger, trigger_methods, trigger_style_methods};
 use super::{
     ActionDefinition, ActionName, ActionResult, Input, assert_not_builtin, assert_same_panel, overlaps, shows_in,
 };
+use crate::activity_log::timeline::RunLabel;
 use crate::form::{FormSpec, UploadTarget};
 use crate::macro_support::hooked;
 use crate::page::PanelPage;
@@ -22,7 +23,7 @@ use crate::panel_id::PanelKey;
 use crate::records::{ActionTarget, ExposedAction};
 use crate::resource::{BoxFuture, PageHeader};
 use crate::schema::{self, DropdownPlacement};
-use crate::{PanelId, PolicyAbility, Width};
+use crate::{PanelId, PolicyAbility};
 
 /// An action in the header of the page `P`, a schema [`Page`](crate::Page) or a
 /// [`CustomPage`](crate::custom::CustomPage), such as sending a test email from a settings page. It
@@ -183,18 +184,13 @@ impl<P: PanelPage> PageActions<P> {
         self.shown().into_iter().map(Entry::to_schema).collect()
     }
 
-    // Each action's name and label, for the activity log.
-    pub(crate) fn labels(&self) -> Vec<(String, String)> {
+    // Each action's name, and what the activity log says of its runs.
+    pub(crate) fn labels(&self) -> Vec<(String, RunLabel)> {
         self.shown()
             .into_iter()
             .flat_map(Entry::actions)
-            .map(|action| action.localized_schema())
-            .map(|action| (action.name, action.label))
+            .map(|action| RunLabel::of(action.localized_schema()))
             .collect()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub(crate) async fn header_for(&self, user: &P::User) -> laravel::Result<PageHeader> {
@@ -213,21 +209,25 @@ impl<P: PanelPage> PageActions<P> {
         user: &P::User,
         path: &str,
         name: &str,
-        input: Map<String, Value>,
+        input: RunInput,
         transactions: bool,
     ) -> laravel::Result<ActionResult> {
         let action = self.find(name)?;
         let run = async {
             action.authorize(user).await?;
-            action.throttle(user, &format!("page:{}", P::SLUG)).await?;
+            action
+                .throttle(user, &format!("page:{}", P::SLUG), input.check.as_ref())
+                .await?;
             let uploads = UploadTarget::PageAction(path.to_owned(), name.to_owned());
             let result = action.run(user, input, Some(&uploads)).await?;
-            if !result.is_pending_queue() {
+            if !result.is_pending_queue() && !result.is_pending_download() {
                 ran_on_page(user, path, action.name()).await?;
             }
             Ok(result)
         };
-        crate::page::transaction(transactions && !action.leaves_transactions(), Box::pin(run)).await
+        // A file streams once the transaction would be over.
+        let transactions = transactions && !action.leaves_transactions() && !action.is_download();
+        crate::page::transaction(transactions, Box::pin(run)).await
     }
 
     pub(crate) fn modal_forms(&self) -> Vec<(&str, &FormSpec)> {
@@ -246,12 +246,15 @@ impl<P: PanelPage> PageActions<P> {
         let action = self.find(name)?;
         action.authorize(user).await?;
         let input = action.input_json_schema(user).await?.map(Schema::to_value);
-        Ok(ExposedAction::of(
-            action.schema_for(user).await?,
-            ActionTarget::Resource,
-            action.is_destructive(),
-            input,
-        ))
+        Ok(ExposedAction {
+            is_download: action.is_download(),
+            ..ExposedAction::of(
+                action.schema_for(user).await?,
+                ActionTarget::Resource,
+                action.is_destructive(),
+                input,
+            )
+        })
     }
 
     fn find(&self, name: &str) -> laravel::Result<&RecordLessAction<P::User>> {
@@ -289,7 +292,6 @@ impl<P: PanelPage> Default for PageActions<P> {
 pub struct PageActionGroup<P: PanelPage> {
     trigger: Trigger,
     dropdown_placement: Option<DropdownPlacement>,
-    dropdown_width: Option<Width>,
     entries: Vec<Entry<P>>,
 }
 
@@ -305,7 +307,6 @@ impl<P: PanelPage> PageActionGroup<P> {
         Self {
             trigger: Trigger::default(),
             dropdown_placement: None,
-            dropdown_width: None,
             entries: Vec::new(),
         }
     }
@@ -358,12 +359,6 @@ impl<P: PanelPage> PageActionGroup<P> {
         self
     }
 
-    /// How wide the menu is, which defaults to its longest label.
-    pub fn dropdown_width(mut self, width: Width) -> Self {
-        self.dropdown_width = Some(width);
-        self
-    }
-
     fn actions(&self) -> Vec<&RecordLessAction<P::User>> {
         self.entries.iter().flat_map(Entry::actions).collect()
     }
@@ -372,7 +367,6 @@ impl<P: PanelPage> PageActionGroup<P> {
         schema::ActionGroup {
             group,
             dropdown_placement: self.dropdown_placement,
-            dropdown_width: self.dropdown_width,
             ..self.trigger.to_group()
         }
     }
@@ -449,6 +443,7 @@ fn typed<A: PageAction<P>, P: PanelPage>(
 ) -> RecordLessAction<P::User> {
     assert_not_builtin(TypeId::of::<A>(), A::NAME);
     let definition = configure(A::definition(ActionDefinition::new()));
+    assert_no_option_forms(A::NAME, definition.spec.form.as_ref());
     let action = RecordLessAction::defined(A::NAME, type_name::<A>(), definition.spec);
     action.with_runner(Box::new(Typed::<A, P>(PhantomData)))
 }

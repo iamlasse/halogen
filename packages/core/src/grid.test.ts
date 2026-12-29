@@ -1,5 +1,45 @@
 import { describe, expect, it } from 'vitest';
-import { balancedColumns, choiceLayout, fillingSpans, gridColumns, gridItem, tracks } from './grid';
+import { balancedColumns, choiceLayout, fillingSpans, gridColumns, gridItem, statPlaces, tracks } from './grid';
+
+describe('statPlaces', () => {
+    it('fits three figures from 42rem and four from 56rem, and leaves none alone where one column fewer fills the rows', () => {
+        const columns = (count: number) => {
+            const places = statPlaces(Array.from({ length: count }, () => ({}))).columns;
+            return [places.default, places['2xl'], places['4xl']];
+        };
+        expect([1, 2, 3, 4, 5, 6].map(columns)).toEqual([
+            [1, 1, 1],
+            [2, 2, 2],
+            [2, 3, 3],
+            [2, 2, 4],
+            [2, 3, 3],
+            [2, 3, 4],
+        ]);
+    });
+
+    it('gives a wide figure the row of a phone, more room than the others from 42rem and as much from 56rem', () => {
+        const { columns, spans } = statPlaces([{ isWide: true }, {}, {}]);
+        const at = (size: 'default' | '2xl' | '4xl') => [columns[size], ...spans.map((span) => span[size])];
+        expect(at('default')).toEqual([2, 'full', 1, 1]);
+        expect(at('2xl')).toEqual([7, 3, 2, 2]);
+        expect(at('4xl')).toEqual([3, 1, 1, 1]);
+    });
+
+    it('gives a long figure the row of a phone alone', () => {
+        const { spans } = statPlaces([{ isLong: true }, { isLong: true }]);
+        expect(spans.map((span) => [span.default, span.md])).toEqual([
+            ['full', 1],
+            ['full', 1],
+        ]);
+    });
+
+    it('puts every line under its figure where a long figure leaves its own no room', () => {
+        const line = { isWide: true, hasLine: true };
+        expect(statPlaces([line, line]).isLineUnder).toBe(false);
+        expect(statPlaces([line, { ...line, isLong: true }]).isLineUnder).toBe(true);
+        expect(statPlaces([line, { isLong: true }]).isLineUnder).toBe(false);
+    });
+});
 
 describe('a responsive grid', () => {
     it('takes each size’s columns from the size below it, from one', () => {

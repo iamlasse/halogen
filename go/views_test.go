@@ -2,11 +2,14 @@ package halogen_test
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/laraveltest"
 
 	"halogenhq.dev/halogen"
@@ -27,7 +30,7 @@ func TestTheRootViewPaintsTheLoginsShellBeforeTheBundleRuns(t *testing.T) {
 		`<html lang="en" dir="ltr" class="h-full" data-appearance="system">`,
 		// The safe areas' insets are 0 on iOS unless the page covers the whole screen.
 		`<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">`,
-		`<div data-halogen-shell="auth">`,
+		`<div data-halogen-shell="auth" data-halogen-auth-page>`,
 		`#app:not(:empty) ~ [data-halogen-shell] { display: none; }`,
 		`/vendor/halogen-fixture/app.js?id=`,
 		`/vendor/halogen-fixture/app.css?id=`,
@@ -121,6 +124,31 @@ func TestEveryResponseCarriesThePolicyWithTheNonceOfItsTags(t *testing.T) {
 		t.Errorf("two requests share the nonce %v", nonces)
 	}
 	client.WithoutRedirects().Get("/admin").AssertHeaderPresent("Content-Security-Policy")
+}
+
+func TestAnOpenPageReloadsWithTheApplicationWhileViteRunsInDebugMode(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "public"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "public", "hot"), []byte("http://[::1]:5173\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, debug := range []bool{true, false} {
+		panel := halogen.NewPanel("admin", everyone).Renderer(halogentest.NewFixtureRenderer())
+		response := laraveltest.New(t, laravel.Options{
+			Packages:  []laravel.Package{panel},
+			Configure: func(cfg *config.Config, _ *config.Env) { cfg.App.BasePath, cfg.App.Debug = base, debug },
+		}).Get("/admin/login").AssertOK()
+		if policy := response.Header.Get("Content-Security-Policy"); strings.Contains(policy, "connect-src 'self' ws:;") != debug {
+			t.Errorf("with debug %t, the policy is %q", debug, policy)
+		}
+		for _, want := range []string{`<script type="module" src="http://[::1]:5173/@vite/client" nonce="`, "laravel:reload"} {
+			if strings.Contains(response.Body, want) != debug {
+				t.Errorf("with debug %t, the page holds %s: %t", debug, want, !debug)
+			}
+		}
+	}
 }
 
 func TestTheRootViewDrawsALoginFormThatLogsInBeforeTheBundleRuns(t *testing.T) {

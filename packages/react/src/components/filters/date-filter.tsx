@@ -1,46 +1,32 @@
-import { type MessageKey } from '@halogenhq/core';
 import {
-    DATE_PRESETS,
+    DATE_RANGES,
+    RANGE_LABELS,
     dateRange,
     joinEnd,
-    presetRange,
+    namedRange,
     splitEnd,
     toDateRange,
-    todayIn,
-    type DatePreset,
 } from '@halogenhq/core/date-filter';
 import type { FilterOf } from '@halogenhq/core/filters';
+import { firstDayOfWeek, todayDate } from '@ui-sdk/core/date';
 import {
     createDatePickerController,
     DatePicker,
     DatePickerContent,
-    DatePickerInput,
-    DatePickerPreset,
     DatePickerTrigger,
 } from '@ui-sdk/react/date-picker';
-import { TimeInput } from '@ui-sdk/react/time-input';
-import { CalendarIcon } from 'lucide-react';
+import { CalendarIcon, CheckIcon } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
-import { controlState } from '@/components/fields/control-state';
-import { POPUP } from '@/components/fields/date-time-picker';
+import { DateInput, POPUP } from '@/components/fields/date-time-picker';
+import { TimeBox } from '@/components/fields/time-box';
 import type { FilterProps } from '@/components/filters/filter-select';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { CalendarMonths } from '@/components/patterns/calendar-months';
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
-import { Label } from '@/components/ui/label';
+import { InputGroup, InputGroupAddon, InputGroupButton } from '@/components/ui/input-group';
+import { Field, FieldLabel } from '@/components/ui/field';
 import { cn } from '@/lib/cn';
 import { useFormattingLocale, useTimeZone } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
-
-const PRESET_LABELS: Record<DatePreset, MessageKey> = {
-    today: 'table.filters.date.today',
-    yesterday: 'table.filters.date.yesterday',
-    last_7_days: 'table.filters.date.last_7_days',
-    last_30_days: 'table.filters.date.last_30_days',
-    this_month: 'table.filters.date.this_month',
-    last_month: 'table.filters.date.last_month',
-    this_year: 'table.filters.date.this_year',
-};
 
 // The calendar picks both ends, so a range that the query string leaves open at one shows in the filter's chip alone.
 export function DateFilter({ filter, value, onChange, labelId }: FilterProps<FilterOf<'DateFilter'>>) {
@@ -50,9 +36,10 @@ export function DateFilter({ filter, value, onChange, labelId }: FilterProps<Fil
     const controller = useMemo(() => createDatePickerController(), []);
     const [row, setRow] = useState<HTMLElement | null>(null);
     const id = useId();
-    const today = todayIn(timeZone);
-    const [from, until] = dateRange(value).map(splitEnd);
+    const today = todayDate(timeZone);
+    const [from, until] = dateRange(value, today, firstDayOfWeek(locale)).map(splitEnd);
     const range = from.date && until.date ? ([from.date, until.date] as [string, string]) : null;
+    const named = namedRange(value);
     const hasTime = filter.time === true;
     const ends = [
         { end: from, isEnd: false, label: t('table.filters.date.from'), timeLabel: t('table.filters.date.from_time') },
@@ -90,22 +77,18 @@ export function DateFilter({ filter, value, onChange, labelId }: FilterProps<Fil
                     aria-labelledby={labelId}
                     className={cn(
                         'flex flex-col gap-2',
-                        hasTime ? '@lg/date-filter:flex-row' : '@3xs/date-filter:flex-row',
+                        hasTime ? '@lg/date-filter:flex-row' : '@xs/date-filter:flex-row',
                     )}
                 >
                     {ends.map(({ end, isEnd, label, timeLabel }) => {
                         const choose = t('forms.fields.date.choose', { label });
                         // Each end is named by a label of its own, as a form's From and To are, not by its placeholder.
                         return (
-                            <div key={label} className="flex min-w-0 flex-1 flex-col gap-1.5">
-                                <Label htmlFor={`${id}-${isEnd ? 'until' : 'from'}`}>{label}</Label>
+                            <Field key={label} className="min-w-0 flex-1">
+                                <FieldLabel htmlFor={`${id}-${isEnd ? 'until' : 'from'}`}>{label}</FieldLabel>
                                 <div className="flex min-w-0 gap-2">
-                                    <InputGroup className={cn('h-control min-w-0 flex-1', controlState({}))}>
-                                        <DatePickerInput
-                                            end={isEnd}
-                                            id={`${id}-${isEnd ? 'until' : 'from'}`}
-                                            render={<InputGroupInput />}
-                                        />
+                                    <InputGroup className="flex-1">
+                                        <DateInput end={isEnd} id={`${id}-${isEnd ? 'until' : 'from'}`} />
                                         <InputGroupAddon align="inline-end">
                                             {isEnd ? (
                                                 // The picker's trigger is one part, the start's; the end's opens it too.
@@ -128,46 +111,45 @@ export function DateFilter({ filter, value, onChange, labelId }: FilterProps<Fil
                                         </InputGroupAddon>
                                     </InputGroup>
                                     {hasTime && (
-                                        <TimeInput
+                                        <TimeBox
                                             locale={locale}
                                             aria-label={timeLabel}
                                             granularity="minute"
                                             value={end.time}
                                             disabled={!end.date}
                                             onValueChange={(time) => changeTime(isEnd, time)}
-                                            render={<InputGroup />}
-                                            className={cn(
-                                                'h-control w-fit min-w-field-time! shrink-0 time-segments',
-                                                controlState({ disabled: !end.date }),
-                                            )}
                                         />
                                     )}
                                 </div>
-                            </div>
+                            </Field>
                         );
                     })}
                 </div>
             </div>
-            <DatePickerContent anchor={row} className={cn(POPUP, 'flex flex-col gap-2 p-2 sm:flex-row')}>
+            <DatePickerContent
+                anchor={row}
+                className={cn(POPUP, 'flex max-h-(--available-height) flex-col gap-2 overflow-y-auto p-2 sm:flex-row')}
+            >
                 <div
                     role="group"
                     aria-label={t('table.filters.date.presets')}
-                    className="flex flex-wrap gap-1 sm:w-36 sm:flex-col sm:flex-nowrap sm:border-e sm:pe-2"
+                    className="flex flex-wrap gap-1 sm:grid sm:w-72 sm:grid-flow-col sm:grid-cols-2 sm:grid-rows-8 sm:border-e sm:pe-2"
                 >
-                    {DATE_PRESETS.map((preset) => (
-                        <DatePickerPreset
-                            key={preset}
-                            value={presetRange(preset, today)}
-                            render={
-                                <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    className="justify-start data-[selected]:bg-inset data-[selected]:font-medium"
-                                />
-                            }
+                    {DATE_RANGES.map((range) => (
+                        <Button
+                            key={range}
+                            variant="ghost"
+                            size="sm"
+                            aria-pressed={range === named}
+                            className="group/range justify-between aria-pressed:font-medium"
+                            onClick={() => {
+                                onChange(range);
+                                controller.close();
+                            }}
                         >
-                            {t(PRESET_LABELS[preset])}
-                        </DatePickerPreset>
+                            {t(RANGE_LABELS[range])}
+                            <CheckIcon aria-hidden="true" className="invisible group-aria-pressed/range:visible" />
+                        </Button>
                     ))}
                 </div>
                 <CalendarMonths />

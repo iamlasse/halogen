@@ -46,10 +46,7 @@ impl TableSource<User> for Library {
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Image>> {
         let images = self.images.lock().unwrap().clone();
         let total = images.len() as u64;
-        Ok(SourcePage {
-            rows: images,
-            total: Some(total),
-        })
+        Ok(SourcePage::new(images).total(total))
     }
 }
 
@@ -103,7 +100,9 @@ static FEATURED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 #[derive(Action)]
 pub struct Feature;
 
-impl<R: halogen::ModelResource<Model = Image, User = User>> Action<R> for Feature {
+impl Action for Feature {
+    type Model = Image;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Image, ()>) -> ActionDefinition<Image, ()> {
@@ -129,7 +128,9 @@ impl<R: halogen::ModelResource<Model = Image, User = User>> Action<R> for Featur
 #[derive(Action)]
 pub struct Retire;
 
-impl Action<ImageResource> for Retire {
+impl Action for Retire {
+    type Model = Image;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Image, ()>) -> ActionDefinition<Image, ()> {
@@ -149,7 +150,9 @@ impl Action<ImageResource> for Retire {
 #[derive(Action)]
 pub struct Shortlist;
 
-impl BulkCollectionAction<ImageResource> for Shortlist {
+impl BulkCollectionAction for Shortlist {
+    type Model = Image;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Image, ()>) -> ActionDefinition<Image, ()> {
@@ -235,19 +238,16 @@ struct Log {
 
 impl Log {
     fn stored(id: &str, entry: &NewActivity) -> StoredActivity<User> {
-        StoredActivity {
-            id: id.to_owned(),
-            actor: None,
-            origin: entry.origin.clone(),
-            resource: entry.resource.clone(),
-            record_key: entry.record_key.clone(),
-            event: entry.event.clone(),
-            batch: entry.batch.clone(),
-            batch_size: None,
-            tenant: entry.tenant.clone(),
-            changes: entry.changes.clone(),
-            created_at: "2026-12-09T09:00:00Z".to_owned(),
-        }
+        let mut stored = StoredActivity::new(id, entry.event.as_str(), "2026-12-09T09:00:00Z");
+        stored.origin = entry.origin.clone();
+        stored.resource = entry.resource.clone();
+        stored.record_key = entry.record_key.clone();
+        stored.record_title = entry.record_title.clone();
+        stored.batch = entry.batch.clone();
+        stored.tenant = entry.tenant.clone();
+        stored.changes = entry.changes.clone();
+        stored.restored_from = entry.restored_from.clone();
+        stored
     }
 }
 
@@ -264,15 +264,15 @@ impl ActivityLogStore<User> for Log {
         _per_page: u64,
         cursor_name: &str,
     ) -> laravel::Result<ActivityTimelinePage<User>> {
-        Ok(ActivityTimelinePage {
-            entries: Vec::new(),
-            scroll: ScrollMetadata {
+        Ok(ActivityTimelinePage::new(
+            Vec::new(),
+            ScrollMetadata {
                 page_name: cursor_name.to_owned(),
                 previous_page: None,
                 next_page: None,
                 current_page: None,
             },
-        })
+        ))
     }
 
     async fn list(query: &ActivityQuery) -> laravel::Result<Vec<StoredActivity<User>>> {
@@ -293,6 +293,15 @@ impl ActivityLogStore<User> for Log {
                     && query.before.as_ref().is_none_or(|before| id < before)
             })
             .take(usize::try_from(query.limit).unwrap())
+            .map(|(id, entry)| Self::stored(id, entry))
+            .collect())
+    }
+
+    async fn find(_panel: &str, ids: &[String]) -> laravel::Result<Vec<StoredActivity<User>>> {
+        let entries = ENTRIES.lock().unwrap();
+        Ok(entries
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
             .map(|(id, entry)| Self::stored(id, entry))
             .collect())
     }

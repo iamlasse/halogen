@@ -25,7 +25,7 @@ use laravel::{mail, notification, queue, storage};
 use crate::support::{draft, forge, staff};
 
 /// A contributor's post in review, with the editor who reviews it.
-async fn in_review() -> laravel::Result<(User, User, Post)> {
+pub(super) async fn in_review() -> laravel::Result<(User, User, Post)> {
     let forge = forge().await?;
     let (writer, reviewer) = (staff(Role::Contributor).await?, staff(Role::Editor).await?);
     let post = create!(Post::factory() { user: &writer, reviewer_id: Some(reviewer.id), title: "WebAssembly components in practice" })
@@ -339,6 +339,75 @@ async fn the_editors_whom_a_contributor_asks_get_an_email_too(app: Application) 
             .await?,
         1
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn each_reader_hears_of_a_message_in_their_own_language(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let (mut writer, mut reviewer, post) = in_review().await?;
+    writer.update().locale("vi").await?;
+    reviewer.update().locale("vi").await?;
+    let (chief, colleague) = (staff(Role::Admin).await?, staff(Role::Admin).await?);
+    let asked = app
+        .halogen()
+        .tenant(&forge)
+        .post_message::<PostResource>(post.id, MessageInput::new("Can I cut the benchmarks?"))
+        .acting_as_past_challenge(&writer)
+        .await;
+    let asked: DiscussionPosted = serde_json::from_value(asked.json())?;
+
+    // The editor-in-chief reads English, and answers two readers of Vietnamese and one of English.
+    let notifications = notification::fake();
+    let mails = mail::fake();
+    app.halogen()
+        .tenant(&forge)
+        .post_message::<PostResource>(
+            post.id,
+            MessageInput::new("Keep them.")
+                .reply_to(&asked.message.id)
+                .mention(&reviewer)
+                .mention(&colleague),
+        )
+        .acting_as_past_challenge(&chief)
+        .await
+        .assert_status(201);
+    for reader in [&writer, &reviewer, &colleague] {
+        notifications.deliver_discussion_notification(reader).await?;
+    }
+
+    for (reader, title, action) in [
+        (&writer, "đã trả lời trong WebAssembly components in practice", "Mở"),
+        (
+            &reviewer,
+            "đã nhắc tới bạn trong WebAssembly components in practice",
+            "Mở",
+        ),
+        (
+            &colleague,
+            "mentioned you in WebAssembly components in practice",
+            "Open",
+        ),
+    ] {
+        let delivered = DatabaseNotification::query()
+            .filter(DatabaseNotification::user_id.eq(reader.id))
+            .first()
+            .await?
+            .expect("the notification is delivered");
+        let notification = &delivered.data.0;
+        assert!(notification.title.ends_with(title), "{}", notification.title);
+        assert_eq!(notification.actions[0].label, action);
+    }
+    for (reader, title, reason) in [
+        (&reviewer, "đã nhắc tới bạn trong", "Bạn nhận email này vì"),
+        (&colleague, "mentioned you in", "You get this email because"),
+    ] {
+        mails.assert_sent_where::<DiscussionEmail>(|email| {
+            email.has_to(&reader.email)
+                && email.subject().contains(title)
+                && email.html().is_some_and(|html| html.contains(reason))
+        });
+    }
     Ok(())
 }
 

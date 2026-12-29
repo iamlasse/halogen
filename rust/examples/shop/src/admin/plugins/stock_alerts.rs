@@ -74,6 +74,7 @@ impl Plugin<User> for StockAlerts {
             .authenticated_routes(|route| {
                 route.get("/stock-alerts/low-stock", download);
             })
+            //#region extending/build-a-plugin/reorder-component
             .asset_module(
                 AssetModule::embedded(
                     CustomElements,
@@ -85,6 +86,7 @@ impl Plugin<User> for StockAlerts {
                 .stylesheets(["stock-alerts.css"])
                 .schema(1),
             )
+        //#endregion extending/build-a-plugin/reorder-component
     }
 
     /// Refuses to start with a threshold that no product could run below.
@@ -159,7 +161,7 @@ async fn download(
         .into_response())
 }
 
-//#region plugins/build/reorder-low-on-stock
+//#region extending/build-a-plugin/reorder-low-on-stock
 /// The active products with fewer units in stock than their reorder point, or than
 /// `threshold` for those without one.
 fn low_on_stock(threshold: i32) -> Builder<Product> {
@@ -170,9 +172,9 @@ fn low_on_stock(threshold: i32) -> Builder<Product> {
              where product_id = products.id), {threshold})"
         ))
 }
-//#endregion plugins/build/reorder-low-on-stock
+//#endregion extending/build-a-plugin/reorder-low-on-stock
 
-//#region plugins/build/reorder-points
+//#region extending/build-a-plugin/reorder-points
 /// The field of a product's reorder point, a number input of the plugin's module.
 pub struct ReorderPoint;
 
@@ -234,7 +236,7 @@ impl RelatedValue<Product> for ReorderPoints {
         Change::new(old, value).map(Some)
     }
 }
-//#endregion plugins/build/reorder-points
+//#endregion extending/build-a-plugin/reorder-points
 
 /// A CSV field: quoted, with its quotes doubled, when it holds a comma, a quote or a line
 /// break.

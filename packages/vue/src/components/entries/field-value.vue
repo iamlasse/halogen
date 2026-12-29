@@ -1,100 +1,50 @@
+<script lang="ts">
+import { type OptionLabel, type PresentedField } from '@halogenhq/core';
+import { entryOf } from '@halogenhq/core/value-look';
+import { lazyPart } from '@/lib/lazy';
+
+// Loaded on the first View page that shows Markdown or rich text, since it brings marked and DOMPurify.
+const RichText = lazyPart(() => import('@/components/entries/rich-text/rich-text.vue'));
+</script>
+
 <script setup lang="ts">
-import { chosenOptions, isBlank, type EntryComponent, type OptionLabel, type PresentedField } from '@halogenhq/core';
+import { editorUrl } from '@halogenhq/core/rich-content';
 import { computed } from 'vue';
-import { ENTRY_LABEL } from '@/components/entries/entry-label';
-import EntryView from '@/components/entries/entry.vue';
-import { cn } from '@/lib/cn';
+import BrowserSuspense from '@/components/browser-suspense.vue';
+import { EntryView } from '@/components/entries/entry';
+import { Skeleton } from '@/components/ui/skeleton';
 
 // A View page without an infolist shows its form's fields this way, with no control, hint, placeholder or toolbar.
-// shortcut: a color, a key-value, a code editor and the rich editors draw their own entry kinds with the slices after
-// this one; until then they show as the plain text that any other unlisted field shows as.
-const { component, value, optionLabel } = defineProps<{
+// `optionLabel` names what a relationship field chose.
+const { component, value, optionLabel, resourceUrl, recordKey } = defineProps<{
     component: PresentedField;
     value: unknown;
-    // The labels that the page carries for the ones a relationship chose.
     optionLabel?: OptionLabel;
+    // Of the resource whose form holds the field, which previews an editor's custom blocks.
+    resourceUrl?: string;
+    recordKey?: string;
 }>();
 
-const labelId = `${component.name}-label`;
-const readOnly = computed(() => component.component === 'TextInput' || component.component === 'Textarea');
-const blank = computed(() => isBlank(value));
-const prefix = computed(() => (component.component === 'TextInput' ? component.prefix : undefined));
-const suffix = computed(() => (component.component === 'TextInput' ? component.suffix : undefined));
-
-// The text entry that shows the field's value, as its kind reads it.
-const entry = computed((): { component: EntryComponent; value: unknown } | undefined => {
-    const { name, label, hiddenLabel, inlineLabel } = component;
-    const base = { name, label, hiddenLabel, inlineLabel };
-    switch (component.component) {
-        case 'Select':
-        case 'Radio':
-        case 'ToggleButtons':
-        case 'CheckboxList':
-            return {
-                component: { component: 'TextEntry', ...base, list: Array.isArray(value) } as EntryComponent,
-                value: chosenOptions(component, value, optionLabel),
-            };
-        // A tree's records come from the server, which names the chosen one.
-        case 'TreeSelect':
-            return {
-                component: { component: 'TextEntry', ...base } as EntryComponent,
-                value: chosenOptions({}, value, optionLabel),
-            };
-        case 'TagsInput':
-            return { component: { component: 'TextEntry', ...base, badge: true } as EntryComponent, value };
-        case 'DateTimePicker':
-            return {
-                component: {
-                    component: 'TextEntry',
-                    ...base,
-                    format: component.withoutTime ? 'date' : 'dateTime',
-                    timezone: component.timezone,
-                } as EntryComponent,
-                value,
-            };
-        case 'TextInput':
-        case 'Textarea':
-            return undefined;
-        default:
-            return { component: { component: 'TextEntry', ...base } as EntryComponent, value };
-    }
+const shown = computed(() => entryOf(component, value, optionLabel));
+const editor = computed(() => {
+    if (component.component !== 'MarkdownEditor' && component.component !== 'RichEditor') return null;
+    return {
+        source: typeof value === 'string' ? value : '',
+        markdown: component.component === 'MarkdownEditor',
+        blocksUrl:
+            resourceUrl && 'customBlocks' in component && component.customBlocks?.length
+                ? editorUrl(resourceUrl, component.name, recordKey)
+                : undefined,
+    };
 });
 </script>
 
 <template>
-    <!-- Keeps the text box's role, which names it by its label and says that it is read-only, and takes the focus as a
-         read-only input does. -->
-    <div
-        v-if="readOnly"
-        :class="cn('flex min-w-0', component.inlineLabel ? 'flex-row items-start gap-4' : 'flex-col gap-2')"
-    >
-        <span
-            :id="labelId"
-            :class="
-                cn(
-                    ENTRY_LABEL,
-                    component.hiddenLabel && 'sr-only',
-                    component.inlineLabel && 'w-32 shrink-0 pt-0.5 sm:w-40',
-                )
-            "
-        >
-            {{ component.label }}
-        </span>
-        <div
-            role="textbox"
-            tabindex="0"
-            aria-readonly="true"
-            :aria-labelledby="labelId"
-            :aria-multiline="component.component === 'Textarea' || undefined"
-            :class="
-                cn(
-                    'min-w-0 rounded-sm text-sm break-words whitespace-pre-line',
-                    blank ? 'text-muted-foreground' : 'text-foreground',
-                )
-            "
-        >
-            {{ blank ? '—' : [prefix, String(value), suffix].filter(Boolean).join('') }}
-        </div>
-    </div>
-    <EntryView v-else-if="entry" :component="entry.component" :value="entry.value" />
+    <BrowserSuspense v-if="editor">
+        <RichText v-slot="{ html }" v-bind="editor">
+            <EntryView :component="shown.component" :value="html || null" />
+        </RichText>
+        <template #fallback><Skeleton aria-hidden="true" class="h-16 w-full" /></template>
+    </BrowserSuspense>
+    <EntryView v-else v-bind="shown" />
 </template>

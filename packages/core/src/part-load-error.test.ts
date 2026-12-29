@@ -1,21 +1,36 @@
-import { describe, expect, it, vi } from 'vitest';
-import { onRetry, PartLoadError, resetFailedParts } from './part-load-error';
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from 'vitest';
+import { loadShown, onRetry, resetFailedParts } from './part-load-error';
 
-describe('part-load-error', () => {
-    it('names itself, so a boundary tells it from any other failure', () => {
-        expect(new PartLoadError('gone').name).toBe('PartLoadError');
-        expect(new PartLoadError('gone')).toBeInstanceOf(Error);
-    });
+afterEach(() => {
+    window.dispatchEvent(new Event('pageshow'));
+    vi.useRealTimers();
+});
 
-    it('starts anew each part that failed, once', () => {
-        const first = vi.fn();
-        const second = vi.fn();
-        onRetry(first);
-        onRetry(second);
-        resetFailedParts();
-        expect(first).toHaveBeenCalledOnce();
-        expect(second).toHaveBeenCalledOnce();
-        resetFailedParts();
-        expect(first).toHaveBeenCalledOnce();
-    });
+it('starts each failed part anew, once', () => {
+    const reset = vi.fn();
+    onRetry(reset);
+    resetFailedParts();
+    resetFailedParts();
+    expect(reset).toHaveBeenCalledTimes(1);
+});
+
+const cancelled = () => Promise.reject(new TypeError('Importing a module script failed.'));
+
+it('tells of a failure at once on a page that stays', async () => {
+    await expect(loadShown(cancelled)).rejects.toThrow('Importing');
+});
+
+it('keeps a part waiting whose load starts after the user left the page', async () => {
+    vi.useFakeTimers();
+    window.dispatchEvent(new Event('beforeunload'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const failed = vi.fn();
+    void loadShown(cancelled).catch(failed);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(failed).not.toHaveBeenCalled();
+
+    // A download leaves the page where it is.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(failed).toHaveBeenCalledTimes(1);
 });

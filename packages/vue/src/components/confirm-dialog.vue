@@ -1,53 +1,51 @@
 <script setup lang="ts">
 import { afterVisits } from '@halogenhq/core';
+import { watch } from 'vue';
+import { AlertDialogAction, AlertDialogCancel, AlertDialogContent } from '@/components/patterns/alert-dialog';
+import {
+    AlertDialog,
+    AlertDialogDescription,
+    AlertDialogFooter,
+    AlertDialogHeader,
+    AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { body } from '@/lib/body';
 import { useTranslator } from '@/lib/i18n';
-import AlertDialog from '@/components/ui/alert-dialog/alert-dialog.vue';
-import AlertDialogAction from '@/components/patterns/alert-dialog-action.vue';
-import AlertDialogCancel from '@/components/ui/alert-dialog/alert-dialog-cancel.vue';
-import AlertDialogContent from '@/components/ui/alert-dialog/alert-dialog-content.vue';
-import AlertDialogDescription from '@/components/ui/alert-dialog/alert-dialog-description.vue';
-import AlertDialogFooter from '@/components/ui/alert-dialog/alert-dialog-footer.vue';
-import AlertDialogHeader from '@/components/ui/alert-dialog/alert-dialog-header.vue';
-import AlertDialogTitle from '@/components/ui/alert-dialog/alert-dialog-title.vue';
 
-const {
-    open,
-    title,
-    description,
-    submit,
-    danger = false,
-} = defineProps<{
-    open: boolean;
+// `confirm` runs after the visits in flight, which it would otherwise cancel.
+const { title, description, submit, danger, finalFocus } = defineProps<{
     title: string;
-    description: string;
+    description?: string;
     submit: string;
     danger?: boolean;
+    // What takes the focus as the dialog closes, where a menu that closed opened it or the answer takes that away.
+    finalFocus?: (confirmed: boolean) => HTMLElement | null | undefined;
 }>();
-
-const emit = defineEmits<{ close: []; confirm: [] }>();
-
+const emit = defineEmits<{ confirm: [] }>();
+const open = defineModel<boolean>('open', { required: true });
 const t = useTranslator();
+let confirmed = false;
+watch(open, (next) => next && (confirmed = false));
 
-// Runs after the visits in flight, which it would otherwise cancel.
-const onConfirm = () => {
+function confirm() {
+    confirmed = true;
     void afterVisits().then(() => emit('confirm'));
-    emit('close');
-};
+    open.value = false;
+}
 </script>
 
 <template>
-    <AlertDialog :open="open" :container="body" @update:open="(next) => !next && emit('close')">
-        <AlertDialogContent data-halogen-modal="" class="modal">
+    <AlertDialog v-model:open="open" :container="body">
+        <AlertDialogContent :final-focus="() => finalFocus?.(confirmed)">
             <AlertDialogHeader>
                 <AlertDialogTitle>{{ title }}</AlertDialogTitle>
-                <AlertDialogDescription>{{ description }}</AlertDialogDescription>
+                <AlertDialogDescription v-if="description">{{ description }}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
                 <AlertDialogCancel>{{ t('actions.cancel') }}</AlertDialogCancel>
-                <AlertDialogAction :variant="danger ? 'danger' : 'primary'" @click="onConfirm">
-                    {{ submit }}
-                </AlertDialogAction>
+                <AlertDialogAction :variant="danger ? 'destructive' : 'default'" @click="confirm">{{
+                    submit
+                }}</AlertDialogAction>
             </AlertDialogFooter>
         </AlertDialogContent>
     </AlertDialog>

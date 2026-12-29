@@ -1,5 +1,4 @@
-// Package admin holds the panel in Spanish of the Go edition's page
-// "Translate a panel" (docs/go/panels/languages.md).
+// Package admin holds the panel in Spanish for docs/panels/languages.md.
 package admin
 
 //#region panels/languages/1
@@ -14,7 +13,7 @@ import (
 // spanish is the team's Spanish messages of Halogen's catalog, in the order
 // that they meet them.
 var spanish = []byte(`{
-	"resources.created": "Creado.",
+	"resources.created": "Creado",
 	"auth.throttled.one": "Reinténtalo en :count segundo.",
 	"auth.throttled.other": "Reinténtalo en :count segundos."
 }`)

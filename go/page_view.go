@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -15,8 +16,11 @@ import (
 
 	"halogenhq.dev/halogen/entries"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/icons"
+	"halogenhq.dev/halogen/internal/itempasswords"
 	"halogenhq.dev/halogen/internal/pages"
+	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/internal/upload"
 	"halogenhq.dev/halogen/internal/wire"
 	"halogenhq.dev/halogen/schema"
@@ -40,21 +44,35 @@ type resourceEntries struct {
 }
 
 func (r *resource) bootEntries(probe *bind.Probe, form []bind.Entry) []error {
-	r.entries.form = form
+	r.resolved.entries.form = form
 	if r.infolist == nil {
 		return nil
 	}
 	infolist, err := r.infolist(probe)
 	if err != nil {
-		return []error{fmt.Errorf("its infolist: %w", err)}
+		return []error{callsite.Within("its infolist", err)}
 	}
 	var problems []error
 	offered := func(named reflect.Type) bool {
-		_, inRecord := findActionOf(r.actions.bound[placeRecord], named)
-		_, inHeader := findActionOf(r.actions.bound[placeViewHeader], named)
+		_, inRecord := findActionOf(r.resolved.actions.bound[placeRecord], named)
+		_, inHeader := findActionOf(r.resolved.actions.bound[placeViewHeader], named)
 		return inRecord || inHeader
 	}
+	named := map[string]int{}
 	for _, entry := range infolist.Entries {
+		named[entry.Name]++
+	}
+	for _, entry := range infolist.Entries {
+		if entry.OpensFiles && named[entry.Name] > 1 {
+			problems = append(problems, fmt.Errorf("its infolist has two entries of %s, one of which opens its files: keep one", entry.Name))
+		}
+	}
+	trends := map[string]bool{}
+	for _, entry := range infolist.Entries {
+		if entry.Trend != nil && trends[entry.Name] {
+			problems = append(problems, fmt.Errorf("its infolist has two sparklines of %s: keep one, or give the other a name and its numbers with NewLoadedSparklineEntry", entry.Name))
+		}
+		trends[entry.Name] = trends[entry.Name] || entry.Trend != nil
 		if entry.SuffixAction != nil && !offered(entry.SuffixAction) {
 			problems = append(problems, fmt.Errorf("its infolist's %s entry shows the %s action, which isn't one of its record actions: add it to RecordActions or ViewHeaderActions", entry.Name, entry.SuffixAction))
 		}
@@ -66,8 +84,8 @@ func (r *resource) bootEntries(probe *bind.Probe, form []bind.Entry) []error {
 			}
 		}
 	}
-	r.entries.infolist = &infolist
-	r.declared.Infolist = &infolist.Schema
+	r.resolved.entries.infolist = &infolist
+	r.resolved.declared.Infolist = &infolist.Schema
 
 	return problems
 }
@@ -77,15 +95,24 @@ type recordEntries struct {
 	urls     map[string]string
 	infolist *schema.Infolist
 	lazy     []string
+	icons    schema.IconNodes
 }
 
 type recordActions func(ctx context.Context, what string, named reflect.Type, url *bind.Action, record any) (*schema.EntryAction, error)
 
 func (r *resource) recordEntries(ctx context.Context, record any, operation schema.Operation, suffix recordActions) (recordEntries, error) {
 	shown := recordEntries{values: map[string]jsontext.Value{}, urls: map[string]string{}}
-	all := r.entries.form
-	if operation == schema.OperationView && r.entries.infolist != nil {
-		all = r.entries.infolist.Entries
+	all, inForm := r.resolved.entries.form, true
+	if operation == schema.OperationView && r.resolved.entries.infolist != nil {
+		all, inForm = r.resolved.entries.infolist.Entries, false
+	}
+	var access bind.Access
+	if inForm {
+		var err error
+		if access, err = r.accessOn(ctx, pageReader, record); err != nil {
+			return shown, err
+		}
+		all = bind.WithoutMaximums(all, access.IsHidden)
 	}
 	hidden, err := r.refusedEntries(ctx, all, record)
 	if err != nil {
@@ -96,10 +123,11 @@ func (r *resource) recordEntries(ctx context.Context, record any, operation sche
 		return shown, err
 	}
 	shown.values, shown.urls = states.Values, states.URLs
-	if operation != schema.OperationView || r.entries.infolist == nil {
+	if inForm {
+		access.HideEntries(states)
 		return shown, nil
 	}
-	infolist := r.entries.infolist
+	infolist := r.resolved.entries.infolist
 	adjustments, err := recordAdjustments(ctx, infolist.Adjustments, record, suffix)
 	if err != nil {
 		return shown, err
@@ -126,6 +154,7 @@ func (r *resource) recordEntries(ctx context.Context, record any, operation sche
 		return shown, err
 	}
 	shown.infolist = &schema.Infolist{Columns: infolist.Schema.Columns, Components: components}
+	shown.icons = icons.OfRecord(infolist.Icons, shown.values)
 	if locales, ok := bind.ContentLocalesOf(ctx); ok && len(infolist.Translatable()) > 0 {
 		shown.infolist.Locales = &locales
 	}
@@ -167,16 +196,19 @@ func recordAdjustments(ctx context.Context, adjustments []bind.Adjustment, recor
 }
 
 func (r *resource) lazyEntries(ctx context.Context, record any, section string) (schema.EntryStates, error) {
-	if r.entries.infolist == nil {
+	if r.resolved.entries.infolist == nil {
 		return schema.EntryStates{Values: map[string]jsontext.Value{}, URLs: map[string]string{}}, nil
 	}
-	all := r.entries.infolist.Entries
+	all := r.resolved.entries.infolist.Entries
 	hidden, err := r.refusedEntries(ctx, all, record)
 	if err != nil {
 		return schema.EntryStates{}, err
 	}
 
-	return r.statesOf(ctx, record, all, hidden, schema.OperationView, section)
+	states, err := r.statesOf(ctx, record, all, hidden, schema.OperationView, section)
+	states.IconNodes = icons.OfRecord(r.resolved.entries.infolist.Icons, states.Values)
+
+	return states, err
 }
 
 // The relationships and the aggregates that the entries show are loaded first.
@@ -197,7 +229,16 @@ func (r *resource) statesOf(ctx context.Context, record any, all []bind.Entry, h
 		}
 	}
 
-	return entryStates(ctx, record, shown)
+	states, err := entryStates(ctx, record, bind.WithoutMaximums(shown, func(column string) bool { return hidden[column] }))
+	if err != nil {
+		return states, err
+	}
+
+	if err := itempasswords.HideForEntries(r.resolved.inputs, shown, states.Values); err != nil {
+		return states, err
+	}
+
+	return states, writePeeks(ctx, states.Values, shown, record)
 }
 
 // Whether a VisibleFunc of entries reads the record, so that what they show of its relationships loads first.
@@ -221,19 +262,16 @@ func (r *resource) refusedEntries(ctx context.Context, all []bind.Entry, record 
 // listed ones the related records that find loads for the form. It answers which records lack a relationship that the
 // infolist shows: the user may not list the related resource, or the record names one that they don't reach.
 func (r *resource) loadViewed(ctx context.Context, records []any, listed bool) ([]bool, error) {
-	if listed && r.records == nil {
-		if err := r.loadRelatedValues(ctx, records); err != nil {
-			return nil, err
-		}
-		if err := loadListedChildren(ctx, r.inputs, records); err != nil {
+	if listed && !r.isStored() {
+		if err := r.loadRelatedValues(ctx, relatedLoad{records: records, listed: true}); err != nil {
 			return nil, err
 		}
 	}
 	lacking := make([]bool, len(records))
-	if r.entries.infolist == nil {
+	if r.resolved.entries.infolist == nil {
 		return lacking, nil
 	}
-	entries := r.entries.infolist.Entries
+	entries := r.resolved.entries.infolist.Entries
 	if err := r.loadEntries(ctx, records, entries); err != nil {
 		return nil, err
 	}
@@ -295,7 +333,7 @@ func listedResource(ctx context.Context, relation bind.Relation) (*resource, boo
 	if panel == nil {
 		return nil, true, nil
 	}
-	related, ok := panel.resourceOf(modelOf(relation.Related))
+	related, ok := panel.resourceOf(bind.RecordOf(relation.Related))
 	if !ok {
 		return nil, true, nil
 	}
@@ -311,7 +349,11 @@ func entryStates(ctx context.Context, record any, shown []bind.Entry) (schema.En
 		return states, err
 	}
 	for _, entry := range shown {
-		value, err := entry.State(ctx, record, attributes)
+		state := entry.State
+		if entry.Trend != nil {
+			state = trendState(*entry.Trend)
+		}
+		value, err := state(ctx, record, attributes)
 		if err != nil {
 			return states, err
 		}
@@ -321,16 +363,24 @@ func entryStates(ctx context.Context, record any, shown []bind.Entry) (schema.En
 		}
 		states.Values[entry.Name] = encoded
 		if entry.URL != nil {
-			if location := entry.URL(record); location != "" {
+			location, err := entry.URL(ctx, record)
+			if err != nil {
+				return states, err
+			}
+			if location != "" {
 				states.URLs[entry.Name] = location
 			}
 		}
 	}
 
+	if err := errors.Join(bind.WriteEntryMaxValues(states.Values, shown, record, attributes), bind.WriteEntryCurrencies(states.Values, shown, record)); err != nil {
+		return states, err
+	}
+
 	return states, bind.TranslateRecord(ctx, record, states.Values, bind.TranslatableEntries(shown))
 }
 
-func modalContent(ctx context.Context, content *bind.Infolist, record any) (*schema.EntryStates, error) {
+func (r *resource) modalContent(ctx context.Context, content *bind.Infolist, record any) (*schema.EntryStates, error) {
 	hidden, err := hiddenEntries(ctx, content.Entries, record)
 	if err != nil {
 		return nil, err
@@ -341,9 +391,13 @@ func modalContent(ctx context.Context, content *bind.Infolist, record any) (*sch
 			shown = append(shown, entry)
 		}
 	}
-	states, err := entryStates(ctx, record, shown)
+	states, err := entryStates(ctx, record, bind.WithoutMaximums(shown, func(column string) bool { return hidden[column] }))
+	if err != nil {
+		return nil, err
+	}
+	states.IconNodes = icons.OfRecord(content.Icons, states.Values)
 
-	return &states, err
+	return &states, itempasswords.HideForEntries(r.resolved.inputs, shown, states.Values)
 }
 
 // Loaded records keep to their resource's scope and policy; a model without a resource in the panel loads whole.
@@ -383,7 +437,7 @@ func (r *resource) loadRelations(ctx context.Context, records []any, relations [
 	}
 	for _, relation := range loaded {
 		if related, ok := scoped[relation.Name]; ok {
-			if err := keepReached(ctx, related, fields(relation)); err != nil {
+			if err := keepRelated(fields(relation), func(items []any) ([]bool, error) { return related.among(ctx, related.scoped(ctx), items) }); err != nil {
 				return err
 			}
 		}
@@ -398,24 +452,8 @@ func (r *resource) loadRelations(ctx context.Context, records []any, relations [
 	return nil
 }
 
-// A join row's element embeds the model.
-func modelOf(element reflect.Type) reflect.Type {
-	for i := range element.NumField() {
-		if element.Field(i).Tag.Get("model") != "join" {
-			continue
-		}
-		for j := range element.NumField() {
-			if element.Field(j).Anonymous {
-				return element.Field(j).Type
-			}
-		}
-	}
-
-	return element
-}
-
-// keepReached leaves in fields, each a relationship of one record, the related records that the user reaches.
-func keepReached(ctx context.Context, related *resource, fields []reflect.Value) error {
+// keepRelated leaves in fields, each a relationship of one record, the related records that keeps tells to keep.
+func keepRelated(fields []reflect.Value, keeps func(items []any) ([]bool, error)) error {
 	itemsOf := func(field reflect.Value) []reflect.Value {
 		var items []reflect.Value
 		switch {
@@ -438,14 +476,14 @@ func keepReached(ctx context.Context, related *resource, fields []reflect.Value)
 	if len(records) == 0 {
 		return nil
 	}
-	reached, err := related.reached(ctx, records)
+	kept, err := keeps(records)
 	if err != nil {
 		return err
 	}
 	for _, field := range fields {
 		items := itemsOf(field)
-		own := reached[:len(items)]
-		reached = reached[len(items):]
+		own := kept[:len(items)]
+		kept = kept[len(items):]
 		if field.Kind() != reflect.Slice {
 			if len(own) > 0 && !own[0] {
 				field.SetZero()
@@ -455,45 +493,56 @@ func keepReached(ctx context.Context, related *resource, fields []reflect.Value)
 		if len(items) == 0 {
 			continue
 		}
-		kept := reflect.MakeSlice(field.Type(), 0, len(items))
+		left := reflect.MakeSlice(field.Type(), 0, len(items))
 		for i, item := range items {
 			if own[i] {
-				kept = reflect.Append(kept, item)
+				left = reflect.Append(left, item)
 			}
 		}
-		field.Set(kept)
+		field.Set(left)
 	}
 
 	return nil
 }
 
-func (r *resource) reached(ctx context.Context, records []any) ([]bool, error) {
-	keys := make([]any, len(records))
+// How many keys a query names, below what each engine takes.
+const maxKeys = 10_000
+
+// among tells which of records query holds.
+func (r *resource) among(ctx context.Context, query rows.Rows, records []any) ([]bool, error) {
+	names := make([]string, len(records))
+	var keys []any
+	in := make(map[string]bool, len(records))
 	for i, record := range records {
-		key, err := model.RouteKey(record, r.keyColumn)
+		key, err := model.RouteKey(record, r.resolved.keyColumn)
 		if err != nil {
 			return nil, err
 		}
-		keys[i] = key
+		names[i] = fmt.Sprint(key)
+		if _, ok := in[names[i]]; !ok {
+			in[names[i]] = false
+			keys = append(keys, key)
+		}
 	}
-	found, err := r.scoped(ctx).WhereIn(r.keyColumn, keys).Get(ctx)
-	if err != nil {
-		return nil, err
-	}
-	in := make(map[string]bool, len(found))
-	for _, record := range found {
-		key, err := model.RouteKey(record, r.keyColumn)
+	for some := range slices.Chunk(keys, maxKeys) {
+		found, err := query.WhereIn(r.resolved.keyColumn, some).Get(ctx)
 		if err != nil {
 			return nil, err
 		}
-		in[fmt.Sprint(key)] = true
+		for _, record := range found {
+			key, err := model.RouteKey(record, r.resolved.keyColumn)
+			if err != nil {
+				return nil, err
+			}
+			in[fmt.Sprint(key)] = true
+		}
 	}
-	reached := make([]bool, len(keys))
-	for i, key := range keys {
-		reached[i] = in[fmt.Sprint(key)]
+	held := make([]bool, len(names))
+	for i, name := range names {
+		held[i] = in[name]
 	}
 
-	return reached, nil
+	return held, nil
 }
 
 func hiddenEntries(ctx context.Context, all []bind.Entry, record any) (map[string]bool, error) {
@@ -533,11 +582,11 @@ func (pg *resourcePages) viewEntries(r *web.Request, record any, page *pages.Res
 	page.Resource = schemaProp(r, &pg.panel.broadcasting, pg.resource, func() (schemaChanges, error) {
 		return schemaChanges{Crumbs: pg.crumbs(r), Infolist: shown.infolist}, nil
 	})
-	kept := project(page.Record, pg.resource.namingColumns())
+	kept := project(page.Record, append(pg.resource.namingColumns(), schema.RecordTitle))
 	maps.Copy(kept, shown.values)
-	page.Record = kept
+	page.Record, page.EntryIcons = kept, shown.icons
 	// Only the form reads its selects' labels and its file fields' URLs.
-	page.OptionLabels, page.FileURLs, page.DownloadURLs = nil, nil, nil
+	page.OptionLabels, page.FileURLs, page.DownloadURLs, page.FileDetails = nil, nil, nil, nil
 	for _, section := range shown.lazy {
 		if page.LazyEntries == nil {
 			page.LazyEntries = inertia.Props{}
@@ -565,13 +614,13 @@ func (pg *resourcePages) recordView(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	view.Resource.IconNodes = icons.Of(view.Resource)
+	view.Resource.IconNodes = icons.Merge(view.Resource.IconNodes, icons.Of(view.Resource))
 
 	return web.JSON(view).WithHeader("Cache-Control", "no-store")
 }
 
 func (pg *resourcePages) recordViewOf(r *web.Request, record any) (schema.RecordView, error) {
-	attributes, err := pg.resource.attributes(r, record)
+	attributes, err := pg.resource.attributes(r, pageReader, record)
 	if err != nil {
 		return schema.RecordView{}, err
 	}
@@ -604,13 +653,16 @@ func (pg *resourcePages) recordViewOf(r *web.Request, record any) (schema.Record
 		}
 		view.Resource.Breadcrumbs = slices.Concat(pg.crumbs(r), view.Resource.Breadcrumbs)
 	}
-	if view.OptionLabels, err = pg.optionLabels(r, record); err != nil {
+	if view.OptionLabels, err = pg.resource.optionLabels(r, schema.OperationView, record); err != nil {
 		return view, err
 	}
 	if view.FileURLs, err = upload.FileURLs(r, pg.resource.formInputs(), attributes, true); err != nil {
 		return view, err
 	}
-	view.DownloadURLs, err = upload.DownloadURLs(r, pg.resource.formInputs(), attributes, true)
+	if view.DownloadURLs, err = upload.DownloadURLs(r, pg.resource.formInputs(), attributes, true); err != nil {
+		return view, err
+	}
+	view.FileDetails, err = upload.FileDetails(r, pg.resource.formInputs(), attributes, true)
 
 	return view, err
 }
@@ -620,9 +672,9 @@ func (pg *resourcePages) infolistView(r *web.Request, record any, shown recordEn
 	if err != nil {
 		return view, err
 	}
-	declared.Infolist = shown.infolist
+	declared.Infolist, declared.IconNodes = shown.infolist, shown.icons
 	declared.Breadcrumbs = slices.Concat(pg.crumbs(r), declared.Breadcrumbs)
-	kept := project(view.Record, pg.resource.namingColumns())
+	kept := project(view.Record, append(pg.resource.namingColumns(), schema.RecordTitle))
 	maps.Copy(kept, shown.values)
 	view.Resource, view.Record = declared, kept
 	for _, section := range shown.lazy {
@@ -640,7 +692,7 @@ func (pg *resourcePages) infolistView(r *web.Request, record any, shown recordEn
 }
 
 func (pg *resourcePages) formEntries(r *web.Request, record any, operation schema.Operation, attributes schema.ResourceRecord, urls map[string]string) error {
-	shown, err := pg.resource.recordEntries(r, record, operation, nil)
+	shown, err := pg.resource.recordEntries(pg.forViewer(r, record), record, operation, nil)
 	if err != nil {
 		return err
 	}
@@ -666,12 +718,8 @@ func (pg *resourcePages) shownRecordAction(r *web.Request, what string, named re
 		return nil, fmt.Errorf("halogen: %s's action %s isn't one of the resource's record actions", what, named)
 	}
 	state, err := pg.actionState(r, items[0].Action, record)
-	if err != nil {
+	if state == nil || err != nil {
 		return nil, err
-	}
-	// A URL action that the record gives no URL shows nowhere.
-	if state == nil && items[0].Action.Kind == bind.ActionURL {
-		return nil, nil
 	}
 	shown, err := actionSchema(r, items)
 	if err != nil || len(shown) == 0 || shown[0].Action == nil {

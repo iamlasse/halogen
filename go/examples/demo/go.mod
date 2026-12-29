@@ -3,29 +3,31 @@ module demo
 go 1.27
 
 require (
-	github.com/halogenhq/halogen-backup/go v0.0.0-20261218224310-a764a7a82021
-	github.com/halogenhq/halogen-health/go v0.0.0-20261218224314-c09816cbe582
-	github.com/halogenhq/halogen-media-library/go v0.0.0-20261218224325-6920e9616e42
-	github.com/halogenhq/halogen-operations/go v0.0.0-20261218224319-6ba40831ca68
-	github.com/halogenhq/halogen-permissions/go v0.0.0-20261219012720-3747c7ba7166
-	github.com/halogenhq/halogen-settings/go v0.0.0-20261217112739-eb0042538df8
-	github.com/halogenhq/halogen-tags/go v0.0.0-20261218164538-dde4b9824acc
-	github.com/halogenhq/halogen-translatable/go v0.0.0-20261218030916-75a110872a16
+	github.com/google/uuid v1.6.0
+	github.com/halogenhq/halogen-backup/go v0.3.0
+	github.com/halogenhq/halogen-health/go v0.3.0
+	github.com/halogenhq/halogen-maps/go v0.3.0
+	github.com/halogenhq/halogen-media-library/go v0.3.0
+	github.com/halogenhq/halogen-operations/go v0.3.0
+	github.com/halogenhq/halogen-permissions/go v0.3.0
+	github.com/halogenhq/halogen-settings/go v0.3.0
+	github.com/halogenhq/halogen-tags/go v0.3.0
+	github.com/halogenhq/halogen-translatable/go v0.3.0
 	github.com/pquerna/otp v1.5.0
-	github.com/reearth/ygo v1.60.0
-	github.com/spatie/laravel-backup-go v0.1.3
-	github.com/spatie/laravel-health-go v0.1.2
+	github.com/reearth/ygo v1.63.0
+	github.com/spatie/laravel-backup-go v0.1.6
+	github.com/spatie/laravel-health-go v0.1.3
 	github.com/spatie/laravel-medialibrary-go v0.1.4
-	github.com/spatie/laravel-permission-go v0.1.4
-	github.com/spatie/laravel-schedule-monitor-go v0.1.2
-	github.com/spatie/laravel-tags-go v0.1.2
+	github.com/spatie/laravel-permission-go v0.1.5
+	github.com/spatie/laravel-schedule-monitor-go v0.1.3
+	github.com/spatie/laravel-tags-go v0.1.3
 	github.com/spatie/laravel-translatable-go v0.1.3
 	github.com/xuri/excelize/v2 v2.11.1
-	go.laravel.com v0.4.1-0.20261217164652-b0e5362cfb23
+	go.laravel.com v0.7.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	golang.org/x/text v0.45.0
-	halogenhq.dev/halogen v0.0.0
+	halogenhq.dev/halogen v0.9.0
 	redirects v0.0.0
 )
 
@@ -40,7 +42,6 @@ require (
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.4 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
-	github.com/gertd/go-pluralize v0.2.1 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
@@ -53,7 +54,6 @@ require (
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect
 	github.com/google/jsonschema-go v0.4.4 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/css v1.0.1 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.31.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
@@ -61,12 +61,13 @@ require (
 	github.com/jackc/pgx/v5 v5.12.0 // indirect
 	github.com/jackc/puddle/v2 v2.2.3 // indirect
 	github.com/joho/godotenv v1.5.1 // indirect
-	github.com/klauspost/compress v1.20.5 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mazznoer/csscolorparser v0.2.0 // indirect
 	github.com/microcosm-cc/bluemonday v1.0.27 // indirect
 	github.com/modelcontextprotocol/go-sdk v1.9.1 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
+	github.com/nyaruka/phonenumbers/v2 v2.1.2 // indirect
 	github.com/oklog/ulid/v2 v2.1.2 // indirect
 	github.com/philhofer/fwd v1.2.0 // indirect
 	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
@@ -80,6 +81,7 @@ require (
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/shirou/gopsutil/v4 v4.26.11 // indirect
+	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e // indirect
 	github.com/spatie/db-dumper-go v0.1.1 // indirect
 	github.com/spatie/image-go v0.1.1 // indirect
 	github.com/spatie/image-optimizer-go v0.1.0 // indirect
@@ -92,7 +94,7 @@ require (
 	github.com/xuri/nfp v0.0.2-0.20250530014748-2ddeb826f9a9 // indirect
 	github.com/yeka/zip v0.0.0-20231116150916-03d6312748a9 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
-	github.com/yuin/goldmark v1.8.7 // indirect
+	github.com/yuin/goldmark v1.8.8 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.47.0 // indirect
@@ -124,3 +126,15 @@ require (
 replace halogenhq.dev/halogen => ../..
 
 replace redirects => ./plugins/redirects
+
+replace (
+	github.com/halogenhq/halogen-backup/go => ../../../plugins/backup/go
+	github.com/halogenhq/halogen-health/go => ../../../plugins/health/go
+	github.com/halogenhq/halogen-maps/go => ../../../plugins/maps/go
+	github.com/halogenhq/halogen-media-library/go => ../../../plugins/media-library/go
+	github.com/halogenhq/halogen-operations/go => ../../../plugins/operations/go
+	github.com/halogenhq/halogen-permissions/go => ../../../plugins/permissions/go
+	github.com/halogenhq/halogen-settings/go => ../../../plugins/settings/go
+	github.com/halogenhq/halogen-tags/go => ../../../plugins/tags/go
+	github.com/halogenhq/halogen-translatable/go => ../../../plugins/translatable/go
+)

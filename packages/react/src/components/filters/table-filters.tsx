@@ -1,9 +1,9 @@
 import {
     sameJson,
-    colorClass,
     type CustomFilterProps,
     type ResponsiveCount,
     type Filter,
+    type FilterForm,
     type FiltersFormSection,
     type FiltersLayout,
     type FilterValue,
@@ -17,14 +17,16 @@ import {
     isCollapsible,
     isCustomFilter,
     shownFilters,
+    type FilterLabels,
     type FilterOf,
 } from '@halogenhq/core/filters';
 import { gridColumns } from '@halogenhq/core/grid';
 import { ChevronDownIcon, FilterIcon } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from 'react';
 import { Suspense } from '@/components/suspense';
-import { controlSurface, disclosureToggle, outlineDisclosureToggle } from '@/components/fields/control-state';
+import { StatusBadge } from '@/components/patterns/status-badge';
 import { GridLayout } from '@/components/fields/grid';
+import { AddFilterMenu } from '@/components/filters/add-filter-menu';
 import type { FilterProps } from '@/components/filters/filter-select';
 import type { FormQueryFilter } from '@/components/filters/form-filter';
 import { QueryFilter } from '@/components/filters/query-filter';
@@ -32,20 +34,18 @@ import { SelectFilter } from '@/components/filters/select-filter';
 import { TernaryFilter } from '@/components/filters/ternary-filter';
 import { HostComponent } from '@/components/host-component';
 import { AliasedIcon } from '@/components/icon';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Skeleton } from '@/components/ui/skeleton';
-import type { FilterLabels } from '@/hooks/use-filter-labels';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
 
 // The controls that only some lists draw load with the first list that has one: the date filter's calendar, the
-// query builder, a custom filter's form and the "Add filter" menu.
+// query builder and a custom filter's form.
 const DateFilter = lazyExport(() => import('@/components/filters/date-filter'), 'DateFilter');
 const QueryBuilderFilter = lazyExport(() => import('@/components/filters/query-builder'), 'QueryBuilderFilter');
 const FormFilter = lazyExport(() => import('@/components/filters/form-filter'), 'FormFilter');
-const AddFilterMenu = lazyExport(() => import('@/components/filters/add-filter-menu'), 'AddFilterMenu');
 
 export type FiltersProps = {
     table: Pick<
@@ -61,6 +61,8 @@ export type FiltersProps = {
     // The `filter[..]` values that the list applied, by filter name.
     values: Record<string, FilterValue>;
     labels: FilterLabels;
+    // What the applied filters' forms hold, by filter name.
+    forms?: Record<string, FilterForm>;
     // A relationship filter searches its options under it.
     optionsUrl: string;
     onApply: (values: Record<string, FilterValue>) => void;
@@ -81,14 +83,7 @@ export function FiltersPanel(props: FiltersProps) {
     if (!isCollapsible(props.layout)) return form;
     return (
         <Collapsible open={open} onOpenChange={setOpen} className="flex flex-col gap-3">
-            <CollapsibleTrigger
-                render={
-                    <Button
-                        variant="outline"
-                        className={cn('h-control self-start', controlSurface, outlineDisclosureToggle)}
-                    />
-                }
-            >
+            <CollapsibleTrigger render={<Button variant="outline" className="self-start" />}>
                 <AliasedIcon alias="tablesFiltersTriggerButton" fallback={FilterIcon} />
                 {open ? t('table.filters.hide') : t('table.filters.show')}
             </CollapsibleTrigger>
@@ -101,9 +96,23 @@ type FormProps = FiltersProps & {
     // A change waits for Apply, which then runs one list query for every change.
     deferred: boolean;
     onApplied?: () => void;
+    // The class of the filters' box in a dialog, where it alone scrolls and Apply stays in reach.
+    body?: string;
+    ref?: Ref<HTMLFormElement>;
 };
 
-export function FiltersForm({ table, values, labels, optionsUrl, onApply, deferred, onApplied }: FormProps) {
+export function FiltersForm({
+    table,
+    values,
+    labels,
+    forms,
+    optionsUrl,
+    onApply,
+    deferred,
+    onApplied,
+    body,
+    ref,
+}: FormProps) {
     const t = useTranslator();
     const [draft, setDraft] = useState(values);
     const [added, setAdded] = useState<string[]>([]);
@@ -114,6 +123,17 @@ export function FiltersForm({ table, values, labels, optionsUrl, onApply, deferr
     }
     const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
     useEffect(() => () => clearTimeout(timer.current), []);
+    // What the list filters by, or is about to.
+    const applied = useRef(values);
+    useEffect(() => {
+        applied.current = values;
+    }, [values]);
+    const apply = (next: Record<string, FilterValue>) => {
+        clearTimeout(timer.current);
+        if (changedFilters(applied.current, next) === 0) return;
+        applied.current = next;
+        onApply(next);
+    };
 
     const change = (filter: Filter, value: FilterValue | undefined) => {
         const next = { ...draft };
@@ -122,8 +142,8 @@ export function FiltersForm({ table, values, labels, optionsUrl, onApply, deferr
         setDraft(next);
         if (deferred) return;
         clearTimeout(timer.current);
-        if (isWritten(filter)) timer.current = setTimeout(() => onApply(next), WRITING_DELAY);
-        else onApply(next);
+        if (isWritten(filter)) timer.current = setTimeout(() => apply(next), WRITING_DELAY);
+        else apply(next);
     };
     const shown = shownFilters(table.filters, draft, added);
     const addable = table.filters.filter((filter) => !shown.includes(filter));
@@ -134,6 +154,8 @@ export function FiltersForm({ table, values, labels, optionsUrl, onApply, deferr
             key={filter.name}
             filter={filter}
             value={draft[filter.name]}
+            applied={values[filter.name]}
+            form={forms?.[filter.name]}
             onChange={(value) => change(filter, value)}
             labels={labels[filter.name] ?? {}}
             optionsUrl={optionsUrl}
@@ -142,16 +164,19 @@ export function FiltersForm({ table, values, labels, optionsUrl, onApply, deferr
 
     return (
         <form
+            ref={ref}
             noValidate
-            className="flex flex-col gap-3"
+            className={body ? 'contents' : 'flex flex-col gap-3'}
             onSubmit={(event) => {
                 event.preventDefault();
-                clearTimeout(timer.current);
-                onApply(draft);
+                apply(draft);
                 onApplied?.();
             }}
         >
-            <div className={cn('flex flex-col gap-4', maxHeight && '-m-1 overflow-y-auto p-1')} style={{ maxHeight }}>
+            <div
+                className={cn('flex flex-col gap-4', body ?? (maxHeight && '-m-1 overflow-y-auto p-1'))}
+                style={{ maxHeight }}
+            >
                 {filtersFormParts(shown, table.filtersFormSchema).map(({ part, filters }, index) => {
                     const grid = (columns: ResponsiveCount) => (
                         <GridLayout columns={gridColumns(columns)} className="gap-x-4 gap-y-3">
@@ -168,25 +193,28 @@ export function FiltersForm({ table, values, labels, optionsUrl, onApply, deferr
                 })}
             </div>
             {(addable.length > 0 || deferred) && (
-                <div className="flex flex-wrap items-center gap-2">
+                <div
+                    className={cn(
+                        'flex flex-wrap items-center gap-2',
+                        // A sidebar scrolls on its own, with Apply always in reach.
+                        deferred && 'in-[aside]:sticky in-[aside]:bottom-0 in-[aside]:bg-card in-[aside]:py-2',
+                    )}
+                >
                     {addable.length > 0 && (
-                        <Suspense fallback={<Skeleton aria-hidden="true" className="h-control-sm w-28" />}>
-                            <AddFilterMenu filters={addable} onAdd={(name) => setAdded([...added, name])} />
-                        </Suspense>
+                        <AddFilterMenu
+                            filters={addable}
+                            onAdd={(name) => setAdded([...added, name])}
+                            trigger={<Button type="button" variant="outline" />}
+                        />
                     )}
                     {deferred && (
-                        <Button
-                            type="submit"
-                            size="sm"
-                            className={cn('h-control-sm ms-auto', colorClass('primary', 'solid'))}
-                            disabled={changes === 0}
-                        >
+                        <Button type="submit" className="ms-auto">
                             {t('table.filters.apply')}
                             {changes > 0 && (
-                                <span className={cn('status-badge', colorClass('gray', 'subtle'))}>
+                                <StatusBadge>
                                     <span aria-hidden="true">{changes}</span>
                                     <span className="sr-only">{t('table.filters.changes', { count: changes })}</span>
-                                </span>
+                                </StatusBadge>
                             )}
                         </Button>
                     )}
@@ -226,14 +254,7 @@ function FiltersSection({ section, children }: { section: FiltersFormSection; ch
         <section aria-labelledby={heading}>
             <Collapsible defaultOpen className="flex flex-col gap-2">
                 <CollapsibleTrigger
-                    render={
-                        <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className={cn('group -ms-2 self-start', disclosureToggle)}
-                        />
-                    }
+                    render={<Button type="button" variant="ghost" size="sm" className="group -ms-2.75 self-start" />}
                 >
                     {title}
                     <ChevronDownIcon className="transition-transform group-data-closed:-rotate-90" />
@@ -265,15 +286,21 @@ function FilterControl(props: Omit<FilterProps, 'labelId'>) {
     );
 }
 
-function filterControl(props: FilterProps) {
+function filterControl(props: FilterProps & { labelId: string }) {
     const { filter } = props;
     if (!isBuiltinFilter(filter)) {
         if (!isCustomFilter(filter)) return null;
         return (
             <HostComponent<CustomFilterProps>
                 name={filter.component}
-                props={{ filter, value: props.value, onChange: props.onChange, labelId: props.labelId }}
-                fallback={<Skeleton aria-hidden="true" className="h-control w-full" />}
+                props={{
+                    filter,
+                    props: filter.props,
+                    value: props.value,
+                    onChange: props.onChange,
+                    labelId: props.labelId,
+                }}
+                fallback={<Skeleton aria-hidden="true" className="h-8 w-full" />}
             />
         );
     }
@@ -286,7 +313,7 @@ function filterControl(props: FilterProps) {
         case 'QueryFilter':
             if (!hasForm(filter)) return <QueryFilter {...props} filter={filter} />;
             return (
-                <Suspense fallback={<Skeleton aria-hidden="true" className="h-control w-full" />}>
+                <Suspense fallback={<Skeleton aria-hidden="true" className="h-8 w-full" />}>
                     <FormFilter {...props} filter={filter} />
                 </Suspense>
             );
@@ -298,7 +325,7 @@ function filterControl(props: FilterProps) {
             );
         case 'DateFilter':
             return (
-                <Suspense fallback={<Skeleton aria-hidden="true" className="h-control w-full" />}>
+                <Suspense fallback={<Skeleton aria-hidden="true" className="h-8 w-full" />}>
                     <DateFilter {...props} filter={filter} />
                 </Suspense>
             );

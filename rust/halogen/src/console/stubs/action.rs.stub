@@ -4,18 +4,16 @@
 #[derive(Action)]
 pub struct {{ action }};
 
-impl Action<{{ resource }}> for {{ action }} {
+impl Action for {{ action }} {
+    type Model = {{ model }};
+    type User = {{ user }};
     type Input = {{ input_type }};
 
-    fn definition(definition: {{ definition }}) -> {{ definition }} {
-        definition{{ schema }}
-    }
-
-    async fn authorize(user: &{{ user }}, {{ record }}: &{{ model }}) -> laravel::Result<Access> {
+{{ definition_method }}    async fn authorize(user: &{{ user }}, {{ record }}: &{{ model }}) -> laravel::Result<Access> {
         Ability::check({{ ability }}, Some(user), {{ record }}).await
     }
 
     async fn handle(_{{ record }}: &mut {{ model }}, _user: &{{ user }}, _input: {{ input_type }}) -> laravel::Result<ActionResult> {
-        Ok(ActionResult::success("Done."))
+        Ok(ActionResult::success("Done"))
     }
 }

@@ -1,10 +1,12 @@
 import {
-    colorClass,
-    hasActiveChild,
+    activeItem,
+    countTone,
+    isPanelUrl,
     isWriting,
     linkCacheTags,
     matches,
     mostUrgentBadge,
+    navigationItems,
     readJson,
     sameJson,
     writeJson,
@@ -13,11 +15,10 @@ import {
     type NavigationBadge,
     type NavigationGroup,
     type NavigationItem,
-    isPanelUrl,
 } from '@halogenhq/core';
 import { router, usePage } from '@inertiajs/react';
 import { ChevronRightIcon, FileTextIcon, LayoutGridIcon } from 'lucide-react';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { AliasedIcon, Icon } from '@/components/icon';
 import { PanelLink } from '@/components/panel-link';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -41,7 +42,9 @@ import {
     SidebarMenuSubItem,
 } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useCurrentItemInView } from '@/hooks/use-current-item-in-view';
 import { useBrowserState } from '@/hooks/use-hydrated';
+import { usePendingPage } from '@/hooks/use-pending-page';
 import { useShellSidebar } from '@/hooks/use-shell-sidebar';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
@@ -86,36 +89,43 @@ function useBadges(): Record<string, NavigationBadge> {
     return loaded ?? last ?? {};
 }
 
-// `home` is the Dashboard's link, which leads the items without a group unless the panel's home is elsewhere.
+// `home` is the Dashboard's link, which leads the items without a group unless the panel's home is elsewhere. The item of
+// the page that a visit is on its way to is current from the click.
 export function useNavLinks() {
-    const { url } = usePage();
-    const { path, navigation, homeUrl } = usePanel();
+    const page = usePage();
+    const url = usePendingPage() ?? page.url;
+    const { path, navigation, homeUrl, homeLabel } = usePanel();
     const badges = useBadges();
     const t = useTranslator();
+    const current = activeItem(navigation ?? [], url);
     const link = (item: NavigationItem): NavLink => {
-        const active = matches(item.activePattern, url);
+        const active = item === current;
         return {
             url: item.url,
             label: item.label,
             icon: (active && item.activeIcon) || item.icon,
             active,
-            childActive: hasActiveChild(item, url),
+            childActive: (item.children ?? []).some((child) => child === current),
             badge: badges[item.url],
             newTab: item.openUrlInNewTab,
             children: (item.children ?? []).map(link),
         };
     };
+    // A panel at its host's root has an empty path.
+    const root = path || '/';
     const dashboard: NavLink = {
-        url: path,
-        label: t('pages.dashboard.title'),
+        url: root,
+        label: homeLabel ?? t('pages.dashboard.title'),
         isDashboard: true,
-        active: matches(path, url),
+        active: matches(root, url),
         childActive: false,
         children: [],
     };
 
     return {
+        url,
         path,
+        current,
         link,
         home: homeUrl ? [] : [dashboard],
         ungrouped: (navigation ?? []).filter((group) => !group.label),
@@ -123,7 +133,7 @@ export function useNavLinks() {
     };
 }
 
-export function NavIcon({ link }: { link: NavLink }) {
+export function NavIcon({ link }: { link: Pick<NavLink, 'icon' | 'isDashboard'> }) {
     if (link.isDashboard) return <AliasedIcon alias="dashboardNavigationItem" fallback={LayoutGridIcon} />;
     return link.icon ? <Icon name={link.icon} /> : <FileTextIcon />;
 }
@@ -153,11 +163,12 @@ function useGroupState(path: string): [(group: NavigationGroup) => boolean, (lab
 // Every item shows its own icon, in groups too, so a group's icon stands for it only on the rail, as one menu of its
 // items.
 export function NavMain() {
-    const { path, link, home, ungrouped, grouped } = useNavLinks();
+    const { url, path, current: item, link, home, ungrouped, grouped } = useNavLinks();
     const { collapsed } = useShellSidebar();
     const [isOpen, setOpen] = useGroupState(path);
     const t = useTranslator();
-    const here = pathOf(usePage().url);
+    const here = pathOf(url);
+    const nav = useCurrentItemInView(here);
     // The group of the current page shows it, whatever the browser kept, until the user closes the group on that page.
     const [closedOn, setClosedOn] = useState<string | null>(null);
     const changeOpen = useCallback(
@@ -167,12 +178,10 @@ export function NavMain() {
         },
         [here, setOpen],
     );
-    const current = grouped.find((group) =>
-        group.items.some((item) => matches(item.activePattern, here) || hasActiveChild(item, here)),
-    );
+    const current = grouped.find((group) => navigationItems([group]).some((each) => each === item));
 
     return (
-        <nav aria-label={t('layout.navigation')} data-halogen-navigation="">
+        <nav ref={nav} aria-label={t('layout.navigation')} data-halogen-navigation="">
             <SidebarGroup>
                 <NavLinks
                     path={path}
@@ -225,7 +234,7 @@ const NavGroup = memo(function NavGroup({ group, path, links, collapsed, open, o
     if (!group.collapsible) {
         return (
             <SidebarGroup data-halogen-navigation-group="" data-halogen-state="expanded">
-                <SidebarGroupLabel className="text-sidebar-muted">{group.label}</SidebarGroupLabel>
+                <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
                 {items}
             </SidebarGroup>
         );
@@ -241,7 +250,7 @@ const NavGroup = memo(function NavGroup({ group, path, links, collapsed, open, o
         >
             <SidebarGroupLabel
                 render={<CollapsibleTrigger />}
-                className="group/label h-nav-item w-full gap-2 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                className="group/label w-full hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
             >
                 <span>{group.label}</span>
                 <AliasedIcon
@@ -264,8 +273,9 @@ const NavGroupMenu = memo(function NavGroupMenu({ group, path, links }: GroupPro
                     <DropdownMenu>
                         <SidebarMenuButton
                             isActive={items.some((item) => item.active)}
+                            variant={items.some((item) => item.active) ? 'outline' : 'default'}
+                            className="relative"
                             tooltip={group.label ? { children: group.label, side: 'inline-end' } : undefined}
-                            className="current-item h-nav-item"
                             render={<DropdownMenuTrigger />}
                         >
                             {group.icon && <Icon name={group.icon} />}
@@ -297,10 +307,14 @@ const NavGroupMenu = memo(function NavGroupMenu({ group, path, links }: GroupPro
     );
 }, sameGroup);
 
-export function linkElement(path: string, item: NavLink, describedBy?: string) {
+export function linkElement(
+    path: string,
+    item: Pick<NavLink, 'url' | 'newTab' | 'active'>,
+    attributes?: Pick<ComponentProps<'a'>, 'aria-describedby' | 'className' | 'children'>,
+) {
     const props = {
+        ...attributes,
         href: item.url,
-        'aria-describedby': describedBy,
         'aria-current': item.active ? ('page' as const) : undefined,
     };
     if (item.newTab) return <a {...props} target="_blank" rel="noopener noreferrer" />;
@@ -334,22 +348,22 @@ const NavItem = memo(
             <SidebarMenuItem data-halogen-navigation-item="" data-halogen-state={item.active ? 'active' : 'inactive'}>
                 <SidebarMenuButton
                     isActive={item.active || (collapsed && item.childActive)}
+                    variant={item.active || (collapsed && item.childActive) ? 'outline' : 'default'}
                     tooltip={collapsed ? { children: item.label, side: 'inline-end' } : undefined}
-                    className={cn('current-item h-nav-item', badge && 'pe-8')}
-                    render={linkElement(path, item, badge)}
+                    className={cn('relative', badge && 'pe-8')}
+                    render={linkElement(path, item, { 'aria-describedby': badge })}
                 >
                     <NavIcon link={item} />
                     <span>{item.label}</span>
                 </SidebarMenuButton>
                 {item.badge && (
                     <>
-                        <SidebarMenuBadge id={badge} className={countTone(item.badge, 'text-sidebar-muted')}>
+                        <SidebarMenuBadge id={badge} className={countTone(item.badge)}>
                             <BadgeLabel badge={item.badge} />
                         </SidebarMenuBadge>
                         <BadgeDot badge={item.badge} />
                     </>
                 )}
-                {/* A child has no icon and no guide line, so its label lines up with its parent's. */}
                 {item.children.length > 0 && (
                     <SidebarMenuSub className="border-s-0">
                         {item.children.map((child) => (
@@ -369,13 +383,13 @@ const NavChild = memo(function NavChild({ path, item }: ItemProps) {
         <SidebarMenuSubItem data-halogen-navigation-item="" data-halogen-state={item.active ? 'active' : 'inactive'}>
             <SidebarMenuSubButton
                 isActive={item.active}
-                className={cn('current-item', badge && 'pe-8')}
-                render={linkElement(path, item, badge)}
+                className={cn('relative', badge && 'pe-8')}
+                render={linkElement(path, item, { 'aria-describedby': badge })}
             >
                 <span>{item.label}</span>
             </SidebarMenuSubButton>
             {item.badge && (
-                <SidebarMenuBadge id={badge} className={countTone(item.badge, 'text-sidebar-muted')}>
+                <SidebarMenuBadge id={badge} className={countTone(item.badge)}>
                     <BadgeLabel badge={item.badge} />
                 </SidebarMenuBadge>
             )}
@@ -383,19 +397,16 @@ const NavChild = memo(function NavChild({ path, item }: ItemProps) {
     );
 }, sameItem);
 
-// A count is plain text. A status colour tints it, and primary, a badge's colour unless set, and gray keep the place's
-// quiet tone, `muted`, so that the primary marks only what is current.
-function countTone(badge: NavigationBadge, muted: string): string {
-    const { color } = badge;
-    return color && color !== 'primary' && color !== 'gray' ? colorClass(color, 'text') : muted;
-}
-
 // What the count counts is its tooltip, which assistive technology reads with the item.
 function BadgeLabel({ badge }: { badge: NavigationBadge }) {
     if (!badge.tooltip) return badge.label;
     return (
         <Tooltip>
-            <TooltipTrigger render={<span className="pointer-events-auto" />}>
+            <TooltipTrigger
+                // An image, which may have a name: a plain element may not.
+                render={<span role="img" className="pointer-events-auto" />}
+                aria-label={`${badge.label} ${badge.tooltip}`}
+            >
                 {badge.label}
                 <span className="sr-only">{badge.tooltip}</span>
             </TooltipTrigger>
@@ -421,8 +432,8 @@ function BadgeDot({ badge }: { badge: NavigationBadge | undefined }) {
         <span
             aria-hidden="true"
             className={cn(
-                'pointer-events-none absolute end-1 top-1 hidden size-2 rounded-full bg-current group-data-[collapsible=icon]:block',
-                countTone(badge, 'text-sidebar-muted'),
+                'pointer-events-none absolute end-1 top-1 hidden size-2 rounded-full bg-current forced-colors:bg-[CanvasText] group-data-[collapsible=icon]:block',
+                countTone(badge),
             )}
         />
     );

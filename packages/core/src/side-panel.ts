@@ -1,9 +1,11 @@
+/** @module @internal */
+
 // `@halogenhq/core/side-panel`: the handle that sizes the side panel beside the page, as the window splitter pattern of
 // the WAI-ARIA Authoring Practices has it. Only an open panel loads it, so the shell leaves it out.
 
 import { bindDrag, createChange, definePrimitive, isRTL, type ChangeDetails } from '@ui-sdk/core';
 
-export type SidePanelHandleOptions = {
+type SidePanelHandleOptions = {
     // The panel's width, in pixels.
     width?: number;
     defaultWidth?: number;
@@ -37,7 +39,7 @@ export const sidePanelHandle = definePrimitive({
     },
     controlled: ['width'],
     state: (options: SidePanelHandleOptions): State => ({
-        width: options.width ?? options.defaultWidth ?? 448,
+        width: options.width ?? options.defaultWidth ?? 384,
         min: options.min ?? 320,
         max: options.max ?? 768,
     }),

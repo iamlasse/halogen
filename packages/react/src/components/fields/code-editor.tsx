@@ -1,13 +1,10 @@
-import { cspNonce, errorId, type CodeEditor, type FieldProps } from '@halogenhq/core';
+import { cspNonce, type CodeEditor, type FieldProps } from '@halogenhq/core';
 import { json } from '@codemirror/lang-json';
 import { Compartment, EditorState, type Extension } from '@codemirror/state';
 import { EditorView, lineNumbers } from '@codemirror/view';
 import { minimalSetup } from 'codemirror';
 import { useEffect, useEffectEvent, useRef } from 'react';
-import { controlState } from '@/components/fields/control-state';
-import { FieldHeading, FieldHelperText } from '@/components/fields/field-label';
-import { Field, FieldError } from '@/components/ui/field';
-import { cn } from '@/lib/cn';
+import { InputGroup } from '@/components/ui/input-group';
 import { codeHighlighting } from '@/lib/code-highlight';
 
 // The server shows a JSON column's value as indented text, and parses the text back.
@@ -75,19 +72,11 @@ export function CodeEditorField(props: FieldProps<CodeEditor>) {
     }, [readOnly, id, label, ariaDescribedBy, error]);
 
     return (
-        <Field data-invalid={!!error}>
-            <FieldHeading component={component} id={id} />
-            <div
-                ref={host}
-                className={cn(
-                    'min-h-32 overflow-hidden rounded-lg border border-input bg-transparent text-sm focus-within:border-ring focus-within:ring-1 focus-within:ring-ring data-[invalid=true]:border-danger',
-                    controlState({ readOnly: component.readOnly, disabled }),
-                )}
-                data-invalid={!!error}
-            />
-            <FieldHelperText component={component} id={id} value={value} />
-            <FieldError id={errorId(id)}>{error}</FieldError>
-        </Field>
+        <>
+            <InputGroup aria-disabled={disabled || undefined} className={disabled ? 'h-auto opacity-50' : 'h-auto'}>
+                <div ref={host} dir="ltr" className="min-h-(--code-editor-min-height) w-full min-w-0 text-sm" />
+            </InputGroup>
+        </>
     );
 }
 
@@ -100,6 +89,8 @@ type Named = Pick<FieldProps<CodeEditor>, 'id' | 'ariaDescribedBy' | 'error'> & 
 function contentAttributes({ id, label, ariaDescribedBy, error }: Named): Extension {
     return EditorView.contentAttributes.of({
         id,
+        // The group draws the focus and the invalid ring of the control in this slot.
+        'data-slot': 'input-group-control',
         'aria-label': label,
         ...(ariaDescribedBy && { 'aria-describedby': ariaDescribedBy }),
         ...(error && { 'aria-invalid': 'true' }),
@@ -109,7 +100,8 @@ function contentAttributes({ id, label, ariaDescribedBy, error }: Named): Extens
 const theme = EditorView.theme({
     '&': { backgroundColor: 'transparent', color: 'var(--color-foreground)' },
     '&.cm-focused': { outline: 'none' },
-    '.cm-content': { fontFamily: 'var(--font-mono)', minHeight: '8rem', padding: '0.5rem 0' },
+    '.cm-content, .cm-gutter': { minHeight: '8rem' },
+    '.cm-content': { fontFamily: 'var(--font-mono)', padding: '0.5rem 0' },
     '.cm-gutters': {
         backgroundColor: 'transparent',
         color: 'var(--color-muted-foreground)',

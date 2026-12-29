@@ -130,7 +130,8 @@ func (m *makePageCommand) Run(ctx context.Context, c *console.Console) error {
 		models, _ := readModels(filepath.Join(base, "models"))
 		data["TenantKey"] = modelKey(models, model)
 	}
-	file := filepath.Join(m.dir, str.Snake(name)+".go")
+	stem := filepath.Join(m.dir, fileStem(name, "page"))
+	file := stem + ".go"
 	if kind == "custom" {
 		return m.makeCustom(ctx, c, base, file, data)
 	}
@@ -145,7 +146,7 @@ func (m *makePageCommand) Run(ctx context.Context, c *console.Console) error {
 	}[kind]
 	test := ""
 	if kind == "schema" || kind == "form" || kind == "read-only" {
-		test = filepath.Join(m.dir, str.Snake(name)+"_test.go")
+		test = stem + "_test.go"
 		data["Fields"], data["Submits"] = kind != "schema", kind == "form"
 	}
 	if err := missing(base, file, test); err != nil {
@@ -220,7 +221,7 @@ func (m *makePageCommand) makeCustom(ctx context.Context, c *console.Console, ba
 		return err
 	}
 	c.Infof("List it with `.CustomPages(halogen.NewCustomPage(%sPage{}))` on the panel, and load the module with `%s`.", name, load)
-	c.Warnf("Describe `%sProps` in %s, from which `npx json2ts -i 'resources/js/halogen/*.schema.json' -o resources/js/halogen` generates its TypeScript.", name, filepath.ToSlash(schema))
+	c.Warnf("Describe `%sProps` in %s, from which `%s` generates its TypeScript.", name, filepath.ToSlash(schema), target.typesCommand())
 
 	return nil
 }
@@ -249,14 +250,10 @@ func missing(base string, paths ...string) error {
 }
 
 func write(base, path, name string, data any) error {
-	source, err := render(base, name, data)
+	file, err := drafted(base, path, name, data)
 	if err != nil {
 		return err
 	}
-	err = create(filepath.Join(base, path), source)
-	if exists(err) {
-		return fmt.Errorf("`%s` is there already: %w", filepath.ToSlash(path), err)
-	}
 
-	return err
+	return file.create(base)
 }

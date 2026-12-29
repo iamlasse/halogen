@@ -47,24 +47,23 @@ func (r ActionRef) Find(actions []*Action) (*Action, bool) {
 }
 
 // Interface is a way for a program to reach the records: AI, as a client of
-// the MCP server, or the HTTP API.
+// the MCP server, the HTTP API, or the application's own code.
 type Interface int
 
 // The interfaces.
 const (
 	InterfaceAI Interface = iota
 	InterfaceAPI
+	// InterfaceProgram is the application's own code, to which a resource is
+	// open whole: no access narrows it and no grant limits it.
+	InterfaceProgram
 	// Interfaces is how many there are.
 	Interfaces
 )
 
 // String returns the interface's name in a message, after "its".
 func (i Interface) String() string {
-	if i == InterfaceAPI {
-		return "API"
-	}
-
-	return "AI"
+	return [...]string{InterfaceAI: "AI", InterfaceAPI: "API", InterfaceProgram: "program"}[i]
 }
 
 // Exposure is what a resource opens to an interface, whatever the credential's
@@ -78,11 +77,16 @@ type Exposure struct {
 	Deletes     bool
 	Actions     []ActionRef
 	BulkActions []ActionRef
+	// ActionTools are the tools of their own that some of Actions run with.
+	ActionTools []ActionTool
 	// RelationManagers are the relation managers that the interface serves, by
 	// their relation's name.
 	RelationManagers []string
 	// KeptOut is what the interface neither shows nor writes, or nil.
 	KeptOut *KeptOut
+	// DiscussionFields are the columns that the assistant reads in the
+	// record's discussion, nil where nobody asks it there.
+	DiscussionFields []Field
 	// Represent answers for a record with the host's own value in place of
 	// the pages' projection, and Representation is that value's type.
 	Represent      func(record any) any
@@ -102,6 +106,37 @@ func (e Exposure) IsOpen() bool {
 // HasActions reports whether the resource opens an action.
 func (e Exposure) HasActions() bool {
 	return len(e.Actions)+len(e.BulkActions) > 0
+}
+
+// ActionTool is the tool of its own that an action runs with for AI: words
+// that tell the model what it does, and an input that the model fills in
+// place of the action's modal.
+type ActionTool struct {
+	Action      ActionRef
+	Description string
+	// Input is nil for a tool that takes the modal's input.
+	Input *ActionInput
+}
+
+// ActionInput is an input that a client fills in place of an action's
+// modal, which turns into the modal's.
+type ActionInput struct {
+	// Type is the client's input's type, and Modal the type of the modal's
+	// input that Decode turns it into.
+	Type, Modal reflect.Type
+	// Decode reads a client's input, as JSON, and returns the modal's.
+	Decode func(input []byte) ([]byte, error)
+}
+
+// ActionTool returns the tool of its own that the action named name runs
+// with, if it has one.
+func (e Exposure) ActionTool(name string) (ActionTool, bool) {
+	index := slices.IndexFunc(e.ActionTools, func(tool ActionTool) bool { return tool.Action.Name == name })
+	if index < 0 {
+		return ActionTool{}, false
+	}
+
+	return e.ActionTools[index], true
 }
 
 // KeptOut is what an interface keeps from its clients: the columns and the
@@ -130,7 +165,8 @@ func (k *KeptOut) Holds(name string) bool {
 
 // ShowsRelation reports whether name is the one under which a record holds
 // relation's records, as author does, one of their columns, as author__name
-// does, or an aggregate of them, as comments_count and comments_sum_votes do.
+// does, or an aggregate of them, as comments_count, comments_sum_votes and
+// comments_trend_created_at do.
 func ShowsRelation(name, relation string) bool {
 	value, ok := strings.CutPrefix(name, relation)
 	if !ok {
@@ -141,7 +177,7 @@ func ShowsRelation(name, relation string) bool {
 		return true
 	}
 
-	return slices.ContainsFunc([]string{".", "__", "_sum_", "_avg_", "_min_", "_max_"}, func(start string) bool { return strings.HasPrefix(value, start) })
+	return slices.ContainsFunc([]string{".", "__", "_sum_", "_avg_", "_min_", "_max_", "_trend_"}, func(start string) bool { return strings.HasPrefix(value, start) })
 }
 
 // OperationKind is what a program asks to do with a resource.
@@ -160,10 +196,13 @@ const (
 	// OperationAction runs an action on a record, or on none.
 	OperationAction
 	OperationBulkAction
+	// OperationRelationship links records to a record through a relation
+	// manager, or unlinks them.
+	OperationRelationship
 )
 
 // Operation is what a program asks to do with a resource, with the name of the
-// action that it runs.
+// action that it runs or of the relation that it changes.
 type Operation struct {
 	Kind   OperationKind
 	Action string
@@ -189,6 +228,8 @@ func (e Exposure) Allows(operation Operation) bool {
 		return opens(e.Actions)
 	case OperationBulkAction:
 		return opens(e.BulkActions)
+	case OperationRelationship:
+		return slices.Contains(e.RelationManagers, operation.Action)
 	}
 
 	return false
@@ -205,6 +246,8 @@ type MCP struct {
 	// Actions are the actions of the panel and of its pages that the server
 	// opens.
 	Actions []ActionRef
+	// WithoutScreens is whether no client draws the panel's screens.
+	WithoutScreens bool
 	// Serve answers a request with server, over the transport that only a
 	// host with an MCP server links.
 	Serve func(w http.ResponseWriter, r *http.Request, server mcpwire.Server)

@@ -1,8 +1,4 @@
-use std::collections::BTreeMap;
-use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
-
-use app::models::{Comment, CommentStatus, Post, Role, User, Venue};
+use app::models::{Comment, CommentStatus, Issue, Post, Role, User, Venue};
 use halogen::ai::Tool;
 use halogen::assistant::Assistant;
 use halogen::events::{AuthorizationDenied, Origin};
@@ -15,11 +11,10 @@ use laravel::http::{Method, client};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use serde_json::json;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id};
-use tracing::{Dispatch, Subscriber};
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+use tracing::Dispatch;
+use tracing_subscriber::layer::SubscriberExt;
 
+use crate::support::spans::Spans;
 use crate::support::{anvil, draft, forge, pending_comment, staff};
 
 #[laravel::test]
@@ -378,6 +373,61 @@ async fn a_refused_call_is_logged_with_the_assistant_as_its_origin(app: Applicat
     Ok(())
 }
 
+// A link to the list may carry what isn't the table's, such as an invitation's token.
+#[laravel::test]
+async fn a_shared_list_reaches_the_provider_as_its_table_alone(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let moderator = staff(Role::Moderator).await?;
+    let provider = app
+        .fake_assistant()
+        .script([Reply::call("get-shared-context", json!({})), Reply::text("They wait.")]);
+    app.halogen()
+        .tenant(&forge)
+        .assistant(&moderator)
+        .share_list::<app::admin::resources::CommentResource>("?tab=pending&invite=7f3a91c2")
+        .send("What waits here?")
+        .await
+        .assert_status(MessageStatus::Completed);
+
+    provider.assert_not_prompted("7f3a91c2");
+    // What the shared context's tool returned, as a string in the step's JSON.
+    provider.assert_sent(|step| step.contains(r#"\"tab\":\"pending\""#));
+    Ok(())
+}
+
+// The shared context's read succeeds whole, with the issue's refusal inside it, which the log still hears of.
+#[laravel::test]
+async fn a_shared_selection_s_record_that_the_policy_refuses_is_logged_with_the_assistant_as_its_origin(
+    app: Application,
+) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let author = staff(Role::Author).await?;
+    let issue = create!(Issue::factory() { subject: "Boards of the month" })
+        .recycle(&forge)
+        .await?;
+    let events = event::fake();
+    let provider = app.fake_assistant().script([
+        Reply::call("get-shared-context", json!({})),
+        Reply::text("I may not read it."),
+    ]);
+    let assistant = app.halogen().tenant(&forge).assistant(&author);
+    assistant
+        .share_selection::<app::admin::resources::IssueResource>([issue.id])
+        .send("What do these issues say?")
+        .await
+        .assert_status(MessageStatus::Completed);
+
+    provider.assert_not_prompted("Boards of the month");
+    let conversation = assistant.conversation().unwrap();
+    assert_security_event::<AuthorizationDenied>(&events, |denied| {
+        denied.origin
+            == Origin::Assistant {
+                conversation: conversation.clone(),
+            }
+    });
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_run_s_spans_hold_no_text(app: Application) -> laravel::Result<()> {
     let forge = forge().await?;
@@ -412,35 +462,6 @@ async fn a_run_s_spans_hold_no_text(app: Application) -> laravel::Result<()> {
         );
     }
     Ok(())
-}
-
-/// A span's name with its attributes as text.
-type Span = (String, BTreeMap<String, String>);
-
-/// The spans that open.
-#[derive(Clone, Default)]
-struct Spans(Arc<Mutex<Vec<Span>>>);
-
-impl<S: Subscriber> Layer<S> for Spans {
-    fn on_new_span(&self, attributes: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
-        let mut fields = Fields::default();
-        attributes.record(&mut fields);
-        let name = attributes.metadata().name().to_owned();
-        self.0.lock().unwrap().push((name, fields.0));
-    }
-}
-
-#[derive(Default)]
-struct Fields(BTreeMap<String, String>);
-
-impl Visit for Fields {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_owned(), value.to_owned());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        self.0.insert(field.name().to_owned(), format!("{value:?}"));
-    }
 }
 
 fn without_a_provider() -> Application {
@@ -514,5 +535,56 @@ async fn a_busy_model_hands_its_turn_to_the_script(app: Application) -> laravel:
 
     assistant.send("And the ready ones?").await;
     assert!(http.sent().len() > asked, "the next turn asks the model again");
+    Ok(())
+}
+
+// A model that refuses a step after it ran tools of the turn leaves the script nothing that it could carry on: the
+// answer says that the model is busy and asks for the question again in a minute.
+#[laravel::test(app = with_a_busy_model)]
+async fn a_model_busy_partway_through_asks_for_the_question_again(app: Application) -> laravel::Result<()> {
+    let forge = forge().await?;
+    let editor = staff(Role::Editor).await?;
+    let call = json!({ "resource": "posts" }).to_string();
+    let chunks = [
+        json!({ "choices": [{ "index": 0, "delta": { "role": "assistant", "tool_calls": [
+            { "index": 0, "id": "call_1", "type": "function", "function": { "name": "list-records", "arguments": call } },
+        ] }, "finish_reason": null }] }),
+        json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+    ];
+    let stream = chunks
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect::<String>()
+        + "data: [DONE]\n\n";
+    let http = client::fake().with(
+        "model.example/*",
+        client::sequence()
+            .push(
+                client::response()
+                    .header("content-type", "text/event-stream")
+                    .body(stream),
+            )
+            .when_empty(
+                client::response()
+                    .status(429)
+                    .json(json!({ "error": { "message": "Rate limit reached for tokens per minute" } })),
+            ),
+    );
+
+    let answer = app
+        .halogen()
+        .tenant(&forge)
+        .assistant(&editor)
+        .send("Which posts are waiting for review?")
+        .await;
+    answer
+        .assert_status(MessageStatus::Completed)
+        .assert_tool_called(Tool::ListRecords);
+    assert_eq!(
+        answer.text(),
+        "The live model is busy, so the demo's script answers this one.\n\nThe model had already started on this \
+         question, so ask it again in a minute for its full answer."
+    );
+    assert_eq!(http.sent().len(), 2, "the model was asked for both steps");
     Ok(())
 }

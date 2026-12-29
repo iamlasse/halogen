@@ -1,0 +1,43 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "MarkdownEditor",
+                "name": "notes",
+                "label": "Notes",
+                "required": false,
+                "nullable": true,
+                "toolbarButtons": [
+                    [
+                        "bold",
+                        "link"
+                    ],
+                    [
+                        "attachFiles"
+                    ]
+                ],
+                "fileAttachmentsAcceptedFileTypes": [
+                    "image/png",
+                    "image/jpeg",
+                    "image/gif",
+                    "image/webp"
+                ],
+                "fileAttachmentsMaxSize": 12288
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 263,
+        "number": "10263",
+        "notes": "Leave the parcel at the **front desk**.\n\n- The side entrance is locked after 6 pm\n- Ring the concierge first"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

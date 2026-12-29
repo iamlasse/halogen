@@ -72,7 +72,7 @@ func stories(t *testing.T, configure func(inputs map[string]*bind.Input)) *resou
 	}
 	configure(byColumn)
 
-	return &resource{model: rows.ModelOf[story](), users: users.Of[storyUser](), inputs: inputs, labels: labelsOf("Story")}
+	return &resource{model: rows.ModelOf[story](), records: tableRecords{}, users: users.Of[storyUser](), resolved: resolution{inputs: inputs}, labels: labelsOf("Story")}
 }
 
 func submit(method, body string) *web.Request {
@@ -184,7 +184,7 @@ func TestExpressionsThatNeverSettleFailOnTheirFields(t *testing.T) {
 
 	_, err := resource.validate(requestContext(), schema.OperationCreate, nil, formWrite(`{"title":"Rust 1.92"}`))
 	invalid, ok := errors.AsType[*web.InputError](err)
-	if !ok || !slices.Contains(invalid.Fields.Messages("title"), "The title field's expressions never settle.") {
+	if !ok || !slices.Contains(invalid.Fields.Messages("title"), "The title field can't be worked out. Tell an admin.") {
 		t.Errorf("a title hidden while it is filled answers %v, not that its expressions never settle", err)
 	}
 }
@@ -372,7 +372,7 @@ func TestAHookWritesWhatItSetsOfTheFormsFieldsAlone(t *testing.T) {
 	}
 
 	values := resource.formValues(&written, schema.OperationEdit)
-	data := form.BindFormData(written.scratch.Interface().(*story), values)
+	data := formDataOf(written.scratch.Interface().(*story), values)
 	record := data.Record()
 	if title, ok := data.Get(&record.Title); !ok || title != "TypeScript 6" {
 		t.Errorf("the hook reads the title as %q (%v), not the request's", title, ok)
@@ -403,7 +403,7 @@ func TestAHookWritesWhatItSetsOfTheFormsFieldsAlone(t *testing.T) {
 func TestTheRulesOfAColumnRunOnItsFieldWithTheRecord(t *testing.T) {
 	resource := stories(t, func(map[string]*bind.Input) {})
 	var checked *story
-	resource.columnRules = map[string][]rulesFunc{
+	resource.resolved.columnRules = map[string][]rulesFunc{
 		"title": {readOver(func(_ context.Context, record *story) ([]validation.Rule, error) {
 			checked = record
 			return []validation.Rule{rule.In(record.Title)}, nil
@@ -438,32 +438,67 @@ func TestASaveOfALockedFormFailsBeforeItValidates(t *testing.T) {
 	}
 }
 
-func TestATreeRefusesAParentUnderTheRecordAtAnyDepth(t *testing.T) {
-	// Each key's parent: 2 under 1, 3 under 2, and 7 and 8 under each other.
-	parents := map[int64]any{1: nil, 2: int64(1), 3: int64(2), 4: nil, 7: int64(8), 8: int64(7)}
-	node := func(_ context.Context, key any) (any, bool, error) {
-		parent, ok := parents[key.(int64)]
-		return parent, ok, nil
+func TestASaveButtonSetsItsFieldsUnderTheirOwnRules(t *testing.T) {
+	publish := &bind.SaveButton{Schema: schema.SaveButton{Name: "publish", Values: map[string]jsontext.Value{"published": jsontext.Value(`true`)}}}
+	pressed := func(body string) write {
+		sent := formWrite(body)
+		sent.button = publish
+		return sent
 	}
+	resource := stories(t, func(inputs map[string]*bind.Input) {
+		inputs["published_at"].Conditions.RequiredWhen = expr(t, `{"op":"isTrue","field":"published"}`)
+		inputs["title"].Conditions.DisabledWhen = expr(t, `{"op":"isTrue","field":"published"}`)
+	})
+	_, err := resource.validate(requestContext(), schema.OperationCreate, nil, pressed(`{"title":"Rust 1.92","published":false}`))
+	if invalid, ok := errors.AsType[*web.InputError](err); !ok || invalid.Fields.Messages("published_at") == nil {
+		t.Errorf("a story published without its date answers %v, not an error on published_at", err)
+	}
+	written, err := resource.validate(requestContext(), schema.OperationCreate, nil, pressed(`{"title":"Rust 1.92","published":false,"published_at":"2026-05-01"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := columns(written); !slices.Contains(got, "title") || !written.scratch.Interface().(*story).Published {
+		t.Errorf("the button writes %v, not its value with the title that the user typed", got)
+	}
+	// A field that the form closes as it stands stays closed.
+	written, err = resource.validate(requestContext(), schema.OperationEdit, &story{ID: 5, Published: true}, pressed(`{"title":"Forged","published":true,"published_at":"2026-05-01"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := columns(written); slices.Contains(got, "title") {
+		t.Errorf("the button writes %v, with a title that the form keeps closed", got)
+	}
+}
 
-	for _, test := range []struct {
-		key    int64
-		nested bool
-	}{{1, true}, {2, true}, {3, true}, {4, false}, {7, false}, {9, false}} {
-		nested, err := nestsUnder(t.Context(), node, test.key, "1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if nested != test.nested {
-			t.Errorf("the record 1 under %d nests under itself: %v", test.key, nested)
+func TestASaveButtonThatThePageDoesntOfferIsRefused(t *testing.T) {
+	for name, configure := range map[string]func(inputs map[string]*bind.Input, button *bind.SaveButton){
+		"a button for others": func(_ map[string]*bind.Input, button *bind.SaveButton) { button.VisibleFor = deny },
+		"a button of the other page": func(_ map[string]*bind.Input, button *bind.SaveButton) {
+			button.Schema.HiddenOn = []schema.Operation{schema.OperationEdit}
+		},
+		"a button whose condition fails": func(_ map[string]*bind.Input, button *bind.SaveButton) {
+			button.Schema.VisibleWhen = expr(t, `{"op":"filled","field":"note"}`)
+		},
+		"a field that the user can't write": func(inputs map[string]*bind.Input, _ *bind.SaveButton) { inputs["published"].EditableFor = deny },
+		"a field that the user can't see":   func(inputs map[string]*bind.Input, _ *bind.SaveButton) { inputs["published"].VisibleFor = deny },
+		"a field that its value closes": func(inputs map[string]*bind.Input, _ *bind.SaveButton) {
+			inputs["published"].Conditions.DisabledWhen = expr(t, `{"op":"isTrue","field":"published"}`)
+		},
+	} {
+		sent := formWrite(`{"title":"Rust 1.92","published":false}`)
+		sent.button = &bind.SaveButton{Schema: schema.SaveButton{Name: "publish", Values: map[string]jsontext.Value{"published": jsontext.Value(`true`)}}}
+		resource := stories(t, func(inputs map[string]*bind.Input) { configure(inputs, sent.button) })
+		_, err := resource.validate(requestContext(), schema.OperationEdit, &story{ID: 5}, sent)
+		if _, isInput := errors.AsType[*web.InputError](err); err == nil || isInput {
+			t.Errorf("%s answers %v, not a refusal", name, err)
 		}
 	}
 }
 
 func TestAFormThatItsRecordDisablesWritesNothingAndShowsLocked(t *testing.T) {
 	resource := stories(t, func(map[string]*bind.Input) {})
-	resource.disabledWhen = expr(t, `{"op":"isTrue","field":"published"}`)
-	resource.declared.Form.Components = []schema.Component{{Component: "TextInput", Props: map[string]jsontext.Value{"name": jsontext.Value(`"title"`)}}}
+	resource.resolved.disabledWhen = expr(t, `{"op":"isTrue","field":"published"}`)
+	resource.resolved.declared.Form.Components = []schema.Component{{Component: "TextInput", Props: map[string]jsontext.Value{"name": jsontext.Value(`"title"`)}}}
 	body := `{"title":"TypeScript 6 in practice","published":false}`
 
 	written, err := resource.validate(requestContext(), schema.OperationEdit, &story{ID: 5, Published: true}, formWrite(body))
@@ -502,7 +537,7 @@ func TestAFormLockedForAReasonShowsTheReasonAboveItsReadOnlyFields(t *testing.T)
 		}
 		return "", nil
 	})
-	resource.declared.Form.Components = []schema.Component{{Component: "TextInput", Props: map[string]jsontext.Value{"name": jsontext.Value(`"title"`)}}}
+	resource.resolved.declared.Form.Components = []schema.Component{{Component: "TextInput", Props: map[string]jsontext.Value{"name": jsontext.Value(`"title"`)}}}
 
 	ctx := laraveltest.New(t, laravel.Options{}).Context()
 	locked, err := resource.lockedForm(ctx, &story{ID: 5, Published: true})
@@ -581,6 +616,37 @@ func TestASectionsSaveValidatesAndWritesTheFieldsItSendsAlone(t *testing.T) {
 	}
 	if got := columns(written); !slices.Equal(got, []string{"title"}) {
 		t.Errorf("the section's save writes %v, not its title alone", got)
+	}
+}
+
+// A write is a value: what one writes, checks or compares travels with it, never on the request that brought it.
+func TestWritesOfOneRequestSeeNothingOfEachOther(t *testing.T) {
+	resource := stories(t, func(inputs map[string]*bind.Input) {
+		inputs["note"].RequiredOn = []schema.Operation{schema.OperationEdit}
+	})
+	record := &story{ID: 5, Title: "TypeScript 6"}
+	// A request that asks about the title alone, as its Precognition headers would.
+	ctx := validate.WithPrecognition(requestContext(), validate.Precognition{Only: []string{"title"}, Named: true})
+
+	if _, err := resource.validate(ctx, schema.OperationEdit, record, asking(`{"title":"TypeScript 6 in practice"}`, "title")); !errors.Is(err, errPrecognitionValid) {
+		t.Errorf("a check of the title answers %v, not that it is valid", err)
+	}
+	section := formWrite(`{"title":"TypeScript 6 in practice"}`)
+	section.kind = writeSection
+	written, err := resource.validate(ctx, schema.OperationEdit, record, section)
+	if err != nil || !slices.Equal(columns(written), []string{"title"}) {
+		t.Errorf("the section writes %v, failing on %v", columns(written), err)
+	}
+	_, err = resource.validate(ctx, schema.OperationEdit, record, formWrite(`{"title":"TypeScript 6 in practice"}`))
+	invalid, ok := errors.AsType[*web.InputError](err)
+	if !ok || invalid.Fields.Messages("note") == nil {
+		t.Errorf("the whole form's save after them answers %v, not the note that it requires", err)
+	}
+	cell := formWrite(`{"published":true}`)
+	cell.kind = writeCell
+	written, err = resource.validate(ctx, schema.OperationEdit, record, cell)
+	if err != nil || !slices.Equal(columns(written), []string{"published"}) {
+		t.Errorf("a cell writes %v, failing on %v", columns(written), err)
 	}
 }
 
@@ -665,7 +731,7 @@ func TestADependentSelectOfARelatedRecordReadsAParentThatItsItemLeavesOut(t *tes
 
 	for city, valid := range map[string]bool{"han": true, "hue": true, "kyo": false} {
 		input := map[string]any{"nights": []any{map[string]any{"id": 2.0, "country": "jp", "city": city}}}
-		submitted, err := validate.Submitted(t.Context(), inputs, input, bind.States{}, schema.OperationEdit)
+		submitted, err := validate.Submitted(t.Context(), inputs, input, nil, bind.States{}, schema.OperationEdit)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -678,6 +744,7 @@ func TestADependentSelectOfARelatedRecordReadsAParentThatItsItemLeavesOut(t *tes
 
 func TestAnUndoHoldsThoughARelatedRecordChangedSinceTheRun(t *testing.T) {
 	// The note stands for a has-many repeater's items, which change without the record.
+	ctx := laraveltest.New(t, laravel.Options{}).Context()
 	resource := stories(t, func(inputs map[string]*bind.Input) { inputs["note"].Children = &bind.Children{} })
 	for _, undo := range []struct {
 		previous string
@@ -688,16 +755,16 @@ func TestAnUndoHoldsThoughARelatedRecordChangedSinceTheRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		record := &story{ID: 5, Title: "Go", Note: "two slots"}
-		version, err := resource.undoVersion(t.Context(), record, previous)
+		version, err := resource.undoVersion(ctx, record, previous)
 		if err != nil {
 			t.Fatal(err)
 		}
 		record.Note = "three slots"
-		if _, same, err := resource.sameVersion(requestContext(), record, write{kind: writeUndo, values: previous, version: version.String()}); err != nil || same != undo.holds {
+		if _, same, err := resource.sameVersion(ctx, record, write{kind: writeUndo, values: previous, version: version.String()}); err != nil || same != undo.holds {
 			t.Errorf("an undo of %s holds: %v (%v)", undo.previous, same, err)
 		}
 		record.Title = "Zig"
-		if _, same, err := resource.sameVersion(requestContext(), record, write{kind: writeUndo, values: previous, version: version.String()}); err != nil || same {
+		if _, same, err := resource.sameVersion(ctx, record, write{kind: writeUndo, values: previous, version: version.String()}); err != nil || same {
 			t.Errorf("an undo of %s overwrites a later change (%v)", undo.previous, err)
 		}
 	}

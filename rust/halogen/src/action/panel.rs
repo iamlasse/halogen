@@ -8,8 +8,12 @@ use serde_json::{Map, Value};
 
 use super::definition::{self, Words};
 use super::record_less::Runner;
-use super::run::{assert_no_uploads, check_modal, input_json_schema, modal_for, ran_on_panel, throttle, validated};
+use super::run::{
+    RunInput, assert_no_option_forms, assert_no_uploads, check_modal, input_json_schema, modal_for, ran_on_panel,
+    throttle, validated,
+};
 use super::{ActionDefinition, ActionName, ActionResult, Input, RateLimit, assert_not_builtin};
+use crate::activity_log::timeline::RunLabel;
 use crate::form::FormSpec;
 use crate::macro_support::hooked;
 use crate::panel::{AbilityList, AnyPanel, Decider};
@@ -86,6 +90,7 @@ impl<U: PanelUser> AnyPanelAction<U> {
         assert_not_builtin(TypeId::of::<A>(), A::NAME);
         let definition = A::definition(ActionDefinition::new()).spec;
         check_modal(A::NAME, definition.form.as_ref());
+        assert_no_option_forms(A::NAME, definition.form.as_ref());
         assert_no_uploads(A::NAME, definition.form.as_ref(), "the panel's actions");
         assert!(
             !definition.requires_version,
@@ -100,6 +105,11 @@ impl<U: PanelUser> AnyPanelAction<U> {
         assert!(
             definition.optimistic.is_none(),
             "the action `{}` runs on no record, so it has no row to show its outcome in at once",
+            A::NAME,
+        );
+        assert!(
+            !definition.downloads,
+            "the action `{}` is the panel's own, which downloads no file: only a resource's or a page's action does",
             A::NAME,
         );
         assert!(
@@ -133,8 +143,8 @@ impl<U: PanelUser> AnyPanelAction<U> {
         );
     }
 
-    pub(crate) fn label(&self) -> String {
-        definition::localized(self.schema.clone(), &self.words).label
+    pub(crate) fn run_label(&self) -> (String, RunLabel) {
+        RunLabel::of(definition::localized(self.schema.clone(), &self.words))
     }
 
     pub(crate) async fn to_schema_for(&self, user: &U) -> laravel::Result<Option<schema::Action>> {
@@ -185,10 +195,11 @@ impl<U: PanelUser> AnyPanelAction<U> {
         self.form.as_ref().ok_or_else(|| laravel::abort(404))
     }
 
-    async fn run(&self, user: &U, input: Map<String, Value>) -> laravel::Result<ActionResult> {
+    async fn run(&self, user: &U, input: RunInput) -> laravel::Result<ActionResult> {
         self.authorize(user).await?;
-        crate::auth::confirmation::require::<U>(&self.schema, None).await?;
-        throttle(self.rate_limit.as_ref(), user, &format!("panel|{}", self.name())).await?;
+        let check = input.check.as_ref();
+        crate::accounts::confirmation::require::<U>(&self.schema, None, check).await?;
+        throttle(self.rate_limit.as_ref(), user, &format!("panel|{}", self.name()), check).await?;
         let values = validated(self.form.as_ref(), user, input).await?;
         let result = self.runner.run(user, values)?.await?;
         ran_on_panel(user, self.name()).await?;
@@ -196,12 +207,7 @@ impl<U: PanelUser> AnyPanelAction<U> {
     }
 
     // In the transaction that the panel's writes run in, as a page's actions do.
-    pub(crate) async fn run_in(
-        &self,
-        panel: &AnyPanel<U>,
-        user: &U,
-        input: Map<String, Value>,
-    ) -> laravel::Result<ActionResult> {
+    pub(crate) async fn run_in(&self, panel: &AnyPanel<U>, user: &U, input: RunInput) -> laravel::Result<ActionResult> {
         let transactions = panel.writes.database_transactions && !self.without_database_transactions;
         crate::page::transaction(transactions, Box::pin(self.run(user, input))).await
     }

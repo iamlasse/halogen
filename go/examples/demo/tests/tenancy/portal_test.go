@@ -7,12 +7,14 @@ import (
 	"strings"
 	"testing"
 
+	"go.laravel.com/db"
 	"go.laravel.com/model"
 	"go.laravel.com/webtest"
 
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/schema"
 
+	"demo/admin"
 	"demo/models"
 	"demo/tests"
 )
@@ -156,10 +158,9 @@ func TestThePortalsLabelsAndTitlesFollowTheWritersLanguage(t *testing.T) {
 		AssertProp("resource.modelLabel", "bài viết").
 		AssertProp("resource.pluralModelLabel", "bài viết").
 		AssertProp("resource.navigationLabel", "Bài của tôi")
-	if got := labels(drafts); !slices.Equal(got, []string{"Bài của tôi", "Gặp mặt"}) {
+	if got := labels(drafts); !slices.Equal(got, []string{"Bài của tôi", "Buổi gặp mặt"}) {
 		t.Errorf("the top bar reads %q", got)
 	}
-	writer.Get("/write/forge/calendar").AssertOK().AssertProp("title", "Lịch gặp mặt")
 
 	bao.PortalLocale = new("en")
 	reader := client.Client.NewBrowser().WithContext(func(ctx context.Context) context.Context {
@@ -172,27 +173,16 @@ func TestThePortalsLabelsAndTitlesFollowTheWritersLanguage(t *testing.T) {
 	if got := labels(drafts); !slices.Equal(got, []string{"My posts", "Meetups"}) {
 		t.Errorf("the top bar reads %q", got)
 	}
-	reader.Get("/write/forge/calendar").AssertOK().AssertProp("title", "Meetup calendar")
-
-	// The staff's panel shows the page under its own title, which the editor reads in Vietnamese.
-	editor := tests.As(t, client, models.RoleEditor)
-	editor.Get("/admin/forge/calendar").AssertOK().AssertProp("title", "Lịch")
 }
 
-func TestThePortalsCalendarShowsTheMeetupsWithoutTheStaffsLinks(t *testing.T) {
+func TestThePortalsMeetupsKeepTheirTimeAndOpenNoPage(t *testing.T) {
 	client := tests.New(t)
 	writer := tests.As(t, client, models.RoleContributor)
 
-	calendar := writer.Get("/write/forge/calendar").AssertOK().AssertInertia("Calendar").AssertProp("props.moveUrl", nil)
-	for _, week := range calendar.Prop[[][]map[string]any]("props.weeks") {
-		for _, day := range week {
-			for _, event := range day["events"].([]any) {
-				if event := event.(map[string]any); event["kind"] != "meetup" || event["url"] != nil || event["meetup"] != nil {
-					t.Errorf("the portal's calendar shows %v", event)
-				}
-			}
-		}
-	}
+	writer.Get("/write/forge/meetups?layout=calendar").AssertOK().
+		AssertProp("resource.table.calendar.withoutMoves", true).
+		AssertProp("canCreate", false)
+	writer.PatchJSON("/write/forge/meetups/6/columns/starts_at", map[string]string{"value": "2031-03-10T11:00:00Z"}).AssertNotFound()
 }
 
 func TestADraftGoesToTheEditorsFromItsEditPage(t *testing.T) {
@@ -214,7 +204,7 @@ func TestADraftGoesToTheEditorsFromItsEditPage(t *testing.T) {
 		t.Errorf("the edit page's header holds %v", names)
 	}
 	page := halogentest.CallAction(writer.From("/write/forge/drafts/2/edit"), "/write/forge/drafts/2", "submit-for-review", nil).AssertOK()
-	halogentest.AssertNotified(t, page, schema.StatusSuccess, "Đã gửi duyệt.")
+	halogentest.AssertNotified(t, page, schema.StatusSuccess, "Đã gửi duyệt")
 	post := client.Find[models.Post](2)
 	if post.Stage != models.StageInReview {
 		t.Fatalf("the draft is %+v", post.Stage)
@@ -235,5 +225,35 @@ func TestWritersSubmitTheirDraftsFromThePostsListToo(t *testing.T) {
 	post := client.Find[models.Post](10)
 	if post.Stage != models.StageInReview {
 		t.Fatalf("the draft is %+v", post.Stage)
+	}
+}
+
+// That each panel's servers refuse the other's tokens is the case security/tokens-belong-to-their-panel.
+func TestAWritersPortalTokenBelongsToThePortalAlone(t *testing.T) {
+	client := tests.New(t)
+	author := tests.Staff(t, client.Context(), models.RoleAuthor)
+	browser := tests.AsUser(halogentest.WithPasswordConfirmed(client.NewBrowser(), author), author).WithoutRedirects()
+
+	created := browser.From("/write/forge/profile").
+		PostJSON("/write/forge/access-tokens", map[string]any{"name": "Drafting", "scopes": []string{"read"}, "expiresInDays": 30}).
+		AssertOK().
+		AssertHeader("Cache-Control", "no-store").
+		AssertJSONPath("mcpUrl", "http://example.com/write/forge/mcp").
+		JSON[schema.CreatedAccessToken]()
+	panel, err := db.Table("halogen_access_tokens").WhereEq("id", created.Token.ID).Value[string](client.Context(), "panel")
+	if err != nil || panel != "/write" {
+		t.Errorf("the token's panel is %q: %v", panel, err)
+	}
+
+	// The portal's profile lists it, and the newsroom's neither lists nor revokes it.
+	if access := halogentest.ReadAIAccess(t, browser.Get("/write/forge/profile").AssertOK()); len(access.Tokens) != 1 || access.Tokens[0].Name != "Drafting" {
+		t.Errorf("the portal's profile lists %+v", access.Tokens)
+	}
+	if access := halogentest.ReadAIAccess(t, browser.Get("/admin/forge/profile").AssertOK()); len(access.Tokens) != 0 {
+		t.Errorf("the newsroom's profile lists %+v", access.Tokens)
+	}
+	browser.From("/admin/forge/profile").Delete("/admin/forge/access-tokens/" + created.Token.ID).AssertNotFound()
+	if token, err := admin.AccessTokens.Authenticate(client.Context(), "/write", created.PlainText); err != nil || token == nil {
+		t.Errorf("the portal doesn't accept its token: %v", err)
 	}
 }

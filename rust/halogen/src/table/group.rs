@@ -7,11 +7,12 @@ use laravel::time::civil;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::filters::date_filter::{End, Moments};
 use crate::form::relation_name;
 use crate::i18n::{Label, timezone};
 use crate::model_column::{DateTime, HasRelation, RelationKey, RelationSource, RelationValue};
 use crate::schema::props::RecordGroup;
-use crate::table::option_text;
+use crate::table::{Constraint, option_text};
 use crate::{ModelColumn, schema};
 
 /// A group that a [`Table`](super::Table)'s records may be grouped by, through its
@@ -42,8 +43,9 @@ pub struct GroupSpec {
     name: &'static str,
     label: Option<Label>,
     collapsible: bool,
+    collapsed: bool,
     descending: bool,
-    date: bool,
+    days: Option<Moments>,
     labels: Vec<(Value, Label)>,
     relation: Option<GroupRelation>,
 }
@@ -58,7 +60,7 @@ impl<M, V> Group<M, V> {
     /// Groups the records by the values of `column`, in the column's order, each group titled by
     /// its value, or by its label once [`labels`](Self::labels) gives the values theirs.
     pub fn new<C: ModelColumn<M, Value = V>>(column: C) -> Self {
-        Self::of(column.name(), false)
+        Self::of(column.name(), None)
     }
 
     /// Groups the records by the day of `column`, a timestamp, date or date-time column, in the
@@ -67,7 +69,7 @@ impl<M, V> Group<M, V> {
     where
         V: DateTime,
     {
-        Self::of(column.name(), true)
+        Self::of(column.name(), Some(Moments::of::<V>()))
     }
 
     /// Groups the records by the record that `relation`, a `#[belongs_to]` relation such as
@@ -83,7 +85,7 @@ impl<M, V> Group<M, V> {
         M: HasRelation<R>,
         C: ModelColumn<<M as HasRelation<R>>::Related, Value = V>,
     {
-        let mut group = Self::of(column.name(), false);
+        let mut group = Self::of(column.name(), None);
         group.spec.relation = Some(GroupRelation {
             source: RelationSource::of::<R>(RelationValue::Column(column.name())),
             name: relation_name::<R>(),
@@ -91,14 +93,15 @@ impl<M, V> Group<M, V> {
         group
     }
 
-    fn of(name: &'static str, date: bool) -> Self {
+    fn of(name: &'static str, days: Option<Moments>) -> Self {
         Self {
             spec: GroupSpec {
                 name,
                 label: None,
                 collapsible: false,
+                collapsed: false,
                 descending: false,
-                date,
+                days,
                 labels: Vec::new(),
                 relation: None,
             },
@@ -114,10 +117,10 @@ impl<M, V> Group<M, V> {
     }
 
     /// Titles each group by its value's label, as in `Stage::options()` for a type that implements
-    /// [`HasOptions`](crate::HasOptions), and orders the groups as the labels are, rather than by the
-    /// value: the stages of the editors' plan in their workflow's order. A catalog's key reads in the
-    /// request's locale. The values without a label follow them. A cursor-paginated table can't
-    /// order its groups by labels, which the panel checks at boot.
+    /// [`HasOptions`](crate::HasOptions), and orders the groups as the labels are, rather than by
+    /// the value: the stages of the editors' plan in their workflow's order. The values without a
+    /// label follow them. A cursor-paginated table can't order its groups by labels, which the
+    /// panel checks at boot.
     ///
     /// # Panics
     ///
@@ -141,6 +144,14 @@ impl<M, V> Group<M, V> {
         self
     }
 
+    /// Makes the groups collapsible and starts them collapsed, so that the list opens on their titles
+    /// alone.
+    pub fn collapsed(mut self) -> Self {
+        self.spec.collapsible = true;
+        self.spec.collapsed = true;
+        self
+    }
+
     /// Orders the groups from the highest value down once the user chooses the group, as a queue's
     /// days newest first. The user may still turn the order around.
     pub fn descending(mut self) -> Self {
@@ -156,6 +167,7 @@ impl<M, V> Group<M, V> {
 /// How the records of a grouped list are ordered before the sort, which `#[halogen::resource]`'s
 /// read applies.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GroupOrder {
     /// The model column whose values tell the groups apart, or for a group by a related record, the
     /// relationship's column, as in `category__name`.
@@ -175,8 +187,20 @@ impl GroupSpec {
         self.name
     }
 
-    pub(super) fn relation(&self) -> Option<&'static str> {
+    pub(crate) fn relation(&self) -> Option<&'static str> {
         self.relation.map(|relation| relation.name)
+    }
+
+    // The records of the group of the day `key`, as `record_groups` keys a group by the day of a moment: those from the
+    // day's first moment to its last in the panel's time zone, or on that date for a column of dates. `None` for a group
+    // by a column's values, and for a key that names no day.
+    pub(crate) fn day(&self, key: &str) -> Option<Constraint> {
+        let (days, day) = (self.days?, End::Day(key.parse::<civil::Date>().ok()?));
+        Some(Constraint::Between(self.name, days.first(day)?, days.last(day)?))
+    }
+
+    pub(crate) fn is_by_day(&self) -> bool {
+        self.days.is_some()
     }
 
     pub(crate) fn is_labelled(&self) -> bool {
@@ -214,7 +238,8 @@ impl GroupSpec {
                 Label::text,
             ),
             collapsible: self.collapsible,
-            date: self.date,
+            collapsed: self.collapsed,
+            date: self.is_by_day(),
             descending: self.descending,
         }
     }
@@ -243,7 +268,7 @@ impl GroupSpec {
             Value::String(text) => text.clone(),
             value => value.to_string(),
         };
-        if !self.date {
+        if !self.is_by_day() {
             return Some(text);
         }
         if let Ok(timestamp) = text.parse::<Timestamp>() {
@@ -273,7 +298,9 @@ impl GroupSpec {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a list of groups for this model",
     label = "expected a tuple, array or `Vec` of groups bound to this table's model",
-    note = "write the groups as a tuple to mix column types: `(Group::new(Post::stage), Group::date(Post::created_at))`"
+    note = "write the groups as a tuple to mix column types: `(Group::new(Post::stage), \
+            Group::date(Post::created_at))`",
+    note = "for one group, write `[group]`"
 )]
 pub trait IntoGroups<M> {
     /// The groups, without the types of their columns.
@@ -368,6 +395,42 @@ mod tests {
     }
 
     #[test]
+    fn a_day_holds_the_records_from_its_first_moment_to_its_last() {
+        let group = Group::<Post, Timestamp>::date(Post::CREATED_AT).into_spec();
+        assert_eq!(
+            group.day("2026-03-04"),
+            Some(Constraint::Between(
+                "created_at",
+                json!("2026-03-04T00:00:00Z"),
+                json!("2026-03-04T23:59:59.999999Z")
+            ))
+        );
+        assert_eq!(group.day("someday"), None);
+        let dates = Group::<Post, Option<civil::Date>>::date(Post::EXPIRES_ON).into_spec();
+        assert_eq!(
+            dates.day("2026-03-04"),
+            Some(Constraint::Between(
+                "expires_on",
+                json!("2026-03-04"),
+                json!("2026-03-04")
+            ))
+        );
+        let wall = Group::<Post, Option<civil::DateTime>>::date(Post::REMIND_AT).into_spec();
+        assert_eq!(
+            wall.day("2026-03-04"),
+            Some(Constraint::Between(
+                "remind_at",
+                json!("2026-03-04T00:00:00"),
+                json!("2026-03-04T23:59:59.999999")
+            ))
+        );
+        assert_eq!(
+            Group::<Post, String>::new(Post::TITLE).into_spec().day("2026-03-04"),
+            None
+        );
+    }
+
+    #[test]
     fn a_group_names_itself_after_its_column() {
         let group = Group::<Post, String>::new(Post::TITLE)
             .collapsible()
@@ -375,7 +438,12 @@ mod tests {
             .into_spec();
         let schema = group.to_schema();
         assert_eq!((schema.name.as_str(), schema.label.as_str()), ("title", "Title"));
-        assert!(schema.collapsible && schema.descending && !schema.date);
+        assert!(schema.collapsible && !schema.collapsed && schema.descending && !schema.date);
+        let folded = Group::<Post, String>::new(Post::TITLE)
+            .collapsed()
+            .into_spec()
+            .to_schema();
+        assert!(folded.collapsible && folded.collapsed);
     }
 
     #[test]

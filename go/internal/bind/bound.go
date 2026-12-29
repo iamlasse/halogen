@@ -12,10 +12,13 @@ import (
 
 	"go.laravel.com/broadcast"
 	"go.laravel.com/db"
+	"go.laravel.com/pagination"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/callsite"
+	"halogenhq.dev/halogen/internal/codes"
 	"halogenhq.dev/halogen/internal/files"
 	"halogenhq.dev/halogen/internal/grid"
 	"halogenhq.dev/halogen/internal/rows"
@@ -40,8 +43,16 @@ type Form struct {
 	// Entries is the form's entries, which show the record beside its
 	// fields.
 	Entries []Entry
+	// SaveButtons are the buttons beside the form's own save.
+	SaveButtons []SaveButton
 	// StepHooks are the AfterValidation of its wizard's steps.
 	StepHooks []StepHook
+}
+
+// Icons is what an icon picker offers: Only's icons, or without them every
+// icon of the panel's sets and Lucide.
+type Icons struct {
+	Only []schema.Icon
 }
 
 // OneColumn lays the form out in one column, as a guest page's card does,
@@ -79,19 +90,74 @@ func FieldsOf(inputs []Input, prefix string) iter.Seq2[string, Input] {
 	}
 }
 
+// Find returns the field at path among inputs, such as cover, a repeater
+// item's speakers.headshot or a builder block's sections.sponsor.logo, and
+// the field of inputs that holds it, which is itself at a path of one column.
+// It chooses between two that share a column as [InputAt] does.
+func Find(inputs []Input, path string, prefers ...func(Input) bool) (owner, field Input, found bool) {
+	head, rest, nested := strings.Cut(path, ".")
+	owner, found = InputAt(inputs, head, prefers...)
+	field = owner
+	for found && nested {
+		if field.Items == nil {
+			return owner, field, false
+		}
+		block := ""
+		if field.Items.Blocks {
+			if block, rest, nested = strings.Cut(rest, "."); !nested {
+				return owner, field, false
+			}
+		}
+		kind, ok := field.Items.Kind(block)
+		if !ok {
+			return owner, field, false
+		}
+		head, rest, nested = strings.Cut(rest, ".")
+		field, found = InputAt(kind.Inputs, head, prefers...)
+	}
+
+	return owner, field, found
+}
+
+// InputAt returns the field of inputs whose column is column. Of two that
+// share it, it returns the one that prefers hold for, the first of them
+// before the next.
+func InputAt(inputs []Input, column string, prefers ...func(Input) bool) (Input, bool) {
+	var on []Input
+	for _, input := range inputs {
+		if input.Field.Column == column {
+			on = append(on, input)
+		}
+	}
+	if len(on) == 0 {
+		return Input{}, false
+	}
+	for _, prefer := range prefers {
+		if of := slices.DeleteFunc(slices.Clone(on), func(input Input) bool { return !prefer(input) }); len(of) > 0 {
+			on = of
+		}
+	}
+
+	return on[0], true
+}
+
 // Input is a form field that writes its column from the request's value
 // under the column's name.
 type Input struct {
+	// Site is where the host declares the field.
+	Site  callsite.Site
 	Field Field
-	// Label is the field's label, and LabelKey the catalog's label that gives
-	// it in each request's locale, when one does.
+	// Choice is whether the field chooses among options, whose values are text.
+	Choice bool
+	// Label is the field's label, and LabelKey reads it in each
+	// request's language.
 	Label    string
 	LabelKey *i18n.Label
 	// Attribute is what the validation messages name the field by: its
 	// ValidationAttribute, or else its label with a lower-case first letter.
 	Attribute string
-	// AttributeFunc, when set, gives Attribute for the request on ctx, as a
-	// catalog's label reads in the request's locale.
+	// AttributeFunc, when set, gives Attribute in the language of the
+	// request on ctx.
 	AttributeFunc func(ctx context.Context) string
 	// Clean, when set, is what the field makes of its submitted value before
 	// it is validated, for the request on ctx, such as a text without the
@@ -105,12 +171,20 @@ type Input struct {
 	Messages map[string]i18n.Label
 	// RequiredOn lists the operations on which the field requires a value.
 	RequiredOn []schema.Operation
+	// NeedsValue is whether the column can't be empty, so that a write that
+	// sends null for it fails.
+	NeedsValue bool
 	// HiddenOn lists the operations whose pages don't show the field.
 	HiddenOn []schema.Operation
+	// Hidden is whether no page shows the field, a form.Hidden.
+	Hidden bool
 	// Unwritten lists the operations on which the field is hidden or
 	// disabled, so that a request never writes it there, whatever value it
 	// carries.
 	Unwritten []schema.Operation
+	// ReadOnlyOn lists the operations on which the field is read-only and not
+	// disabled, so that the page shows what a hook sets in it.
+	ReadOnlyOn []schema.Operation
 	// Conditions are the expressions over the form's values that hide,
 	// disable or require the field, which the server evaluates on the
 	// submitted values as the browser does.
@@ -139,9 +213,22 @@ type Input struct {
 	// Related is the model whose records a relationship select chooses, or
 	// nil.
 	Related reflect.Type
+	// Codes are the codes of a standard that the field chooses from, or nil.
+	Codes *codes.Options
+	// Describes says what the value is, for a program that fills in the field,
+	// where its type doesn't, or is empty.
+	Describes string
 	// JoinRow is whether the field holds a relation manager's join row,
 	// whose fields Items gives, beside the related record's own.
 	JoinRow bool
+	// JoinRows, when set, is the belongs-to-many relationship whose links
+	// the field's items are, each a related record's key and its join row's
+	// values, which Items' fields give.
+	JoinRows *JoinRows
+	// Whole is whether the field's value fails as one, as a key-value
+	// field's pairs do: a failure of a part of it, such as details.0.1, is
+	// the field's, which the page shows.
+	Whole bool
 	// Translatable is whether the field keeps a value for each of the
 	// panel's content locales, in a JSON column that maps each locale to its
 	// value: Rules apply to each locale's value, under the field's column and
@@ -158,6 +245,8 @@ type Input struct {
 	// Options, when set, finds the options of a select that loads them from
 	// the field-options endpoint.
 	Options func(ctx context.Context, query OptionsQuery) ([]schema.SelectOption, error)
+	// OptionsPage, for the records of a relationship, finds a page of them.
+	OptionsPage func(ctx context.Context, query OptionsQuery, page pagination.Page) (*pagination.Paginator[schema.SelectOption], error)
 	// NarrowsFor is the user type that a relationship select's function
 	// over the related model's query takes, which the form's resource, page
 	// or dashboard checks when it boots.
@@ -178,10 +267,16 @@ type Input struct {
 	// relationship's are of the records of base, the related model's query
 	// that the user on ctx reaches, and any other select ignores base.
 	OptionLabels func(ctx context.Context, base rows.Rows, values []string) ([]schema.SelectOption, error)
+	// Icons, when set, makes the field an icon picker, whose icons the
+	// field-options endpoint finds.
+	Icons *Icons
 	// SearchResults is whether a select's Options are what the server finds
 	// as the user types, of no relationship, whose OptionLabels a write's
 	// chosen values must be among.
 	SearchResults bool
+	// Tags, when set, are what a tags input suggests, beside the tags that
+	// its Options find, and who adds others.
+	Tags *Tags
 	// Wire, when set, is the type that the request's value binds to in
 	// place of the column's, such as the list of tags that a text column
 	// stores joined.
@@ -210,11 +305,10 @@ type Input struct {
 	// through the panel's upload route, each checked by these rules. Its
 	// value holds their tokens, which the related value takes as it saves.
 	RelatedUploads *files.Rules
-	// TreeNode, when set, makes a tree select of the form's own model leave
-	// the record being edited out: it reads the record whose key is key, as
-	// [TreeNode] returns it, so that a save refuses a parent that is the
+	// Tree, when set, makes a tree select of the form's own model leave the
+	// record being edited out, so that a save refuses a parent that is the
 	// record or sits under it.
-	TreeNode func(ctx context.Context, key any) (parent any, found bool, err error)
+	Tree *Tree
 	// IgnoresRecord is whether a select of the form's own model leaves the
 	// record being edited out, so that a save refuses it.
 	IgnoresRecord bool
@@ -256,6 +350,19 @@ type Input struct {
 	Content *Content
 }
 
+// JoinRows is a belongs-to-many relationship whose join rows a repeater's
+// items edit.
+type JoinRows struct {
+	// Relation is the relationship, with its join table and its columns.
+	Relation Relation
+	// Key is the item's field of the related record's key, the related
+	// model's key column.
+	Key string
+	// Item is the type of an item: the related record's key beside the join
+	// row's columns.
+	Item reflect.Type
+}
+
 // Link is a belongs-to-many relationship whose related records a field
 // chooses by their keys, which the request sends as text.
 type Link struct {
@@ -264,6 +371,9 @@ type Link struct {
 	// Keys converts the keys that the request sends to the related model's
 	// key type.
 	Keys func(keys []string) ([]any, error)
+	// Pivot holds the columns that a write sets in the join row of each
+	// record that it links, nil for none.
+	Pivot db.Values
 }
 
 // Morph is a polymorphic relationship, whose key one field writes beside the
@@ -286,6 +396,9 @@ type MorphType struct {
 	// NarrowsFor is the user type that its function over the model's query
 	// takes, if any.
 	NarrowsFor reflect.Type
+	// Modals are the modals that the record select opens while the type is
+	// chosen.
+	Modals SelectModals
 }
 
 // OfMorph returns the key of a polymorphic relationship as a relationship
@@ -298,8 +411,10 @@ func (i Input) OfMorph(name string) Input {
 	}
 	for _, of := range i.Morph.Types {
 		if of.Name == name {
-			i.Related, i.Options, i.OptionLabels = of.Related, of.Records.Options, of.Records.Labels
-			i.Holds, i.NarrowsFor, i.Morph = of.Records.Holds, of.NarrowsFor, nil
+			i.Related, i.OptionLabels = of.Related, of.Records.Labels
+			i.Options, i.OptionsPage = of.Records.Options, of.Records.Page
+			i.Holds, i.NarrowsFor, i.Morph, i.Modals = of.Records.Holds, of.NarrowsFor, nil, of.Modals
+			i.Records = &of.Records
 			return i
 		}
 	}
@@ -345,6 +460,54 @@ func (i Input) WireType() reflect.Type {
 	}
 
 	return i.Field.Type
+}
+
+// ShownOn returns whether operation's page shows a field, by which [Find]
+// chooses between two of one column.
+func ShownOn(operation schema.Operation) func(Input) bool {
+	return func(input Input) bool { return !slices.Contains(input.HiddenOn, operation) }
+}
+
+// On returns the fields of inputs that operation's page shows, with those of
+// each list's items.
+func On(inputs []Input, operation schema.Operation) []Input {
+	shown := slices.DeleteFunc(slices.Clone(inputs), func(input Input) bool { return !ShownOn(operation)(input) })
+	for i, input := range shown {
+		if input.Items == nil {
+			continue
+		}
+		items := *input.Items
+		items.Kinds = slices.Clone(items.Kinds)
+		for at, kind := range items.Kinds {
+			items.Kinds[at].Inputs = On(kind.Inputs, operation)
+		}
+		shown[i].Items = &items
+	}
+
+	return shown
+}
+
+// OfPage returns inputs, and those of each list's items, with one for each
+// column: of two that share it, the one that operation's page shows.
+func OfPage(inputs []Input, operation schema.Operation) []Input {
+	var chosen []Input
+	for _, input := range inputs {
+		if slices.ContainsFunc(chosen, func(other Input) bool { return other.Field.Column == input.Field.Column }) {
+			continue
+		}
+		input, _ = InputAt(inputs, input.Field.Column, ShownOn(operation))
+		if input.Items != nil {
+			items := *input.Items
+			items.Kinds = slices.Clone(items.Kinds)
+			for at, kind := range items.Kinds {
+				items.Kinds[at].Inputs = OfPage(kind.Inputs, operation)
+			}
+			input.Items = &items
+		}
+		chosen = append(chosen, input)
+	}
+
+	return chosen
 }
 
 // Writes reports whether the input writes its column on operation.
@@ -436,6 +599,8 @@ type Table struct {
 	Counts map[string]string
 	// Aggregates are the calculations loaded with the list, including counts.
 	Aggregates []Aggregate
+	// Trends are what the list's sparkline columns draw of related records.
+	Trends []Trend
 	// Related are the columns of the record that a belongs-to relationship
 	// relates to each record, by their names, which the list loads, and
 	// sorts by when they are sortable.
@@ -444,6 +609,8 @@ type Table struct {
 	// related records' own, by their names: a slice's for a relationship to
 	// several records.
 	RelatedTypes map[string]reflect.Type
+	// Of the related records that the list shows, as Showing sets it.
+	shownRows func(column RelatedColumn) *db.Query
 	// Computed are the columns whose values a function computes from each
 	// record.
 	Computed []Computed
@@ -493,9 +660,18 @@ type Table struct {
 	// Cells are the columns whose functions give each record's cell its
 	// state, which the row carries under schema.CellStates.
 	Cells []Cell
+	// Currencies give the currency of each record's amount, by column, which an
+	// export writes after it.
+	Currencies map[string]func(record any) string
+	// Maximums are what fills the bars of the progress columns whose maximum
+	// is each record's own, which the row carries under schema.MaxValues.
+	Maximums []*Maximum
 	// RelatedLinks are the columns whose cells link to the record that their
 	// relationship relates to each record.
 	RelatedLinks []RelatedLink
+	// RelatedPeeks are the columns whose cells peek at the record that their
+	// relationship relates to each record.
+	RelatedPeeks []RelatedPeek
 	// ClickActions are the record actions that a click on a column's cell
 	// runs, which the resource checks it offers.
 	ClickActions []ClickAction
@@ -506,7 +682,7 @@ type Table struct {
 	RecordColorModel reflect.Type
 	// RecordURL, when set, gives each record the URL that its row links to
 	// in place of the record's page, or "" for a row that isn't a link.
-	RecordURL func(record any) string
+	RecordURL func(ctx context.Context, record any) (string, error)
 	// ReadOnlyFor, when set, is the ability that makes the table read-only
 	// for the user on ctx: it offers them no action and no selection, and
 	// the panel refuses their runs of its actions.
@@ -517,15 +693,21 @@ type Table struct {
 	// SearchQuery, when set, narrows the list's query to what ?search=
 	// finds, in place of the searchable columns, for the request on ctx, and
 	// its Callback the model and the user that it takes.
-	SearchQuery *Narrowing
+	SearchQuery *ValuedNarrowing[string]
 	// NamedSorts order the list by the name that ?sort= or the default sort
 	// names, through their functions over its query.
 	NamedSorts map[string]NamedSort
 	// Editable are the columns whose cells write their column, by name.
 	Editable map[string]Editable
+	// Board, when set, lays the list out in columns by the value of one of its columns.
+	Board *Board
+	// Calendar, when set, lays the list out on the days of a calendar.
+	Calendar *Calendar
 	// Reorder, when set, is the column that keeps the order that the user
 	// puts the records in.
 	Reorder *Reorder
+	// Tree, when set, is how the records show under one another.
+	Tree *Tree
 	// Summaries is what the list computes of each column's values that
 	// summarizes them, by column name.
 	Summaries map[string][]Summary
@@ -588,6 +770,75 @@ func (t *Table) Searched() Searched {
 	}
 
 	return searched
+}
+
+// Showing returns t with every relationship of the list kept to the rows of
+// its related table that rows returns, nil for all of them.
+func (t *Table) Showing(rows func(column RelatedColumn) *db.Query) *Table {
+	shown := *t
+	shown.shownRows = rows
+	shown.SearchRelated = shown.Shown(t.SearchRelated)
+	shown.Individual = maps.Clone(t.Individual)
+	for name, searched := range shown.Individual {
+		searched.Related = shown.Shown(searched.Related)
+		shown.Individual[name] = searched
+	}
+	shown.Related = maps.Clone(t.Related)
+	for name, column := range shown.Related {
+		column.Rows = rows(column)
+		shown.Related[name] = column
+	}
+	shown.Groups = slices.Clone(t.Groups)
+	for i, group := range shown.Groups {
+		if group.Related != nil {
+			shown.Groups[i].Related = &shown.Shown([]RelatedColumn{*group.Related})[0]
+		}
+	}
+
+	return &shown
+}
+
+// Shown returns columns kept to the related records that the list shows.
+func (t *Table) Shown(columns []RelatedColumn) []RelatedColumn {
+	columns = slices.Clone(columns)
+	if t.shownRows != nil {
+		for i, column := range columns {
+			columns[i].Rows = t.shownRows(column)
+		}
+	}
+
+	return columns
+}
+
+// constraintsShown returns constraints with those on a relationship kept to the related records that the list shows.
+func (t *Table) constraintsShown(constraints []Constraint) []Constraint {
+	constraints = slices.Clone(constraints)
+	for i, constraint := range constraints {
+		if constraint.Related != nil {
+			constraints[i].Related = nil
+			if related := t.Shown([]RelatedColumn{*constraint.Related})[0]; related.Rows != nil {
+				constraints[i].Related = &related
+			}
+		}
+		constraints[i].Groups = slices.Clone(constraint.Groups)
+		for at, group := range constraint.Groups {
+			constraints[i].Groups[at] = t.constraintsShown(group)
+		}
+	}
+
+	return constraints
+}
+
+// Trigrams returns the columns that the table's search finds through a trigram
+// index of each, which a search of the same records from elsewhere may read.
+func (t *Table) Trigrams() []string {
+	if t.SearchMode != schema.SearchModeTrigram {
+		return nil
+	}
+
+	return slices.DeleteFunc(slices.Clone(t.Searchable), func(column string) bool {
+		return slices.Contains(t.Exact, column) || slices.Contains(t.Translatable, column)
+	})
 }
 
 // OrdersByRelevance reports whether the list orders the records that query
@@ -680,6 +931,16 @@ func (t *Table) ForClient(ctx context.Context, without *KeptOut) (*Table, []stri
 	for _, name := range withheld {
 		delete(narrowed.Individual, name)
 	}
+	for name, searched := range narrowed.Individual {
+		if !slices.ContainsFunc(searched.Columns, out) {
+			continue
+		}
+		if searched.Columns = slices.DeleteFunc(slices.Clone(searched.Columns), out); len(searched.Columns)+len(searched.Related) == 0 {
+			delete(narrowed.Individual, name)
+			continue
+		}
+		narrowed.Individual[name] = searched
+	}
 	narrowed.SearchRelated = slices.DeleteFunc(slices.Clone(t.SearchRelated), func(column RelatedColumn) bool {
 		if without.Holds(column.Name()) {
 			return true
@@ -725,11 +986,21 @@ func (t *Table) ForClient(ctx context.Context, without *KeptOut) (*Table, []stri
 	}
 	narrowed.Aggregates = slices.DeleteFunc(slices.Clone(t.Aggregates), func(aggregate Aggregate) bool { return out(aggregate.Field.Column) })
 	narrowed.Computed = slices.DeleteFunc(slices.Clone(t.Computed), func(computed Computed) bool { return out(computed.Name) })
+	narrowed.Trends = slices.DeleteFunc(slices.Clone(t.Trends), func(trend Trend) bool { return out(trend.Field.Column) })
 	narrowed.JoinRows = slices.DeleteFunc(slices.Clone(t.JoinRows), func(column JoinRowColumn) bool { return out(column.Field.Column) })
 	narrowed.Cells = slices.DeleteFunc(slices.Clone(t.Cells), func(cell Cell) bool { return out(cell.Name) })
+	narrowed.HideMaximums(out)
 	narrowed.RelatedLinks = slices.DeleteFunc(slices.Clone(t.RelatedLinks), func(link RelatedLink) bool { return out(link.Name) })
+	narrowed.RelatedPeeks = slices.DeleteFunc(slices.Clone(t.RelatedPeeks), func(peek RelatedPeek) bool { return out(peek.Name) })
 	narrowed.Images = slices.DeleteFunc(slices.Clone(t.Images), func(image ImageColumn) bool { return out(image.Name) })
 	narrowed.Editable = maps.Clone(t.Editable)
+	if t.Board != nil && out(t.Board.Column) {
+		narrowed.Board = nil
+	}
+	if t.Tree != nil && out(t.Tree.Parent.Column) {
+		narrowed.Tree, narrowed.Reorder = nil, nil
+	}
+	narrowed.Calendar = t.Calendar.Without(out)
 	narrowed.Summaries = maps.Clone(t.Summaries)
 	for _, name := range withheld {
 		delete(narrowed.Editable, name)
@@ -771,6 +1042,7 @@ type Withheld struct {
 	Groups       []string                  `json:"groups,omitempty"`
 	DefaultGroup *schema.DefaultSort       `json:"defaultGroup,omitzero"`
 	Unsearchable bool                      `json:"unsearchable,omitzero"`
+	Flat         bool                      `json:"flat,omitzero"`
 	Contains     bool                      `json:"contains,omitzero"`
 }
 
@@ -783,6 +1055,7 @@ func (t *Table) Withheld(columns []string) Withheld {
 	withheld := Withheld{Columns: columns, DefaultGroup: t.Schema.DefaultGroup}
 	withheld.Unsearchable = len(t.Searchable)+len(t.SearchRelated) == 0 && t.SearchQuery == nil
 	withheld.Contains = t.Schema.SearchMode != "" && t.Searched().Mode == schema.SearchModeContains
+	withheld.Flat = t.Schema.Tree != nil && t.Tree == nil
 	for _, filter := range t.Filters {
 		withheld.Filters = append(withheld.Filters, filter.Name)
 		if filter.Constraints != nil {
@@ -823,6 +1096,13 @@ func (w Withheld) Table(declared schema.Table) schema.Table {
 		return !slices.Contains(w.Groups, group.Name)
 	})
 	declared.DefaultGroup = w.DefaultGroup
+	if declared.Board != nil && !shown(declared.Board.Column) {
+		declared.Board = nil
+	}
+	declared.Calendar = ShownCalendar(declared.Calendar, func(name string) bool { return !shown(name) })
+	if w.Flat {
+		declared.Tree, declared.Reorderable = nil, nil
+	}
 	if w.Unsearchable {
 		declared.Searchable, declared.SearchLabels = nil, nil
 	}
@@ -892,11 +1172,8 @@ func (m SelectModals) Any() bool {
 	return m != SelectModals{}
 }
 
-// Narrowing is a function of the host's over the list's query, of Callback's
-// model, for the request on ctx, with what it takes beside it.
-type Narrowing struct {
-	Callback Callback
-	Narrow   func(ctx context.Context, query rows.Rows, value string) rows.Rows
+func (m SelectModals) optionForm() bool {
+	return m.CreateOptionForm || m.EditOptionForm
 }
 
 // NamedSort is a sort that no column holds, which Order gives the list's
@@ -911,7 +1188,7 @@ type NamedSort struct {
 // icon.
 type Cell struct {
 	Name    string
-	State   func(ctx context.Context, record any) *schema.CellState
+	State   func(ctx context.Context, record any) (*schema.CellState, error)
 	HasIcon bool
 }
 
@@ -943,10 +1220,16 @@ type Editable struct {
 	InfiniteScroll bool
 	Choice         bool
 	Options        []string
-	Clears         bool
-	Disabled       func(record any) bool
-	// Label is the column's header, or Message its catalog's label in a
-	// request's locale.
+	// DisabledOptions, when set, returns the options that the user on ctx
+	// may not choose.
+	DisabledOptions func(ctx context.Context) []string
+	Clears          bool
+	Disabled        func(record any) bool
+	// End is the column that a move on the calendar writes beside this one,
+	// "" for none.
+	End string
+	// Label is the column's header, or Message its label in a
+	// request's language.
 	Label   string
 	Message func(ctx context.Context) string
 }
@@ -983,13 +1266,23 @@ func (o Reorder) Position(index, count int) int64 {
 type ImageColumn struct {
 	Name    string
 	Storage files.Storage
+	// Openable is whether the images open over the page.
+	Openable bool
 }
 
-// Aggregate describes a relationship calculation and its destination field.
-type Aggregate struct {
-	Fn, Column string
-	Relation   Relation
-	Field      Field
+// Trend describes what a sparkline draws of a relationship's records: an
+// aggregate of them per bucket of their date column, up to the current one.
+type Trend struct {
+	Field    Field
+	Relation Relation
+	Date     string
+	// OfDays is whether Date holds days rather than moments.
+	OfDays    bool
+	Aggregate rows.Aggregate
+	Calendar  rows.Calendar
+	Last      int
+	// Related is the model of the relationship's records.
+	Related rows.Model
 }
 
 // Computed is a column whose value State computes from each record, a
@@ -1007,8 +1300,7 @@ type Computed struct {
 
 // TableLabels are the words that a relation manager's table names one
 // record and several with, in place of the related resource's: each the
-// words as they read at boot and, for a catalog's label, the label that each
-// request reads.
+// words as they read at boot and the label that each request reads.
 type TableLabels struct {
 	Model, Plural       string
 	ModelKey, PluralKey *i18n.Label
@@ -1023,13 +1315,16 @@ type JoinRowColumn struct {
 }
 
 // Relations returns the relationships whose related records the list loads
-// for its columns.
-func (t *Table) Relations() []string {
+// for its columns and for the group that query opens.
+func (t *Table) Relations(query schema.TableQuery) []string {
 	var relations []string
 	for _, column := range t.Related {
 		if !slices.Contains(relations, column.Relation) {
 			relations = append(relations, column.Relation)
 		}
+	}
+	if group, ok := t.OpenGroup(query); ok && group.Related != nil && !slices.Contains(relations, group.Related.Relation) {
+		relations = append(relations, group.Related.Relation)
 	}
 	slices.Sort(relations)
 
@@ -1043,9 +1338,38 @@ type Summary struct {
 	Kind    schema.SummaryKind
 	Type    reflect.Type
 	Integer bool
-	// Label, when set, returns the label that a catalog gives the summary for
+	// Name is a custom summary's, and Aggregate the SQL that it selects
+	// over the columns of the summed records.
+	Name      string
+	Aggregate db.Expr
+	// Label, when set, returns the summary's label for
 	// the request on ctx.
 	Label func(ctx context.Context) string
+	// Icons, for a count of an icon column's icons, is the values whose
+	// records it counts, in the column's order.
+	Icons []CountedIcon
+}
+
+// CustomSummaries returns the names of the custom summaries among
+// summaries, in order, which only a model's query computes.
+func CustomSummaries(summaries map[string][]Summary) []string {
+	var names []string
+	for _, column := range slices.Sorted(maps.Keys(summaries)) {
+		for _, summary := range summaries[column] {
+			if summary.Name != "" {
+				names = append(names, summary.Name)
+			}
+		}
+	}
+
+	return names
+}
+
+// CountedIcon is a value whose records a count of an icon column's icons
+// counts: as the column holds it, and as the records carry it.
+type CountedIcon struct {
+	Value any
+	JSON  jsontext.Value
 }
 
 // ClickAction is the record action of type Type that a click on the cell of

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{ActionItem, Breadcrumb, IconNodes, Responsive, Table, Version, Width, components};
+use crate::{ActionItem, Breadcrumb, IconNodes, Responsive, Table, Version, Visibility, Width, components};
 
 /// A model managed by a panel.
 #[serde_with::skip_serializing_none]
@@ -35,6 +35,14 @@ pub struct Resource {
     /// window, which says whether the form has unsaved changes.
     #[serde(default, skip_serializing_if = "components::is_false")]
     pub form_actions_are_sticky: bool,
+    /// Whether a record's pages lead to no previous or next record, so that a link from the list to one
+    /// leaves out the list's query.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub without_record_navigation: bool,
+    /// Whether the assistant may read the resource's records, so that its pages offer themselves to a
+    /// message.
+    #[serde(default, skip_serializing_if = "components::is_false")]
+    pub open_to_ai: bool,
     /// How many milliseconds the edit page waits after the user's last change before it saves the
     /// form on its own, when the resource autosaves.
     pub autosave: Option<u32>,
@@ -62,6 +70,19 @@ pub const RECORD_TITLE: &str = "$title";
 /// locale that gave each translatable column's or entry's value, by name, where the shown locale had
 /// none and the translation driver fell back to another.
 pub const RECORD_LOCALES: &str = "$locales";
+
+/// The key under which a record, a list's row or an infolist's entry states carry the value that fills
+/// the bar of each progress column or entry whose maximum is the record's own, by name.
+pub const MAX_VALUES: &str = "$maxValues";
+
+/// The key under which a record or an infolist's entry states carry the ISO 4217 code of the currency
+/// of each entry whose amount is in the record's own, by name.
+pub const CURRENCIES: &str = "$currencies";
+
+/// The key under which a record or an infolist's entry states carry the URL that answers the
+/// [`RecordPeek`](crate::props::RecordPeek) of the related record of each entry that peeks at it, by
+/// name.
+pub const PEEKS: &str = "$peeks";
 
 /// What a page shows above its content in place of its defaults, each part that is set: the title
 /// of the browser's tab, the heading, which follows the title unless set, the line under the
@@ -112,7 +133,7 @@ pub struct Page {
     /// Why the user may not submit the page's form, which shows above the form, read-only and without
     /// its submit button, when the page submits but its `authorize_submit` denies the user.
     pub submit_denial: Option<String>,
-    /// The actions in the page's header, which run on no record.
+    /// The actions in the page's header that the user sees, which run on no record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub header_actions: Vec<ActionItem>,
     /// How wide the page's content is at most, or the panel's `maxContentWidth`.
@@ -124,8 +145,8 @@ pub struct Page {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Form {
-    /// The columns that the form lays its components out in. Each spans all of them unless it sets
-    /// its `columnSpan`.
+    /// The columns that the form lays its components out in, as many of two as its container fits
+    /// unless it sets them. Each component spans all of them unless it sets its `columnSpan`.
     pub columns: Responsive<u8>,
     /// How wide the form is at most. Without it, the form fills the page's content width.
     pub max_width: Option<Width>,
@@ -141,8 +162,31 @@ pub struct Form {
     /// The content locales that the form's translatable fields hold a value in, and the one that it
     /// shows first. Absent from a form without a translatable field.
     pub locales: Option<FormLocales>,
+    /// The buttons beside the form's own save that the user may use, in order. Absent without one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub save_buttons: Vec<SaveButton>,
     /// The form's fields, entries and layouts, in order.
     pub components: Vec<Component>,
+}
+
+/// A button that saves a form with some of its fields set, such as Publish. The renderer sends the
+/// form's own save with `_button={name}` in the query, and the server puts `values` over what the
+/// form submits, under the fields' own rules. Its conditions read the form as it stands. None of its
+/// fields may be hidden or disabled once `values` are in place: the renderer leaves such a button
+/// out, and the server refuses it with a `403`, as one whose conditions hide it. The renderer also
+/// leaves out a button whose values the form holds already.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveButton {
+    /// What the save's query calls the button.
+    pub name: String,
+    /// What the button says.
+    pub label: String,
+    /// What the button sets, by field, as the fields submit it.
+    pub values: Map<String, Value>,
+    /// When the button is hidden.
+    #[serde(flatten)]
+    pub visibility: Visibility,
 }
 
 /// The content locales of a form with translatable fields: each that the switcher offers, in the
@@ -175,7 +219,8 @@ pub struct Infolist {
     /// The columns that the infolist lays its components out in. Each spans all of them unless it
     /// sets its `columnSpan`.
     pub columns: Responsive<u8>,
-    /// The infolist's entries and layouts, in order.
+    /// The infolist's entries, layouts and content, such as a callout, in order. A condition of theirs reads the
+    /// record, so the backend answers it and leaves out what it hides.
     pub components: Vec<Component>,
     /// The content locales of an infolist with translatable entries, which a switcher above it
     /// offers. The page's `?locale=` names the one that the entries show, or else `active`.

@@ -1,9 +1,9 @@
 use halogen::action::ResourceAction;
 use halogen::{Action, ActionDefinition, ActionResult, Icon};
 use laravel::auth::Access;
+use laravel::lang;
 use laravel::mail;
 
-use crate::admin::newsroom::Newsroom;
 use crate::admin::resources::{SubscriberResource, confirmation_email};
 use crate::models::{Publication, Subscriber, SubscriberPolicy, SubscriberStatus, User};
 
@@ -18,10 +18,11 @@ impl ResourceAction<SubscriberResource> for RemindPendingReaders {
 
     fn definition(definition: ActionDefinition<(), ()>) -> ActionDefinition<(), ()> {
         definition
-            .label(Newsroom::RemindPendingReaders)
+            .label("Remind pending readers")
+            .past_label("Reminded pending readers")
             .icon(Icon::MailCheck)
             .requires_confirmation()
-            .modal_description("Each reader who hasn't confirmed their address gets the link again.")
+            .modal_description("Emails every reader who hasn't confirmed")
             .queue("mail")
             .without_overlapping()
     }
@@ -39,9 +40,10 @@ impl ResourceAction<SubscriberResource> for RemindPendingReaders {
         for reader in &pending {
             mail::to(&reader.email).queue(confirmation_email(reader)?).await?;
         }
-        Ok(ActionResult::success(match pending.len() {
-            1 => "One pending reader was reminded.".to_owned(),
-            count => format!("{count} pending readers were reminded."),
-        }))
+        Ok(ActionResult::success(lang::choice!(
+            pending.len(),
+            "One pending reader was reminded",
+            ":count pending readers were reminded"
+        )))
     }
 }

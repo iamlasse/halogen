@@ -1,6 +1,6 @@
 ---
 name: halogen
-description: Build admin panels with Halogen in a Laravel for Rust application. Use for panels, resources, forms, tables, infolists, actions, widgets, pages, policies, tenancy, plugins and panel tests, and for porting Filament code.
+description: Build admin panels with Halogen in a Laravel Rust application. Use for panels, resources, forms, tables, infolists, actions, widgets, pages, policies, tenancy, plugins and panel tests, and for porting Filament code.
 ---
 
 # Build with Halogen
@@ -19,55 +19,55 @@ When your client lists the tools of the `halogen` server, start with them. They 
 | What a user gets of a page | `page-schema` with the user's key as `as`, after the policies |
 | Whether the database fits the panels | `doctor`, after the migrations |
 
-The server answers for the code that it was built from, so start it again after a change. It holds no record. It lists no tool outside the `local` and `testing` environments.
+The server answers for the code that it was built from, so start it again after a change. If you can't, call one tool from the shell, which builds the code first: `npx @modelcontextprotocol/inspector --cli -e LOG_CHANNEL=stderr --method tools/call --tool-name doctor -- cargo run --features halogen/dev-mcp -- halogen:mcp`, with an argument as `--tool-arg panel=admin`. The server holds no record. It lists no tool outside the `local` and `testing` environments.
 
-Without the server, ask the developer to register its command, `cargo run --features halogen/dev-mcp -- halogen:mcp`, from the application's root. Until then, read the documentation on the site.
+Without the server, ask the developer to register its command, `cargo run --features halogen/dev-mcp -- halogen:mcp`, from the application's root. Until then, read the files below.
 
 ## Read the documentation of the resolved version
 
-Read the page of your task before you write, with `read-doc` or on the site. The site serves the latest release as `0.x` and the main branch as `main`, so compare with the version of `halogen` in `Cargo.lock`.
+The crate holds the docs of its own version as Markdown, in `~/.cargo/registry/src/*/halogen-<version>/docs`, with the version of `halogen` in `Cargo.lock`. For a crate from elsewhere, such as Git, `cargo metadata --format-version 1` has its `manifest_path`, and `docs` is beside that file.
 
-- [The index](https://halogenhq.dev/llms.mdx/rust/docs/0.x/llms.txt) lists every page with its description and its Markdown URL. An application on Halogen's `main` branch has [an index of its own](https://halogenhq.dev/llms.mdx/rust/docs/main/llms.txt).
-- A page's Markdown is at its URL under `/llms.mdx`, with `.md` appended: [`https://halogenhq.dev/llms.mdx/rust/docs/0.x/forms/text-input.md`](https://halogenhq.dev/llms.mdx/rust/docs/0.x/forms/text-input.md). A section's first page is the section's name, as in `forms.md`.
-- [One file](https://halogenhq.dev/llms.mdx/rust/docs/0.x/llms-full.txt) holds the whole edition.
+Read the page of your task before you write, there or with `read-doc`. `README.md` lists every page with its description.
 
-Then check each signature in the resolved crate, under `~/.cargo/registry/src` or in [the API reference](https://docs.rs/halogen). When a page names a method that the crate doesn't have, the crate is right.
+Where you can't open them, the site serves the latest release's: `forms/text-input.md` is [`https://halogenhq.dev/llms.mdx/rust/docs/0.x/forms/text-input.md`](https://halogenhq.dev/llms.mdx/rust/docs/0.x/forms/text-input.md), and a section's `forms/index.md` is `forms.md`. [Its index](https://halogenhq.dev/llms.mdx/rust/docs/0.x/llms.txt) lists them.
 
-Models, migrations, queues, mail and the framework's other topics belong to the documentation of Laravel for Rust, at the version that the lock file resolves.
+Then check each signature in the crate's `src`, beside `docs`, or in [the API reference](https://docs.rs/halogen). When a page names a method that the crate doesn't have, the crate is right.
+
+Models, migrations, queues, mail and the framework's other topics belong to the documentation of Laravel Rust, at the version that the lock file resolves.
 
 ## Find the page
 
-| Task | Page |
+| Task | File of `docs` |
 |---|---|
-| Install a panel, or update this skill | [Installation](https://halogenhq.dev/llms.mdx/rust/docs/0.x/getting-started/installation.md), [Coding agents](https://halogenhq.dev/llms.mdx/rust/docs/0.x/getting-started/coding-agents.md) |
-| See a whole application built | [Tutorial](https://halogenhq.dev/llms.mdx/rust/docs/0.x/tutorial.md) |
-| Declare a resource and its pages | [Resources](https://halogenhq.dev/llms.mdx/rust/docs/0.x/resources.md) |
-| Run code around a write, or replace it | [Lifecycle hooks](https://halogenhq.dev/llms.mdx/rust/docs/0.x/resources/lifecycle-hooks.md), [Replacing writes](https://halogenhq.dev/llms.mdx/rust/docs/0.x/resources/replacing-writes.md) |
-| Build a form and validate it | [Forms](https://halogenhq.dev/llms.mdx/rust/docs/0.x/forms.md), [Layouts](https://halogenhq.dev/llms.mdx/rust/docs/0.x/layouts.md) |
-| List, search, sort and filter | [Tables](https://halogenhq.dev/llms.mdx/rust/docs/0.x/tables.md) |
-| Show a record | [Infolists](https://halogenhq.dev/llms.mdx/rust/docs/0.x/infolists.md) |
-| Run an operation on records | [Actions](https://halogenhq.dev/llms.mdx/rust/docs/0.x/actions.md) |
-| Add a settings page, a custom page or a dashboard | [Pages](https://halogenhq.dev/llms.mdx/rust/docs/0.x/pages.md), [Widgets](https://halogenhq.dev/llms.mdx/rust/docs/0.x/widgets.md) |
-| Configure the panel | [Panels](https://halogenhq.dev/llms.mdx/rust/docs/0.x/panels.md) |
-| Decide who may do what, and how they log in | [Users and access](https://halogenhq.dev/llms.mdx/rust/docs/0.x/users-and-access.md) |
-| Keep each tenant's records apart | [Tenancy](https://halogenhq.dev/llms.mdx/rust/docs/0.x/tenancy.md) |
-| Notify users, or show changes live | [Notifications](https://halogenhq.dev/llms.mdx/rust/docs/0.x/notifications.md), [Realtime](https://halogenhq.dev/llms.mdx/rust/docs/0.x/realtime.md) |
-| Open the panel to an API or to AI clients | [APIs and AI](https://halogenhq.dev/llms.mdx/rust/docs/0.x/integrations.md) |
-| Write a component, a theme or a plugin | [Extending](https://halogenhq.dev/llms.mdx/rust/docs/0.x/extending.md), [Plugins](https://halogenhq.dev/llms.mdx/rust/docs/0.x/plugins.md) |
-| Test it | [Testing](https://halogenhq.dev/llms.mdx/rust/docs/0.x/testing.md) |
-| Read an error | [Compile errors](https://halogenhq.dev/llms.mdx/rust/docs/0.x/reference/compile-errors.md), [Boot errors](https://halogenhq.dev/llms.mdx/rust/docs/0.x/reference/boot-errors.md) |
-| Release, or upgrade | [Checklist](https://halogenhq.dev/llms.mdx/rust/docs/0.x/deployment/checklist.md), [Upgrade](https://halogenhq.dev/llms.mdx/rust/docs/0.x/upgrade.md) |
-| Port Filament code | [Filament to Halogen](https://halogenhq.dev/llms.mdx/rust/docs/0.x/reference/filament-map.md) |
+| Install a panel, or update this skill | `getting-started/installation.md`, `getting-started/ai-coding-agents.md` |
+| See a whole application built | `tutorial/catalog.md` |
+| Declare a resource and its pages | `resources/index.md` |
+| Run code around a write, or replace it | `resources/lifecycle-hooks.md` |
+| Build a form and validate it | `forms/index.md`, `forms/layout.md` |
+| List, search, sort and filter | `tables/index.md` |
+| Show a record | `infolists/index.md` |
+| Run an operation on records | `actions/index.md` |
+| Add a settings page, a custom page or a dashboard | `panels/custom-pages.md`, `widgets/index.md` |
+| Configure the panel | `panels/index.md` |
+| Decide who may do what, and how they log in | `users/index.md` |
+| Keep each tenant's records apart | `users/tenancy.md` |
+| Notify users, or show changes live | `panels/notifications.md`, `panels/realtime.md` |
+| Open the panel to an API or to AI clients | `ai-and-api/index.md` |
+| Write a component, a theme or a plugin | `customization/index.md`, `plugins/index.md`, `plugins/build-a-plugin.md` |
+| Test it | `testing/index.md` |
+| Read an error | `reference/error-messages.md` |
+| Release, or upgrade | `production/deployment.md`, `prologue/upgrade/index.md` |
+| Port Filament code | `reference/filament-map.md` |
 
 ## Declare with types
 
 - **A column is a model's column,** `TextInput::new(Product::name)`, never a string. The compiler refuses one whose type the component can't show.
-- **A list of components is a tuple,** since each has its own type. One component takes a trailing comma: `.components((TextInput::new(Product::name),))`.
+- **A list of components is a tuple,** since each has its own type. One component is an array: `.components([TextInput::new(Product::name)])`.
 - **A resource is an `impl halogen::ResourceHooks`** under `#[halogen::resource(model = Product, policy = ProductPolicy)]`. `form` and `table` are required. Every other hook is a method of the trait with a default, so a misspelt one fails to compile. A relation manager has `RelationManagerHooks`, a resource over a record store `StoreHooks`, a page `Page`, `RecordPage` or `CustomPage`. A method of your own goes in another `impl`.
 - **An action is a type** that implements `Action` or `BulkAction`, added with `add::<MarkAsShipped>()`. Tests name it the same way.
 - **A policy is required,** and the compiler asks for the methods that it lacks. Deny there. Hiding a field or an action from the page isn't a permission.
 
-`laravel make:halogen-resource Product --generate` writes a resource from the model's columns. The other generators are `make:halogen-*`, each with `--help`. Prefer one to a file from scratch.
+`laravel make:halogen-resource Product` writes a resource from the model's columns, with a policy that refuses everyone until you write it. The other generators are `make:halogen-*`, each with `--help`. Prefer one to a file from scratch.
 
 ## Read a setter's name
 
@@ -79,7 +79,8 @@ The suffix says what a setter takes and where that runs, the same in every build
 | `without_x()` | Nothing. It turns off a default | Nowhere | `without_inline()` |
 | `x_on(operation)` | An `Operation` | On the server | `hidden_on(Operation::Edit)` |
 | `x_when(expression)` | A condition on the form's state | In the browser and on the server | `visible_when(field(Product::featured).is_true())` |
-| `x_with(closure)` | A closure | On the server | `label_with(..)`, `query_with(..)` |
+| `x_with(closure)` | A closure | On the server | `label_with(..)`, `query_with(\|query, user: &User\| ..)` |
+| `scope(function)` | A function over the query | On the server, for every user | `scope(\|query\| query.filter(Product::stock.lt(10)))` |
 | `x_for(ability)` | A policy's method | On the server, for each request's user | `visible_for(ProductPolicy::view_cost)` |
 | `x_from(size)` | A `ContainerSize` | In the browser, by the container's width | `visible_from(ContainerSize::Md)` |
 

@@ -1,6 +1,5 @@
-// Package admin holds the categories resource under the products' item, of
-// the Go edition's page "Organize the navigation"
-// (docs/go/panels/navigation.md).
+// Package admin holds the categories resource under the products' item for
+// docs/panels/navigation.md.
 package admin
 
 //#region panels/navigation/4

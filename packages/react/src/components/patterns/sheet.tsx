@@ -1,6 +1,6 @@
 import { XIcon } from 'lucide-react';
 import type { ComponentProps } from 'react';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { SheetClose, SheetContent as RegistrySheetContent } from '@/components/ui/sheet';
 import { useTranslator } from '@/lib/i18n';
 

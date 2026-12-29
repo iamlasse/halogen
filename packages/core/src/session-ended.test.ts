@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { router } from '@inertiajs/core';
+import { HttpResponseError, router } from '@inertiajs/core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { endSession, followSession, holdUnsavedForm } from './session-ended';
 import { followPage } from './toast';
@@ -61,7 +61,7 @@ describe('an ended session', () => {
         );
     });
 
-    it('is told once by the polls, and again by what the user does', () => {
+    it('is told once by the polls, and again by what the user does', async () => {
         forms.push(holdUnsavedForm());
         refuse();
         refuse();
@@ -70,10 +70,27 @@ describe('an ended session', () => {
         write('start');
         refuse();
         write('finish');
+        await Promise.resolve();
         expect(show).toHaveBeenCalledTimes(2);
         endSession();
         expect(show).toHaveBeenCalledTimes(3);
         expect(new Set(show.mock.calls.map(([toast]) => (toast as { id: string }).id)).size).toBe(1);
+    });
+
+    it('waits for the write in flight, whose page shows that the user is logged in', async () => {
+        write('start');
+        expect(refuse().defaultPrevented).toBe(true);
+        fire('success', {});
+        write('finish');
+        await Promise.resolve();
+        expect(visit).not.toHaveBeenCalled();
+
+        write('start');
+        refuse();
+        expect(visit).not.toHaveBeenCalled();
+        write('finish');
+        await Promise.resolve();
+        expect(visit).toHaveBeenCalledOnce();
     });
 
     it('is over once a visit goes through, whose toast goes', () => {
@@ -96,6 +113,19 @@ describe('an ended session', () => {
         second();
         refuse();
         expect(visit).toHaveBeenCalledOnce();
+    });
+
+    it("leaves for the panel's login once its limit ended the login, unsaved form or not", () => {
+        const replace = vi.fn();
+        vi.stubGlobal('location', { ...window.location, replace });
+        forms.push(holdUnsavedForm());
+        const response = { status: 401, data: JSON.stringify({ reason: 'idle' }), headers: {} };
+        expect(fire('httpException', { response }).defaultPrevented).toBe(true);
+        endSession(new HttpResponseError('', response));
+        endSession({ reason: 'idle' });
+        expect(replace).toHaveBeenCalledExactlyOnceWith('/admin/forge');
+        expect(show).not.toHaveBeenCalled();
+        vi.unstubAllGlobals();
     });
 
     it("leaves every other refusal, and a page of the application's own, to the renderer", () => {

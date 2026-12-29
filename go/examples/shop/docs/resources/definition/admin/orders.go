@@ -1,5 +1,5 @@
-// Package admin holds the orders resource of the Go edition's page "Resource
-// definition" (docs/go/resources/definition.md).
+// Package admin holds the orders resource of the page "Resource definition"
+// (docs/reference/resource-methods.md).
 package admin
 
 //#region resources/definition/1
@@ -31,7 +31,7 @@ func Orders() *Resource[models.Order] {
 		GloballySearchableAttributes(func(o *models.Order) []any {
 			return []any{
 				&o.Number,
-				halogen.GlobalSearchRelationship(&o.Customer, func(c *models.Customer) *string { return &c.Name }),
+				&o.Customer.Name,
 			}
 		}).
 		Form(func(o *models.Order) *form.Form {
@@ -42,7 +42,7 @@ func Orders() *Resource[models.Order] {
 					MaxLength(20).
 					Unique(),
 				form.NewSelect(&o.CustomerID).
-					Relationship(&o.Customer, "name").
+					Relationship(&o.Customer, &o.Customer.Name).
 					Searchable().
 					Required(),
 			)

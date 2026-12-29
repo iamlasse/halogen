@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue';
-import { loadingEnded, loadingStarted } from '@/lib/loading';
+import { useLoading } from '@/lib/loading';
 
-// Counts as loading while it is mounted. It draws nothing.
-onMounted(loadingStarted);
-onBeforeUnmount(loadingEnded);
+// In a boundary's fallback, and beside anything else that waits for its code outside a boundary.
+useLoading();
 </script>
 
-<template />
+<template>
+    <slot />
+</template>

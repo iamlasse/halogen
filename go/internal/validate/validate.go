@@ -1,4 +1,4 @@
-// Package validate validates a form's input through Laravel for Go's
+// Package validate validates a form's input through Laravel Go's
 // validator: [Check] for a resource's form and for one that writes no
 // model, such as an action's modal, and [Query] for the values of a query
 // string.
@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
@@ -60,54 +61,12 @@ func Members(held jsontext.Value) (map[string]jsontext.Value, error) {
 	return values, err
 }
 
-// Input returns the modal input I that values holds, once [Check] passes it
-// as a create of the fields of inputs, whose probe is an I. Each field that it
-// writes reaches I through its wire type and its Dehydrate.
-func Input[I any](ctx context.Context, values map[string]jsontext.Value, inputs []bind.Input) (I, error) {
-	var input I
-	_, err := Fill(ctx, values, inputs, schema.OperationCreate, &input, nil)
-
-	return input, err
-}
-
 // Cleaned returns values, the input of a form of inputs, with each text as
 // its field cleans it.
 func Cleaned(ctx context.Context, values map[string]jsontext.Value, inputs []bind.Input, operation schema.Operation) (map[string]any, error) {
 	_, input, err := Form{Inputs: inputs, Operation: operation, Values: values}.sent(ctx)
 
 	return input, err
-}
-
-// Fill writes values, the input of a form that writes no resource's record,
-// into target, a pointer to it, for operation's page, and returns the inputs
-// that it wrote: those that values holds, and on a create those that took
-// their default. On an edit, as a schema page's form with the data that its
-// mount gave, a field that values leaves out keeps target's value, as does a
-// field that the user may not see or change. stored is that data, nil on a
-// create. A Precognition request validates what it asks alone.
-func Fill(ctx context.Context, values map[string]jsontext.Value, inputs []bind.Input, operation schema.Operation, target any, stored schema.ResourceRecord) ([]bind.Input, error) {
-	form := Form{Inputs: inputs, Operation: operation, Values: values, Stored: stored}
-	if asked, ok := PrecognitionOf(ctx); ok {
-		form.Asked = &asked
-	}
-	checked, err := Check(ctx, form)
-	if err != nil {
-		return nil, err
-	}
-	into := reflect.ValueOf(target).Elem()
-	for _, i := range checked.Written {
-		field, value := inputs[i], checked.Wire.Elem().Field(i)
-		column := into.FieldByIndex(field.Field.Index)
-		if field.Dehydrate == nil {
-			column.Set(value)
-			continue
-		}
-		if err := field.Dehydrate(value, column); err != nil {
-			return nil, fmt.Errorf("halogen: the %s field: %w", field.Field.Column, err)
-		}
-	}
-
-	return form.Fields(checked.Written), nil
 }
 
 // A Form is a form's input to validate, and what the write takes of it.
@@ -125,6 +84,9 @@ type Form struct {
 	// Rules, when set, gives a field's rules over the record, beside its
 	// own and in place of those that the context gives.
 	Rules func(field bind.Input) ([]validation.Rule, error)
+	// Lost are the rules of the lists whose items leave out a password that
+	// the save would lose, by column.
+	Lost map[string]validation.Rule
 	// Whole makes a create write a field that Values leaves out too.
 	Whole bool
 	// Formless is whether no form sent Values, so that nobody filled an
@@ -136,6 +98,9 @@ type Form struct {
 	// Asked is what a Precognition request asks to validate, or nil for a
 	// write.
 	Asked *Precognition
+	// Button is the save button that sent Values, whose own it puts in place
+	// of theirs, or nil. A button that the page doesn't offer is a 403.
+	Button *bind.SaveButton
 }
 
 // Checked is an input that passed its form's rules.
@@ -147,6 +112,33 @@ type Checked struct {
 	// Validated and Written index the form's inputs: those whose rules ran,
 	// and those that the write takes.
 	Validated, Written []int
+	inputs             []bind.Input
+}
+
+// Into writes the fields that the input writes into target, a pointer to a
+// value of the form's probe, such as an action's modal input or a page's
+// data, through their wire types and their Dehydrate. A field that the input
+// leaves out keeps target's value.
+func (c Checked) Into(target any) error {
+	into := reflect.ValueOf(target).Elem()
+	for _, i := range c.Written {
+		field, value := c.inputs[i], c.Wire.Elem().Field(i)
+		column := into.FieldByIndex(field.Field.Index)
+		if field.Dehydrate == nil {
+			column.Set(value)
+			continue
+		}
+		if err := field.Dehydrate(value, column); err != nil {
+			return fmt.Errorf("halogen: the %s field: %w", field.Field.Column, err)
+		}
+	}
+
+	return nil
+}
+
+// Fields returns the inputs that the input writes.
+func (c Checked) Fields() []bind.Input {
+	return Form{Inputs: c.inputs}.Fields(c.Written)
 }
 
 // Check validates the form's values. Each field cleans its value first. A
@@ -156,7 +148,9 @@ type Checked struct {
 // they leave out takes its default, and the expressions read an edit's from
 // the stored record. Once the rules of the fields and of their items pass,
 // each choice is checked against the options that the server finds. A failure
-// is the framework's 422, with each field's errors under its name.
+// is the framework's 422, with each field's errors under its name. An input
+// that passes the rules and lacks the confirmation that stands for the
+// user's password fails with a 423.
 func Check(ctx context.Context, form Form) (Checked, error) {
 	asked := Precognition{}
 	if form.Asked != nil {
@@ -178,26 +172,41 @@ func Check(ctx context.Context, form Form) (Checked, error) {
 			return Checked{}, err
 		}
 	}
+	if form.Button != nil {
+		if form, err = form.pressed(ctx, access, sent); err != nil {
+			return Checked{}, err
+		}
+		if body, sent, err = form.sent(ctx); err != nil {
+			return Checked{}, err
+		}
+	}
 	defaults, values, err := form.startValues(ctx, sent)
 	if err != nil {
 		return Checked{}, err
 	}
-	states, unsettled, settled := bind.ResolveStates(form.Inputs, bind.InLocale(form.Inputs, values, bind.FirstContentLocale(ctx)), form.Operation, access)
+	read := bind.InLocale(form.Inputs, values, bind.FirstContentLocale(ctx))
+	states, unsettled, settled := bind.ResolveStates(form.Inputs, read, form.Operation, access)
 	if !settled {
 		return Checked{}, form.unsettled(ctx, unsettled, asked)
 	}
+	around := bind.Around(form.Inputs, read, states)
 
-	checked, failed := form.bound(ctx, body, sent, states, defaults, asked)
-	// The binder reports a value of the wrong type whatever the rules, and
-	// binds every field, which the rules of the named fields may read.
-	if err := asked.FailuresOf(failed); err != nil {
-		return Checked{}, err
+	// A default is validated as the create page sends it.
+	for i, start := range defaults {
+		body[form.Inputs[i].Field.Column] = start
 	}
 	chosen := sent
 	if form.Operation == schema.OperationCreate {
 		chosen = values
 	}
-	submitted, err := Submitted(ctx, form.Inputs, chosen, states, form.Operation)
+	checked, failed := form.bound(withAround(ctx, around), body, chosen, states, defaults, asked)
+	checked.Sent = sent
+	// The binder reports a value of the wrong type whatever the rules, and
+	// binds every field, which the rules of the named fields may read.
+	if err := asked.FailuresOf(failed); err != nil {
+		return Checked{}, err
+	}
+	submitted, err := Submitted(ctx, form.Inputs, chosen, around, states, form.Operation)
 	if err != nil {
 		return Checked{}, err
 	}
@@ -205,22 +214,118 @@ func Check(ctx context.Context, form Form) (Checked, error) {
 	if !form.EveryChoice {
 		choices = form.Fields(checked.Validated)
 	}
-	if err := asked.FailuresOf(Choices(ctx, choices, submitted, form.Stored)); err != nil {
+	if err := asked.FailuresOf(Choices(ctx, bind.OfPage(choices, form.Operation), submitted, form.Stored)); err != nil {
 		return Checked{}, err
 	}
-	// Binding sets every field of the wire, so the defaults go in after.
-	for _, i := range checked.Validated {
-		start, ok := defaults[i]
-		if !ok {
-			continue
+	if form.Asked == nil && form.requiresPassword(ctx, values, access) {
+		if err := bind.Confirm(ctx); err != nil {
+			return Checked{}, err
 		}
-		if err := json.Unmarshal(start, checked.Wire.Elem().Field(i).Addr().Interface()); err != nil {
-			return Checked{}, fmt.Errorf("halogen: the default of the %s field: %w", form.Inputs[i].Field.Column, err)
-		}
-		checked.Written = append(checked.Written, i)
 	}
 
 	return checked, nil
+}
+
+// pressed returns the form with what its button sets in place. A field that these values disable still writes what the
+// user gave it while it was open, and one of the button's own fields that they hide or disable refuses the button.
+func (f Form) pressed(ctx context.Context, access bind.Access, sent map[string]any) (Form, error) {
+	open, submitted, err := f.states(ctx, access, sent)
+	if err != nil {
+		return f, err
+	}
+	offered, err := f.Button.Offers(ctx, f.Operation, access, submitted)
+	if err != nil {
+		return f, err
+	}
+	if !offered {
+		return f, auth.Allow(false)
+	}
+	f.Inputs = slices.Clone(f.Inputs)
+	for i, field := range f.Inputs {
+		_, isSet := f.Button.Schema.Values[field.Field.Column]
+		if !isSet && !open.IsExcluded(field.Field.Column) {
+			f.Inputs[i].Conditions.DisabledWhen = nil
+		}
+	}
+	f.Values = f.Button.Place(f.Values)
+	if _, sent, err = f.sent(ctx); err != nil {
+		return f, err
+	}
+	pressed, _, err := f.states(ctx, access, sent)
+	if err != nil {
+		return f, err
+	}
+	for column := range f.Button.Schema.Values {
+		if pressed.IsExcluded(column) {
+			return f, auth.Allow(false)
+		}
+	}
+
+	return f, nil
+}
+
+// states resolves the form's conditions over sent, and returns what it submits, as the conditions read it.
+func (f Form) states(ctx context.Context, access bind.Access, sent map[string]any) (bind.States, map[string]any, error) {
+	_, values, err := f.startValues(ctx, sent)
+	if err != nil {
+		return bind.States{}, nil, err
+	}
+	values = bind.InLocale(f.Inputs, values, bind.FirstContentLocale(ctx))
+	states, _, _ := bind.ResolveStates(f.Inputs, values, f.Operation, access)
+	submitted := maps.Clone(values)
+	maps.DeleteFunc(submitted, func(column string, _ any) bool { return states.IsExcluded(column) })
+
+	return states, submitted, nil
+}
+
+// requiresPassword reports whether the form requires the password of a user
+// whom access asks for none.
+func (f Form) requiresPassword(ctx context.Context, values map[string]any, access bind.Access) bool {
+	shown, columns := access.Confirmed()
+	if len(columns) == 0 {
+		return false
+	}
+	values = maps.Clone(values)
+	for _, column := range columns {
+		delete(values, column)
+	}
+	states, _, settled := bind.ResolveStates(f.Inputs, bind.InLocale(f.Inputs, values, bind.FirstContentLocale(ctx)), f.Operation, shown)
+
+	return !settled || slices.ContainsFunc(f.Inputs, func(field bind.Input) bool {
+		column := field.Field.Column
+		return slices.Contains(columns, column) && field.Writes(f.Operation) && !states.IsExcluded(column) && (!field.Field.Extra || !f.Formless) &&
+			(states.IsRequired(column) || slices.Contains(field.RequiredOn, f.Operation))
+	})
+}
+
+// Writable returns the columns that a save of the form writes when it sends
+// them, over its stored values alone: those of the inputs that write on its
+// operation, which neither the user's access, the form's Access nor an
+// expression keeps out.
+func Writable(ctx context.Context, form Form) (map[string]bool, error) {
+	access, err := bind.ResolveAccess(ctx, form.Inputs)
+	if err != nil {
+		return nil, err
+	}
+	if form.Access != nil {
+		if access, err = form.Access(access, map[string]any{}); err != nil {
+			return nil, err
+		}
+	}
+	_, values, err := form.startValues(ctx, map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	states, unsettled, _ := bind.ResolveStates(form.Inputs, bind.InLocale(form.Inputs, values, bind.FirstContentLocale(ctx)), form.Operation, access)
+	writable := map[string]bool{}
+	for _, field := range form.Inputs {
+		column := field.Field.Column
+		if field.Writes(form.Operation) && !states.IsExcluded(column) && !slices.Contains(unsettled, column) {
+			writable[column] = true
+		}
+	}
+
+	return writable, nil
 }
 
 // Fields returns the form's inputs at the indexes of at.
@@ -256,23 +361,22 @@ func (f Form) sent(ctx context.Context) (map[string]jsontext.Value, map[string]a
 	return body, sent, nil
 }
 
-// bound runs the rules of the fields that states leaves and asked names over body, the JSON of sent, but for those that
-// start with a default.
+// bound runs the rules of the fields that states leaves and asked names over body, the JSON of sent, where the fields of
+// defaults hold their own.
 func (f Form) bound(ctx context.Context, body any, sent map[string]any, states bind.States, defaults map[int]jsontext.Value, asked Precognition) (Checked, error) {
-	checked := Checked{Sent: sent, Wire: Wire(f.Inputs, f.Operation)}
+	checked := Checked{Sent: sent, Wire: Wire(f.Inputs, f.Operation), inputs: f.Inputs}
 	var rules []validation.FieldRules
 	var translations []translated
 	for i, field := range f.Inputs {
 		column := field.Field.Column
 		value, isSent := sent[column]
-		if !field.Writes(f.Operation) || states.IsExcluded(column) || !asked.Validates(column) || field.Field.Extra && !isSent && f.Formless {
+		_, isDefault := defaults[i]
+		if !field.Writes(f.Operation) || states.IsExcluded(column) || !asked.Validates(column) || field.Field.Extra && f.Formless && (!isSent || isDefault) {
 			continue
 		}
 		checked.Validated = append(checked.Validated, i)
-		if _, ok := defaults[i]; ok {
-			continue
-		}
-		if (isSent || f.Whole && f.Operation == schema.OperationCreate) && field.Dehydrates(value) {
+		written := (isSent || f.Whole && f.Operation == schema.OperationCreate) && field.Dehydrates(value)
+		if written {
 			checked.Written = append(checked.Written, i)
 		}
 		required := states.IsRequired(column) || slices.Contains(field.RequiredOn, f.Operation)
@@ -280,7 +384,7 @@ func (f Form) bound(ctx context.Context, body any, sent map[string]any, states b
 			translations = append(translations, translated{input: field, value: value, required: required})
 			continue
 		}
-		own, err := f.rules(ctx, field, states.IsRequired(column))
+		own, err := f.rules(ctx, field, states.IsRequired(column) || isSent && value == nil && field.NeedsValue)
 		if err != nil {
 			return Checked{}, err
 		}
@@ -379,6 +483,10 @@ func (f Form) rules(ctx context.Context, field bind.Input, required bool) ([]val
 		return nil, err
 	}
 
+	if lost := f.Lost[field.Field.Column]; lost != nil {
+		more = append(slices.Clone(more), lost)
+	}
+
 	return slices.Concat(field.RulesOn(f.Operation, required), more), nil
 }
 
@@ -395,7 +503,8 @@ func (f Form) unsettled(ctx context.Context, columns []string, asked Precognitio
 }
 
 // startValues returns sent with the values that the form's other fields start with, which the expressions read too: on a
-// create their defaults, which come back by the fields' indexes, and on an edit those of the stored record.
+// create their defaults, as the fields clean them, which come back by the fields' indexes, and on an edit those of the
+// stored record.
 func (f Form) startValues(ctx context.Context, sent map[string]any) (map[int]jsontext.Value, map[string]any, error) {
 	defaults := map[int]jsontext.Value{}
 	values := make(map[string]any, len(sent))
@@ -412,12 +521,20 @@ func (f Form) startValues(ctx context.Context, sent map[string]any) (map[int]jso
 		if start == nil {
 			continue
 		}
-		if f.Operation == schema.OperationCreate {
-			defaults[i] = start
-		}
 		var value any
 		if err := json.Unmarshal(start, &value); err != nil {
 			return nil, nil, err
+		}
+		if f.Operation == schema.OperationCreate && field.Clean != nil {
+			if cleaned := cleanEach(ctx, value, field.Clean); !reflect.DeepEqual(cleaned, value) {
+				value = cleaned
+				if start, err = json.Marshal(value); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		if f.Operation == schema.OperationCreate {
+			defaults[i] = start
 		}
 		values[column] = value
 	}
@@ -444,7 +561,7 @@ func (f Form) start(ctx context.Context, field bind.Input) (jsontext.Value, erro
 // that no other record holds its value.
 func contextRules(ctx context.Context, field bind.Input) ([]validation.Rule, error) {
 	var rules []validation.Rule
-	chosen, err := chosenRule(ctx, field)
+	chosen, err := ChosenRule(ctx, field)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +605,10 @@ func WithChosen(ctx context.Context, chosen Chosen) context.Context {
 	return context.WithValue(ctx, chosenKey{}, chosen)
 }
 
-func chosenRule(ctx context.Context, field bind.Input) (validation.Rule, error) {
+// ChosenRule returns the rule that a relationship select's value is one that
+// the user on ctx may choose, as [WithChosen] gives it, or else the field's
+// Exists rule, which is nil for any other field.
+func ChosenRule(ctx context.Context, field bind.Input) (validation.Rule, error) {
 	if chosen, ok := ctx.Value(chosenKey{}).(Chosen); ok {
 		return chosen(ctx, field)
 	}

@@ -5,6 +5,7 @@ use syn::{Fields, Item, Type};
 
 use super::{Options, USER_MODEL};
 use crate::console::edit;
+use crate::console::model::Model;
 
 /// An optional feature that keeps tables of its own.
 pub(super) struct Feature {
@@ -37,6 +38,7 @@ impl Options {
         [
             (self.notifications, &NOTIFICATIONS),
             (self.saved_views, &SAVED_VIEWS),
+            (self.dashboard_layouts, &DASHBOARD_LAYOUTS),
             (self.activity_log, &ACTIVITY_LOG),
             (self.discussions, &DISCUSSIONS),
             (self.collaboration, &COLLABORATION),
@@ -85,6 +87,25 @@ static SAVED_VIEWS: Feature = Feature {
 
 Panel::new(AdminPolicy::view_panel)
     .saved_views::<SavedView>()",
+};
+
+static DASHBOARD_LAYOUTS: Feature = Feature {
+    models: &[FeatureModel {
+        module: "dashboard_layout",
+        name: "DashboardLayout",
+        stub: "model.dashboard-layout.rs.stub",
+    }],
+    migration: Migration {
+        suffix: "_create_dashboard_layouts_table.rs",
+        stub: "migration.dashboard-layouts.rs.stub",
+    },
+    has_user: true,
+    call: ".dashboard_layouts::<",
+    title: "Let each user arrange the dashboards, in src/admin/mod.rs",
+    code: "use crate::models::DashboardLayout;
+
+Panel::new(AdminPolicy::view_panel)
+    .dashboard_layouts::<DashboardLayout>()",
 };
 
 static ACTIVITY_LOG: Feature = Feature {
@@ -256,11 +277,13 @@ pub(super) const IMPORTED_ROWS: Migration = Migration {
     stub: "migration.imported-rows.rs.stub",
 };
 
-/// The type of the users' key, which a feature's `user_id` holds, and the column that it takes.
+/// The type of the users' key, which a feature's `user_id` holds, the column that it takes and the
+/// foreign key to the users' table.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct UserKey {
     ty: String,
     column: &'static str,
+    reference: String,
 }
 
 impl Default for UserKey {
@@ -268,6 +291,7 @@ impl Default for UserKey {
         Self {
             ty: "i64".to_owned(),
             column: "foreign_id",
+            reference: "constrained()".to_owned(),
         }
     }
 }
@@ -308,15 +332,23 @@ impl UserKey {
                 ));
             }
         };
-        Ok(Self { ty, column })
+        let table = Model::parse(source, "User")?.table;
+        // `constrained()` finds the table by the column's name.
+        let reference = if table == "users" {
+            "constrained()".to_owned()
+        } else {
+            format!("references({table:?})")
+        };
+        Ok(Self { ty, column, reference })
     }
 
     /// What the templates of a feature's models and migration fill in.
-    pub(super) fn values(&self) -> [(&str, &str); 3] {
+    pub(super) fn values(&self) -> [(&str, &str); 4] {
         [
             ("ids", if self.ty == "Uuid" { "{Ulid, Uuid}" } else { "Ulid" }),
             ("user_key", &self.ty),
             ("user_key_column", self.column),
+            ("user_reference", &self.reference),
         ]
     }
 }

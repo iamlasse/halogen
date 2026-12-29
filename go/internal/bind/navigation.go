@@ -3,21 +3,53 @@ package bind
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/urls"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/schema"
 )
 
+// NavigationTarget is a resource, a page or a cluster of a panel, as a
+// navigation item names it.
+type NavigationTarget struct {
+	// Member is the panel's own value of it.
+	Member any
+}
+
+// NavigationGroup is a group of the sidebar, as package navigation binds it.
+type NavigationGroup struct {
+	Label       i18n.Label
+	Icon        schema.Icon
+	Collapsible bool
+	Collapsed   bool
+}
+
+// Schema returns the group as the sidebar receives it in the locale of ctx,
+// with no items yet.
+func (g *NavigationGroup) Schema(ctx context.Context) schema.NavigationGroup {
+	return schema.NavigationGroup{
+		Label:       new(g.Label.Message(ctx)),
+		Icon:        g.Icon,
+		Collapsible: optional.Of(g.Collapsible),
+		Collapsed:   optional.Of(g.Collapsed),
+		Items:       []schema.NavigationItem{},
+	}
+}
+
 // NavigationItem is an item of the sidebar, as package navigation binds it.
 type NavigationItem struct {
+	// Site is where the host declares the item.
+	Site  callsite.Site
 	Label string
-	// CatalogLabel is the catalog's label that Label is the en message of.
-	CatalogLabel *i18n.Label
-	URL          string
+	// LabelKey reads Label in a request's language.
+	LabelKey *i18n.Label
+	URL      string
 	// URLFunc gives the URL of the user on ctx.
 	URLFunc func(ctx context.Context) (string, error)
 	// Target is the resource or the page that the item stands for, and Parent
@@ -37,6 +69,9 @@ type NavigationItem struct {
 
 // Problem returns what keeps the item from showing, or nil.
 func (i *NavigationItem) Problem() error {
+	if err := i.Visible.Problem(strings.TrimSpace("the "+i.Label) + " navigation item's VisibleFor"); err != nil {
+		return err
+	}
 	if i.Target != nil {
 		if i.URL != "" || i.URLFunc != nil {
 			return errors.New("a resource's or a page's navigation item leads to its page: remove its URL and URLFunc")
@@ -73,7 +108,7 @@ func (i *NavigationItem) Overlay(target schema.NavigationItem, group i18n.Label)
 		target.Sort = i.Sort
 	}
 	target.OpenURLInNewTab = optional.Of(i.NewTab)
-	if i.Group.Key() != "" {
+	if i.Group.English() != "" {
 		group = i.Group
 	}
 
@@ -93,8 +128,8 @@ func (i *NavigationItem) Resolve(ctx context.Context) (schema.NavigationItem, i1
 	}
 
 	label := i.Label
-	if i.CatalogLabel != nil {
-		label = i.CatalogLabel.Message(ctx)
+	if i.LabelKey != nil {
+		label = i.LabelKey.Message(ctx)
 	}
 
 	return schema.NavigationItem{
@@ -102,7 +137,7 @@ func (i *NavigationItem) Resolve(ctx context.Context) (schema.NavigationItem, i1
 		URL:   url,
 		// Exact, since a URL such as / would otherwise be the prefix of
 		// every page.
-		ActivePattern:   url,
+		ActivePattern:   pathOf(ctx, url),
 		Icon:            i.Icon,
 		ActiveIcon:      i.ActiveIcon,
 		Sort:            i.Sort,
@@ -113,24 +148,27 @@ func (i *NavigationItem) Resolve(ctx context.Context) (schema.NavigationItem, i1
 // MenuItem is an item of the user menu or the tenant menu, as package
 // navigation binds it.
 type MenuItem struct {
-	Label        string
-	CatalogLabel *i18n.Label
-	URL          string
-	URLFunc      func(ctx context.Context) (string, error)
-	Icon         schema.Icon
-	Color        schema.Color
-	NewTab       bool
-	Visible      *users.Named
+	// Site is where the host declares the item.
+	Site     callsite.Site
+	Label    string
+	LabelKey *i18n.Label
+	URL      string
+	URLFunc  func(ctx context.Context) (string, error)
+	Icon     schema.Icon
+	Color    schema.Color
+	NewTab   bool
+	Visible  *users.Named
 	// Users is what URLFunc and Visible take.
 	Users users.Taken
 	// Action is the action that the item runs, or nil for a link.
-	Action interface {
-		BindPanelAction(target ActionTarget) (*Action, error)
-	}
+	Action PanelActionBinder
 }
 
 // Problem returns what keeps the item from showing, or nil.
 func (m *MenuItem) Problem() error {
+	if err := m.Visible.Problem(strings.TrimSpace("the "+m.Label) + " user menu item's VisibleFor"); err != nil {
+		return err
+	}
 	if m.Action != nil {
 		if m.URL != "" || m.URLFunc != nil {
 			return errors.New("a user menu item runs an action and leads to a URL: give it one of them")
@@ -165,11 +203,23 @@ func (m *MenuItem) Resolve(ctx context.Context) (schema.MenuItem, bool, error) {
 	}
 
 	label := m.Label
-	if m.CatalogLabel != nil {
-		label = m.CatalogLabel.Message(ctx)
+	if m.LabelKey != nil {
+		label = m.LabelKey.Message(ctx)
 	}
 
 	return schema.MenuItem{Label: label, URL: &url, Icon: m.Icon, Color: m.Color, OpenURLInNewTab: optional.Of(m.NewTab)}, true, nil
+}
+
+// The pages' own paths carry no host, while a link that the host's code builds may name the application's.
+func pathOf(ctx context.Context, url string) string {
+	if strings.HasPrefix(url, "/") {
+		return url
+	}
+	if path, ok := strings.CutPrefix(url, strings.TrimSuffix(urls.To(ctx, "/"), "/")); ok && strings.HasPrefix(path, "/") {
+		return path
+	}
+
+	return url
 }
 
 // A guest has no URL of urlFunc's.

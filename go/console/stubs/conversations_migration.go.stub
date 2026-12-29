@@ -9,9 +9,8 @@ import (
 func createConversationsTables(ctx context.Context) error {
 	if err := schema.Create(ctx, "halogen_conversations", func(table *schema.Blueprint) {
 		table.ULID("id").Primary()
-		// MySQL and MariaDB index a key of 3072 bytes at most.
-		table.String("panel").Length(64)
-		table.{{.UserKey}}("user_id").Constrained().CascadeOnDelete()
+		table.String("panel")
+		table.{{.UserKey}}("user_id").{{.UserReference}}.CascadeOnDelete()
 		table.Text("title")
 		table.ULID("running_message_id").Nullable()
 		table.Timestamp("last_message_at")
@@ -42,7 +41,7 @@ func createConversationsTables(ctx context.Context) error {
 	// The tokens that each step spent, which a day's budget sums, and which a deleted conversation keeps.
 	return schema.Create(ctx, "halogen_conversation_tokens", func(table *schema.Blueprint) {
 		table.ID()
-		table.{{.UserKey}}("user_id").Constrained().CascadeOnDelete()
+		table.{{.UserKey}}("user_id").{{.UserReference}}.CascadeOnDelete()
 		table.BigInteger("tokens")
 		table.Timestamp("created_at")
 

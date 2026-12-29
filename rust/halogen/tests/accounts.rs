@@ -1,34 +1,40 @@
 //! A panel's accounts, on users in memory who log in with a username and get their email elsewhere,
 //! which The Forge's staff don't: the limits that a login's other spellings and answers sent at once
 //! can't outrun, the password reset by email, Laravel's own events beside the panel's, the logins of
-//! a remember cookie, the login that confirms it's a member without a password, and the callback that
-//! each panel names for a social login.
+//! a remember cookie, the end of an idle login, the login that confirms it's a member without a
+//! password, the callback that each panel names for a social login, and the code that Laravel's own
+//! second factor asks for.
 
 use std::borrow::Cow;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
-use halogen::action::PanelAction;
-use halogen::auth::social::Provider;
-use halogen::auth::{HasSocialLogin, NewAccount, Registration};
+use halogen::accounts::social::Provider;
+use halogen::accounts::{HasSocialLogin, NewAccount, Registration};
+use halogen::action::{PageAction, PageActions, PanelAction};
 use halogen::events::{
-    AuthorizationDenied, LoggedIn, PasswordConfirmationFailed, PasswordConfirmed, PasswordResetRequested,
+    AuthorizationDenied, Lockout, LoggedIn, LoggedOutForInactivity, LoginFailed, LoginFailure,
+    PasswordConfirmationFailed, PasswordConfirmed, PasswordResetRequested,
 };
+use halogen::form::{Form, TextInput, field};
+use halogen::i18n::Label;
 use halogen::testing::prelude::*;
-use halogen::{Action, ActionDefinition, ActionResult, MenuItem, Panel, PanelId};
+use halogen::testing::{assert_panel_boots, assert_security_event};
+use halogen::{Action, ActionDefinition, ActionResult, Input, MenuItem, Page, Panel, PanelId, PanelPage};
 use laravel::auth::{
-    Access, Auth, Authenticatable, ResetPasswordEmail, UserProvider, events as laravel_events, social,
+    Access, Auth, Authenticatable, ResetPasswordEmail, TwoFactor, TwoFactorAuthenticatable, TwoFactorCredentials,
+    TwoFactorUpdate, UserProvider, events as laravel_events, social,
 };
 use laravel::foundation::ApplicationBuilder;
-use laravel::hash::PasswordHash;
-use laravel::http::Request;
+use laravel::hash::{Password, PasswordHash};
+use laravel::http::{Download, Request};
 use laravel::mail::Address;
-use laravel::prelude::{Redirect, Router};
+use laravel::prelude::{Json, Redirect, Router};
 use laravel::rate_limit::Limit;
 use laravel::session::Session;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
-use laravel::{cache, event, mail, task};
-use serde::Serialize;
+use laravel::{cache, event, mail, stream, task};
+use serde::{Deserialize, Serialize};
 
 pub mod support;
 
@@ -47,6 +53,8 @@ pub struct Member {
     password: Option<PasswordHash>,
     #[serde(skip)]
     remember_token: Option<String>,
+    #[serde(skip)]
+    two_factor: Option<TwoFactorCredentials>,
 }
 
 impl Member {
@@ -58,6 +66,7 @@ impl Member {
             is_staff: true,
             password: Some(PasswordHash::from(PASSWORD)),
             remember_token: None,
+            two_factor: None,
         }
     }
 
@@ -86,10 +95,25 @@ fn sam() -> Member {
     }
 }
 
+/// A member who turned on Laravel's own second factor.
+fn mia() -> Member {
+    static CREDENTIALS: LazyLock<TwoFactorCredentials> =
+        LazyLock::new(|| TwoFactorCredentials::generate().expect("random bytes"));
+    Member {
+        two_factor: Some(CREDENTIALS.clone()),
+        ..Member::new(4, "mia")
+    }
+}
+
 impl Authenticatable for Member {
     type Id = i64;
 
     const LOGIN_FIELD: &'static str = "username";
+    const TWO_FACTOR_FIELD: Option<&'static str> = Some("two_factor");
+
+    fn two_factor(&self) -> Option<&TwoFactorCredentials> {
+        self.two_factor.as_ref()
+    }
 
     fn auth_id(&self) -> i64 {
         self.id
@@ -101,6 +125,12 @@ impl Authenticatable for Member {
 
     fn remember_token(&self) -> Option<&str> {
         self.remember_token.as_deref()
+    }
+}
+
+impl TwoFactorAuthenticatable for Member {
+    fn two_factor_account(&self) -> &str {
+        &self.username
     }
 }
 
@@ -116,6 +146,7 @@ impl HasSocialLogin for Member {
             "1" => Some(Self::new(1, "ada")),
             "2" => Some(eve()),
             "3" => Some(sam()),
+            "4" => Some(mia()),
             _ => None,
         })
     }
@@ -161,6 +192,16 @@ impl UserProvider for Members {
         self.change(user.id, |member| member.remember_token = Some(token.to_owned()));
         Ok(())
     }
+
+    async fn update_two_factor(&self, user: &Member, update: TwoFactorUpdate<'_>) -> laravel::Result<Option<Member>> {
+        self.change(user.id, |member| {
+            member.two_factor = match update {
+                TwoFactorUpdate::Store(credentials) => Some(credentials.clone()),
+                TwoFactorUpdate::Disable(_) => None,
+            }
+        });
+        self.find(&user.id).await
+    }
 }
 
 /// The website's members' area, a second panel over the same users.
@@ -177,6 +218,10 @@ impl Registration for Register {
     type Data = ();
 
     async fn register(account: NewAccount<()>, _request: &Request) -> laravel::Result<Member> {
+        // As an application does that signs up a member it already knows.
+        if account.login == "mia" {
+            return Ok(mia());
+        }
         Ok(Member {
             username: Cow::Owned(account.login),
             ..Member::new(9, "new")
@@ -204,11 +249,127 @@ impl PanelAction<Member> for LogOutOtherDevices {
     }
 }
 
+#[derive(Input, Serialize, Deserialize)]
+struct Leaving {
+    password: String,
+}
+
+/// Asks for the member's password in its modal.
+#[derive(Action)]
+struct LeaveTeam;
+
+impl PanelAction<Member> for LeaveTeam {
+    type Input = Leaving;
+
+    fn definition(definition: ActionDefinition<(), Leaving>) -> ActionDefinition<(), Leaving> {
+        definition.schema([TextInput::new(Leaving::password)
+            .password()
+            .current_password()
+            .required()])
+    }
+
+    async fn authorize(_user: &Member) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    async fn handle(_user: &Member, _input: Leaving) -> laravel::Result<ActionResult> {
+        Ok(ActionResult::success("Left."))
+    }
+}
+
+struct Payslips;
+
+impl PanelPage for Payslips {
+    type User = Member;
+    const SLUG: &'static str = "payslips";
+
+    fn title() -> Label {
+        "Payslips".into()
+    }
+}
+
+impl Page for Payslips {
+    type Data = ();
+
+    async fn authorize(_member: &Member) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    fn components(form: Form<()>) -> Form<()> {
+        form
+    }
+
+    fn header_actions(actions: PageActions<Self>) -> PageActions<Self> {
+        actions.add::<DownloadPayslip>()
+    }
+}
+
+/// Asks for the member's password before it links to the file.
+#[derive(Action)]
+struct DownloadPayslip;
+
+impl PageAction<Payslips> for DownloadPayslip {
+    type Input = Leaving;
+
+    fn definition(definition: ActionDefinition<(), Leaving>) -> ActionDefinition<(), Leaving> {
+        definition.downloads().schema([TextInput::new(Leaving::password)
+            .password()
+            .current_password()
+            .required()])
+    }
+
+    async fn authorize(_member: &Member) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    async fn handle(_member: &Member, input: Leaving) -> laravel::Result<ActionResult> {
+        Ok(ActionResult::download(Download::stream(
+            "payslip.txt",
+            stream::iter([format!("June, for [{}]", input.password)]),
+        )))
+    }
+}
+
 /// The application's single sign-on.
 async fn single_sign_on(auth: Auth<Member>, session: Session) -> laravel::Result<Redirect> {
     auth.login(&sam()).await?;
-    halogen::auth::record_login(&session, &sam())?;
+    halogen::accounts::record_login(&session, &sam())?;
     Ok(Redirect::to("/admin"))
+}
+
+/// The application's page that asks for the code of Laravel's own second factor.
+#[laravel::auth::page(two_factor_challenge)]
+async fn show_two_factor_challenge(two_factor: TwoFactor<Member>) -> laravel::Result<Json<Option<i64>>> {
+    Ok(Json(two_factor.challenged_user().await?.map(|member| member.id)))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+struct Code {
+    code: Password,
+}
+
+async fn two_factor_challenge(
+    two_factor: TwoFactor<Member>,
+    session: Session,
+    Json(form): Json<Code>,
+) -> laravel::Result<Redirect> {
+    let member = two_factor.challenge(&form.code).await?;
+    halogen::accounts::record_login(&session, &member)?;
+    Ok(Redirect::intended(show_two_factor_challenge, ()))
+}
+
+/// The application's own login page.
+#[laravel::input]
+#[validate(anyone)]
+struct Credentials {
+    username: String,
+    password: Password,
+}
+
+async fn application_login(auth: Auth<Member>, Json(form): Json<Credentials>) -> laravel::Result<Redirect> {
+    auth.attempt(&form.username, &form.password).await?;
+    Ok(Redirect::to("/"))
 }
 
 fn admin() -> Panel<Member> {
@@ -217,7 +378,11 @@ fn admin() -> Panel<Member> {
         .timebox(1.millisecond())
         .password_reset()
         .password_confirmation(15.minutes())
-        .user_menu_items([MenuItem::action::<LogOutOtherDevices>()])
+        .user_menu_items([
+            MenuItem::action::<LogOutOtherDevices>(),
+            MenuItem::action::<LeaveTeam>(),
+        ])
+        .page::<Payslips>()
         .registration::<Register>()
         .social_login([Provider::github()])
 }
@@ -236,15 +401,19 @@ fn configure(admin: Panel<Member>) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_services(|app| {
-            app.instance(Members(Mutex::new(vec![Member::new(1, "ada"), eve(), sam()])));
+            app.instance(Members(Mutex::new(vec![Member::new(1, "ada"), eve(), sam(), mia()])));
         })
         .with_auth(|auth, _| {
+            auth.discover(env!("CARGO_CRATE_NAME"));
             auth.session::<Members>();
             auth.remember_for(30.days());
         })
         .with_routing(|routing, _| {
             routing.web(|route: &mut Router| {
                 route.get("/sso/callback", single_sign_on);
+                route.post("/login", application_login);
+                route.get("/two-factor-challenge", show_two_factor_challenge);
+                route.post("/two-factor-challenge", two_factor_challenge);
             });
         })
         .with_providers(|providers| {
@@ -255,6 +424,39 @@ fn configure(admin: Panel<Member>) -> ApplicationBuilder {
 
 fn create() -> Application {
     configure(admin()).create()
+}
+
+/// The admin panel alone, without the website's, which lets every member in.
+fn staff_only() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("APP_URL", "https://ann:secret@example.com/shop?theme=dark")
+        .with_services(|app| {
+            app.instance(Members(Mutex::new(Vec::new())));
+        })
+        .with_auth(|auth, _| {
+            auth.discover(env!("CARGO_CRATE_NAME"));
+            auth.session::<Members>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.get("/two-factor-challenge", show_two_factor_challenge);
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(admin());
+        })
+        .create()
+}
+
+#[laravel::test(app = staff_only)]
+async fn a_new_user_can_open_a_panel_whose_access_rule_lets_them_in(_app: Application) -> laravel::Result<()> {
+    assert!(halogen::can_open_a_panel(&Member::new(1, "ada")).await?);
+    assert!(!halogen::can_open_a_panel(&eve()).await?);
+    let url = halogen::panel_url_for(&Member::new(1, "ada")).await?;
+    assert_eq!(url.as_deref(), Some("https://example.com/shop/admin"));
+    assert_eq!(halogen::panel_url_for(&eve()).await?, None);
+    Ok(())
 }
 
 /// The login's own limit and the user's, without the address's in the way.
@@ -295,7 +497,7 @@ async fn a_logins_other_spellings_share_its_limit(app: Application) {
     assert!(is_throttled(&sixth, "username"), "{}", sixth.text());
     login(&app, "eve", "wrong")
         .await
-        .assert_invalid_messages(&[("username", "These credentials do not match our records.")]);
+        .assert_invalid_messages(&[("username", "Your login details are wrong. Check them and try again.")]);
 }
 
 #[laravel::test(app = create)]
@@ -409,12 +611,10 @@ async fn a_right_confirmation_counts_against_neither_limit(app: Application) {
             .acting_as(&member)
     };
     for id in 0..6 {
-        confirm(Member::new(100 + id, "staff"))
-            .await
-            .assert_redirect_to("/admin");
+        confirm(Member::new(100 + id, "staff")).await.assert_status(201);
     }
     for _ in 0..6 {
-        confirm(Member::new(1, "ada")).await.assert_redirect_to("/admin");
+        confirm(Member::new(1, "ada")).await.assert_status(201);
     }
     events.assert_dispatched_times::<PasswordConfirmed>(12);
 }
@@ -498,12 +698,18 @@ async fn a_login_dispatches_laravels_events_once_each(app: Application) {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].login, "ada");
     assert!(failed[0].user.is_none());
+    assert_security_event::<LoginFailed>(&events, |event| {
+        event.login == "ada" && event.reason == LoginFailure::Credentials
+    });
 
     // A right password that the panel's access rule refuses.
     login(&app, "eve", "password").await.assert_unprocessable();
     let failed = events.dispatched::<laravel_events::LoginFailed<Member>>();
     assert_eq!(failed.len(), 2);
     assert_eq!(failed[1].user.as_ref().map(|user| user.id), Some(2));
+    assert_security_event::<LoginFailed>(&events, |event| {
+        event.login == "eve" && event.reason == LoginFailure::PanelAccess
+    });
     events.assert_not_dispatched::<laravel_events::LoggedIn<Member>>();
 
     app.post("/admin/login")
@@ -534,6 +740,27 @@ async fn a_throttled_login_dispatches_laravels_event_alone(app: Application) {
     assert!(blocked[0].retry_after.as_secs() <= 12, "{:?}", blocked[0].retry_after);
     events.assert_not_dispatched::<laravel_events::AttemptingLogin>();
     events.assert_not_dispatched::<laravel_events::LoginFailed<Member>>();
+}
+
+#[laravel::test(app = create)]
+async fn failures_on_the_applications_login_page_lock_the_panels(app: Application) {
+    for _ in 0..5 {
+        app.post("/login")
+            .with_ip([10, 0, 8, 1])
+            .json(json!({ "username": "ada", "password": "wrong" }))
+            .await;
+    }
+    let events = event::fake();
+    let throttled = login(&app, "ada", "password").with_ip([10, 0, 8, 1]).await;
+    throttled.assert_unprocessable();
+    assert!(
+        throttled.json()["errors"]["username"][0]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Too many login attempts."))
+    );
+    events.assert_dispatched_times::<Lockout>(1);
+    events.assert_dispatched_times::<laravel_events::LoginThrottled>(1);
+    events.assert_not_dispatched::<LoginFailed>();
 }
 
 #[laravel::test(app = create)]
@@ -583,6 +810,39 @@ async fn a_social_login_dispatches_laravels_events_once_each(app: Application) {
     assert_eq!(blocked[0].login, "github:1");
 }
 
+#[laravel::test(app = create)]
+async fn the_logins_of_one_network_share_its_limit_and_the_trail_keeps_each_address(app: Application) {
+    let events = event::fake();
+    let ip = |network: u16, host: u16| [0x2001, 0xdb8, 0, network, 0, 0, 0, host];
+    let callback = async |id: &str, ip: [u16; 8]| {
+        let _social = social::fake().with(social::Provider::GITHUB, social::User::fake(id));
+        app.get("/admin/auth/github/callback").with_ip(ip).await
+    };
+    for host in 1..=5 {
+        callback(&format!("9{host}"), ip(1, host))
+            .await
+            .assert_redirect_to("/admin/login");
+    }
+    events.assert_not_dispatched::<laravel_events::LoginThrottled>();
+
+    callback("1", ip(1, 6)).await.assert_redirect_to("/admin/login");
+    let refused = login(&app, "ada", "password").with_ip(ip(1, 7)).await;
+    assert!(is_throttled(&refused, "username"), "{}", refused.text());
+    events.assert_dispatched_times::<laravel_events::LoginThrottled>(2);
+
+    callback("1", ip(2, 1)).await.assert_redirect_to("/admin");
+    login(&app, "ada", "password")
+        .with_ip(ip(2, 2))
+        .await
+        .assert_redirect_to("/admin");
+    let addresses: Vec<_> = events
+        .dispatched::<LoggedIn>()
+        .into_iter()
+        .map(|login| login.ip.clone())
+        .collect();
+    assert_eq!(addresses, ["2001:db8:0:2::1", "2001:db8:0:2::2"]);
+}
+
 async fn log_out_other_devices(app: &Application, login: &TestResponse) -> TestResponse {
     app.post("/admin/user-menu/actions/log-out-other-devices")
         .with_cookies_from(login)
@@ -617,6 +877,46 @@ async fn a_recent_login_confirms_its_a_member_without_a_password_alone(app: Appl
             .await
             .assert_invalid(&["password"]);
     }
+}
+
+#[laravel::test(app = create)]
+async fn an_action_takes_the_current_password_alone(app: Application) {
+    app.freeze_time();
+    let ada = login(&app, "ada", "password").await;
+    let leave = |password: &str| {
+        app.post("/admin/user-menu/actions/leave-team")
+            .with_cookies_from(&ada)
+            .json(json!({ "password": password }))
+    };
+
+    leave("password").await.assert_redirect();
+    for _ in 0..4 {
+        leave("wrong").await.assert_invalid(&["password"]);
+    }
+    leave("password").await.assert_status(429);
+    app.travel(1.minutes());
+    leave("password").await.assert_redirect();
+}
+
+#[laravel::test(app = create)]
+async fn a_downloads_link_neither_asks_for_the_current_password_again_nor_holds_it(app: Application) {
+    app.freeze_time();
+    let ada = login(&app, "ada", "password").await;
+    let download = |password: &str| {
+        app.post("/admin/payslips/actions/download-payslip")
+            .with_cookies_from(&ada)
+            .json(json!({ "password": password }))
+    };
+
+    for _ in 0..4 {
+        download("wrong").await.assert_invalid(&["password"]);
+    }
+    let linked = download("password").await;
+    linked.assert_redirect();
+    let link = linked.header("location").expect("the file's link").to_owned();
+    let file = app.get(&link).with_cookies_from(&ada).await;
+    file.assert_ok();
+    assert_eq!(file.text(), "June, for []");
 }
 
 /// The value of the cookie that remembers ada on the site, for a browser whose session ended.
@@ -689,6 +989,127 @@ async fn the_panels_remember_cookie_lasts_as_long_as_the_application_says(app: A
     assert!(cookie.contains("Max-Age=2592000"), "{cookie}");
 }
 
+fn with_an_idle_timeout() -> Application {
+    configure(admin().idle_timeout(15.minutes())).create()
+}
+
+#[laravel::test(app = with_an_idle_timeout)]
+async fn an_idle_login_ends_once_and_the_login_page_says_why(app: Application) {
+    app.freeze_time();
+    let events = event::fake();
+    let logged_in = login(&app, "ada", "password").await;
+    logged_in.assert_redirect_to("/admin");
+    app.travel(15.minutes());
+
+    // What the page sends by itself, and a link that the pointer passes, leave the end to a visit.
+    let asked = app
+        .get("/admin/idle")
+        .with_cookies_from(&logged_in)
+        .header("accept", "application/json")
+        .await;
+    let prefetched = app
+        .get("/admin")
+        .with_cookies_from(&logged_in)
+        .header("purpose", "prefetch")
+        .await;
+    for response in [&asked, &prefetched] {
+        response
+            .assert_status(401)
+            .assert_exact_json(json!({ "message": "Unauthenticated.", "reason": "idle" }));
+    }
+    events.assert_not_dispatched::<LoggedOutForInactivity>();
+
+    let left = app.get("/admin").with_cookies_from(&logged_in).await;
+    left.assert_redirect_to("/admin/login").assert_guest();
+    app.get("/admin")
+        .with_cookies_from(&left)
+        .await
+        .assert_redirect_to("/admin/login");
+    let ended = events.dispatched::<LoggedOutForInactivity>();
+    assert_eq!(ended.len(), 1);
+    assert_eq!((ended[0].panel.as_str(), &ended[0].actor), ("/admin", &json!(1)));
+
+    let page = app.get("/admin/login").with_cookies_from(&left).await;
+    page.assert_see_html("for 15 minutes.</p>")
+        .assert_dont_see_html(r#"name="remember""#)
+        .assert_halogen()
+        .equals("idleTimeout", 900);
+}
+
+#[laravel::test(app = with_an_idle_timeout)]
+async fn a_panel_with_an_idle_timeout_remembers_no_login_and_refuses_a_remembered_one(app: Application) {
+    let logged_in = app
+        .post("/admin/login")
+        .json(json!({ "username": "ada", "password": "password", "remember": true }))
+        .await;
+    logged_in.assert_redirect_to("/admin");
+    assert_eq!(logged_in.cookie("remember_web"), None);
+
+    let (_, cookie) = remember(&app, "ada").await;
+    let refused = app.get("/admin").cookie("remember_web", &cookie).await;
+    refused.assert_redirect_to("/admin/login").assert_guest();
+    app.get("/admin/login")
+        .with_cookies_from(&refused)
+        .await
+        .assert_halogen()
+        .missing("idleTimeout");
+    app.get("/site/login")
+        .await
+        .assert_see_html(r#"<input name="remember" type="checkbox" value="1">"#);
+}
+
+#[laravel::test(app = with_an_idle_timeout)]
+async fn an_idle_timeout_counts_from_a_login_that_the_application_records(app: Application) {
+    app.freeze_time();
+    let unrecorded = app
+        .post("/login")
+        .json(json!({ "username": "ada", "password": "password" }))
+        .await;
+    app.get("/admin")
+        .with_cookies_from(&unrecorded)
+        .await
+        .assert_redirect_to("/admin/login");
+
+    let recorded = app.get("/sso/callback").await;
+    for _ in 0..2 {
+        app.travel(14.minutes());
+        app.get("/admin").with_cookies_from(&recorded).await.assert_ok();
+    }
+    app.travel(15.minutes());
+    app.get("/admin")
+        .with_cookies_from(&recorded)
+        .await
+        .assert_redirect_to("/admin/login");
+}
+
+#[laravel::test(app = with_an_idle_timeout)]
+async fn a_member_whom_a_test_acts_as_is_never_idle(app: Application) {
+    let ada = Member::new(1, "ada");
+    let page = app.get("/admin").acting_as(&ada).await;
+    app.travel(20.minutes());
+    app.get("/admin")
+        .acting_as(&ada)
+        .with_cookies_from(&page)
+        .await
+        .assert_ok();
+
+    // Nor over the session of another, whose time stays their own.
+    let sam = app.get("/sso/callback").await;
+    app.travel(10.minutes());
+    app.get("/admin")
+        .acting_as(&ada)
+        .with_cookies_from(&sam)
+        .await
+        .assert_ok();
+    app.get("/admin").with_cookies_from(&sam).await.assert_ok();
+}
+
+#[laravel::test(app = create)]
+#[should_panic(expected = "the session ends after 120 minutes, before its `idle_timeout`")]
+async fn an_idle_timeout_past_the_end_of_the_session_fails_the_boot(_app: Application) {
+    assert_panel_boots(&admin().idle_timeout(3.hours()));
+}
+
 #[laravel::test(app = with_github)]
 async fn each_panel_names_its_own_callback_for_a_provider_they_share(app: Application) {
     for panel in ["admin", "site"] {
@@ -698,4 +1119,228 @@ async fn each_panel_names_its_own_callback_for_a_provider_they_share(app: Applic
         assert!(location.contains(&callback), "{location}");
         assert!(location.contains("client_id=the-client"), "{location}");
     }
+}
+
+#[laravel::test(app = create)]
+async fn a_member_with_laravels_second_factor_logs_in_once_the_application_has_their_code(app: Application) {
+    let events = event::fake();
+    let social = async || {
+        let _social = social::fake().with(social::Provider::GITHUB, social::User::fake("4"));
+        app.get("/admin/auth/github/callback").await
+    };
+    let sign_up = json!({
+        "name": "Mia",
+        "username": "mia",
+        "password": "a-new-password",
+        "password_confirmation": "a-new-password",
+    });
+    for response in [
+        app.post("/admin/login")
+            .form(json!({ "username": "mia", "password": "password" }))
+            .await,
+        social().await,
+        app.post("/admin/register").form(sign_up).await,
+    ] {
+        response.assert_redirect_to("/two-factor-challenge");
+        events.assert_not_dispatched::<laravel_events::LoggedIn<Member>>();
+        events.assert_not_dispatched::<LoggedIn>();
+        app.get("/admin")
+            .with_cookies_from(&response)
+            .await
+            .assert_redirect_to("/admin/login");
+    }
+
+    let asked = app
+        .post("/admin/login")
+        .form(json!({ "username": "mia", "password": "password" }))
+        .await;
+    let code = mia().two_factor.expect("credentials").current_code();
+    let passed = app
+        .post("/two-factor-challenge")
+        .with_cookies_from(&asked)
+        .json(json!({ "code": code }))
+        .await;
+    passed.assert_redirect_to("/admin");
+    app.get("/admin").with_cookies_from(&passed).await.assert_ok();
+}
+
+#[laravel::test(app = create)]
+async fn an_inertia_login_loads_the_applications_challenge_page_whole(app: Application) {
+    let response = app
+        .post("/admin/login")
+        .header("x-inertia", "true")
+        .form(json!({ "username": "mia", "password": "password" }))
+        .await;
+    assert_eq!(response.status(), 409);
+    assert!(
+        response
+            .header("x-inertia-location")
+            .is_some_and(|url| url.ends_with("/two-factor-challenge"))
+    );
+}
+
+/// Those who log in with GitHub alone, and a profile.
+fn passwordless() -> Application {
+    configure(
+        Panel::new(Member::is_staff)
+            .renderer::<Fixture>()
+            .timebox(1.millisecond())
+            .password_confirmation(15.minutes())
+            .user_menu_items([MenuItem::action::<LogOutOtherDevices>()])
+            .profile::<Account>()
+            .social_login([Provider::github()])
+            .without_password_login(),
+    )
+    .with_envs([("GITHUB_CLIENT_ID", "the-client"), ("GITHUB_CLIENT_SECRET", "a-secret")])
+    .create()
+}
+
+#[derive(Input, Serialize, Deserialize)]
+struct Contact {
+    email: String,
+    #[serde(default, skip_serializing)]
+    current_password: Option<String>,
+}
+
+struct Account;
+
+impl PanelPage for Account {
+    type User = Member;
+    const SLUG: &'static str = "profile";
+
+    fn title() -> Label {
+        "Profile".into()
+    }
+}
+
+impl Page for Account {
+    type Data = Contact;
+
+    const HAS_SUBMIT: bool = true;
+
+    async fn authorize(_member: &Member) -> laravel::Result<Access> {
+        Ok(Access::allow())
+    }
+
+    fn components(form: Form<Contact>) -> Form<Contact> {
+        form.components((
+            TextInput::new(Contact::email).required(),
+            TextInput::new(Contact::current_password)
+                .password()
+                .current_password()
+                .required_when(field(Contact::email).eq("ada@example.com").not()),
+        ))
+    }
+
+    async fn mount(member: &Member) -> laravel::Result<Option<Contact>> {
+        Ok(Some(Contact {
+            email: member.email.clone(),
+            current_password: None,
+        }))
+    }
+
+    async fn submit(_member: &Member, contact: Contact) -> laravel::Result<ActionResult> {
+        assert_eq!(contact.current_password, None);
+        Ok(ActionResult::none())
+    }
+}
+
+async fn by_github(app: &Application, id: &str) -> TestResponse {
+    let _social = social::fake().with(social::Provider::GITHUB, social::User::fake(id));
+    app.get("/admin/auth/github/callback").await
+}
+
+#[laravel::test(app = passwordless)]
+async fn a_panel_without_a_password_login_takes_no_password(app: Application) {
+    app.get("/admin/login")
+        .await
+        .assert_halogen()
+        .missing("form")
+        .missing("url")
+        .equals("socialProviders.0.name", "github");
+    // A guest's JSON gets the `401` of a page whose session ended at each address that guests have no route for.
+    let refused = login(&app, "ada", "password").await;
+    refused.assert_status(401);
+    let nowhere = app.post("/admin/nowhere").json(json!({})).await;
+    assert_eq!((nowhere.status(), nowhere.text()), (refused.status(), refused.text()));
+    app.get("/admin")
+        .with_cookies_from(&refused)
+        .await
+        .assert_redirect_to("/admin/login");
+
+    let logged_in = by_github(&app, "1").await;
+    logged_in.assert_redirect_to("/admin");
+    app.get("/admin/profile")
+        .with_cookies_from(&logged_in)
+        .await
+        .assert_halogen()
+        .equals("withoutPasswordLogin", true)
+        .missing("devices");
+    let unrouted = login(&app, "ada", "password").with_cookies_from(&logged_in).await;
+    assert!(
+        [404, 405].contains(&unrouted.status().as_u16()),
+        "{}",
+        unrouted.status()
+    );
+    let changed = app
+        .put("/admin/password")
+        .with_cookies_from(&logged_in)
+        .json(json!({
+            "current_password": "password",
+            "password": "another-password",
+            "password_confirmation": "another-password",
+        }))
+        .await;
+    assert!([404, 405].contains(&changed.status().as_u16()), "{}", changed.status());
+}
+
+#[laravel::test(app = passwordless)]
+async fn a_panel_without_a_password_login_confirms_what_a_form_asks_the_password_for(app: Application) {
+    app.freeze_time();
+    let logged_in = by_github(&app, "1").await;
+    let page = app.get("/admin/profile").with_cookies_from(&logged_in).await;
+    assert!(!page.text().contains("current_password"));
+    let save = |input: serde_json::Value| app.patch("/admin/profile").with_cookies_from(&logged_in).json(input);
+    save(json!({ "email": "new@example.com" })).await.assert_redirect();
+
+    app.travel(15.minutes());
+    for input in [
+        json!({ "email": "new@example.com" }),
+        json!({ "email": "new@example.com", "current_password": "" }),
+        json!({ "email": "new@example.com", "current_password": "password" }),
+    ] {
+        save(input).await.assert_status(423);
+    }
+    save(json!({ "email": "ada@example.com" })).await.assert_redirect();
+    save(json!({ "email": "new@example.com" }))
+        .header("precognition", "true")
+        .await
+        .assert_status(204);
+    save(json!({ "email": "new@example.com" }))
+        .header("x-inertia", "true")
+        .await
+        .assert_redirect_to("/admin/confirm-password");
+}
+
+#[laravel::test(app = passwordless)]
+async fn a_panel_without_a_password_login_confirms_by_another(app: Application) {
+    app.freeze_time();
+    // ada has a password, which the panel ignores.
+    let logged_in = by_github(&app, "1").await;
+    log_out_other_devices(&app, &logged_in).await.assert_redirect();
+    app.travel(15.minutes());
+    log_out_other_devices(&app, &logged_in).await.assert_status(423);
+    app.get("/admin/confirm-password")
+        .with_cookies_from(&logged_in)
+        .await
+        .assert_halogen()
+        .equals("hasPassword", false);
+    for password in ["password", ""] {
+        app.post("/admin/confirm-password")
+            .with_cookies_from(&logged_in)
+            .json(json!({ "password": password }))
+            .await
+            .assert_invalid(&["password"]);
+    }
+    log_out_other_devices(&app, &logged_in).await.assert_status(423);
 }

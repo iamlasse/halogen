@@ -11,6 +11,8 @@ import (
 
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
+	"halogenhq.dev/halogen/internal/callsite"
+	"halogenhq.dev/halogen/internal/optional"
 	"halogenhq.dev/halogen/internal/users"
 	"halogenhq.dev/halogen/navigation"
 	"halogenhq.dev/halogen/schema"
@@ -41,7 +43,7 @@ func (p *Panel[U]) NavigationFunc(build func(user *U) *navigation.Builder) *Pane
 				return nil
 			}
 
-			return &builtNavigation{groups: builder.Groups(), items: builder.BindItems()}
+			return &builtNavigation{groups: builder.BindGroups(), items: builder.BindItems()}
 		}
 	}
 
@@ -49,7 +51,7 @@ func (p *Panel[U]) NavigationFunc(build func(user *U) *navigation.Builder) *Pane
 }
 
 type builtNavigation struct {
-	groups []*navigation.Group
+	groups []*bind.NavigationGroup
 	items  iter.Seq2[i18n.Label, *bind.NavigationItem]
 }
 
@@ -79,7 +81,7 @@ func (s *panelShell) targets(base string, resources []*resource, sidebar func(*s
 		return c != nil
 	}
 	for _, resource := range resources {
-		if clusterOf(resource) != nil || resource.isNested() {
+		if clusterOf(resource) != nil || resource.isNested() || !resource.hasPages() {
 			continue
 		}
 		place := resource.navigationPlace()
@@ -148,7 +150,7 @@ func (s *panelShell) targets(base string, resources []*resource, sidebar func(*s
 	return targets
 }
 
-func (s *panelShell) entries(ctx context.Context, user auth.Authenticatable, targets []navigationTarget) ([]navigationEntry, []*navigation.Group, error) {
+func (s *panelShell) entries(ctx context.Context, user auth.Authenticatable, targets []navigationTarget) ([]navigationEntry, []*bind.NavigationGroup, error) {
 	var entries []navigationEntry
 	add := func(entry navigationEntry, ok bool, err error) error {
 		if ok {
@@ -195,6 +197,28 @@ func (s *panelShell) entries(ctx context.Context, user auth.Authenticatable, tar
 	return entries, s.groups, nil
 }
 
+// hasPlace tells whether the menu that the panel builds itself has a place for
+// resource, for a user whom its policy lets in. A menu of the host's has the
+// places that the host chose.
+func (s *panelShell) hasPlace(ctx context.Context, resource *resource) (bool, error) {
+	if s.build != nil || optional.Value(s.brand.WithoutNavigation) || resource.isNested() || !resource.hasPages() {
+		return false, nil
+	}
+	registered := !resource.navigationPlace().Without
+	var target any = resource
+	if c := clusterOf(resource); c != nil {
+		if !registered {
+			return false, nil
+		}
+		target = c
+	}
+	if own := s.ownItem(target); own != nil {
+		return own.IsVisible(ctx)
+	}
+
+	return registered, nil
+}
+
 func (s *panelShell) itemEntry(ctx context.Context, targets []navigationTarget, item *bind.NavigationItem) (navigationEntry, bool, error) {
 	if err := s.itemProblem(item); err != nil {
 		return navigationEntry{}, false, err
@@ -230,7 +254,7 @@ func (s *panelShell) itemEntry(ctx context.Context, targets []navigationTarget, 
 
 func (s *panelShell) itemProblem(item *bind.NavigationItem) error {
 	if err := item.Problem(); err != nil {
-		return fmt.Errorf("halogen: %w", err)
+		return item.Site.At(callsite.Within("halogen", err))
 	}
 
 	if err := item.Users.Check(s.user); err != nil {
@@ -239,7 +263,7 @@ func (s *panelShell) itemProblem(item *bind.NavigationItem) error {
 			name = "navigation item of " + targetName(item.Target)
 		}
 
-		return fmt.Errorf("halogen: the %s panel's %s %w", s.panel, name, err)
+		return item.Site.At(fmt.Errorf("halogen: the %s panel's %s %w", s.panel, name, err))
 	}
 
 	return nil
@@ -273,17 +297,17 @@ func (s *panelShell) itemProblems(targets []navigationTarget) []error {
 			found := slices.IndexFunc(targets, func(known navigationTarget) bool { return sameTarget(known.value, target) })
 			if found < 0 {
 				if c := clusterOf(target); c != nil {
-					problems = append(problems, fmt.Errorf("halogen: a navigation item names %s, which joins the cluster %q and shows in its sub-navigation: name the cluster with navigation.NewClusterItem", targetName(item.Target), c.title))
+					problems = append(problems, item.Site.At(fmt.Errorf("halogen: a navigation item names %s, which joins the cluster %q and shows in its sub-navigation: name the cluster with navigation.NewClusterItem", targetName(item.Target), c.title)))
 					continue
 				}
-				problems = append(problems, fmt.Errorf("halogen: a navigation item names %s, which the panel doesn't register: add it to the panel", targetName(item.Target)))
+				problems = append(problems, item.Site.At(fmt.Errorf("halogen: a navigation item names %s, which the panel doesn't register: add it to the panel", targetName(item.Target))))
 				continue
 			}
 			if slices.ContainsFunc(s.items[:index], func(other *bind.NavigationItem) bool { return sameTarget(engineOf(other.Target), target) }) {
-				problems = append(problems, fmt.Errorf("halogen: two navigation items name %s: keep one", targets[found].name))
+				problems = append(problems, item.Site.At(fmt.Errorf("halogen: two navigation items name %s: keep one", targets[found].name)))
 			}
 			what = targets[found].name + "'s item"
-			if group.Key() == "" {
+			if group.English() == "" {
 				group = targets[found].group
 			}
 		}
@@ -297,7 +321,7 @@ func (s *panelShell) itemProblems(targets []navigationTarget) []error {
 			continue
 		}
 		group := target.group
-		if own != nil && own.Group.Key() != "" {
+		if own != nil && own.Group.English() != "" {
 			group = own.Group
 		}
 		children = append(children, child{target.name + "'s item", target.value, group, target.parent})
@@ -320,7 +344,7 @@ func (s *panelShell) itemProblems(targets []navigationTarget) []error {
 		parent := targets[index]
 		group, grandparent := parent.group, parent.parent
 		if own := s.ownItem(parent.value); own != nil {
-			if own.Group.Key() != "" {
+			if own.Group.English() != "" {
 				group = own.Group
 			}
 			if parent := engineOf(own.Parent); parent != nil {
@@ -328,7 +352,7 @@ func (s *panelShell) itemProblems(targets []navigationTarget) []error {
 			}
 		}
 		switch {
-		case !group.Equal(child.group):
+		case group.English() != child.group.English():
 			problems = append(problems, fmt.Errorf("halogen: %s is under %s's, which is in another group: give both one NavigationGroup", child.what, parent.name))
 		case grandparent != nil:
 			problems = append(problems, fmt.Errorf("halogen: %s is under %s's, which is itself under another: nest one level deep", child.what, parent.name))

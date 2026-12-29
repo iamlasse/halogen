@@ -2,28 +2,63 @@ pub(super) mod checkbox_column;
 pub(super) mod color_column;
 pub(super) mod icon_column;
 pub(crate) mod image_column;
+pub(super) mod progress_column;
 pub(crate) mod select_column;
+pub(super) mod sparkline_column;
 pub(crate) mod text_column;
 pub(super) mod text_input_column;
 pub(super) mod toggle_column;
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::form::{Field, Read, RelatedValue};
 use crate::resource::{BoxFuture, ErasedRecord, RecordFn};
 use crate::schema::{self, CellState, Color, Icon, Operation};
+use crate::url::is_safe_url;
 
 // Reads a page's values of a column at once, in the order of its records.
 pub(crate) type Loader = Box<dyn Fn(&[ErasedRecord<'_>]) -> BoxFuture<'static, Vec<Value>> + Send + Sync>;
 
-// The future outlives the page's borrowed records, so it loads from clones of them.
-pub(crate) fn related_loader<M, R>(value: R) -> Loader
+// `load` takes the keys that `key` gives the records and answers a map from each to its value.
+pub(crate) fn keyed_loader<M, K, V, F, L, Fut>(key: F, load: L) -> Loader
+where
+    M: 'static,
+    V: Serialize + Send + 'static,
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    F: Fn(&M) -> K + Send + Sync + 'static,
+    L: Fn(Vec<K>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<HashMap<K, V>>> + Send + 'static,
+{
+    Box::new(move |records: &[ErasedRecord<'_>]| {
+        let keys: Vec<K> = records.iter().map(|record| key(record.typed())).collect();
+        let loading = load(keys.clone());
+        Box::pin(async move {
+            let values = loading.await?;
+            Ok(keys
+                .iter()
+                .map(|key| {
+                    values
+                        .get(key)
+                        .map_or(Value::Null, |value| serde_json::to_value(value).unwrap_or(Value::Null))
+                })
+                .collect())
+        })
+    })
+}
+
+// The future outlives the page's borrowed records, so it loads from clones of them. A cell gets what `shown` makes of a
+// record's value.
+pub(crate) fn related_loader<M, R, S>(value: R, shown: fn(R::Value) -> S) -> Loader
 where
     M: Any + Clone + Send + Sync,
     R: RelatedValue<M>,
+    S: Serialize + 'static,
 {
     let value = Arc::new(value);
     Box::new(move |records: &[ErasedRecord<'_>]| {
@@ -31,10 +66,10 @@ where
         let value = Arc::clone(&value);
         Box::pin(async move {
             let records: Vec<&M> = records.iter().collect();
-            let values = value.load(&records, &Read::current()).await?;
+            let values = value.load(&records, &Read::current().await).await?;
             Ok(values
                 .into_iter()
-                .map(|value| serde_json::to_value(value).unwrap_or(Value::Null))
+                .map(|value| serde_json::to_value(shown(value)).unwrap_or(Value::Null))
                 .collect())
         })
     })
@@ -44,6 +79,40 @@ const EDITABLE: [&str; 4] = ["ToggleColumn", "CheckboxColumn", "SelectColumn", "
 
 // A cell writes the record through the form's field of its column's name.
 pub(crate) fn editable_problems(name: &str, table: &schema::Table, fields: &[&Field]) -> Vec<String> {
+    let board = table.board.iter().filter_map(|board| {
+        let field = fields
+            .iter()
+            .find(|field| field.name() == board.column && field.is_writable_on(Operation::Edit));
+        match field {
+            Some(field) if !board.columns.is_empty() || field.relationship().is_some() => None,
+            Some(_) => Some(format!(
+                "{name}'s board moves records by the related record of `{}`, so the form's field of its name must be a \
+                 `Select::relationship` over the same column",
+                board.column,
+            )),
+            None => Some(format!(
+                "{name}'s board writes `{}` through the form's field of its name, which the form must have and its \
+                 edit page write",
+                board.column,
+            )),
+        }
+    });
+    let calendar = table
+        .calendar
+        .iter()
+        .filter(|calendar| !calendar.without_moves)
+        .flat_map(|calendar| std::iter::once(&calendar.start).chain(&calendar.end))
+        .filter(|column| {
+            !fields
+                .iter()
+                .any(|field| field.name() == **column && field.is_writable_on(Operation::Edit))
+        })
+        .map(|column| {
+            format!(
+                "{name}'s calendar writes `{column}` through the form's field of its name, which the form must have \
+                 and its edit page write: add the field, or keep the records at their time with `without_moves()`"
+            )
+        });
     table
         .columns
         .iter()
@@ -68,6 +137,8 @@ pub(crate) fn editable_problems(name: &str, table: &schema::Table, fields: &[&Fi
                 Some(_) => None,
             }
         })
+        .chain(board)
+        .chain(calendar)
         .collect()
 }
 
@@ -110,6 +181,7 @@ pub(super) use editable;
 pub(crate) struct CellStates {
     pub(crate) tooltip: Option<RecordFn<Option<String>>>,
     pub(crate) color: Option<RecordFn<Option<Color>>>,
+    pub(crate) currency: Option<RecordFn<Option<String>>>,
     pub(crate) icon: Option<RecordFn<Option<Icon>>>,
     pub(crate) description: Option<RecordFn<Option<String>>>,
     pub(crate) url: Option<RecordFn<Option<String>>>,
@@ -120,12 +192,21 @@ impl CellStates {
         let state = CellState {
             tooltip: self.tooltip.as_ref().and_then(|cell| cell.call(record)),
             color: self.color.as_ref().and_then(|cell| cell.call(record)),
+            currency: self.currency_of(record),
             icon: self.icon.as_ref().and_then(|cell| cell.call(record)),
             description: self.description.as_ref().and_then(|cell| cell.call(record)),
-            url: self.url.as_ref().and_then(|cell| cell.call(record)),
+            url: self
+                .url
+                .as_ref()
+                .and_then(|cell| cell.call(record))
+                .filter(|url| is_safe_url(url)),
             ..CellState::default()
         };
         (!state.is_empty()).then_some(state)
+    }
+
+    pub(crate) fn currency_of(&self, record: &ErasedRecord<'_>) -> Option<String> {
+        self.currency.as_ref().and_then(|cell| cell.call(record))
     }
 
     pub(crate) fn has_icons(&self) -> bool {

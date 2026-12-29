@@ -2,7 +2,7 @@
 import { AlertDialogClose as AlertDialogClosePrimitive } from '@ui-sdk/vue/alert-dialog';
 import type { VariantProps } from 'class-variance-authority';
 import type { HTMLAttributes } from 'vue';
-import Button, { type buttonVariants } from '@/components/ui/button.vue';
+import { Button, type buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 
 type ButtonVariants = VariantProps<typeof buttonVariants>;

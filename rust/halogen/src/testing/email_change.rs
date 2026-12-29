@@ -3,7 +3,7 @@ use laravel::mail::{Address, MailFake};
 use crate::mail::{EmailChangeNotice, EmailChangeVerification};
 
 /// Reads the links of a panel's email change verification from `mail::fake()`, which records the
-/// emails that [`request_email_change`](crate::auth::request_email_change) queues: the link to the new
+/// emails that [`request_email_change`](crate::accounts::request_email_change) queues: the link to the new
 /// address, and the notice's link to the old one. The change's
 /// [`EmailChangeRequested`](crate::events::EmailChangeRequested),
 /// [`EmailChanged`](crate::events::EmailChanged) and
@@ -18,7 +18,7 @@ use crate::mail::{EmailChangeNotice, EmailChangeVerification};
 /// assert_security_event::<EmailChanged>(&events, |event| event.actor == ann.id);
 /// app.get(mail.email_change_revert_url(&ann)).await.assert_redirect();
 /// ```
-pub trait ReadsEmailChangeLinks {
+pub trait ReadsEmailChangeLinks: super::sealed::Sealed {
     /// The last link queued to the new address `email`, which makes it the user's.
     ///
     /// # Panics

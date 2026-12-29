@@ -1,11 +1,12 @@
 //! The hooks of a resource over a record store, which The Forge's Media library has no use for: the actions of its
-//! page headers, its widgets, badge, headings and titles, the pages under a record, what runs around the store's writes and
-//! where they lead, a registration in the application's own structure, which a plugin's placement in a cluster files
-//! there without its group, and a resource in its list's modals. The store is a help desk's, in memory.
+//! page headers, its widgets, badge, headings and titles, the pages under a record, what runs around the store's writes,
+//! what their events carry and where they lead, a registration in the application's own structure, which a plugin's
+//! placement in a cluster files there without its group, and a resource in its list's modals, whose edit action may
+//! write in place of the store. The store is a help desk's, in memory.
 
 use std::sync::Mutex;
 
-use halogen::action::{Actions, DeleteAction, ResourceAction};
+use halogen::action::{Actions, DeleteAction, EditAction, ResourceAction};
 use halogen::ai::{AiAccess, Mcp, Scope, Tool};
 use halogen::api::{Api, ApiAccess};
 use halogen::cluster::ClusterInfo;
@@ -16,8 +17,8 @@ use halogen::i18n::Label;
 use halogen::macro_support::ResourceCapabilities;
 use halogen::store::{Capability, RecordStore, Stored};
 use halogen::table::{SourcePage, SourceQuery, Table, TableSource, TextColumn};
-use halogen::testing::assert_panel_boots;
 use halogen::testing::prelude::*;
+use halogen::testing::{assert_panel_boots, assert_write_event};
 use halogen::widgets::{Context, Stat, StatsOverviewWidget, Widget, Widgets};
 use halogen::{
     Action, ActionDefinition, ActionResult, Badge, Cluster, Icon, Notification, Panel, Placement, RecordLessPage,
@@ -27,7 +28,7 @@ use laravel::auth::Access;
 use laravel::event::Event;
 use laravel::testing::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub mod support;
 
@@ -77,10 +78,8 @@ impl TableSource<User> for Desk {
 
     async fn records(&self, _query: &SourceQuery, _user: &User) -> laravel::Result<SourcePage<Ticket>> {
         let rows = self.tickets.lock().unwrap().clone();
-        Ok(SourcePage {
-            total: Some(rows.len() as u64),
-            rows,
-        })
+        let total = rows.len() as u64;
+        Ok(SourcePage::new(rows).total(total))
     }
 }
 
@@ -451,11 +450,42 @@ impl halogen::StoreHooks for QuickTicketResource {
     }
 }
 
+/// The tickets in the modals of their list, whose edit action files a ticket under its new subject itself.
+#[halogen::resource(store = Desk, policy = TicketPolicy, user = User, slug = "retitled-tickets", simple, without_view_page)]
+impl halogen::StoreHooks for RetitledTicketResource {
+    fn form(form: Form<Ticket>) -> Form<Ticket> {
+        form.components((TextInput::new(Ticket::subject).required(),))
+    }
+
+    fn table(table: Table<Ticket>) -> Table<Ticket> {
+        table.columns((TextColumn::new(Ticket::reference),))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<EditAction>(EditAction::save_with(retitle))
+    }
+}
+
+/// Files `ticket` under the subject of `data`, as retitled, in place of the store's update.
+async fn retitle(ticket: Ticket, data: FormData<Ticket>, _input: &(), _user: &User) -> laravel::Result<Ticket> {
+    let desk = laravel::resolve::<Desk>().await?;
+    let subject = format!("{TAG}retitled: {}", data.get(Ticket::subject).unwrap_or_default());
+    let mut tickets = desk.tickets.lock().unwrap();
+    let filed = tickets
+        .iter_mut()
+        .find(|filed| filed.reference == ticket.reference)
+        .ok_or_else(|| laravel::abort(404))?;
+    filed.subject = subject;
+    Ok(filed.clone())
+}
+
 /// Closes a ticket, which only its row or its pages can.
 #[derive(Action)]
 pub struct Close;
 
-impl Action<MisplacedTicketResource> for Close {
+impl Action for Close {
+    type Model = Ticket;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Ticket, ()>) -> ActionDefinition<Ticket, ()> {
@@ -486,11 +516,33 @@ impl halogen::StoreHooks for MisplacedTicketResource {
     }
 }
 
+/// The tickets whose edit action takes an extra input, which no store's form has.
+#[halogen::resource(store = Desk, policy = TicketPolicy, user = User, slug = "misread-tickets", simple, without_view_page)]
+impl halogen::StoreHooks for MisreadTicketResource {
+    fn form(form: Form<Ticket>) -> Form<Ticket> {
+        form.components((TextInput::new(Ticket::subject).required(),))
+    }
+
+    fn table(table: Table<Ticket>) -> Table<Ticket> {
+        table.columns((TextColumn::new(Ticket::reference),))
+    }
+
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add_with::<EditAction>(EditAction::save_with(misread))
+    }
+}
+
+async fn misread(ticket: Ticket, _data: FormData<Ticket>, _input: &String, _user: &User) -> laravel::Result<Ticket> {
+    Ok(ticket)
+}
+
 /// Opens a closed ticket again, as the reader saw it.
 #[derive(Action)]
 pub struct Reopen;
 
-impl Action<ClosedTicketResource> for Reopen {
+impl Action for Reopen {
+    type Model = Ticket;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<Ticket, ()>) -> ActionDefinition<Ticket, ()> {
@@ -561,6 +613,29 @@ impl halogen::StoreHooks for ClosedTicketResource {
     }
 }
 
+/// The tickets in a form that checks the version of each save.
+#[halogen::resource(store = Desk, policy = TicketPolicy, user = User, slug = "audited-tickets")]
+impl halogen::StoreHooks for AuditedTicketResource {
+    fn form(form: Form<Ticket>) -> Form<Ticket> {
+        form.components((TextInput::new(Ticket::subject).required(),))
+    }
+
+    fn table(table: Table<Ticket>) -> Table<Ticket> {
+        table.columns((TextColumn::new(Ticket::reference),))
+    }
+
+    async fn mutate_before_fill(data: &mut FormData<Ticket>, ticket: &Ticket, _user: &User) -> laravel::Result<()> {
+        let subject = ticket.subject.strip_prefix(TAG).unwrap_or(&ticket.subject);
+        data.insert(Ticket::subject, subject.to_owned());
+        Ok(())
+    }
+
+    async fn mutate_before_save(data: &mut FormData<Ticket>, _ticket: &Ticket, _user: &User) -> laravel::Result<()> {
+        tag(data);
+        Ok(())
+    }
+}
+
 fn ticket(reference: &str, subject: &str, is_closed: bool) -> Ticket {
     Ticket {
         reference: reference.to_owned(),
@@ -575,7 +650,16 @@ fn create() -> Application {
             .renderer::<Fixture>()
             .resource::<TicketResource>()
             .configured_resource(FiledTicketResource::with_configuration(Place::InSupport))
-            .resource::<QuickTicketResource>(),
+            .resource::<QuickTicketResource>()
+            .resource::<RetitledTicketResource>(),
+    )
+}
+
+fn create_audited() -> Application {
+    serving(
+        Panel::new(any_user::<User>)
+            .renderer::<Fixture>()
+            .resource::<AuditedTicketResource>(),
     )
 }
 
@@ -911,6 +995,43 @@ async fn a_simple_resource_writes_in_its_lists_modals(app: Application) {
     );
 }
 
+#[laravel::test(app = create)]
+async fn a_simple_resources_edit_action_writes_in_place_of_the_store(app: Application) {
+    app.halogen()
+        .update::<RetitledTicketResource>("T-1", subject("Found it"))
+        .acting_as(&EDITOR)
+        .from("/admin/retitled-tickets")
+        .await
+        .assert_redirect_to("/admin/retitled-tickets");
+    let desk = app.resolve::<Desk>().await;
+    assert_eq!(
+        desk.ticket("T-1").map(|ticket| ticket.subject).as_deref(),
+        Some("[magazine] retitled: Found it")
+    );
+    assert!(
+        !log(&app).await.contains(&"saved".to_owned()),
+        "the store's update didn't run"
+    );
+}
+
+#[laravel::test(app = create)]
+async fn a_stores_write_event_carries_the_fields_of_its_form(app: Application) {
+    let events = laravel::event::fake();
+    app.halogen()
+        .store::<QuickTicketResource>(subject("A new issue"))
+        .acting_as(&EDITOR)
+        .from("/admin/quick-tickets")
+        .await
+        .assert_redirect_to("/admin/quick-tickets");
+    // The store also gave the ticket its reference and left it open, which no field of the form writes.
+    assert_write_event::<RecordCreated>(&events, |event| {
+        let subject = event.change("subject");
+        event.resource == "quick-tickets"
+            && event.changes.len() == 1
+            && subject.is_some_and(|change| change.old.is_null() && change.new == "A new issue")
+    });
+}
+
 #[test]
 fn a_record_action_in_the_lists_header_fails_the_boot_naming_both() {
     let panel = || Panel::new(any_user::<User>).renderer::<Fixture>();
@@ -923,4 +1044,40 @@ fn a_record_action_in_the_lists_header_fails_the_boot_naming_both() {
         "{report}"
     );
     assert_panel_boots(&panel().resource::<TicketResource>());
+}
+
+#[laravel::test(app = create_audited)]
+async fn a_conflict_holds_the_values_as_the_edit_page_shows_them(app: Application) -> laravel::Result<()> {
+    let save = async |subject: &Value, version: &Value| {
+        app.halogen()
+            .update_raw::<AuditedTicketResource>("T-1", json!({ "subject": subject, "version": version }))
+            .acting_as(&EDITOR)
+            .from("/admin/audited-tickets/T-1/edit")
+            .follow_redirects()
+            .await
+            .assert_halogen()
+    };
+    let conflict = save(&json!("Mine"), &json!("stale")).await;
+    let flash = serde_json::to_value(&conflict.page().flash)?;
+    let theirs = &flash["conflict"]["theirs"];
+    assert_eq!(theirs["subject"], "A missing issue");
+
+    // The form takes their value for a field that the user didn't change, and sends it back.
+    save(&theirs["subject"], &flash["conflict"]["version"]).await;
+    let kept = app.resolve::<Desk>().await.ticket("T-1").expect("the ticket");
+    assert_eq!(kept.subject, format!("{TAG}A missing issue"));
+    Ok(())
+}
+
+#[test]
+fn a_panel_refuses_a_store_whose_edit_action_takes_an_extra_input() {
+    let panel = Panel::new(any_user::<User>).renderer::<Fixture>();
+    let report = boot_report(&panel.resource::<MisreadTicketResource>());
+    assert!(
+        report.contains(
+            "MisreadTicketResource's `EditAction::save_with` takes a `&alloc::string::String`, but a store's form has no \
+             extra input: take a `&()`"
+        ),
+        "{report}"
+    );
 }

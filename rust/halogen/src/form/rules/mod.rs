@@ -8,7 +8,7 @@ mod tests;
 mod validate;
 
 pub use self::check::SchemaError;
-pub(crate) use self::field_rules::{FieldRules, IpVersion};
+pub(crate) use self::field_rules::FieldRules;
 pub(crate) use self::messages::{Wording, key_of, with_attribute, word};
 pub(crate) use self::modifiers::{date_rules, text_rules};
 #[cfg(test)]
@@ -67,7 +67,7 @@ pub enum RuleKind {
     MaxValue,
     /// `multiple_of`.
     MultipleOf,
-    /// `one_of`, and the options of a select or a radio.
+    /// `one_of`, and the options of a select, a radio or an icon picker.
     OneOf,
     /// A multiple select's or a repeater's `min_items`.
     MinItems,
@@ -91,6 +91,8 @@ pub enum RuleKind {
     HexColor,
     /// A color picker's `format` other than hex.
     Color,
+    /// A phone input's check that the value is a number that it takes.
+    Phone,
     /// `confirmed`.
     Confirmed,
     /// `same`.

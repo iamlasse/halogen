@@ -18,7 +18,7 @@
                 "persona": "moderator",
                 "json": { "password": "password" }
             },
-            "response": { "status": 302 }
+            "response": { "status": 201 }
         },
         {
             "request": {
@@ -47,20 +47,24 @@
             "request": {
                 "method": "GET",
                 "path": "/admin/forge/api/comments",
-                "query": { "read": "pending" },
+                "query": { "tab": "pending" },
                 "headers": { "authorization": "Bearer {report}" }
             },
             "response": {
                 "status": 200,
                 "headers": { "cache-control": "private, no-cache" },
-                "json": { "data": "$any", "$etc": true }
+                "json": { "data": "$any", "$etc": true },
+                "php": {
+                    "replace": { "/headers/cache-control": "no-cache, private" },
+                    "note": "Symfony sorts the directives of every Cache-Control."
+                }
             }
         },
         {
             "request": {
                 "method": "GET",
                 "path": "/admin/forge/api/comments",
-                "query": { "read": "archive" },
+                "query": { "tab": "archive" },
                 "headers": { "authorization": "Bearer {report}" }
             },
             "response": {

@@ -22,6 +22,15 @@ export type Translator = (key: MessageKey, replacements?: Replacements) => strin
 // The part of a page's shared props that its `t()` reads.
 type Localized = { panel?: Partial<Pick<SharedProps['panel'], 'locale' | 'catalogUrl'>> };
 
+// What the panel's words, numbers and dates are written in.
+export type Locale = {
+    t: Translator;
+    language: string;
+    timeZone: string;
+    formattingLocale: string;
+    direction: 'ltr' | 'rtl';
+};
+
 // Reads the messages that `loadCatalog` loaded for the page. A plural message takes the form of `count`'s CLDR plural
 // category in the locale, such as `key.one`, or else `key.other`.
 export function translator({ panel }: Localized): Translator {
@@ -40,10 +49,29 @@ export function directionOf(t: Translator): 'ltr' | 'rtl' {
     return t('layout.direction') === 'rtl' ? 'rtl' : 'ltr';
 }
 
+// What the panel's words, numbers and dates are written in on a page of `panel`.
+/** @internal */
+export function localeOf(
+    panel: Pick<SharedProps['panel'], 'locale' | 'catalogUrl' | 'timezone' | 'formattingLocale'>,
+): Locale {
+    const t = translator({ panel });
+    return {
+        t,
+        language: panel.locale,
+        timeZone: panel.timezone,
+        formattingLocale: panel.formattingLocale,
+        direction: directionOf(t),
+    };
+}
+
 // In that language itself, as a language switcher lists it, such as "Tiếng Việt" for `vi`, or the tag where the browser
 // names no such language.
 export function localeName(locale: string): string {
-    const name = new Intl.DisplayNames([locale], { type: 'language' }).of(locale) ?? locale;
+    return capitalized(new Intl.DisplayNames([locale], { type: 'language' }).of(locale) ?? locale, locale);
+}
+
+// `Intl` gives a name as it reads within a sentence, such as the "vietnamien" of French.
+export function capitalized(name: string, locale: string): string {
     return name.charAt(0).toLocaleUpperCase(locale) + name.slice(1);
 }
 

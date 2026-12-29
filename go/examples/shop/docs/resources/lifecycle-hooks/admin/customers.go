@@ -1,12 +1,12 @@
-// Package admin holds the samples of the Go edition's page "Run code around
-// a write" (docs/go/resources/lifecycle-hooks.md) that a panel's package
-// holds.
+// Package admin holds the samples of the page "Lifecycle hooks and writes"
+// (docs/resources/lifecycle-hooks.md) that a panel's package holds.
 package admin
 
 //#region resources/lifecycle-hooks/1
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"go.laravel.com/model"
 	"go.laravel.com/web"
@@ -24,11 +24,14 @@ import (
 func Customers() *halogen.Resource[models.Customer, models.User] {
 	return panels.NewResource[models.Customer]().
 		Policy(halogen.Policy[models.Customer, models.User]{
-			ViewAny: policies.ViewAnyCustomers,
-			Create:  policies.CreateCustomer,
-			Update:  policies.UpdateCustomer,
-			Delete:  policies.DeleteCustomer,
+			ViewAny:     policies.ViewAnyCustomers,
+			Create:      policies.CreateCustomer,
+			Update:      policies.UpdateCustomer,
+			Delete:      policies.DeleteCustomer,
+			Restore:     policies.RestoreCustomer,
+			ForceDelete: policies.ForceDeleteCustomer,
 		}).
+		SoftDeletes(func(c *models.Customer) **time.Time { return &c.DeletedAt }).
 		RecordTitleAttribute(func(c *models.Customer) *string { return &c.Name }).
 		BeforeDelete(keepOpenOrders).
 		Form(func(c *models.Customer) *form.Form {

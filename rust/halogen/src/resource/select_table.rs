@@ -1,5 +1,5 @@
-use super::pages::{applied, offer_related, table_schema, without_actions};
-use super::{IndexRecords, Narrowing, TableQuery};
+use super::pages::{list_query, offer_related, table_schema, without_actions};
+use super::{IndexRecords, Narrowing};
 use crate::panel::AnyPanel;
 use crate::schema::{self, SelectTable};
 use crate::{PanelUser, Resource, icon_nodes};
@@ -13,10 +13,13 @@ pub(crate) async fn select_table<U: PanelUser>(
     narrowing: Narrowing,
     query_string: &str,
 ) -> laravel::Result<SelectTable> {
+    if let Some(message) = panel.refused_offer(resource).await? {
+        return Err(laravel::abort_with(402, message));
+    }
     let mut table = table_schema(resource, Some(user)).await?;
     offer_related(panel, user, resource, &mut table).await?;
     only_choosing(&mut table);
-    let query = applied(TableQuery::parse(query_string), &table).apply_defaults(&table, query_string);
+    let query = list_query(resource, Some(user), &table, query_string).await?;
     let IndexRecords {
         records,
         record_icon_nodes,
@@ -49,6 +52,8 @@ pub(crate) async fn select_table<U: PanelUser>(
 fn only_choosing(table: &mut schema::Table) {
     without_actions(table);
     table.filters.retain(|filter| filter.component != "TrashedFilter");
+    table.board = None;
+    table.calendar = None;
     table.groups.clear();
     table.default_group = None;
     table.expansion = None;
@@ -58,6 +63,7 @@ fn only_choosing(table: &mut schema::Table) {
     table.polling_interval = None;
     table.polling_toggle = false;
     table.reorderable = false;
+    table.tree = None;
 }
 
 #[cfg(test)]
@@ -77,6 +83,7 @@ mod tests {
         let mut table = schema::Table {
             searchable: true,
             reorderable: true,
+            tree: Some(schema::TableTree::default()),
             polling_interval: Some(30_000),
             record_actions: vec![schema::Action::default().into()],
             filters: vec![filter("TrashedFilter", "trashed"), filter("SelectFilter", "status")],

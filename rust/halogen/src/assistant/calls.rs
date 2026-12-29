@@ -11,7 +11,10 @@ use super::provider::{ToolCall, ToolDefinition, ToolResult};
 use super::steps::Frozen;
 use crate::ai::tools::{Answer, Approval, Proposal, Refusal, Reply, Tool, ToolError, Toolbox};
 use crate::ai::{Grant, Scope};
+use crate::events::{AuthorizationDenied, Origin, dispatch_security};
+use crate::icon_nodes;
 use crate::macro_support::pinned;
+use crate::offered;
 use crate::panel::AnyPanel;
 use laravel::time::ToSpan;
 
@@ -100,11 +103,12 @@ impl<U: PanelUser> Calls<'_, U> {
                 parameters: Value::Object(definition.input),
             })
             .collect();
-        let (name, description, parameters) = crate::screens::show::definition();
+        let assistant = self.panel.ai.assistant.as_ref();
+        let widgets = assistant.map(|assistant| assistant.widget_names()).unwrap_or_default();
         definitions.push(ToolDefinition::Function {
-            name: name.to_owned(),
-            description: description.to_owned(),
-            parameters,
+            name: crate::screens::show::NAME.to_owned(),
+            description: crate::screens::show::DESCRIPTION.to_owned(),
+            parameters: crate::screens::show::parameters(&widgets),
         });
         if !self.shared.is_empty() {
             definitions.push(ToolDefinition::Function {
@@ -144,6 +148,12 @@ impl<U: PanelUser> Calls<'_, U> {
             });
         }
         Ok(definitions)
+    }
+
+    /// Whether one of the tools changes something.
+    pub(crate) async fn writes(&self) -> laravel::Result<bool> {
+        let offered = self.toolbox().definitions().await?;
+        Ok(self.form().is_some() || offered.iter().any(|offered| offered.tool.writes()))
     }
 
     /// The resources that the user reaches, one line each, for the instructions.
@@ -219,6 +229,7 @@ impl<U: PanelUser> Calls<'_, U> {
                 self.panel.trans("assistant.did.shared", &[]),
                 Vec::new(),
                 None,
+                None,
             );
         }
         if call.name == SUGGEST_EDITS
@@ -252,23 +263,31 @@ impl<U: PanelUser> Calls<'_, U> {
             };
         }
         let Some(tool) = Tool::named(&call.name) else {
+            let offered = self.definitions().await.unwrap_or_else(|error| {
+                laravel::report(error);
+                Vec::new()
+            });
+            let tools = offered::names(
+                "tools",
+                offered.iter().map(|ToolDefinition::Function { name, .. }| name),
+            );
             return self.refused(
                 call,
-                ToolError::new("not_found", format!("No tool `{}` is open to you.", call.name)),
+                ToolError::new("not_found", format!("No tool `{}` is open to you.{tools}", call.name)),
             );
         };
         let answered = Answered(given);
         let toolbox = self.toolbox();
         match pinned(|| toolbox.call(tool, arguments.clone(), &answered)).await {
             Ok(Reply::Answer(answer) | Reply::Queued { answer, .. }) => {
-                let records = self.records(&answer).await;
+                let records = self.records(&answer);
                 let summary = self.summary(tool, &arguments, &answer, records.len());
-                self.ran(call, answer.value, summary, records, None)
+                self.ran(call, answer.value, summary, records, None, None)
             }
-            Ok(Reply::Ran { answer, toast }) => {
-                let records = self.records(&answer).await;
+            Ok(Reply::Ran { answer, toast, undo }) => {
+                let records = self.records(&answer);
                 let summary = self.summary(tool, &arguments, &answer, records.len());
-                self.ran(call, answer.value, summary, records, Some(toast))
+                self.ran(call, answer.value, summary, records, Some(toast), undo)
             }
             Ok(Reply::Proposal(proposal)) => self.proposed(call, tool, arguments, proposal),
             Err(refusal) => self.refusal(call, refusal),
@@ -326,6 +345,7 @@ impl<U: PanelUser> Calls<'_, U> {
         summary: String,
         records: Vec<ProposalRecord>,
         toast: Option<schema::Notification>,
+        undo: Option<schema::ToolUndo>,
     ) -> Called {
         Called::Ran {
             result: self.result(call, value.to_string(), false),
@@ -333,6 +353,8 @@ impl<U: PanelUser> Calls<'_, U> {
                 summary,
                 notification: toast.map(Box::new),
                 records,
+                undo,
+                undone: None,
             }),
         }
     }
@@ -370,14 +392,7 @@ impl<U: PanelUser> Calls<'_, U> {
 
     fn proposed(&self, call: &ToolCall, tool: Tool, mut arguments: Map<String, Value>, proposal: Proposal) -> Called {
         let writes = proposal.writes;
-        // An approval runs on the records that the card names: those that the selection matched now, or those of the
-        // keys that the action takes now, and on a record at the version that the card found.
-        if tool == Tool::RunAction && (arguments.remove("selection").is_some() || arguments.contains_key("keys")) {
-            arguments.insert("keys".to_owned(), json!(writes.keys));
-        }
-        if let Some(version) = &writes.version {
-            arguments.entry("version".to_owned()).or_insert_with(|| version.clone());
-        }
+        writes.freeze(tool, &mut arguments);
         let now = laravel::now();
         let expires_at = now
             .checked_add(PROPOSAL_LIFETIME_MINUTES.minutes())
@@ -399,6 +414,7 @@ impl<U: PanelUser> Calls<'_, U> {
                 summary: writes.summary,
                 records: writes.records,
                 expires_at,
+                icon_nodes: icon_nodes::of(&(&writes.changes, &writes.input)),
                 changes: writes.changes,
                 count,
                 destructive: writes.is_destructive,
@@ -409,44 +425,25 @@ impl<U: PanelUser> Calls<'_, U> {
     }
 
     // The records that an answer names, up to ten, with the page of each that the user may open.
-    async fn records(&self, answer: &Answer) -> Vec<ProposalRecord> {
+    fn records(&self, answer: &Answer) -> Vec<ProposalRecord> {
         let value = &answer.value;
-        let resource = value.get("resource").and_then(Value::as_str);
-        let named: Vec<(Option<&str>, &Value)> = match (value.get("records"), value.get("results")) {
-            (Some(Value::Array(records)), _) => records.iter().map(|record| (resource, record)).collect(),
-            (_, Some(Value::Array(results))) => results
-                .iter()
-                .map(|hit| (hit.get("resource").and_then(Value::as_str), hit))
-                .collect(),
-            _ => match value.get("outcomes") {
-                Some(Value::Array(outcomes)) => outcomes.iter().map(|outcome| (resource, outcome)).collect(),
-                _ if value.get("key").is_some() => vec![(resource, value)],
-                _ => Vec::new(),
-            },
-        };
-        let mut records = Vec::new();
-        for (resource, record) in named.into_iter().take(crate::ai::tools::PROPOSED_RECORDS) {
-            let Some(key) = record.get("key").map(key_text) else {
-                continue;
-            };
-            let title = record
-                .get("title")
-                .and_then(Value::as_str)
-                .map_or_else(|| key.clone(), str::to_owned);
-            let url = match resource {
-                Some(slug) => self.toolbox().record_link(slug, &key).await.unwrap_or_else(|error| {
-                    laravel::report(error);
-                    None
-                }),
-                None => None,
-            };
-            records.push(ProposalRecord {
-                title,
-                url,
-                ..ProposalRecord::default()
-            });
-        }
-        records
+        let listed = ["records", "results", "outcomes"]
+            .iter()
+            .find_map(|name| value.get(name)?.as_array());
+        let named = listed.map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+        let text = |record: &Value, name: &str| record.get(name).and_then(Value::as_str).map(str::to_owned);
+        named
+            .iter()
+            .take(crate::ai::tools::PROPOSED_RECORDS)
+            .filter_map(|record| {
+                let key = record.get("key").map(key_text)?;
+                Some(ProposalRecord {
+                    title: text(record, "title").unwrap_or(key),
+                    url: text(record, "url"),
+                    ..ProposalRecord::default()
+                })
+            })
+            .collect()
     }
 
     // A line on what a call read or did.
@@ -608,7 +605,12 @@ impl<U: PanelUser> Calls<'_, U> {
                 },
                 SharedContext::Form(form) => match self.toolbox().shared_form(form).await {
                     Ok(values) => values,
-                    Err(Refusal::Tool(error)) => error.into_value(),
+                    Err(Refusal::Tool(error)) => {
+                        if error.code == "forbidden" {
+                            denied(self.panel, self.user).await;
+                        }
+                        error.into_value()
+                    }
                     Err(Refusal::StepUp(_)) => ToolError::new("forbidden", "The user may not read this.").into_value(),
                     Err(Refusal::Internal(error)) => {
                         laravel::report(error);
@@ -624,14 +626,20 @@ impl<U: PanelUser> Calls<'_, U> {
         json!({ "shared": read })
     }
 
-    // A read for the shared context: its answer, or its error, as the model reads either.
+    // A read for the shared context: its answer, or its error, as the model reads either. A policy's refusal is logged as
+    // a call's is, since the read succeeds whole.
     async fn read(&self, tool: Tool, arguments: Map<String, Value>) -> Value {
         let answered = Answered(false);
         let toolbox = self.toolbox();
         match pinned(|| toolbox.call(tool, arguments, &answered)).await {
             Ok(Reply::Answer(answer) | Reply::Queued { answer, .. } | Reply::Ran { answer, .. }) => answer.value,
             Ok(Reply::Proposal(_)) => ToolError::new("unsupported", "Nothing to read.").into_value(),
-            Err(Refusal::Tool(error)) => error.into_value(),
+            Err(Refusal::Tool(error)) => {
+                if error.code == "forbidden" {
+                    denied(self.panel, self.user).await;
+                }
+                error.into_value()
+            }
             Err(Refusal::StepUp(_)) => ToolError::new("forbidden", "The user may not read this.").into_value(),
             Err(Refusal::Internal(error)) => {
                 laravel::report(error);
@@ -641,8 +649,29 @@ impl<U: PanelUser> Calls<'_, U> {
     }
 }
 
-// What names a shared reference, which the answer repeats beside what reading it gave: a form's values stay out, since
-// only the read gives what the user may read of them.
+/// Logs a policy's refusal of a call of the run that goes on, as the panel's pages log one: `AuthorizationDenied`, with
+/// the assistant's origin, which names its conversation.
+pub(crate) async fn denied<U: PanelUser>(panel: &AnyPanel<U>, user: &U) {
+    let origin = Origin::current();
+    let Origin::Assistant { conversation } = &origin else {
+        return;
+    };
+    let path = format!(
+        "{}/assistant/conversations/{conversation}",
+        panel.base_path().trim_end_matches('/')
+    );
+    dispatch_security(AuthorizationDenied {
+        panel: panel.path.to_string(),
+        actor: serde_json::to_value(user.auth_id()).unwrap_or_default(),
+        origin,
+        method: "POST".to_owned(),
+        path,
+    })
+    .await;
+}
+
+// What names a shared reference, which the answer repeats beside what reading it gave: a list's table as its read took
+// it, and no form's values, since only the read gives what the user may read of them.
 fn identity(shared: &SharedContext) -> Value {
     let mut named = Map::new();
     let mut name = |key: &str, value: Option<Value>| {
@@ -661,7 +690,9 @@ fn identity(shared: &SharedContext) -> Value {
             name("type", Some(json!("list")));
             name("resource", Some(json!(list.resource)));
             name("parent", list.parent.clone());
-            name("query", Some(json!(list.query)));
+            for (key, value) in table_state(&list.query) {
+                name(&key, Some(value));
+            }
         }
         SharedContext::Selection(selection) => {
             name("type", Some(json!("selection")));
@@ -671,8 +702,10 @@ fn identity(shared: &SharedContext) -> Value {
                 schema::props::BulkSelection::Keys { keys, .. } => name("keys", Some(json!(keys))),
                 schema::props::BulkSelection::All { except, .. } => {
                     name("all", Some(json!(true)));
-                    name("except", Some(json!(except)));
-                    name("query", selection.query.clone().map(Value::String));
+                    name("except", except.as_ref().map(|except| json!(except)));
+                    for (key, value) in table_state(selection.query.as_deref().unwrap_or_default()) {
+                        name(&key, Some(value));
+                    }
                 }
             }
         }
@@ -690,6 +723,14 @@ fn identity(shared: &SharedContext) -> Value {
     Value::Object(named)
 }
 
+// What a list's address says of its table, as `list-records` takes it: never the whole address, which may carry what
+// isn't the table's, such as a link's token.
+fn table_state(query: &str) -> Map<String, Value> {
+    let mut state = list_arguments("", None, query);
+    state.remove("resource");
+    state
+}
+
 // The arguments of `list-records` that read a list as its query string shows it.
 fn list_arguments(resource: &str, parent: Option<&Value>, query: &str) -> Map<String, Value> {
     let query = TableQuery::parse(query.trim_start_matches('?'));
@@ -699,7 +740,7 @@ fn list_arguments(resource: &str, parent: Option<&Value>, query: &str) -> Map<St
         arguments.insert("parent".to_owned(), parent.clone());
     }
     if let Some(tab) = query.tab {
-        arguments.insert("read".to_owned(), json!(tab));
+        arguments.insert("tab".to_owned(), json!(tab));
     }
     if let Some(search) = query.search {
         arguments.insert("search".to_owned(), json!(search));
@@ -720,5 +761,62 @@ fn key_text(key: &Value) -> String {
     match key {
         Value::String(key) => key.clone(),
         key => key.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::tools::freeze_targets;
+
+    fn frozen(sent: Value, keys: &[&str]) -> Value {
+        let mut arguments = sent.as_object().cloned().unwrap_or_default();
+        let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+        freeze_targets(&mut arguments, &keys);
+        Value::Object(arguments)
+    }
+
+    #[test]
+    fn a_bulk_run_that_the_card_narrows_to_one_record_stays_a_bulk_run() {
+        let sent = json!({ "resource": "comments", "action": "approve", "keys": [1, 2] });
+        assert_eq!(
+            frozen(sent, &["1"]),
+            json!({ "resource": "comments", "action": "approve", "selection": { "keys": ["1"] } })
+        );
+        let sent = json!({ "resource": "comments", "action": "approve", "selection": { "all": true } });
+        assert_eq!(
+            frozen(sent, &["7"]),
+            json!({ "resource": "comments", "action": "approve", "selection": { "keys": ["7"] } })
+        );
+    }
+
+    #[test]
+    fn a_null_argument_is_one_left_out() {
+        let sent = json!({ "resource": "posts", "action": "publish", "keys": [3], "selection": null });
+        assert_eq!(
+            frozen(sent, &["3"]),
+            json!({ "resource": "posts", "action": "publish", "keys": ["3"] })
+        );
+        let sent =
+            json!({ "resource": "posts", "action": "publish", "relationship": null, "selection": { "all": true } });
+        assert_eq!(
+            frozen(sent, &["3", "4"]),
+            json!({ "resource": "posts", "action": "publish", "selection": { "keys": ["3", "4"] } })
+        );
+    }
+
+    #[test]
+    fn a_run_on_one_key_and_a_relationship_s_keep_their_keys() {
+        let sent = json!({ "resource": "posts", "action": "publish", "keys": [3] });
+        assert_eq!(
+            frozen(sent, &["3"]),
+            json!({ "resource": "posts", "action": "publish", "keys": ["3"] })
+        );
+        let sent =
+            json!({ "resource": "posts", "action": "attach", "relationship": "tags", "record": 3, "keys": [4, 5] });
+        assert_eq!(
+            frozen(sent, &["4"]),
+            json!({ "resource": "posts", "action": "attach", "relationship": "tags", "record": 3, "keys": ["4"] })
+        );
     }
 }

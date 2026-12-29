@@ -1,10 +1,10 @@
 use halogen::form::{TextInput, Textarea};
 use halogen::{Action, ActionDefinition, ActionResult, BulkCollectionAction, Input};
 use laravel::auth::Access;
+use laravel::lang;
 use laravel::mail::{self, Message};
 use serde::{Deserialize, Serialize};
 
-use crate::admin::resources::SubscriberResource;
 use crate::models::{Subscriber, SubscriberPolicy, User};
 
 /// Writes to the selected readers in one email, such as those a support thread is about: the editor
@@ -20,14 +20,17 @@ pub struct EmailSubscribersInput {
     pub message: String,
 }
 
-impl BulkCollectionAction<SubscriberResource> for EmailSelectedSubscribers {
+impl BulkCollectionAction for EmailSelectedSubscribers {
+    type Model = Subscriber;
+    type User = User;
     type Input = EmailSubscribersInput;
 
     fn definition(
         definition: ActionDefinition<Subscriber, EmailSubscribersInput>,
     ) -> ActionDefinition<Subscriber, EmailSubscribersInput> {
         definition
-            .label("Email the selected subscribers")
+            .label("Email")
+            .past_label("Emailed")
             .schema((
                 TextInput::new(EmailSubscribersInput::subject)
                     .required()
@@ -52,9 +55,10 @@ impl BulkCollectionAction<SubscriberResource> for EmailSelectedSubscribers {
             .subject(input.subject.clone())
             .text(input.message.clone());
         mail::to(user).bcc(readers).queue(message).await?;
-        Ok(ActionResult::success(match subscribers.len() {
-            1 => "Emailed 1 reader.".to_owned(),
-            count => format!("Emailed {count} readers."),
-        }))
+        Ok(ActionResult::success(lang::choice!(
+            subscribers.len(),
+            "Emailed 1 reader",
+            "Emailed :count readers"
+        )))
     }
 }

@@ -9,14 +9,17 @@ use laravel::http::{StatusCode, header};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
+use crate::accounts::{confirmation, impersonation};
 use crate::ai::account::Offer;
 use crate::ai::oauth::servers::{self, Door};
 use crate::ai::oauth::{
-    AuthorizationError, AuthorizationRequest, OauthClient, PendingAuthorization, is_redirect_uri, redirect_with,
+    AuthorizationError, AuthorizationRequest, OauthClient, OauthError, PendingAuthorization, host_of, is_redirect_uri,
+    redirect_with,
 };
 use crate::ai::{Grant, Oauth, Scope};
 use crate::hash::sha256_hex;
 use crate::panel::AnyPanel;
+use crate::schema::props::PageError;
 use crate::schema::{AiScope, ConsentResource, ConsentScope, OauthClientInfo, OauthServer, PageComponent};
 use crate::{Panel, PanelId, PanelUser};
 
@@ -49,6 +52,7 @@ pub(crate) async fn create<U: PanelUser, I: PanelId>(
     request: Request,
 ) -> laravel::Result<Response> {
     let oauth = server(&panel)?;
+    refuse_impersonator(&request)?;
     let issuer = panel.root_url("");
     let invalid = |error: AuthorizationError| match error {
         AuthorizationError::Invalid(message) => laravel::abort_with(400, message),
@@ -56,10 +60,11 @@ pub(crate) async fn create<U: PanelUser, I: PanelId>(
     };
     let asked = AuthorizationRequest::parse(request.uri().query().unwrap_or_default())
         .map_err(|message| laravel::abort_with(400, message))?;
-    let client = oauth
-        .client(panel.ai.has_registration, asked.client_id().map_err(invalid)?)
-        .await
-        .map_err(|error| laravel::abort_with(400, error.description))?;
+    let client_id = asked.client_id().map_err(invalid)?;
+    let client = match oauth.client(panel.ai.has_registration, client_id).await {
+        Ok(client) => client,
+        Err(error) => return refused_client(&panel, client_id, error),
+    };
     let redirect_uri = asked.redirect_uri(&client.redirect_uris).map_err(invalid)?;
     let state = asked.get("state");
     let doors = servers::doors(&panel, &user).await?;
@@ -121,7 +126,7 @@ pub(crate) async fn create<U: PanelUser, I: PanelId>(
     let mut props = props! {
         url => panel.root_url(PATH),
         request => id,
-        client => client_info(&client),
+        client => client_info(&client, &pending.redirect_uri),
         redirectUri => pending.redirect_uri.clone(),
         scopes => scopes,
         resources => consent_resources(&offer),
@@ -153,12 +158,19 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
     mut request: Request,
 ) -> laravel::Result<Response> {
     let oauth = server(&panel)?;
+    refuse_impersonator(&request)?;
     request.load_input().await?;
     let answer: ConsentAnswer = request.parse()?;
+    // The client keeps its access past the session, as an access token does. The confirm page leads back to the
+    // authorization request, which asks again.
+    if answer.allow && !confirmation::is_noted_recent() {
+        return Err(confirmation::refuse(&panel));
+    }
     let key = key(&panel.path, &user, &request.session()?.id(), &answer.request)?;
-    let pending = take(&key)
-        .await?
-        .ok_or_else(|| laravel::abort_with(400, panel.trans("oauth.consent.expired", &[])))?;
+    let Some(pending) = take(&key).await? else {
+        let expired = panel.trans("oauth.consent.expired", &[]);
+        return Ok(error_page(400, expired.clone(), expired));
+    };
     let issuer = panel.root_url("");
     // The user may have left the tenant since the page showed.
     let Some(door) = servers::door(&panel, &user, &pending.resource).await? else {
@@ -186,16 +198,47 @@ pub(crate) async fn store<U: PanelUser, I: PanelId>(
     if !answer.allow || code_grant.is_empty() {
         return send_back(&request, answer_url(&pending, &issuer, Err("access_denied")));
     }
-    let client = oauth
-        .known_client(panel.ai.has_registration, &pending.client_id)
-        .await
-        .map_err(|error| laravel::abort_with(400, error.description))?;
+    let client = match oauth.known_client(panel.ai.has_registration, &pending.client_id).await {
+        Ok(client) => client,
+        Err(error) => return refused_client(&panel, &pending.client_id, error),
+    };
     oauth.allow(&user, &client, &door.server.url(&panel), &grant).await?;
     let code = oauth.issue_code(&user, &pending, code_grant).await?;
     send_back(&request, answer_url(&pending, &issuer, Ok(&code)))
 }
 
 pub(crate) const PATH: &str = "/oauth/authorize";
+
+// The page names the host of a client whose ID is its document's URL.
+fn refused_client<U>(panel: &AnyPanel<U>, client_id: &str, error: OauthError) -> laravel::Result<Response> {
+    let host = client_id
+        .starts_with("https://")
+        .then(|| host_of(client_id))
+        .filter(|host| !host.is_empty());
+    let (status, key) = match (error.error, &host) {
+        ("temporarily_unavailable", _) => (503, "oauth.consent.unreachable"),
+        ("invalid_client", Some(_)) => (400, "oauth.consent.unreadable"),
+        ("invalid_client", None) => (400, "oauth.consent.unknown"),
+        _ => return Err(laravel::abort(500)),
+    };
+    let description = panel.trans(key, &[("host", &host.unwrap_or_default())]);
+    Ok(error_page(status, error.description, description))
+}
+
+fn error_page(status: u16, message: String, description: String) -> Response {
+    inertia::render(
+        PageComponent::Error,
+        props! { error => PageError { status, message }, description => description },
+    )
+    .with_status(status)
+    .without_ssr()
+    .into_response()
+}
+
+// The client would act as the impersonated user for as long as it renews its token.
+fn refuse_impersonator(request: &Request) -> laravel::Result<()> {
+    laravel::abort_if(impersonation::is_impersonating(request.session()?), 403)
+}
 
 // The panel's authorization server, which issues tokens for its MCP server and its HTTP API.
 pub(crate) fn server<U>(panel: &AnyPanel<U>) -> laravel::Result<&Oauth<U>> {
@@ -259,19 +302,18 @@ fn send_back(request: &Request, url: String) -> laravel::Result<Response> {
     }
 }
 
-// Never more than the client asked for.
+// Never more than the client asked for. An answer that names resources keeps to those that the user may open, which may
+// be none.
 fn chosen(asked: &Grant, scopes: &[String], resources: &[String], allowed: &[String]) -> Grant {
     let ticked: Grant = asked
         .scopes()
         .filter(|scope| scopes.iter().any(|ticked| ticked == scope.scope.as_str()))
         .cloned()
         .collect();
-    let resources: Vec<&String> = resources.iter().filter(|slug| allowed.contains(slug)).collect();
     if resources.is_empty() {
-        ticked
-    } else {
-        ticked.only(resources.into_iter().cloned())
+        return ticked;
     }
+    ticked.only(resources.iter().filter(|slug| allowed.contains(slug)).cloned())
 }
 
 // The keys of the tenants that the user let the client work in before, or none for wherever they work.
@@ -284,10 +326,10 @@ fn selected_tenants(consent: &Grant, offer: &Offer) -> Option<Vec<String>> {
     Some(selected.map(|tenant| tenant.key.clone()).collect())
 }
 
-fn client_info(client: &OauthClient) -> OauthClientInfo {
+fn client_info(client: &OauthClient, redirect_uri: &str) -> OauthClientInfo {
     OauthClientInfo {
         name: client.name.clone(),
-        host: client.host(),
+        host: client.host_at(redirect_uri),
         logo_uri: client.logo_uri.clone(),
         client_uri: client.client_uri.clone(),
     }
@@ -358,6 +400,14 @@ mod tests {
             "a resource the user can't list is dropped"
         );
         assert_eq!(chosen(&asked, &ticked, &[], &allowed).to_string(), "read");
+    }
+
+    #[test]
+    fn an_answer_for_resources_that_the_user_can_t_open_grants_nothing() {
+        let asked = grant("read write");
+        let allowed = ["posts".to_owned()];
+        let ticked = ["read".to_owned()];
+        assert!(chosen(&asked, &ticked, &["staff".to_owned()], &allowed).is_empty());
     }
 
     #[derive(Clone, serde::Serialize)]

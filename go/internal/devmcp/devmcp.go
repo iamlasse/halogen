@@ -21,19 +21,18 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 
-	"halogenhq.dev/halogen/doctor"
 	"halogenhq.dev/halogen/internal/development"
+	"halogenhq.dev/halogen/internal/doctor"
 	"halogenhq.dev/halogen/internal/redaction"
 )
 
-// server.json is the repository's conformance/dev-mcp/server.json, and docs.json the docs of this version, which CI
-// writes with scripts/docs.mjs.
+// server.json is the repository's conformance/dev-mcp/server.json.
 //
 //go:embed resources
 var resources embed.FS
 
 // Definition is what the server says of itself and its tools, the same in
-// each edition.
+// each implementation.
 type Definition struct {
 	Instructions string `json:"instructions"`
 	// Closed takes the instructions' place where the server answers nothing.

@@ -1,8 +1,8 @@
 use super::wizard::StepSpec;
 use super::{
     Layout, LayoutChild, LayoutChildSpec, Shown, bind_children, children_actions, children_entries, children_fields,
-    children_restrictions, children_schema, children_steps, hide_children, infolist_entries, infolist_layouts,
-    infolist_schema, infolist_schema_for, visibility,
+    children_restrictions, children_schema, children_steps, children_visibilities, hide_children, infolist_entries,
+    infolist_layouts, infolist_schema, infolist_schema_for, visibility,
 };
 use crate::action::form_action::FormActionEntry;
 use crate::entries::{
@@ -20,8 +20,8 @@ use crate::schema::{self, Color, ColumnSpan, Icon, Responsive, Visibility, names
 ///
 /// ```ignore
 /// Tabs::new()
-///     .tab(Tab::new("Details").icon(Icon::Info).schema((TextInput::new(Post::title),)))
-///     .tab(Tab::new("SEO").schema((TextInput::new(Post::slug),)))
+///     .tab(Tab::new("Details").icon(Icon::Info).schema([TextInput::new(Post::title)]))
+///     .tab(Tab::new("SEO").schema([TextInput::new(Post::slug)]))
 /// ```
 ///
 /// It holds its tabs' components as boxed `C`s: [`dyn FormComponent<M>`](crate::form::FormComponent) in a
@@ -223,14 +223,14 @@ impl<C: LayoutChild + ?Sized> std::fmt::Debug for Tab<C> {
 }
 
 impl<C: LayoutChild + ?Sized> Tab<C> {
-    /// A tab labelled `label`, words or a catalog's key, which reads in the request's locale. Its key
+    /// A tab labelled `label`, which reads in the request's locale. Its key
     /// in the `tab` query string is the label in `en` in kebab case, as `Search engines` is
     /// `search-engines`.
     pub fn new(label: impl Into<Label>) -> Self {
         let label = label.into();
         Self {
             spec: TabSpec {
-                name: label.text_in(crate::i18n::FALLBACK),
+                name: label.english(),
                 label,
                 icon: None,
                 badge: None,
@@ -249,7 +249,7 @@ impl<C: LayoutChild + ?Sized> Tab<C> {
         self
     }
 
-    /// Shows `badge`, words or a catalog's key, after the label, such as "New".
+    /// Shows `badge`, after the label, such as "New".
     pub fn badge(mut self, badge: impl Into<Label>) -> Self {
         self.spec.badge = Some(badge.into());
         self
@@ -323,7 +323,9 @@ impl<C: LayoutChildSpec + ?Sized> TabSpec<C> {
 
 impl TabSpec<dyn FormComponentSpec> {
     fn restrictions(&self) -> Vec<Restriction<'_>> {
-        let own = self.shown.restriction(children_fields(&self.components));
+        let own = self
+            .shown
+            .restriction(children_fields(&self.components), children_entries(&self.components));
         own.into_iter().chain(children_restrictions(&self.components)).collect()
     }
 
@@ -380,6 +382,14 @@ impl FormComponentSpec for TabsSpec<dyn FormComponentSpec> {
             .collect()
     }
 
+    fn visibilities(&self) -> Vec<&Visibility> {
+        let tabs = self.tabs.iter().flat_map(|tab| {
+            let own = &tab.shown.visibility;
+            [own].into_iter().chain(children_visibilities(&tab.components))
+        });
+        [&self.shown.visibility].into_iter().chain(tabs).collect()
+    }
+
     fn form_actions(&self) -> Vec<&FormActionEntry> {
         self.tabs
             .iter()
@@ -388,7 +398,7 @@ impl FormComponentSpec for TabsSpec<dyn FormComponentSpec> {
     }
 
     fn restrictions(&self) -> Vec<Restriction<'_>> {
-        let own = self.shown.restriction(self.fields());
+        let own = self.shown.restriction(self.fields(), self.entries());
         own.into_iter()
             .chain(self.tabs.iter().flat_map(TabSpec::restrictions))
             .collect()
@@ -469,20 +479,10 @@ mod tests {
     use super::*;
     use crate::form::{Form, Operation, TextInput, Textarea, Toggle, field};
     use crate::model_column::fixtures::Post;
+    use crate::ready::ready;
 
     fn never(_: &()) -> bool {
         false
-    }
-
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = std::pin::pin!(future);
-        match future
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-        {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future waited"),
-        }
     }
 
     #[test]

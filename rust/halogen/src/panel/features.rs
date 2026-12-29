@@ -3,19 +3,21 @@ use std::time::Duration;
 
 use laravel::mail::Address;
 use laravel::notification::Receives;
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::tz::TimeZone;
+use laravel::time::{ExactDuration, Timestamp, ZonedDateTimeArithmetic};
 
 use super::{AnyPanel, Panel};
 use crate::PanelUser;
 use crate::activity_log::ActivityLog;
 use crate::collaboration::drafts::Drafts;
+use crate::dashboard_layouts::store::{self as dashboard_layout_store, UserDashboardLayouts};
 use crate::discussions::{DiscussionChannel, DiscussionMail, DiscussionNotification, DiscussionReason, Discussions};
 use crate::global_search::GlobalSearchProvider;
 use crate::panel_id::PanelId;
 use crate::resource::BoxAbility;
 use crate::saved_views::store::{self as saved_view_store, UserSavedViews};
 use crate::schema::{Key, KeyBinding};
-use crate::store::{ActivityLogStore, CollaborationDraftStore, DiscussionStore, SavedViewStore};
+use crate::store::{ActivityLogStore, CollaborationDraftStore, DashboardLayoutStore, DiscussionStore, SavedViewStore};
 
 const GLOBAL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -24,6 +26,7 @@ pub(crate) struct Features<U> {
     pub(crate) discussions: Option<Discussions<U>>,
     pub(crate) global_search: Option<GlobalSearchOptions<U>>,
     pub(crate) saved_views: Option<Arc<dyn UserSavedViews<U>>>,
+    pub(crate) dashboard_layouts: Option<Arc<dyn UserDashboardLayouts<U>>>,
     pub(crate) collaboration_drafts: Option<Drafts>,
 }
 
@@ -34,6 +37,7 @@ impl<U> Default for Features<U> {
             discussions: None,
             global_search: Some(GlobalSearchOptions::default()),
             saved_views: None,
+            dashboard_layouts: None,
             collaboration_drafts: None,
         }
     }
@@ -46,6 +50,7 @@ impl<U> Clone for Features<U> {
             discussions: self.discussions.clone(),
             global_search: self.global_search.clone(),
             saved_views: self.saved_views.clone(),
+            dashboard_layouts: self.dashboard_layouts.clone(),
             collaboration_drafts: self.collaboration_drafts.clone(),
         }
     }
@@ -53,6 +58,7 @@ impl<U> Clone for Features<U> {
 
 pub(crate) struct GlobalSearchOptions<U> {
     pub(crate) debounce: Duration,
+    pub(crate) is_phrase: bool,
     pub(crate) key_bindings: Vec<KeyBinding>,
     pub(crate) providers: Vec<Arc<dyn GlobalSearchProvider<U>>>,
 }
@@ -61,6 +67,7 @@ impl<U> Clone for GlobalSearchOptions<U> {
     fn clone(&self) -> Self {
         Self {
             debounce: self.debounce,
+            is_phrase: self.is_phrase,
             key_bindings: self.key_bindings.clone(),
             providers: self.providers.clone(),
         }
@@ -71,6 +78,7 @@ impl<U> Default for GlobalSearchOptions<U> {
     fn default() -> Self {
         Self {
             debounce: GLOBAL_SEARCH_DEBOUNCE,
+            is_phrase: false,
             key_bindings: vec![KeyBinding::primary(Key::K)],
             providers: Vec::new(),
         }
@@ -110,8 +118,10 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     /// Lists the [`activity_log`](Self::activity_log)'s entries on the panel's Activity page, at
     /// `{panel}/activity`, for the users whom `ability`, a policy method without a record such as
     /// `AdminPolicy::view_activity`, allows. The page leaves out the entries of the records that the
-    /// user may not `view`. Its item follows the navigation's other items, in the group without a
-    /// label, unless [`NavigationItem::activity`](crate::NavigationItem::activity) places it, and
+    /// user may not `view` or whose policy's `view_activity` refuses them, and under a tenant those of
+    /// no record and no tenant, such as a login, whose user may not access it. Its item follows the
+    /// navigation's other items, in the group without a label, unless
+    /// [`NavigationItem::activity`](crate::NavigationItem::activity) places it, and
     /// [`ActivityUrl`](crate::activity_log::ActivityUrl) links to it with its filters set. The panel
     /// fails to boot when it keeps no activity log.
     pub fn activity_log_page<F, M>(mut self, ability: F) -> Self
@@ -141,10 +151,7 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
     pub fn activity_log_retention(mut self, retention: impl Into<ZonedDateTimeArithmetic>) -> Self {
         let retention = retention.into();
         self.checks.sets("activity_log_retention");
-        assert!(
-            !crate::time::exact(retention).is_zero(),
-            "the activity log's retention isn't positive"
-        );
+        assert!(is_positive(retention), "the activity log's retention isn't positive");
         match &mut self.features.activity_log {
             Some(log) => log.retention = Some(retention),
             None => self
@@ -162,16 +169,20 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         self
     }
 
-    /// How long the palette waits for the user to stop typing before it searches the records: 500 ms
-    /// unless set, as Filament's. The panel fails to boot when `debounce` is over 5 seconds, which
-    /// no typing waits for.
-    pub fn global_search_debounce(mut self, debounce: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let debounce = crate::time::exact(debounce);
-        self.checks.sets("global_search_debounce");
-        if debounce > Duration::from_secs(5) {
-            self.checks
-                .problem("the global search can't wait more than 5 seconds for the typing to stop".to_owned());
+    /// Searches every resource's records for the whole text that the user types, rather than for each of its words. A
+    /// resource's own `split_global_search_terms` says otherwise for its records.
+    pub fn without_split_global_search_terms(mut self) -> Self {
+        if let Some(search) = &mut self.features.global_search {
+            search.is_phrase = true;
         }
+        self
+    }
+
+    /// How long the palette waits for the user to stop typing before it searches the records: 500 ms
+    /// unless set.
+    pub fn global_search_debounce(mut self, debounce: impl Into<ExactDuration>) -> Self {
+        let debounce = *debounce.into();
+        self.checks.sets("global_search_debounce");
         if let Some(search) = &mut self.features.global_search {
             search.debounce = debounce;
         }
@@ -255,6 +266,26 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         self
     }
 
+    /// Lets each user move, add, remove and widen the widgets of a dashboard, and keeps their layout in
+    /// the table of the model `S`, which `#[derive(halogen::DashboardLayoutStore)]` declares and
+    /// `halogen:install --dashboard-layouts` writes:
+    ///
+    /// ```ignore
+    /// Panel::new(AdminPolicy::view_panel)
+    ///     .dashboard::<AdminDashboard>()
+    ///     .dashboard_layouts::<DashboardLayout>()
+    /// ```
+    ///
+    /// A widget that the application adds shows in its declared place to those who have a layout too,
+    /// unless it is [`hidden_by_default`](crate::widgets::WidgetOptions::hidden_by_default). A dashboard
+    /// whose [`HAS_LAYOUTS`](crate::Dashboard::HAS_LAYOUTS) is `false` stays as it is declared. Each
+    /// tenant keeps its own layouts.
+    pub fn dashboard_layouts<S: DashboardLayoutStore<U> + laravel::model::Model>(mut self) -> Self {
+        self.checks.sets("dashboard_layouts");
+        self.features.dashboard_layouts = Some(dashboard_layout_store::of::<S, U>());
+        self
+    }
+
     /// Keeps the drafts of the [`collaborative`](crate::form::RichEditor::collaborative) fields in the
     /// table of the model `S`, which `#[derive(halogen::CollaborationDraftStore)]` declares and
     /// `halogen:install --collaboration` writes. The panel fails to boot with a collaborative field
@@ -281,7 +312,7 @@ impl<U: PanelUser, I: PanelId> Panel<U, I> {
         let retention = retention.into();
         self.checks.sets("collaboration_draft_retention");
         assert!(
-            !crate::time::exact(retention).is_zero(),
+            is_positive(retention),
             "the collaborative drafts' retention isn't positive"
         );
         match &mut self.features.collaboration_drafts {
@@ -325,6 +356,7 @@ impl<U: PanelUser + Receives<DiscussionChannel>, I: PanelId> Panel<U, I> {
                         .await
                 })
             }),
+            preferred_locale: <U as Receives<DiscussionChannel>>::preferred_locale,
             mail: self
                 .features
                 .discussions
@@ -389,27 +421,19 @@ pub(crate) fn problems<U: 'static>(panel: &AnyPanel<U>) -> Vec<String> {
     problems
 }
 
+fn is_positive(length: ZonedDateTimeArithmetic) -> bool {
+    let start = Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC);
+    start.checked_add(length).map_or(true, |end| end > start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::panel::tests::User;
 
     #[test]
-    fn the_global_search_waits_at_most_five_seconds_and_keeps_a_key_binding() {
-        use std::time::Duration;
-
+    fn the_global_search_keeps_a_key_binding() {
         let panel = || Panel::new(crate::any_user::<User>);
-        assert!(
-            panel()
-                .global_search_debounce(Duration::from_secs(5))
-                .checks
-                .problems
-                .is_empty()
-        );
-        assert_eq!(
-            panel().global_search_debounce(Duration::from_secs(6)).checks.problems,
-            ["the global search can't wait more than 5 seconds for the typing to stop"]
-        );
         assert_eq!(
             panel().global_search_key_bindings([]).checks.problems,
             ["the global search needs a key binding that opens the palette"]

@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use laravel::broadcast;
 use laravel::prelude::*;
+use laravel::{broadcast, db};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use yrs::updates::decoder::Decode;
 use yrs::{Any, Doc, Out, ReadTxn, Transact, Update, Xml, XmlFragment, XmlOut};
 
-use super::drafts::{Document, PanelDrafts};
+use super::drafts::{Document, Draft, PanelDrafts};
+use super::nesting;
 use crate::broadcast::{ChannelTenant, is_connected, key_text, panel_segment, segment};
-use crate::form::{Field, FieldAccess, FieldStates};
+use crate::form::{Field, FieldAccess, FieldStates, WaitingUpload, delete_uploads};
 use crate::panel::AnyPanel;
-use crate::resource::{FormRecord, SavedRecord};
+use crate::resource::SavedRecord;
 use crate::schema::{CollaborationAccepted, CollaborationSync, CollaborationUpdate, CollaborationUpdated, Operation};
 use crate::tenancy::Segments;
 use crate::{Panel, Resource};
@@ -42,13 +43,14 @@ pub(crate) async fn show<U: PanelUser, I: PanelId>(
     request: Request,
 ) -> laravel::Result<Json<CollaborationSync>> {
     let (drafts, resource, key) = join(&panel, &user, &slug, &record, &field).await?;
+    let place = panel.rows_place();
     let document = Document {
-        panel: &panel.path,
+        panel: place.key(),
         resource: resource.identity().slug(),
         key: &key,
         field: &field,
     };
-    let Some(draft) = drafts.find(&document).await? else {
+    let Some(draft) = find(drafts, &document).await? else {
         return Ok(Json(CollaborationSync { update: None }));
     };
     let state_vector = form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
@@ -73,9 +75,13 @@ pub(crate) async fn update<U: PanelUser, I: PanelId>(
     let (drafts, resource, key) = join(&panel, &user, &slug, &record, &field).await?;
     let sent: CollaborationUpdate = serde_json::from_value(Value::Object(body)).map_err(|_| invalid())?;
     let update = decode(&sent.update)?;
+    if !nesting::is_bounded(&update) {
+        return Err(invalid());
+    }
     yrs::encode_state_vector_from_update_v1(&update).map_err(|_| invalid())?;
+    let place = panel.rows_place();
     let document = Document {
-        panel: &panel.path,
+        panel: place.key(),
         resource: resource.identity().slug(),
         key: &key,
         field: &field,
@@ -91,13 +97,25 @@ pub(crate) async fn update<U: PanelUser, I: PanelId>(
     Ok(Json(CollaborationAccepted { accepted }))
 }
 
+// A draft that an earlier release stored may nest deeper than yrs can read.
+async fn find(drafts: &dyn PanelDrafts, document: &Document<'_>) -> laravel::Result<Option<Draft>> {
+    let draft = drafts.find(document).await?;
+    if draft.as_ref().is_some_and(|draft| !nesting::is_bounded(&draft.state)) {
+        return Err(invalid());
+    }
+    Ok(draft)
+}
+
 // Merges again over a draft that another update changed since it was read.
 async fn merge(drafts: &dyn PanelDrafts, document: &Document<'_>, update: &[u8]) -> laravel::Result<bool> {
     for _ in 0..MERGE_ATTEMPTS {
-        let Some(draft) = drafts.find(document).await? else {
+        let Some(draft) = find(drafts, document).await? else {
             return Ok(false);
         };
         let merged = yrs::merge_updates_v1([draft.state.as_slice(), update]).map_err(|_| invalid())?;
+        if !nesting::is_bounded(&merged) {
+            return Err(invalid());
+        }
         if drafts.replace(document, draft.version, merged).await? {
             return Ok(true);
         }
@@ -177,29 +195,31 @@ pub(crate) async fn join<'a, U: PanelUser>(
         .ok_or_else(|| laravel::abort(404))?;
     let resource = panel.resource_at(user, slug).await?;
     let fields = resource.schema().form_fields();
+    // The create page may write the column through a field of its own.
     let editor = fields
         .iter()
         .copied()
-        .find(|candidate| candidate.name() == field)
-        .filter(|candidate| is_collaborative(candidate))
+        .filter(|candidate| candidate.name() == field && is_collaborative(candidate))
+        .min_by_key(|candidate| candidate.is_hidden_on(Operation::Edit))
         .ok_or_else(|| laravel::abort(404))?;
     if !editor.is_writable_on(Operation::Edit) {
         return Err(laravel::abort(403));
     }
-    let FormRecord {
-        key,
-        record: values,
-        locked_form,
-        ..
-    } = resource.reads().edit_record(user, record).await?;
-    if locked_form.is_some_and(|(form, _)| form.locked) {
+    let seen = resource.reads().edit_record(user, record).await?;
+    if seen.own_form().is_some_and(|form| form.locked) {
         return Err(laravel::abort(403));
     }
-    let access = resource.schema().form_access(user).await?;
-    if !is_open(&fields, values.as_object().unwrap_or(&Map::new()), &access, field) {
+    // The conditions read the record as the page does.
+    let access = resource.schema().field_access(user).await?;
+    if !is_open(
+        &fields,
+        seen.values().as_object().unwrap_or(&Map::new()),
+        &access,
+        field,
+    ) {
         return Err(laravel::abort(403));
     }
-    Ok((&*drafts.store, resource, key_text(&key)))
+    Ok((&*drafts.store, resource, key_text(seen.key())))
 }
 
 pub(crate) fn is_collaborative(field: &Field) -> bool {
@@ -231,6 +251,7 @@ fn is_open(fields: &[&Field], values: &Map<String, Value>, access: &FieldAccess,
 pub(crate) struct Attachment {
     pub(crate) path: String,
     pub(crate) url: Option<String>,
+    pub(crate) upload: Option<WaitingUpload>,
 }
 
 pub(crate) fn attached(documents: BTreeMap<String, BTreeMap<String, Attachment>>) {
@@ -240,7 +261,7 @@ pub(crate) fn attached(documents: BTreeMap<String, BTreeMap<String, Attachment>>
 }
 
 // The change reaches every open editor, so that the next save sends the stored path rather than a spent token. A
-// failure is reported, as the save stands.
+// failure is reported, as the save stands, and the uploads stay for the next save, which sends their tokens again.
 pub(crate) async fn settle_attachments<U>(panel: &AnyPanel<U>, resource: &dyn Resource<U>, saved: &SavedRecord) {
     let Some(documents) = laravel::context::get_hidden::<BTreeMap<String, BTreeMap<String, Attachment>>>(ATTACHED)
     else {
@@ -251,18 +272,35 @@ pub(crate) async fn settle_attachments<U>(panel: &AnyPanel<U>, resource: &dyn Re
         return;
     };
     let key = key_text(&saved.model_key);
-    for (field, attachments) in &documents {
+    let place = panel.rows_place();
+    let mut settled = Vec::new();
+    for (field, attachments) in documents {
         let document = Document {
-            panel: &panel.path,
+            panel: place.key(),
             resource: resource.identity().slug(),
             key: &key,
-            field,
+            field: &field,
         };
-        match settle(&*drafts.store, &document, attachments).await {
-            Ok(Some(update)) if is_connected(panel) => relay(&panel.channel_path(), &document, &update, false).await,
-            Ok(_) => {}
+        match settle(&*drafts.store, &document, &attachments).await {
+            Ok(update) => {
+                if let Some(update) = update.filter(|_| is_connected(panel)) {
+                    relay(&panel.channel_path(), &document, &update, false).await;
+                }
+                settled.extend(attachments.into_values().filter_map(|attachment| attachment.upload));
+            }
             Err(error) => laravel::report(error),
         }
+    }
+    if settled.is_empty() {
+        return;
+    }
+    // A transaction around the save may still roll the drafts back to the tokens.
+    let released = db::after_commit(async move || {
+        delete_uploads(settled).await;
+        Ok(())
+    });
+    if let Err(error) = released.await {
+        laravel::report(error);
     }
 }
 
@@ -273,7 +311,7 @@ async fn settle(
     attachments: &BTreeMap<String, Attachment>,
 ) -> laravel::Result<Option<Vec<u8>>> {
     for _ in 0..MERGE_ATTEMPTS {
-        let Some(draft) = drafts.find(document).await? else {
+        let Some(draft) = find(drafts, document).await? else {
             return Ok(None);
         };
         let Some(update) = settled_images(&draft.state, attachments)? else {
@@ -438,6 +476,7 @@ mod tests {
                 Attachment {
                     path: "posts/a.png".into(),
                     url: Some("https://cdn.test/posts/a.png".into()),
+                    upload: None,
                 },
             ),
             (
@@ -445,6 +484,7 @@ mod tests {
                 Attachment {
                     path: "posts/b.png".into(),
                     url: None,
+                    upload: None,
                 },
             ),
         ]);
@@ -482,6 +522,7 @@ mod tests {
             Attachment {
                 path: "posts/a.png".into(),
                 url: None,
+                upload: None,
             },
         )]);
         assert_eq!(settled_images(&state, &attachments).unwrap(), None);

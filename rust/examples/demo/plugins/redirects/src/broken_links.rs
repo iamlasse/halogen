@@ -8,11 +8,10 @@ use std::collections::HashSet;
 use halogen::HookComponent;
 use laravel::auth::Authenticated;
 use laravel::http::{IntoResponse, Response, header};
+use laravel::lang;
 use serde::Serialize;
 
-use halogen::i18n::Catalog;
-
-use crate::{PostLinks, Redirect, RedirectPolicy, RedirectsConfig, RedirectsText, RedirectsUser};
+use crate::{PostLinks, Redirect, RedirectPolicy, RedirectsConfig, RedirectsUser};
 
 /// What `BrokenLinksNotice` receives as `props`, which
 /// `resources/js/halogen/broken-links-notice.schema.json` describes.
@@ -48,8 +47,8 @@ where
     Ok(BrokenLinksNoticeProps {
         count,
         url: laravel::url::route(download::<U, R>, ())?,
-        lead: RedirectsText::BrokenLead.message_count(count as u64, &[]),
-        download: RedirectsText::Download.message(),
+        lead: lang::choice!(count, ":count redirect leads nowhere", ":count redirects lead nowhere"),
+        download: lang::get!("Download the list"),
     })
 }
 
@@ -62,10 +61,10 @@ pub async fn broken_links<R: PostLinks>() -> laravel::Result<Vec<Redirect>> {
         .order_by(Redirect::id.asc())
         .get()
         .await?;
-    let slugs: HashSet<String> = R::slugs().await?.into_iter().collect();
+    let endings: HashSet<String> = R::link_endings().await?.into_iter().collect();
     Ok(redirects
         .into_iter()
-        .filter(|redirect| !slugs.contains(&redirect.to_path[post_path.len()..]))
+        .filter(|redirect| !endings.contains(&redirect.to_path[post_path.len()..]))
         .collect())
 }
 

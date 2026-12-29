@@ -2,6 +2,7 @@ package halogen_test
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 
 	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/action"
+	infolist "halogenhq.dev/halogen/entries"
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/schema"
@@ -136,12 +138,12 @@ func TestAPanelRefusesASelectOfRecordsThatItHasNoResourceOf(t *testing.T) {
 	plaques := panels.NewResource[plaque]().
 		Policy(open[plaque]()).
 		Form(func(p *plaque) *form.Form {
-			return form.New(form.NewSelect(&p.ShelfID).Relationship(&p.Shelf, "name"))
+			return form.New(form.NewSelect(&p.ShelfID).Relationship(&p.Shelf, &p.Shelf.Name))
 		}).
 		Table(func(p *plaque) *table.Table { return table.New(table.NewTextColumn(&p.Label)) })
 
 	message := boot(t, halogen.NewPanel("admin", everyone).Resources(plaques))
-	if want := "the admin panel's plaques resource: its shelf_id field relates to halogen_test.shelf, which the panel has no resource of: add that model's resource, whose query scope and policy bound the records it offers and writes"; !strings.Contains(message, want) {
+	if want := "the admin panel's plaques resource: its shelf_id field relates to halogen_test.shelf, which the panel has no resource of: take it out, run `laravel make:halogen-resource shelf` and put it back beside that resource, whose query scope and policy bound the records it offers and writes"; !strings.Contains(message, want) {
 		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
 	}
 	if message := boot(t, halogen.NewPanel("admin", everyone).Resources(plaques, shelves())); strings.Contains(message, "relates to") {
@@ -149,14 +151,29 @@ func TestAPanelRefusesASelectOfRecordsThatItHasNoResourceOf(t *testing.T) {
 	}
 }
 
+func TestAPointerThroughARecordThatNoProbeHoldsIsAProblemAtItsLine(t *testing.T) {
+	plaques := panels.NewResource[plaque]().
+		Policy(open[plaque]()).
+		Table(func(p *plaque) *table.Table { return table.New(table.NewTextColumn(&p.Shelf.Books[0].Title)) }).
+		Infolist(func(p *plaque) *infolist.Infolist {
+			return infolist.New(infolist.NewTextEntry(&p.Shelf.Books[0].Title))
+		})
+
+	message := boot(t, halogen.NewPanel("admin", everyone).Resources(plaques, shelves()))
+	const want = `schema_checks_test.go:\d+: .*its (table|infolist): it reads a record that its probe doesn't hold`
+	if found := regexp.MustCompile(want).FindAllString(message, -1); len(found) != 2 {
+		t.Errorf("the boot error doesn't say %q twice:\n%s", want, message)
+	}
+}
+
 func TestAPanelRefusesALinkToARecordThatNoPageOfItsShows(t *testing.T) {
 	plaques := panels.NewResource[plaque]().
 		Policy(open[plaque]()).
 		Table(func(p *plaque) *table.Table {
-			return table.New(table.NewRelationshipTextColumn(&p.Shelf, "name").URLToRelated())
+			return table.New(table.NewTextColumn(&p.Shelf.Name).URLToRelated())
 		})
 	several := shelves().Table(func(s *shelf) *table.Table {
-		return table.New(table.NewRelationshipTextColumn(&s.Books, "title").URLToRelated())
+		return table.New(table.NewRelationshipTextColumn(&s.Books, func(b *book) *string { return &b.Title }).URLToRelated())
 	})
 
 	message := boot(t, halogen.NewPanel("admin", everyone).Resources(plaques))
@@ -172,6 +189,31 @@ func TestAPanelRefusesALinkToARecordThatNoPageOfItsShows(t *testing.T) {
 	}
 }
 
+func TestAPanelRefusesAPeekAtARecordThatNoInfolistShows(t *testing.T) {
+	peeking := func(build func(column *table.TextColumn) *table.TextColumn) *halogen.Resource[plaque, user] {
+		return panels.NewResource[plaque]().Policy(open[plaque]()).Table(func(p *plaque) *table.Table {
+			return table.New(build(table.NewTextColumn(&p.Shelf.Name)))
+		})
+	}
+	whole := peeking((*table.TextColumn).Peek)
+	named := peeking(func(column *table.TextColumn) *table.TextColumn {
+		return column.PeekFunc(func(s *shelf) *infolist.Peek { return infolist.NewPeek(&s.Name).Named("dust") })
+	})
+	shown := shelves().Infolist(func(s *shelf) *infolist.Infolist { return infolist.New(infolist.NewTextEntry(&s.Name)) })
+
+	message := boot(t, halogen.NewPanel("admin", everyone).Resources(whole, shelves()))
+	if want := "the admin panel's plaques resource can't peek at the related record of shelf__name: the panel has no resource of halogen_test.shelf with an infolist"; !strings.Contains(message, want) {
+		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
+	}
+	if message := boot(t, halogen.NewPanel("admin", everyone).Resources(whole, shown)); strings.Contains(message, "can't peek") {
+		t.Errorf("a peek at a record that an infolist shows fails:\n%s", message)
+	}
+	message = boot(t, halogen.NewPanel("admin", everyone).Resources(named, shown))
+	if want := "can't peek at the related record of shelf__name: the infolist of the shelves resource has no entry of dust"; !strings.Contains(message, want) {
+		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
+	}
+}
+
 func TestAPanelRefusesARepeaterOfRecordsThatItHasNoResourceOf(t *testing.T) {
 	stocked := shelves().Form(func(s *shelf) *form.Form {
 		return form.New(form.NewHasManyRepeater(&s.Books).Schema(func(b *book) []form.Component {
@@ -180,7 +222,7 @@ func TestAPanelRefusesARepeaterOfRecordsThatItHasNoResourceOf(t *testing.T) {
 	})
 
 	message := boot(t, halogen.NewPanel("admin", everyone).Resources(stocked))
-	if want := "the admin panel's shelves resource: its books repeater writes the records of halogen_test.book, which the panel has no resource of: add that model's resource, whose policy decides who writes them"; !strings.Contains(message, want) {
+	if want := "the admin panel's shelves resource: its books repeater writes the records of halogen_test.book, which the panel has no resource of: take it out, run `laravel make:halogen-resource book` and put it back beside that resource, whose policy decides who writes them"; !strings.Contains(message, want) {
 		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
 	}
 	if want := "its form's books repeater: an item could leave out title, whose column book requires"; !strings.Contains(message, want) {
@@ -191,10 +233,39 @@ func TestAPanelRefusesARepeaterOfRecordsThatItHasNoResourceOf(t *testing.T) {
 	}
 }
 
+func TestAPanelRefusesACopyOfItemsThatNoRepeaterHoldsOrThatItLeavesOut(t *testing.T) {
+	stocked := func(replicate *action.ReplicateAction, fields func(s *shelf) []form.Component) string {
+		return boot(t, halogen.NewPanel("admin", everyone).Resources(books(), shelves().
+			Form(func(s *shelf) *form.Form { return form.New(fields(s)...) }).
+			RecordActions(replicate)))
+	}
+	named := func(s *shelf) []form.Component { return []form.Component{form.NewTextInput(&s.Name)} }
+	held := func(s *shelf) []form.Component {
+		return append(named(s), form.NewHasManyRepeater(&s.Books).Schema(func(b *book) []form.Component {
+			return []form.Component{form.NewTextInput(&b.Title).Required()}
+		}))
+	}
+	of := func(s *shelf) []any { return []any{&s.Books} }
+
+	message := stocked(action.NewReplicateAction().CopiedItems(of), named)
+	if want := "whose CopiedItems copies the items of books, which the create form has no repeater of: add one, or leave it out"; !strings.Contains(message, want) {
+		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
+	}
+	message = stocked(action.NewReplicateAction().CopiedItems(of).ExcludedAttributes(of), held)
+	if want := "which both copies books and leaves it out: name it in CopiedItems or in ExcludedAttributes"; !strings.Contains(message, want) {
+		t.Errorf("the boot error doesn't say %q:\n%s", want, message)
+	}
+	if message := stocked(action.NewReplicateAction().CopiedItems(of), held); strings.Contains(message, "books") {
+		t.Errorf("a copy of a repeater's items fails:\n%s", message)
+	}
+}
+
 func TestAPanelRefusesASelectNarrowedForAnotherUserType(t *testing.T) {
 	hung := func(p *plaque) *form.Form {
-		return form.New(form.NewSelect(&p.ShelfID).Relationship(&p.Shelf, "name").
-			QueryFunc(func(_ context.Context, query *model.Builder[shelf], _ *staffer) *model.Builder[shelf] { return query }))
+		return form.New(form.NewSelect(&p.ShelfID).Relationship(&p.Shelf, &p.Shelf.Name).
+			QueryFunc(func(_ context.Context, query *model.Builder[shelf], _ *staffer) (*model.Builder[shelf], error) {
+				return query, nil
+			}))
 	}
 	plaques := panels.NewResource[plaque]().
 		Policy(open[plaque]()).

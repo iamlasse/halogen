@@ -18,8 +18,8 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
-const create = { type: 'action', name: 'create', isBuiltin: true, color: null } as unknown as Action;
-const attach = { type: 'action', name: 'attach', isBuiltin: true } as unknown as Action;
+const create = { type: 'action', name: 'create', label: 'New tag', isBuiltin: true, color: null } as unknown as Action;
+const attach = { type: 'action', name: 'attach', label: 'Add existing', isBuiltin: true } as unknown as Action;
 
 const query: TableQuery = {
     search: null,
@@ -33,7 +33,11 @@ const query: TableQuery = {
     tab: null,
 };
 
-function renderManager(heading?: string) {
+function renderManager({
+    heading,
+    headerActions = [create, attach],
+    data = [{ id: 1, name: 'Rust' }],
+}: { heading?: string; headerActions?: Action[]; data?: ResourceRecord[] } = {}) {
     const resource = {
         version: 1,
         slug: 'tags',
@@ -49,12 +53,12 @@ function renderManager(heading?: string) {
             searchable: true,
             recordActions: [],
             toolbarActions: [],
-            headerActions: [create, attach],
+            headerActions,
             paginationPageOptions: [10],
             defaultPaginationPageOption: 10,
         },
     } as unknown as Resource;
-    const records = { data: [], current_page: 1, last_page: 1, per_page: 10, total: 0, links: [] };
+    const records = { data, current_page: 1, last_page: 1, per_page: 10, total: data.length, links: [] };
     vi.mocked(usePage).mockReturnValue({
         url: '/admin/posts/1/tags',
         props: {
@@ -76,7 +80,6 @@ function renderManager(heading?: string) {
             name="tags"
             owner={{ slug: 'posts', recordRouteKeyName: 'id' } as Resource}
             record={{ id: 1 } as ResourceRecord}
-            readOnly={false}
             heading={heading && <h2>{heading}</h2>}
         />,
     );
@@ -84,12 +87,6 @@ function renderManager(heading?: string) {
 }
 
 describe('RelationManagerTable', () => {
-    it("fills the create as the page's primary action, as the list's New is", () => {
-        const button = within(renderManager()[0]).getByRole('button', { name: 'New tag' });
-        expect(button.className.split(' ')).toEqual(expect.arrayContaining(['bg-(--tone)', 'color-primary']));
-        expect(button.className.split(' ')).not.toContain('bg-card');
-    });
-
     // P72: in a group that never shrinks, the toolbar measured only what it showed, so what it folded never came back
     // and the search gave up its room instead; a narrow list holds them on a row of their own above its search.
     it("sits in the table's toolbar beside its search without a heading, growing into the row's room", () => {
@@ -97,20 +94,23 @@ describe('RelationManagerTable', () => {
         const search = screen.getByRole('textbox', { name: 'Search' });
         const place = beside.parentElement!;
         expect(place.parentElement!.contains(search), 'on the search field’s row').toBe(true);
-        expect(place.className.split(' ')).toEqual(
-            expect.arrayContaining(['hidden', '@xl/list:block', 'min-w-0', 'flex-auto']),
-        );
         expect(beside.closest('.shrink-0'), "outside the row's end, which never shrinks").toBeNull();
-        expect(above.parentElement!.className.split(' ')).toContain('@xl/list:hidden');
         expect(above.parentElement!.nextElementSibling!.contains(search), 'above the search field’s row').toBe(true);
         for (const actions of [above, beside]) {
-            expect(actions.className.split(' ')).toEqual(expect.arrayContaining(['flex-1', 'justify-end']));
-            expect(within(actions).getByRole('button', { name: 'Attach' })).toBeTruthy();
+            expect(within(actions).getByRole('button', { name: 'Add existing' })).toBeTruthy();
         }
     });
 
+    it('folds into the toolbar of a narrow list without a New button', () => {
+        const all = renderManager({ headerActions: [attach] });
+        expect(all).toHaveLength(1);
+        expect(all[0].parentElement!.parentElement!.contains(screen.getByRole('textbox', { name: 'Search' }))).toBe(
+            true,
+        );
+    });
+
     it('shares the row of a heading', () => {
-        const [actions] = renderManager('Tags');
+        const [actions] = renderManager({ heading: 'Tags' });
         const heading = screen.getByRole('heading', { name: 'Tags' });
         expect(actions.parentElement).toBe(heading.parentElement);
         expect(actions.parentElement!.contains(screen.getByRole('textbox', { name: 'Search' }))).toBe(false);

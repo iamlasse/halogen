@@ -30,26 +30,27 @@ use laravel::time::{ToSpan, ZonedDateTimeArithmetic};
 
 use crate::action::ActionName;
 pub use access::Operation;
-pub(crate) use access::{Decision, can};
-pub use declared::AiAccess;
+pub(crate) use access::{Decision, can, reads};
+pub use declared::{ActionTool, AiAccess};
 pub use oauth::Oauth;
 pub use resource_server::{AiCaller, Credential};
 pub use scope::{Grant, ParseScopeError, ResourceScope, Scope};
 pub use tokens::{
     AccessTokenRow, AccessTokens, NewAccessToken, PendingAccessToken, PersonalAccessToken, TokenCredential,
+    TokenRefusal,
 };
 pub use tools::Tool;
 
 /// The prefix of a panel's personal access tokens unless [`Mcp::token_prefix`] sets another.
-pub const DEFAULT_TOKEN_PREFIX: &str = "halogen_";
+pub(crate) const DEFAULT_TOKEN_PREFIX: &str = "halogen_";
 
 /// The tool calls that a credential, and a user, make a minute unless [`Mcp::rate_limit`] sets
 /// another limit.
-pub const DEFAULT_RATE_LIMIT: Limit = Limit::per_minute(120);
+pub(crate) const DEFAULT_RATE_LIMIT: Limit = Limit::per_minute(120);
 
 /// The calls of tools that write or run actions that a credential, and a user, make a minute unless
 /// [`Mcp::write_rate_limit`] sets another limit, beside [`DEFAULT_RATE_LIMIT`].
-pub const DEFAULT_WRITE_RATE_LIMIT: Limit = Limit::per_minute(30);
+pub(crate) const DEFAULT_WRITE_RATE_LIMIT: Limit = Limit::per_minute(30);
 
 /// The settings of a panel's AI access.
 ///
@@ -57,11 +58,10 @@ pub const DEFAULT_WRITE_RATE_LIMIT: Limit = Limit::per_minute(30);
 /// use halogen::ai::Mcp;
 /// use laravel::time::ToSpan;
 ///
-/// let mcp = Mcp::new()
+/// Mcp::new()
 ///     .token_prefix("forge_")
 ///     .max_token_lifetime(30.days())
 ///     .allowed_origins(["https://claude.ai"]);
-/// assert!(mcp.is_allowed_origin("https://claude.ai", "https://forge.test"));
 /// ```
 #[derive(Debug, Clone)]
 pub struct Mcp {
@@ -71,6 +71,7 @@ pub struct Mcp {
     pub(crate) rate_limit: Limit,
     pub(crate) write_rate_limit: Limit,
     pub(crate) actions: Vec<&'static str>,
+    pub(crate) without_screens: bool,
 }
 
 impl Default for Mcp {
@@ -82,6 +83,7 @@ impl Default for Mcp {
             rate_limit: DEFAULT_RATE_LIMIT,
             write_rate_limit: DEFAULT_WRITE_RATE_LIMIT,
             actions: Vec::new(),
+            without_screens: false,
         }
     }
 }
@@ -146,10 +148,17 @@ impl Mcp {
         self
     }
 
+    /// Leaves out `show-screen`, the tool that shows a table, figures or a record as a card in the chat of a
+    /// client that draws one.
+    pub fn without_screens(mut self) -> Self {
+        self.without_screens = true;
+        self
+    }
+
     /// Whether a request whose `Origin` header is `origin` may reach the panel's MCP server, whose
     /// own origin is `panel_origin`, such as `https://forge.test`: the panel's own origin or one of
     /// the [`allowed_origins`](Self::allowed_origins). An opaque origin, `null`, never may.
-    pub fn is_allowed_origin(&self, origin: &str, panel_origin: &str) -> bool {
+    pub(crate) fn is_allowed_origin(&self, origin: &str, panel_origin: &str) -> bool {
         let origin = normalized(origin);
         origin != "null" && (origin == normalized(panel_origin) || self.allowed_origins.contains(&origin))
     }
@@ -161,15 +170,19 @@ fn normalized(origin: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use laravel::time::Timestamp;
+    use laravel::time::tz::TimeZone;
+
     use super::*;
 
     #[test]
     fn the_defaults_prefix_tokens_with_halogen_and_keep_them_90_days_at_most() {
         let mcp = Mcp::new();
         assert_eq!(mcp.token_prefix, "halogen_");
+        let start = Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC);
         assert_eq!(
-            crate::time::exact(mcp.max_token_lifetime),
-            std::time::Duration::from_secs(90 * 24 * 60 * 60)
+            start.checked_add(mcp.max_token_lifetime).unwrap(),
+            start.checked_add(90.days()).unwrap()
         );
     }
 

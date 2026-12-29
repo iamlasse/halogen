@@ -1,22 +1,25 @@
 import {
-    managerProp,
+    builtinName,
     recordKey,
     recordUrl,
     type Action,
+    type FileDetailsByPath,
+    type FileUrls,
     type Form,
     type OptionLabels,
+    type RecordView,
     type RelationManagerTable as Table,
     type Resource,
     type ResourceRecord,
+    managerProp,
 } from '@halogenhq/core';
 import { actionsOf } from '@halogenhq/core/action-run';
 import { startingLocale } from '@halogenhq/core/content-locales';
 import { recordsTotal } from '@halogenhq/core/table';
 import { router, usePage } from '@inertiajs/react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useActionRunner, type ActionRunner } from '@/components/actions/action-runner';
 import { ActionTrigger } from '@/components/actions/action-trigger';
-import { builtinName } from '@/components/actions/builtin-actions';
 import { HeaderActionBar, useResourceActions } from '@/components/actions/header-actions';
 import { preload } from '@/components/form/form-chunks';
 import { DataTable } from '@/components/table/data-table';
@@ -30,7 +33,6 @@ type Props = {
     name: string;
     owner: Resource;
     record: ResourceRecord;
-    readOnly: boolean;
     // A section's heading, which shares the row of the header's actions.
     heading?: ReactNode;
 };
@@ -43,17 +45,26 @@ type Opened = {
     readOnly?: boolean;
     // The read-only form of a record that the manager locks.
     lockedForm?: Form;
+    // The related record as its View page shows it, in place of the manager's form.
+    view?: RecordView;
+    // Of the record's files.
+    fileUrls?: FileUrls;
+    downloadUrls?: FileUrls;
+    fileDetails?: FileDetailsByPath;
+    // Until the server answers the record, `record` is the table's row.
+    status?: 'loading' | 'failed';
+    trigger: HTMLElement | null;
 };
 
 // The table's state lives under the relation's name in the page's query string, and each write reloads the manager's
-// table alone. Without a heading to share their row, the header's actions sit in the table's toolbar beside its search,
-// or above it on a narrow list.
+// table alone. The heading and the header's actions open the table's card. Without a heading, the actions sit in its
+// toolbar beside the search, or above it on a narrow list.
 export function RelationManagerTable(props: Props) {
     const table = usePage().props[managerProp(props.name)] as Table | undefined;
     return table ? <ManagerTable {...props} table={table} /> : null;
 }
 
-function ManagerTable({ name, owner, record, readOnly, heading, table }: Props & { table: Table }) {
+function ManagerTable({ name, owner, record, heading, table }: Props & { table: Table }) {
     const page = usePage();
     const { panel } = page.props;
     const t = useTranslator();
@@ -76,29 +87,43 @@ function ManagerTable({ name, owner, record, readOnly, heading, table }: Props &
             rowRunner.run(action, actionUrl, trigger, { ...options, only: [prop] }),
     };
 
-    // Edit and View open the manager's form on the record, which the manager sends as JSON; every other action runs as
-    // a record action does, under the related record's URL. The form's controls start loading with the click, as its data.
-    const open = async (action: Action, related: ResourceRecord, viewing: boolean) => {
-        preload(resource.form.components, viewing ? 'view' : 'edit');
+    const reading = useRef<AbortController>(null);
+    // Edit and View open the manager's form at once on the row, and fill it with the record that the manager sends as
+    // JSON; every other action runs as a record action does, under the related record's URL. The form's controls start
+    // loading with the click, as its data.
+    const open = async (action: Action, related: ResourceRecord, viewing: boolean, trigger: HTMLElement | null) => {
+        void preload(resource.form.components, viewing ? 'view' : 'edit');
+        const opening: Opened = { action, record: related, readOnly: viewing, trigger, status: 'loading' };
+        const controller = new AbortController();
+        reading.current = controller;
+        setOpened(opening);
         try {
-            const form = await getJson<Opened>(relatedUrl(related), {
+            const answer = await getJson<
+                RecordView | Omit<Opened, 'action' | 'readOnly' | 'status' | 'trigger' | 'view'>
+            >(relatedUrl(related), {
                 params: viewing ? { operation: 'view' } : {},
+                signal: controller.signal,
             });
-            setOpened({ ...form, action, readOnly: viewing });
+            setOpened({ ...opening, ...('resource' in answer ? { view: answer } : answer), status: undefined });
         } catch {
+            if (controller.signal.aborted) return;
+            setOpened({ ...opening, status: 'failed' });
             toast({ title: t('relation_managers.failed'), status: 'danger' });
         }
     };
+    useEffect(() => () => reading.current?.abort(), []);
     const runnerFor = (related: ResourceRecord): ActionRunner => ({
         ...runner,
         run: (action, actionUrl, trigger, options) => {
             const builtin = builtinName(action);
-            if (builtin === 'edit' || builtin === 'view') return void open(action, related, builtin === 'view');
+            if (builtin === 'edit' || builtin === 'view') {
+                return void open(action, related, builtin === 'view', trigger);
+            }
             runner.run(action, actionUrl, trigger, options);
         },
     });
 
-    const header = readOnly ? [] : resource.table.headerActions;
+    const header = resource.table.headerActions;
     const exchange = useResourceActions(resource, runner, url);
     const total = recordsTotal(table.records, resource.table.countLimit);
     const create = header.find((item): item is Action => !('group' in item) && builtinName(item) === 'create');
@@ -106,8 +131,8 @@ function ManagerTable({ name, owner, record, readOnly, heading, table }: Props &
     // under the resource's.
     const run = (action: Action, trigger: HTMLElement | null) => {
         const builtin = builtinName(action);
-        if (builtin === 'create') return void setOpened({ action, optionLabels: table.optionLabels });
-        if (builtin === 'export') return void exchange.exportSelection({ count: total ?? undefined });
+        if (builtin === 'create') return void setOpened({ action, optionLabels: table.optionLabels, trigger });
+        if (builtin === 'export') return void exchange.exportSelection({ action, count: total ?? undefined });
         exchange.run(action, trigger);
     };
     const actions = header.length > 0 && (
@@ -120,7 +145,13 @@ function ManagerTable({ name, owner, record, readOnly, heading, table }: Props &
             primary={
                 create && (
                     <ActionTrigger
-                        action={{ ...create, size: create.size ?? 'md', color: create.color ?? 'primary' }}
+                        action={{
+                            ...create,
+                            size: create.size ?? 'md',
+                            // Under a record, the page's own action is the filled one.
+                            color: create.color ?? (heading ? undefined : 'primary'),
+                            outlined: create.outlined ?? !!heading,
+                        }}
                         state={{}}
                         view="button"
                         running={false}
@@ -130,35 +161,45 @@ function ManagerTable({ name, owner, record, readOnly, heading, table }: Props &
                 )
             }
             label={t('table.actions.label')}
-            className="flex-1 justify-end"
+            className={
+                heading && create
+                    ? 'max-sm:basis-full sm:flex-1 sm:justify-end'
+                    : 'min-w-9 flex-1 justify-end pointer-coarse:min-w-11'
+            }
         />
     );
 
     return (
-        <div className="flex flex-col gap-3">
-            {heading && (
-                <div className="flex items-center gap-2">
-                    {heading}
-                    {actions}
-                </div>
-            )}
+        <>
             <DataTable
                 resource={resource}
                 records={table.records}
                 can={table.can}
                 recordActions={table.recordActions}
+                recordUrls={table.recordUrls}
                 bulkActions={table.bulkActions}
                 recordVersions={table.recordVersions ?? undefined}
                 query={table.query}
+                filterForms={table.filterForms}
+                filterIndicators={table.filterIndicators}
                 groups={table.groups}
                 summaries={table.summaries}
                 embedded={{
                     namespace: name,
                     prop,
+                    rows: 'action',
                     recordUrl: relatedUrl,
                     runnerFor,
                     url,
                     runner,
+                    isCard: true,
+                    actionsAbove: !!create,
+                    header: heading && (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+                            {heading}
+                            {actions}
+                        </div>
+                    ),
                     actions: heading ? undefined : actions || undefined,
                 }}
             />
@@ -175,9 +216,18 @@ function ManagerTable({ name, owner, record, readOnly, heading, table }: Props &
                     action={opened.action}
                     readOnly={opened.readOnly}
                     lockedForm={opened.lockedForm}
-                    onClosed={() => setOpened(null)}
+                    view={opened.view}
+                    fileUrls={opened.fileUrls}
+                    downloadUrls={opened.downloadUrls}
+                    fileDetails={opened.fileDetails}
+                    status={opened.status}
+                    finalFocus={() => (opened.trigger?.isConnected ? opened.trigger : null)}
+                    onClosed={() => {
+                        reading.current?.abort();
+                        setOpened(null);
+                    }}
                 />
             )}
-        </div>
+        </>
     );
 }

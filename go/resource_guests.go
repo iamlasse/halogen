@@ -17,10 +17,10 @@ func (pg *resourcePages) guestForm(r *web.Request, record any, page *pages.Resou
 		if err != nil {
 			return schemaChanges{}, err
 		}
-		form.Access, err = pg.resource.onRecord(r, form.Access, record)
+		form.Access, err = pg.resource.accessOn(r, pageReader, record)
 		return schemaChanges{Form: &form}, err
 	})
-	attributes, err := pg.resource.attributes(r, record)
+	attributes, err := pg.resource.attributes(r, pageReader, record)
 	if err != nil {
 		return err
 	}
@@ -30,8 +30,9 @@ func (pg *resourcePages) guestForm(r *web.Request, record any, page *pages.Resou
 	page.DownloadURLs = inertia.Lazy(func(ctx context.Context) (schema.FileURLs, error) {
 		return upload.DownloadURLs(ctx, pg.resource.formInputs(), attributes, true)
 	})
+	page.FileDetails = pg.fileDetailsProp(attributes, func() (bool, error) { return true, nil })
 	page.OptionLabels = inertia.Lazy(func(context.Context) (schema.OptionLabels, error) {
-		return pg.optionLabels(r, record)
+		return pg.resource.optionLabels(r, schema.OperationView, record)
 	})
 
 	return nil

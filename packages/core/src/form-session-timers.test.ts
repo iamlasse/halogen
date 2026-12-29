@@ -231,6 +231,17 @@ describe('autosave', () => {
         expect(saves).toHaveLength(1);
     });
 
+    it('leaves an excepted field alone after a save landed', async () => {
+        const { session } = open({ autosave: { delay: 1000, except: new Set(['body']) } });
+        type(session, ['Spring i']);
+        session.submit('patch', endpoint.url);
+        await start(saves[0]);
+        await finish(saves[0], page({ record: { ...record, title: 'Spring i', version: 4 } }));
+        session.setValue('body', 'Shared text');
+        vi.runAllTimers();
+        expect(saves).toHaveLength(1);
+    });
+
     it('starts with neither a restored draft nor the fields it excepts', () => {
         const { session } = open({
             autosave: { delay: 1000, except: new Set(['body']) },
@@ -252,7 +263,7 @@ describe('autosave', () => {
         await start(saves[0]);
         await saves[0].options.onError?.({ title: 'Too short.' });
         await finish(saves[0]);
-        expect(form().autosave).toBe('failed');
+        expect(form()).toMatchObject({ autosave: null, failure: null, errors: { title: 'Too short.' } });
         vi.runAllTimers();
         expect(saves).toHaveLength(1);
 
@@ -269,7 +280,7 @@ describe('autosave', () => {
         const response = { status: 401, data: '{"message":"Unauthenticated."}', headers: {} };
         expect(saves[0].options.onHttpException?.(response)).not.toBe(false);
         await finish(saves[0]);
-        expect(form().autosave).toBe('failed');
+        expect(form()).toMatchObject({ autosave: null, failure: 'refused' });
         expect(form().values.title).toBe('Spring i');
         expect(form().isDirty).toBe(true);
     });

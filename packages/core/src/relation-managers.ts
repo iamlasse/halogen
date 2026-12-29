@@ -1,6 +1,5 @@
-import type { RelationManagerProp } from './contract.gen';
-
 // The page prop that holds the relation's table.
-export function managerProp(name: string): RelationManagerProp {
+/** @internal */
+export function managerProp(name: string): `relationManager:${string}` {
     return `relationManager:${name}`;
 }

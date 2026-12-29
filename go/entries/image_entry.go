@@ -23,8 +23,11 @@ type ImageEntry struct {
 	image       schema.ImageEntry
 	storage     *files.Storage
 	checksFiles bool
+	named       func(state entryState) entryState
 	problems    []error
 }
+
+type entryState = func(ctx context.Context, record any, attributes schema.ResourceRecord) (any, error)
 
 // NewImageEntry returns an entry of the column of field, a pointer to a
 // field of the probe that holds a URL or a list of them:
@@ -32,13 +35,45 @@ type ImageEntry struct {
 //	entries.NewImageEntry(&p.Cover).Alt("The post's cover")
 func NewImageEntry[V any](field *V) *ImageEntry {
 	e := &ImageEntry{}
-	e.of(e, e, field)
+	e.of(e, e.bindEntry, field)
 
 	return e
 }
 
-// Alt sets the text alternative of each image: words, or a catalog's label,
-// which reads in the request's locale.
+// NewRelatedImageEntry returns an entry of the images that a plugin's field
+// over the record's field keeps in rows of its own, such as the media of a
+// collection, which the View page loads through the form's field, for a user
+// who sees it. Each image's own name is its text alternative, and a file
+// without a picture shows as an icon:
+//
+//	entries.NewRelatedImageEntry(&m.Photos).Size(40).Square().Wrap()
+func NewRelatedImageEntry[I schema.Pictured](field *[]I) *ImageEntry {
+	e := &ImageEntry{named: namedImages[I]}
+	e.ofRelated(e, e.bindEntry, field)
+
+	return e
+}
+
+func namedImages[I schema.Pictured](state entryState) entryState {
+	return func(ctx context.Context, record any, attributes schema.ResourceRecord) (any, error) {
+		value, err := state(ctx, record, attributes)
+		if err != nil || value == nil {
+			return nil, err
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		var items []I
+		if err = json.Unmarshal(encoded, &items); err != nil {
+			return nil, err
+		}
+
+		return files.NamedImages(items), nil
+	}
+}
+
+// Alt sets the text alternative of each image.
 func (e *ImageEntry) Alt[T i18n.Words](alt T) *ImageEntry {
 	words, key := messages.WordsOf(alt)
 	e.image.Alt = &words
@@ -148,6 +183,17 @@ func (e *ImageEntry) Visibility(visibility schema.FileVisibility) *ImageEntry {
 	return e
 }
 
+// Openable opens each image over the page, where the user zooms, walks
+// through a list's images and downloads them. The server reads the first
+// bytes of each file, and one that is no PNG, JPEG, GIF, WebP or AVIF, such
+// as an SVG, shows without opening. The panel fails to boot without a Disk or
+// a Visibility to read the files from.
+func (e *ImageEntry) Openable() *ImageEntry {
+	e.image.Openable = new(true)
+
+	return e
+}
+
 // CheckFileExistence checks that each image's file is on the entry's disk
 // before the View page shows it: a missing file shows as no image, which
 // the DefaultURL or the placeholder stands in for, rather than as a broken
@@ -167,33 +213,45 @@ func (e *ImageEntry) storageOf() *files.Storage {
 	return e.storage
 }
 
-// BindEntry binds the entry over probe in place.
-func (e *ImageEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
+func (e *ImageEntry) bindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
 	b, err := e.bind(probe, place)
 	if err != nil && b.entry.Name == "" {
 		return schema.Component{}, nil, err
 	}
+	opens := e.image.Openable != nil
+	b.entry.OpensFiles, b.entry.File = opens, true
+	if e.named != nil && b.entry.State != nil {
+		b.entry.State = e.named(b.entry.State)
+	}
 	if e.storage != nil && b.entry.State != nil {
-		b.entry.State = urls(*e.storage, e.checksFiles, b.entry.State)
+		b.entry.State = urls(*e.storage, e.checksFiles, opens, b.entry.State)
 	}
 	image := e.image
 	image.EntryBase = b.base
 	problems := append([]error{err}, e.problems...)
-	if image.Alt == nil && image.Decorative == nil {
+	if image.Alt == nil && image.Decorative == nil && e.named == nil {
 		problems = append(problems, fmt.Errorf("the %s entry's images have no text alternative: describe them with Alt, or mark them Decorative", b.entry.Name))
 	}
 	if !place.Infolist {
 		problems = append(problems, fmt.Errorf("the %s entry shows images on the View page: put it in the resource's Infolist", b.entry.Name))
 	}
-	if e.checksFiles && e.storage == nil {
+	switch readsFiles := opens || e.checksFiles; {
+	case e.named != nil && (readsFiles || e.storage != nil):
+		problems = append(problems, fmt.Errorf("the %s entry's images come with their own URLs, which it reads from no disk: leave out Disk, Visibility, Openable and CheckFileExistence", b.entry.Name))
+	case e.checksFiles && e.storage == nil:
 		problems = append(problems, fmt.Errorf("the %s entry checks its images' files, which it reads from no disk: call Disk", b.entry.Name))
+	case opens && e.storage == nil:
+		problems = append(problems, fmt.Errorf("the %s entry opens its images' files, which it reads from no disk: call Disk", b.entry.Name))
+	}
+	if opens {
+		problems = append(problems, e.linkProblem(b.entry.Name))
 	}
 
 	return e.finish(probe, b, schema.BuiltinComponent{ImageEntry: &image}, joinErrors(problems))
 }
 
 // A missing file's path is left out when the entry checks its files.
-func urls(storage files.Storage, checks bool, state func(context.Context, any, schema.ResourceRecord) (any, error)) func(context.Context, any, schema.ResourceRecord) (any, error) {
+func urls(storage files.Storage, checks, opens bool, state entryState) entryState {
 	missing := func(ctx context.Context, path string) (bool, error) {
 		if !checks {
 			return false, nil
@@ -201,16 +259,21 @@ func urls(storage files.Storage, checks bool, state func(context.Context, any, s
 		return storage.Use(ctx).Missing(ctx, path)
 	}
 	return func(ctx context.Context, record any, attributes schema.ResourceRecord) (any, error) {
+		if shown, err := storage.IsShown(ctx); !shown || err != nil {
+			return nil, err
+		}
 		value, err := state(ctx, record, attributes)
 		if err != nil {
 			return nil, err
 		}
-		if encoded, ok := value.(jsontext.Value); ok {
-			var decoded any
-			if err := json.Unmarshal(encoded, &decoded); err != nil {
-				return nil, err
-			}
-			value = decoded
+		if storage.IsPath(ctx) {
+			return value, nil
+		}
+		if value, err = decoded(value); err != nil {
+			return nil, err
+		}
+		if opens {
+			return openable(ctx, storage, value, checks)
 		}
 		switch value := value.(type) {
 		case string:
@@ -244,4 +307,42 @@ func urls(storage files.Storage, checks bool, state func(context.Context, any, s
 
 		return value, nil
 	}
+}
+
+func decoded(value any) (any, error) {
+	encoded, ok := value.(jsontext.Value)
+	if !ok {
+		return value, nil
+	}
+	var held any
+	err := json.Unmarshal(encoded, &held)
+
+	return held, err
+}
+
+func openable(ctx context.Context, storage files.Storage, value any, checks bool) (any, error) {
+	images, err := storage.OpenableImages(ctx, pathsOf(value), checks)
+	if _, isList := value.([]any); err != nil || isList {
+		return images, err
+	}
+	if len(images) == 0 {
+		return nil, nil
+	}
+
+	return images[0], nil
+}
+
+func pathsOf(value any) []string {
+	list, isList := value.([]any)
+	if !isList {
+		list = []any{value}
+	}
+	var paths []string
+	for _, path := range list {
+		if path, ok := path.(string); ok && path != "" {
+			paths = append(paths, path)
+		}
+	}
+
+	return paths
 }

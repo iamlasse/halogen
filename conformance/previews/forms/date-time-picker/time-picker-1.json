@@ -1,0 +1,26 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "TimePicker",
+                "name": "deliver_after",
+                "label": "Deliver after",
+                "required": false,
+                "helperText": "When the customer is home to take the parcel."
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 263,
+        "deliver_after": "18:30:00"
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

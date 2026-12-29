@@ -6,8 +6,6 @@ import (
 	translatable "github.com/spatie/laravel-translatable-go"
 	"go.laravel.com/db"
 	"go.laravel.com/model"
-
-	"halogenhq.dev/halogen/i18n"
 )
 
 // Edition is one of the newsletter's editions, which a reader subscribes to.
@@ -54,8 +52,17 @@ const (
 var SubscriberSources = []SubscriberSource{SubscriberSourceWebsite, SubscriberSourcePanel, SubscriberSourceImport}
 
 // Label names the source in the staff member's language.
-func (s SubscriberSource) Label() i18n.Label {
-	return Records.Label("subscribers.sources." + string(s))
+func (s SubscriberSource) Label() string {
+	switch s {
+	case SubscriberSourceWebsite:
+		return "Website"
+	case SubscriberSourcePanel:
+		return "Panel"
+	case SubscriberSourceImport:
+		return "Import"
+	}
+
+	return string(s)
 }
 
 // SubscriberTag is what an issue's editor's note fills in for each reader it
@@ -178,14 +185,39 @@ type Issue struct {
 	TrackOpens *bool       `json:"track_opens" db:",default"`
 	Status     IssueStatus `json:"status" db:",default"`
 	// SendAt is when a scheduled issue goes out.
-	SendAt    *time.Time `json:"send_at"`
-	SentAt    *time.Time `json:"sent_at"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	SendAt *time.Time `json:"send_at"`
+	SentAt *time.Time `json:"sent_at"`
+	// Readers is the readers whom a sent issue goes to, and Reached those
+	// whose email has left so far.
+	Readers   *int32    `json:"readers"`
+	Reached   *int32    `json:"reached"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 
 	Publication *Publication `json:"publication,omitzero" model:"belongs_to"`
 	// Lead is what the issue leads with, nil once it's deleted.
 	Lead Leadable `json:"lead,omitzero" model:"morph_to"`
+}
+
+// Delivery is how an issue of the newsletter reached its readers, as the
+// newsletter's provider reports it: once it's sent, and again as its readers
+// open it. Nobody types it in the panel.
+type Delivery struct {
+	model.Model
+
+	ID      int64 `json:"id"`
+	IssueID int64 `json:"issue_id"`
+	// Delivered is the addresses that took the email.
+	Delivered int32 `json:"delivered"`
+	// Opened is the readers who opened it, which an issue that tracks no
+	// opens leaves at zero.
+	Opened int32 `json:"opened"`
+	// Bounced is the addresses that refused it.
+	Bounced   int32     `json:"bounced"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+
+	Issue *Issue `json:"issue,omitzero" model:"belongs_to"`
 }
 
 // TranslatableAttributes returns the columns that Spatie's

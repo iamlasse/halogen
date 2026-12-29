@@ -9,12 +9,15 @@ use crate::activity_log::ActivityReach;
 use crate::console::doctor::Inspection;
 use crate::discussions::DiscussionKey;
 use crate::export::QueuedExport;
+use crate::global_search::SearchText;
 use crate::import::QueuedImport;
 use crate::navigation::Badge;
 use crate::records::search::FoundRecord;
 use crate::resource::engine::ResourceEngine;
-use crate::resource::{BoxFuture, ErasedRecord, FormRecord, ModelQuery, Reordering};
+use crate::resource::engine::writes::RecordVersions;
+use crate::resource::{BoxFuture, ErasedRecord, FormRecord, ModelQuery, Resource};
 use crate::schema;
+use crate::table::ReorderColumn;
 
 /// The resource that a declared resource's capabilities hand the typed code of `#[halogen::resource]`.
 pub type Declared<'a, U> = &'a DeclaredResource<'a, U>;
@@ -32,6 +35,18 @@ pub trait TypedResource<U>: Send + Sync {
     /// `query` narrowed to the records that `user`, or a guest, reaches through the resource.
     fn scope(&self, user: Option<&U>, query: ModelQuery) -> ModelQuery;
 
+    /// As [`ResourceAuthorization::scope_under`](crate::resource::ResourceAuthorization::scope_under).
+    fn scope_under(
+        &self,
+        user: Option<&U>,
+        query: ModelQuery,
+        parent: &dyn Resource<U>,
+        owner: &ErasedRecord<'_>,
+    ) -> ModelQuery {
+        let _ = (parent, owner);
+        self.scope(user, query)
+    }
+
     /// The record of `key` that `user` reaches, as a record of `slug`, locked for update when `locked`, or a 404.
     fn find<'a>(
         &'a self,
@@ -43,6 +58,18 @@ pub trait TypedResource<U>: Send + Sync {
 
     /// The title that the resource gives `record`, over its title column's.
     fn own_title(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<String>>;
+
+    /// The title of `record` as its write events carry it.
+    fn reported_title(&self, record: &ErasedRecord<'_>) -> laravel::Result<Option<String>>;
+
+    /// Whether the resource gives its records a title of its own.
+    fn has_own_title(&self) -> bool;
+
+    /// Whether the resource's `query` hook, or its parent, narrows the records that a user reaches. A store's are the
+    /// ones that it answers with.
+    fn narrows_query(&self) -> bool {
+        true
+    }
 
     /// The View page of the record of `key`.
     fn view_record<'a>(
@@ -84,6 +111,12 @@ pub trait TypedResource<U>: Send + Sync {
         None
     }
 
+    /// The versions that the records keep themselves, as a store's may. None by default, and the engine hashes a
+    /// record's edit values, or reads its version column.
+    fn versions(&self) -> Option<&dyn RecordVersions> {
+        None
+    }
+
     /// Deletes `record` through the model, or the replaced delete.
     fn delete_model<'a>(&'a self, user: &'a U, record: &'a ErasedRecord<'a>) -> BoxFuture<'a, ()> {
         let _ = user;
@@ -122,9 +155,18 @@ pub trait TypedResource<U>: Send + Sync {
         Box::pin(async move { Ok(keys.to_vec()) })
     }
 
-    /// Puts the records of `keys` in that order.
-    fn reorder<'a>(&'a self, resource: Declared<'a, U>, user: &'a U, keys: Vec<String>) -> BoxFuture<'a, Reordering> {
-        let _ = (resource, user, keys);
+    /// Writes the positions of `records`, the locked rows in their new order, that change, in one statement between the
+    /// resource's `before_reorder` and `after_reorder`. The log has the record at `moved`, the one that the user moved,
+    /// or the first with another position for none, and not those that made room for it.
+    fn arrange<'a>(
+        &'a self,
+        resource: Declared<'a, U>,
+        user: &'a U,
+        records: Vec<ErasedRecord<'static>>,
+        order: ReorderColumn,
+        moved: Option<usize>,
+    ) -> BoxFuture<'a, ()> {
+        let _ = (resource, user, records, order, moved);
         Box::pin(async { Err(laravel::abort(404)) })
     }
 
@@ -156,7 +198,7 @@ pub trait TypedResource<U>: Send + Sync {
         &'a self,
         resource: Declared<'a, U>,
         user: &'a U,
-        search: &'a str,
+        search: SearchText<'a>,
     ) -> BoxFuture<'a, Option<schema::GlobalSearchResultGroup>> {
         let _ = (resource, user, search);
         Box::pin(async { Ok(None) })
@@ -167,7 +209,7 @@ pub trait TypedResource<U>: Send + Sync {
         &'a self,
         resource: Declared<'a, U>,
         user: &'a U,
-        search: &'a str,
+        search: SearchText<'a>,
         parent: &'a dyn crate::Resource<U>,
     ) -> BoxFuture<'a, Option<schema::GlobalSearchResultGroup>> {
         let _ = (resource, user, search, parent);
@@ -179,21 +221,22 @@ pub trait TypedResource<U>: Send + Sync {
         &'a self,
         resource: Declared<'a, U>,
         user: &'a U,
-        search: &'a str,
+        search: SearchText<'a>,
         withheld: &'a [&'static str],
     ) -> BoxFuture<'a, Vec<FoundRecord>> {
         let _ = (resource, user, search, withheld);
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// What `user` reaches of the records of `keys` in the activity log.
+    /// What `user` reaches of the records of `keys` in the activity log, under `parent` for a nested resource.
     fn activity_reach<'a>(
         &'a self,
         resource: Declared<'a, U>,
         user: &'a U,
         keys: &'a [String],
+        parent: Option<&'a dyn crate::Resource<U>>,
     ) -> BoxFuture<'a, Vec<ActivityReach>> {
-        let _ = (resource, user);
+        let _ = (resource, user, parent);
         Box::pin(async move { Ok(vec![ActivityReach::Gone; keys.len()]) })
     }
 

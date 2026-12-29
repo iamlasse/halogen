@@ -34,14 +34,13 @@ type Action struct {
 	// KeyBindings is the keyboard shortcuts that run the action, in one string, each apart by a space,
 	// as UI SDK takes them: `mod+s`, or `p mod+shift+p`.
 	KeyBindings *string `json:"keyBindings,omitzero"`
-	// Label is the trigger's text, and the modal's heading unless `modalHeading` sets another.
+	// Label is the trigger's text, and the modal's heading unless `modalHeading` sets another. The
+	// default of a built-in action, such as `Delete`, or `New post` for a create, shows in the panel's
+	// own words.
 	Label string `json:"label"`
 	// LabeledFrom is the size of its container from which the trigger shows its label: below it, it is
 	// an icon button.
 	LabeledFrom ContainerSize `json:"labeledFrom,omitzero"`
-	// ModalAlignment is how the modal aligns its heading, description and content: at the start, or
-	// for a modal of `sm` width or less, in its center.
-	ModalAlignment Alignment `json:"modalAlignment,omitzero"`
 	// ModalContent is the entries that the modal shows of the record, above its fields, with their
 	// states in the record's [ActionModal].
 	ModalContent *Infolist `json:"modalContent,omitzero"`
@@ -71,13 +70,17 @@ type Action struct {
 	Optimistic map[string]jsontext.Value `json:"optimistic,omitzero"`
 	// Outlined is whether a button shows its color as an outline on the card, rather than filled.
 	Outlined *bool `json:"outlined,omitzero"`
+	// PastLabel is what the activity log says of a run, as `Approved` for an action labelled
+	// `Approve`. It stays on the server.
+	PastLabel *string `json:"-"`
 	// Queued is whether the action runs on the queue rather than during the request: its run answers
 	// at once, and the shared `queuedRuns` prop reports its progress until a notification sums it up.
 	Queued *bool `json:"queued,omitzero"`
 	// RequiresConfirmation is whether the action asks the user to confirm before it runs.
 	RequiresConfirmation bool `json:"requiresConfirmation"`
 	// RequiresPasswordConfirmation is whether a run needs the user's password, or their second factor,
-	// confirmed within the panel's timeout: a run without it leads to the confirm page first.
+	// confirmed within the panel's timeout: the renderer asks for it before it sends the run, and a run
+	// without it leads to the confirm page.
 	RequiresPasswordConfirmation *bool `json:"requiresPasswordConfirmation,omitzero"`
 	// RequiresVersion is whether a run carries the version of the record as the page or the row showed
 	// it, which the server compares with the record's current one before the action runs: a record
@@ -107,15 +110,6 @@ type Action struct {
 	// SlideOver is whether the modal slides over from the side of the page, rather than opening in its
 	// middle.
 	SlideOver *bool `json:"slideOver,omitzero"`
-	// SlideOverPosition is the side of the page that a slide-over enters from, which defaults to its
-	// end.
-	SlideOverPosition SlideOverPosition `json:"slideOverPosition,omitzero"`
-	// StickyModalFooter is whether the modal's buttons stay in view while its content scrolls, as a
-	// slide-over's do.
-	StickyModalFooter *bool `json:"stickyModalFooter,omitzero"`
-	// StickyModalHeader is whether the modal's heading stays in view while its content scrolls, as a
-	// slide-over's does.
-	StickyModalHeader *bool `json:"stickyModalHeader,omitzero"`
 	// Tooltip is the trigger's tooltip. An icon button shows its label there unless this sets another.
 	Tooltip *string `json:"tooltip,omitzero"`
 	// URL is the page the action opens instead of running on the server.
@@ -142,8 +136,6 @@ type ActionGroup struct {
 	// DropdownPlacement is where the menu opens beside its trigger, which defaults to below it, up to
 	// its end.
 	DropdownPlacement DropdownPlacement `json:"dropdownPlacement,omitzero"`
-	// DropdownWidth is how wide the menu is, which defaults to its longest label.
-	DropdownWidth Width `json:"dropdownWidth,omitzero"`
 	// Group is the actions in the menu, and its sections, in order.
 	Group []ActionItem `json:"group"`
 	// Icon is the trigger's icon, which defaults to an ellipsis on an icon button.
@@ -320,7 +312,8 @@ const (
 	CardRoleTitle CardRole = "title"
 	// A line of text under the title.
 	CardRoleDescription CardRole = "description"
-	// A badge at the card's end, beside the title.
+	// A badge at the card's end, beside the title. Of several, the first with a value, and the others join
+	// the facts at the foot.
 	CardRoleBadge CardRole = "badge"
 	// A short value in the row of facts at the card's foot.
 	CardRoleMeta CardRole = "meta"
@@ -423,17 +416,6 @@ type ColumnLayout struct {
 	Collapsible *bool `json:"collapsible,omitzero"`
 }
 
-// ColumnManagerLayout is where a table's column manager opens.
-type ColumnManagerLayout string
-
-// The values of ColumnManagerLayout.
-const (
-	// A dropdown under its button.
-	ColumnManagerLayoutDropdown ColumnManagerLayout = "dropdown"
-	// A modal, for a table with many columns.
-	ColumnManagerLayoutModal ColumnManagerLayout = "modal"
-)
-
 // ContainerSize is one of Tailwind's container sizes, from which a [Responsive] value holds in the
 // space that the component's container gives it, whatever the window's width: a section in a modal
 // and the same section on a page each lay out by their own width.
@@ -476,8 +458,12 @@ type Dashboard struct {
 	// FiltersInModal is whether the filters open in a modal from the page's header, rather than above
 	// the widgets.
 	FiltersInModal *bool `json:"filtersInModal,omitzero"`
-	// HeaderActions is the actions in the dashboard's header, which run on no record.
+	// HeaderActions is the actions in the dashboard's header that the user sees, which run on no
+	// record.
 	HeaderActions []ActionItem `json:"headerActions,omitzero"`
+	// Layout is how the user arranges the widgets, in a panel that keeps dashboard layouts, unless the
+	// dashboard opts out or nobody is logged in.
+	Layout *DashboardLayout `json:"layout,omitzero"`
 	// PersistFilters is whether the browser remembers the filters that the user applied last, which a
 	// visit without filters in its query string returns to.
 	PersistFilters *bool `json:"persistFilters,omitzero"`
@@ -489,8 +475,39 @@ type Dashboard struct {
 	URL string `json:"url"`
 	// V is the schema version, 1 in contract v1.
 	V Version `json:"v"`
-	// Widgets is the widgets, in order.
+	// Widgets is the widgets, in order. With a `layout`, those that the user shows, in the user's
+	// order and widths.
 	Widgets []Widget `json:"widgets"`
+}
+
+// DashboardLayout is how a user arranges a dashboard: the widgets that they may add to it, and where a
+// change goes.
+type DashboardLayout struct {
+	// Hidden is the widgets that the dashboard offers and doesn't show, in their declared order.
+	Hidden []Widget `json:"hidden"`
+	// Customized is whether the user has a layout of their own, which `DELETE {url}` drops.
+	Customized *bool `json:"customized,omitzero"`
+	// URL is the URL that takes a [DashboardLayoutWrite] by `PUT`, and `DELETE` to go back to the
+	// declared layout. Both answer with a redirect to the page that sent them.
+	URL string `json:"url"`
+}
+
+// DashboardLayoutWidget is a widget that a dashboard layout shows.
+type DashboardLayoutWidget struct {
+	// ColumnSpan is the width that the user chose, or none to keep the one that the widget has.
+	ColumnSpan *ColumnSpan `json:"columnSpan,omitzero"`
+	// Name is the widget's `name`.
+	Name string `json:"name"`
+}
+
+// DashboardLayoutWrite is the JSON body that arranges a dashboard for its user. A name that the
+// dashboard doesn't have, or that the user may not see, is left out without a word. A name in it twice
+// is refused.
+type DashboardLayoutWrite struct {
+	// Hidden is the names of the widgets that it doesn't show.
+	Hidden []string `json:"hidden"`
+	// Widgets is the widgets that it shows, in their order.
+	Widgets []DashboardLayoutWidget `json:"widgets"`
 }
 
 // DateFormat is how a [TextColumn] or a text entry shows a timestamp, a date
@@ -506,8 +523,27 @@ const (
 	// The time without the date, as in "2:30 PM": a timestamp's in the viewer's
 	// time zone, and a time of day, as "18:30:00", as it is.
 	DateFormatTime DateFormat = "time"
-	// How long ago the moment was, or how far ahead it is, as in "3 days ago".
+	// How long ago the moment was, or how far ahead it is, as in "3 days ago". More
+	// than 30 days away, it is the day, as in "Mar 4", with its year when it isn't
+	// this one.
 	DateFormatSince DateFormat = "since"
+)
+
+// CodeKind is the standard that a code comes from. The renderer writes the code's name in the
+// viewer's language.
+type CodeKind string
+
+// The values of CodeKind.
+const (
+	// A name of the IANA time zone database, such as `Asia/Ho_Chi_Minh`, shown with its offset from
+	// UTC.
+	CodeKindTimeZone CodeKind = "timeZone"
+	// A two-letter country code of ISO 3166-1, such as `VN`.
+	CodeKindCountry CodeKind = "country"
+	// A three-letter currency code of ISO 4217, such as `VND`.
+	CodeKindCurrency CodeKind = "currency"
+	// A BCP 47 language tag, such as `vi` or `pt-BR`.
+	CodeKindLanguage CodeKind = "language"
 )
 
 // DateStyle is how long a date or a time is written in the viewer's locale, as the `dateStyle` and
@@ -588,6 +624,8 @@ type EmptyStateComponent struct {
 // EntryStates is what a record's entries show: their values, and the URLs that those with one link
 // to, by entry name. A lazy section of an infolist loads its entries' states as one prop.
 type EntryStates struct {
+	// IconNodes is the drawings of the icons that the values of the icon entries name.
+	IconNodes IconNodes `json:"iconNodes,omitzero"`
 	// URLs is the URLs that the entries link to, by entry name.
 	URLs map[string]string `json:"urls"`
 	// Values is the entries' values, by entry name.
@@ -790,6 +828,15 @@ type FieldSlot struct {
 	Text *string `json:"text,omitzero"`
 }
 
+// FilterForm is what a filter's form holds for the value that the query gives it.
+type FilterForm struct {
+	// OptionLabels is the labels of the records that the form's relationship selects hold, by field.
+	OptionLabels OptionLabels `json:"optionLabels"`
+	// Values is the values as the form's fields write them, by field: a number for a number field,
+	// whose text the query string carries. A field that the query leaves out has none.
+	Values map[string]jsontext.Value `json:"values"`
+}
+
 // FilterIndicator is a chip above a list that says what a custom filter keeps, which the filter's
 // `indicators` give for its value.
 type FilterIndicator struct {
@@ -908,8 +955,8 @@ const (
 
 // Form is the create and edit form of a resource.
 type Form struct {
-	// Columns is the columns that the form lays its components out in. Each spans all of them unless
-	// it sets its `columnSpan`.
+	// Columns is the columns that the form lays its components out in, as many of two as its container
+	// fits unless it sets them. Each component spans all of them unless it sets its `columnSpan`.
 	Columns Responsive[int] `json:"columns"`
 	// Components is the form's fields, entries and layouts, in order.
 	Components []Component `json:"components"`
@@ -922,9 +969,25 @@ type Form struct {
 	Locked *bool `json:"locked,omitzero"`
 	// MaxWidth is how wide the form is at most. Without it, the form fills the page's content width.
 	MaxWidth Width `json:"maxWidth,omitzero"`
+	// SaveButtons is the buttons beside the form's own save that the user may press, in order, each of
+	// which saves the form with some of its fields set.
+	SaveButtons []SaveButton `json:"saveButtons,omitzero"`
 	// TableOfContents is whether the form lists the headings of its sections that show above them, as
 	// links that jump to each one.
 	TableOfContents *bool `json:"tableOfContents,omitzero"`
+}
+
+// SaveButton is a button that saves a form with some of its fields set, such as Publish. The save is the
+// form's own with `_button={name}` in the query.
+type SaveButton struct {
+	Visibility
+
+	// Label is what the button says.
+	Label string `json:"label"`
+	// Name is what the save's query calls the button.
+	Name string `json:"name"`
+	// Values is what the button sets, by field, as the fields submit it.
+	Values map[string]jsontext.Value `json:"values"`
 }
 
 // FormAction is an action that a form shows beside a field or among its components. Without a
@@ -1105,7 +1168,7 @@ type NavigationBadge struct {
 	Tooltip *string `json:"tooltip,omitzero"`
 }
 
-// Notification is a message shown to the user as a toast, such as "Saved.", or kept in their
+// Notification is a message shown to the user as a toast, such as "Saved", or kept in their
 // notifications.
 type Notification struct {
 	// Actions is the links under the body, such as "View" for the record that the notification is
@@ -1127,6 +1190,9 @@ type Notification struct {
 	// IconNodes is the drawings of the icons that the notification names, when it arrives on its own
 	// rather than in a list, which carries its notifications'.
 	IconNodes IconNodes `json:"iconNodes,omitzero"`
+	// RequestID is the ID of the request that failed on the server, which each line that it wrote to the
+	// server's log has.
+	RequestID *string `json:"requestId,omitzero"`
 	// Status is how the notification shows: its color and icon.
 	Status Status `json:"status"`
 	// Title is the notification's heading.
@@ -1147,6 +1213,9 @@ type NumberFormat struct {
 	DivideBy *int64 `json:"divideBy,omitzero"`
 	// Locale is the BCP 47 locale that writes the number, as in `"vi-VN"`, rather than the panel's.
 	Locale *string `json:"locale,omitzero"`
+	// MinorUnits is whether the value counts the minor unit of its currency, as an amount stored in
+	// cents, which ISO 4217 gives each currency. It takes no DivideBy.
+	MinorUnits *bool `json:"minorUnits,omitzero"`
 }
 
 // Operand is what an [Expr] compares a field's value with: a value, `{ "value": 3 }`, or the value
@@ -1179,6 +1248,9 @@ type OptionForm struct {
 	// DownloadURLs is the signed URLs that download the files of the edited record's `downloadable` fields,
 	// under their original names where the field keeps them.
 	DownloadURLs FileURLs `json:"downloadUrls"`
+	// FileDetails is the files of the form's `openable` file fields, which open over the page.
+	// Absent when none is `openable`.
+	FileDetails FileDetailsByPath `json:"fileDetails,omitzero"`
 	// FileURLs is the URLs of the files that the edited record's file fields hold.
 	FileURLs FileURLs `json:"fileUrls"`
 	// Form is the form.
@@ -1216,7 +1288,7 @@ type Page struct {
 	Form Form `json:"form"`
 	// Submit is whether the page submits its form. A page that doesn't shows its form read-only.
 	Submit *bool `json:"submit,omitzero"`
-	// HeaderActions is the actions in the page's header, which run on no record.
+	// HeaderActions is the actions in the page's header that the user sees, which run on no record.
 	HeaderActions []ActionItem `json:"headerActions,omitzero"`
 	// MaxContentWidth is how wide the page's content is at most, or the panel's `maxContentWidth`.
 	MaxContentWidth Width `json:"maxContentWidth,omitzero"`
@@ -1372,6 +1444,9 @@ type RecordModal struct {
 	// DownloadURLs is the signed URLs that download the files of the record's `downloadable` fields,
 	// under their original names where the field keeps them.
 	DownloadURLs FileURLs `json:"downloadUrls"`
+	// FileDetails is the files of the form's `openable` file fields, which open over the page.
+	// Absent when none is `openable`.
+	FileDetails FileDetailsByPath `json:"fileDetails,omitzero"`
 	// FileURLs is the URLs of the files that the record's file fields hold.
 	FileURLs FileURLs `json:"fileUrls"`
 	// LockedForm is the form of a record that the resource's `form_locked` locks, every field
@@ -1414,6 +1489,9 @@ type Resource struct {
 	ModelLabel string `json:"modelLabel"`
 	// NavigationLabel is the label of the resource's link in the sidebar, such as "Blog Posts".
 	NavigationLabel string `json:"navigationLabel"`
+	// OpenToAI is whether the assistant may read the resource's records, so that its pages offer
+	// themselves to a message.
+	OpenToAI *bool `json:"openToAi,omitzero"`
 	// PluralModelLabel is what the records are called, such as "blog posts".
 	PluralModelLabel string `json:"pluralModelLabel"`
 	// RecordRouteKeyName is the column whose value identifies a record in the resource's URLs, such as
@@ -1428,6 +1506,9 @@ type Resource struct {
 	Table Table `json:"table"`
 	// V is the schema version, 1 in contract v1.
 	V Version `json:"v"`
+	// WithoutRecordNavigation is whether a record's pages lead to no previous or next record, so that a
+	// link from the list to one leaves out the list's query.
+	WithoutRecordNavigation *bool `json:"withoutRecordNavigation,omitzero"`
 }
 
 // SearchMode is how a table's search matches the searchable columns (D41).
@@ -1457,8 +1538,9 @@ type SelectOption struct {
 	Image *string `json:"image,omitzero"`
 	// Label is the option's text.
 	Label string `json:"label"`
-	// Parent is the value of the option that this one sits under in a tree, or none at the tree's
-	// root.
+	// Parent is the value of the option that this one sits under: in a tree, its parent's, or none
+	// at the tree's root, and among the option labels of a list's items, the type of a polymorphic
+	// relationship's record, since records of two types may share a key.
 	Parent *string `json:"parent,omitzero"`
 	// Value is the value that the field submits.
 	Value string `json:"value"`
@@ -1482,18 +1564,6 @@ type SelectTable struct {
 	Resource Resource `json:"resource"`
 }
 
-// SlideOverPosition is the side of the page that a slide-over enters from: its start, the left in a
-// left-to-right language, or its end.
-type SlideOverPosition string
-
-// The values of SlideOverPosition.
-const (
-	// The start of the page.
-	SlideOverPositionStart SlideOverPosition = "start"
-	// The end of the page.
-	SlideOverPositionEnd SlideOverPosition = "end"
-)
-
 // Status is how a [Notification] is shown: its color and icon.
 type Status string
 
@@ -1509,23 +1579,72 @@ const (
 	StatusInfo Status = "info"
 )
 
+// Board is a layout that groups a table's records into the columns of a board, by the value of a
+// column. A move of a card writes the column through
+// `PATCH {panel}/{resource}/{key}/columns/{column}`, as a select column's cell does, and the page's
+// BoardColumns counts the records of each column.
+type Board struct {
+	// Column is the model's column that a move writes, whose value each record carries.
+	Column string `json:"column"`
+	// Columns is the columns of a board by an enum, in order. A board by a relation has none: its
+	// columns are related records, which the page's BoardColumns labels.
+	Columns []BoardColumn `json:"columns,omitzero"`
+}
+
+// BoardColumn is a column of a board: a value of the board's column.
+type BoardColumn struct {
+	// Color is the value's color.
+	Color Color `json:"color,omitzero"`
+	// Icon is the value's icon.
+	Icon Icon `json:"icon,omitzero"`
+	// Label is the value's label.
+	Label string `json:"label"`
+	// Value is the value, as text.
+	Value string `json:"value"`
+}
+
+// Calendar is a layout that shows a table's records on a calendar, from the moment that a column of
+// theirs holds. A record that the user moves writes its columns through
+// `PATCH {panel}/{resource}/{key}/columns/{start}`, with its new end beside the `value`, and one that
+// they resize through `PATCH {panel}/{resource}/{key}/columns/{end}`.
+type Calendar struct {
+	// Color is the color of the records on the days, primary unless set.
+	Color Color `json:"color,omitzero"`
+	// DefaultView is the view that opens when the query names none, the month unless set.
+	DefaultView CalendarView `json:"defaultView,omitzero"`
+	// End is the model's column that holds when a record ends, which may be null: the moment itself,
+	// or the last day for a column of dates.
+	End string `json:"end,omitzero"`
+	// Start is the model's column that holds when a record starts, whose value each record carries.
+	Start string `json:"start"`
+	// Title is the model's column that names a record, in place of the resource's record title.
+	Title string `json:"title,omitzero"`
+	// WithoutMoves is whether the records keep their place.
+	WithoutMoves *bool `json:"withoutMoves,omitzero"`
+	// WithoutTime is whether the columns hold dates, which take whole days.
+	WithoutTime *bool `json:"withoutTime,omitzero"`
+	// WithoutTimezone is whether the columns hold wall times, which no time zone shifts.
+	WithoutTimezone *bool `json:"withoutTimezone,omitzero"`
+}
+
 // Table is the list page of a resource.
 type Table struct {
 	// AllPaginationPageOption is whether the per-page selector offers "All", the page size of
 	// `maxSelectableRecords`, which `paginationPageOptions` then holds.
 	AllPaginationPageOption *bool `json:"allPaginationPageOption,omitzero"`
+	// Board is the board that the list offers beside its rows, which `?layout=board` shows.
+	Board *Board `json:"board,omitzero"`
+	// Calendar is the calendar that the list offers beside its rows, which `?layout=calendar` shows.
+	Calendar *Calendar `json:"calendar,omitzero"`
 	// ClientSide is whether the browser sorts and searches the records, which the list receives all at
-	// once, up to `maxSelectableRecords`, while its filters and tabs still ask the server.
+	// once, up to `maxSelectableRecords`, while its filters and tabs still ask the server. The browser
+	// sums up the records that its search leaves: all of them when the list holds every match, else
+	// its own.
 	ClientSide *bool `json:"clientSide,omitzero"`
 	// ColumnBorders is whether lines part the columns as they part the rows.
 	ColumnBorders *bool `json:"columnBorders,omitzero"`
 	// ColumnGroups is the headings over groups of the columns.
 	ColumnGroups []ColumnGroup `json:"columnGroups,omitzero"`
-	// ColumnManagerColumns is how many columns the column manager lists the table's columns in, one
-	// without it.
-	ColumnManagerColumns *int `json:"columnManagerColumns,omitzero"`
-	// ColumnManagerLayout is where the column manager opens, a dropdown without one.
-	ColumnManagerLayout ColumnManagerLayout `json:"columnManagerLayout,omitzero"`
 	// Columns is the columns, in order.
 	Columns []Column `json:"columns"`
 	// ColumnsLayout is how each record lays its columns out as a card, rather than as a row of cells,
@@ -1537,7 +1656,7 @@ type Table struct {
 	// CountLimit is the most records that the list counts: past it, the total reads as this many and
 	// more, and the list has no last page.
 	CountLimit *int64 `json:"countLimit,omitzero"`
-	// CreateAnother is whether the create page offers "Create & create another".
+	// CreateAnother is whether the create page offers "Create and add another".
 	CreateAnother *bool `json:"createAnother,omitzero"`
 	// DefaultGroup is the group of a list whose query names none.
 	DefaultGroup *DefaultSort `json:"defaultGroup,omitzero"`
@@ -1575,7 +1694,8 @@ type Table struct {
 	// Expansion is what an expanded row shows of its record, whose entries load as the row expands.
 	Expansion *Infolist `json:"expansion,omitzero"`
 	// Exporter is the export of the list's records, or of the selected ones, which the built-in
-	// `export` action's dialog chooses the columns and the kind of file of.
+	// `export` action's dialog chooses the columns and the kind of file of. Nil for a user who may
+	// not export, and where the resource doesn't place the action.
 	Exporter *Exporter `json:"exporter,omitzero"`
 	// ExtremePaginationLinks is whether the pages' links lead to the first and the last page as well.
 	ExtremePaginationLinks *bool `json:"extremePaginationLinks,omitzero"`
@@ -1607,7 +1727,8 @@ type Table struct {
 	// Heading is the heading above the table.
 	Heading *string `json:"heading,omitzero"`
 	// Importer is the import that writes the list's records from a CSV file, which the built-in
-	// `import` action opens wherever the resource places it.
+	// `import` action opens wherever the resource places it. Nil for a user who may not import,
+	// and where the resource doesn't place the action.
 	Importer *Importer `json:"importer,omitzero"`
 	// InfiniteScroll is whether the list pages by cursor and loads the next page as its end scrolls
 	// into view, the records of each joining those above them.
@@ -1623,8 +1744,6 @@ type Table struct {
 	// MaxSelectableRecords is the most records that a bulk action runs on. The list offers to select
 	// every matching record only when they are no more.
 	MaxSelectableRecords int64 `json:"maxSelectableRecords"`
-	// OpenRecordURLInNewTab is whether a row's URL opens in a new tab.
-	OpenRecordURLInNewTab *bool `json:"openRecordUrlInNewTab,omitzero"`
 	// PaginationPageOptions is the page sizes that the per-page selector offers, the only ones a
 	// request may ask for.
 	PaginationPageOptions []int64 `json:"paginationPageOptions"`
@@ -1643,7 +1762,10 @@ type Table struct {
 	// RecordClick is what a click on a row does: it opens the row's URL without one.
 	RecordClick RecordClick `json:"recordClick,omitzero"`
 	// Reorderable is whether the user may put the records in order, which the list sends to
-	// `POST {panel}/{resource}/reorderings` as the route keys of every record in their new order.
+	// `POST {panel}/{resource}/reorderings` as `keys`, the route keys of every record in their new
+	// order, and `key`, that of the one that the user moved. In a Tree it sends that one alone, as
+	// `key`, `parent`, null for the top, and `before`, the sibling that it goes before, null for the
+	// last place, beside the record's `version` when the page has it.
 	Reorderable *bool `json:"reorderable,omitzero"`
 	// SearchDebounce is how long the search input waits after the last keystroke before it searches,
 	// in milliseconds: 500 without one.
@@ -1653,8 +1775,8 @@ type Table struct {
 	// no column shows, or, empty, it searches through a method of the resource's.
 	SearchLabels []string `json:"searchLabels,omitzero"`
 	// SearchMode is how the search matches the searchable columns, when not by the text that they
-	// contain.
-	SearchMode SearchMode `json:"searchMode,omitzero"`
+	// contain. It stays on the server.
+	SearchMode SearchMode `json:"-"`
 	// SearchOnBlur is whether the search input searches only as it loses the focus or the user presses
 	// Enter, rather than as the user types.
 	SearchOnBlur *bool `json:"searchOnBlur,omitzero"`
@@ -1676,6 +1798,9 @@ type Table struct {
 	Tabs []TableTab `json:"tabs,omitzero"`
 	// ToolbarActions is the actions on the selected rows, above the table.
 	ToolbarActions []ActionItem `json:"toolbarActions"`
+	// Tree shows each record under its parent, a record of the same list, while the list is in its own
+	// order with no search, filter or tab, as the page's RecordParents then tells.
+	Tree *TableTree `json:"tree,omitzero"`
 	// WithoutPagination is whether the list shows its records on one page, of up to
 	// `maxSelectableRecords`, with no page sizes, and previous and next only when more records match.
 	WithoutPagination *bool `json:"withoutPagination,omitzero"`
@@ -1683,7 +1808,8 @@ type Table struct {
 	// once the user leaves it, rather than returning to them.
 	WithoutQueryPersistence *bool `json:"withoutQueryPersistence,omitzero"`
 	// WithoutSavedViews is whether the list offers no Views menu, though the panel keeps saved views.
-	WithoutSavedViews *bool `json:"withoutSavedViews,omitzero"`
+	// It stays on the server, whose `savedViews` prop is null.
+	WithoutSavedViews *bool `json:"-"`
 	// WithoutStackedOnMobile is whether a phone shows the table's rows as rows of cells, which scroll
 	// sideways, rather than as cards of label and value pairs.
 	WithoutStackedOnMobile *bool `json:"withoutStackedOnMobile,omitzero"`
@@ -1692,6 +1818,8 @@ type Table struct {
 // TableGroup is a group that a table's records may be grouped by: its records follow each other, in
 // the group's order, under a row that names their group.
 type TableGroup struct {
+	// Collapsed is whether each collapsible group starts collapsed.
+	Collapsed *bool `json:"collapsed,omitzero"`
 	// Collapsible is whether each group's row collapses and expands its records.
 	Collapsible *bool `json:"collapsible,omitzero"`
 	// Date is whether the groups are days, whose titles are ISO 8601 dates that the renderer shows in
@@ -1721,12 +1849,24 @@ type TableTab struct {
 	Name string `json:"name"`
 }
 
+// TableTree is a table whose records nest under one another, by a column that holds the key of each
+// record's parent.
+type TableTree struct {
+	// MaxDepth is the most levels that a move may make, counted from 1 for the records without a
+	// parent. Records that are deeper already still show.
+	MaxDepth *int64 `json:"maxDepth,omitzero"`
+}
+
 // TableWidgetData is the data of a `TableWidget`: its resource's schema and a page of its records,
-// as a relation manager's tab receives them, with the record actions that the widget offers, and
-// whether the table has a pager.
+// as a relation manager's tab receives them, with the record actions that the widget offers,
+// whether the table has a pager, and its columns' summaries.
 type TableWidgetData struct {
 	// Can is what the user may do to each record of the page.
 	Can RecordAbilities `json:"can"`
+	// ListURL is the resource's list, without a query, which **Open the list** leads to with the table's
+	// own. Absent when the list can't show the same records: for a nested resource, for a widget that
+	// narrows its query, and for a table apart from a resource.
+	ListURL *string `json:"listUrl,omitzero"`
 	// Paginated is whether the table pages its records, rather than showing the first of them alone.
 	Paginated bool `json:"paginated"`
 	// Query is the table's search, sort, filters, tab and page.
@@ -1737,10 +1877,18 @@ type TableWidgetData struct {
 	// RecordIconNodes is the drawings of the icons that the records' cells and record actions name, from
 	// the closures of the columns and the actions.
 	RecordIconNodes IconNodes `json:"recordIconNodes,omitzero"`
+	// RecordURLs is where the rows lead that don't lead to `{resource}/{key}/edit`, or to the View
+	// page: where the table's `record_url` says, to the list that opens a simple resource's modal, or
+	// nowhere for a nested resource's.
+	RecordURLs RecordURLs `json:"recordUrls,omitzero"`
 	// Records is the page of records that the widget's query asks for.
 	Records Records `json:"records"`
 	// Resource is the resource, as the user may see it, with the columns that the widget shows.
 	Resource Resource `json:"resource"`
+	// Summaries is the summaries of the columns that summarize their values, when any of those that the
+	// widget shows does: over the records that the widget's query, search, filters and tab keep, and over
+	// the page's when they take several pages.
+	Summaries *TableSummaries `json:"summaries,omitzero"`
 }
 
 // TextColumn is a column that shows its value as text, or as a badge, a number in the viewer's
@@ -1756,6 +1904,9 @@ type TextColumn struct {
 	Default jsontext.Value `json:"default,omitzero"`
 	// Description is the record's attribute shown, smaller, below the value.
 	Description *string `json:"description,omitzero"`
+	// Icons is the icons of the values, which win over Icon: in the value's badge, or before a single
+	// value shown as text.
+	Icons []ValueIcon `json:"icons,omitzero"`
 	// Lazy is whether the value is one that the server computes apart from the record, which the cell
 	// shows a placeholder for until the page's LazyStates holds it.
 	Lazy *bool `json:"lazy,omitzero"`
@@ -1773,16 +1924,26 @@ type TextColumn struct {
 	WithoutClick *bool `json:"withoutClick,omitzero"`
 }
 
-// Summarizer is a summary of a TextColumn's values, whose value a list's summaries carry under its
-// Kind, for the page, for all the matching records and for each group.
+// Summarizer is a summary of a TextColumn's or an IconColumn's values, whose value a list's
+// summaries carry under its Kind, for the page, for all the matching records and for each group.
 type Summarizer struct {
+	// Icons is whether a `count` of an `IconColumn` counts the records of each value that the column
+	// draws an icon for, which the summary's `icons` carries.
+	Icons *bool `json:"icons,omitzero"`
 	// Kind is what the summary computes, which also names its value.
 	Kind SummaryKind `json:"kind"`
-	// Label is what the summary's value is headed by, rather than the kind's own word.
+	// Label is what the summary's value is headed by, rather than the kind's own word. A `custom`
+	// summary always has one.
 	Label *string `json:"label,omitzero"`
 	// Locale is the BCP 47 locale that writes the summary's value, as in "vi-VN", rather than the
 	// column's or the panel's.
 	Locale *string `json:"locale,omitzero"`
+	// Name is the name of a `custom` summary, under which a list's summaries carry its value in
+	// `custom`.
+	Name *string `json:"name,omitzero"`
+	// Plain is whether a `custom` summary's value is text, which shows as it is, rather than a number
+	// or a moment, which shows as the column writes its values.
+	Plain *bool `json:"plain,omitzero"`
 }
 
 // SummaryKind is what a Summarizer computes over the values of its column.
@@ -1798,6 +1959,8 @@ const (
 	SummaryKindCount SummaryKind = "count"
 	// The smallest and the largest value.
 	SummaryKindRange SummaryKind = "range"
+	// A typed aggregate of the records that the host declares, which its `name` tells apart.
+	SummaryKindCustom SummaryKind = "custom"
 )
 
 // TextInput is a single-line input of text or a number. A number input's value is a JSON number, or
@@ -1832,6 +1995,12 @@ type TextInput struct {
 	MinLength *int64 `json:"minLength,omitzero"`
 	// MinValue is the smallest number a number input takes.
 	MinValue *float64 `json:"minValue,omitzero"`
+	// MinorUnits is whether the value counts the minor unit of its `currency`, as an amount stored in
+	// cents. The input shows and reads the amount itself, with the digits that ISO 4217 gives that
+	// currency, so `1999` is 19.99 for `USD`, 1,999 for `JPY` and 1.999 for `KWD`, and rounds what is
+	// typed to a whole minor unit. `minValue`, `maxValue`, `step` and `default` count the minor unit
+	// too. Without a `step`, the arrows step by one of the currency.
+	MinorUnits *bool `json:"minorUnits,omitzero"`
 	// Nullable is whether the column takes `null`, which the renderer sends for an empty input.
 	Nullable *bool `json:"nullable,omitzero"`
 	// Pattern is a regex that the whole value must match, as the input's `pattern` checks it.

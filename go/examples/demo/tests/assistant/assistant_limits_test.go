@@ -12,6 +12,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 
+	"halogenhq.dev/halogen"
 	"halogenhq.dev/halogen/assistant"
 	"halogenhq.dev/halogen/halogentest"
 	"halogenhq.dev/halogen/schema"
@@ -43,8 +44,8 @@ func TestARequestTooLargeForTheModelSaysSo(t *testing.T) {
 	editor := tests.Staff(t, client.Context(), models.RoleEditor)
 	halogentest.FakeAssistant(t, client).Script(halogentest.RefusalReply(http.StatusRequestEntityTooLarge, "Request too large for the model"))
 
-	// The editor reads Vietnamese, in the Forge's catalog of Halogen's words.
-	catalog, err := os.ReadFile("../../resources/lang/halogen/vi.json")
+	// The editor reads Vietnamese, from Halogen's catalog.
+	catalog, err := os.ReadFile("../../../../../packages/core/lang/vi.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,12 +123,37 @@ func TestAStoppedAnswerStillCountsAgainstTheBudget(t *testing.T) {
 	staff := halogentest.NewAssistant(t, client, forgeAssistant, editor)
 	answered := make(chan *halogentest.AssistantAnswer, 1)
 	go func() { answered <- staff.Send("Read every post") }()
-	id := runningConversation(t, client, editor)
+	id := runningConversation(t, client, editor, provider)
 	halogentest.NewAssistant(t, client, forgeAssistant, editor).InConversation(id).Stop().AssertNoContent()
 	<-answered
 
 	if over := halogentest.NewAssistant(t, client, forgeAssistant, editor).Send("And another thing"); over.HTTPStatus != http.StatusTooManyRequests {
 		t.Errorf("a message past the budget that a stopped answer spent answered %d, not 429", over.HTTPStatus)
+	}
+}
+
+// A provider such as OpenAI counts a step's tokens at its end alone, so a step stopped before it counts what it sent
+// and wrote.
+func TestAStoppedAnswerWhoseProviderCountedNothingYetCountsWhatItSentAndWrote(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	editor := tests.Staff(t, ctx, models.RoleEditor)
+	provider := halogentest.FakeAssistant(t, client)
+	provider.Script(halogentest.TextReply("Let me write it all out").Held())
+	t.Cleanup(provider.Release)
+	staff := halogentest.NewAssistant(t, client, forgeAssistant, editor)
+	answered := make(chan *halogentest.AssistantAnswer, 1)
+	go func() { answered <- staff.Send("Write it all") }()
+	id := runningConversation(t, client, editor, provider)
+	halogentest.NewAssistant(t, client, forgeAssistant, editor).InConversation(id).Stop().AssertNoContent()
+	<-answered
+
+	spent, err := db.Table("halogen_conversation_tokens").WhereEq("user_id", editor.ID).Sum[int64](ctx, "tokens")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written := int64(len("Let me write it all out")); spent <= written {
+		t.Errorf("the stopped step spent %d tokens, not what it sent beside the %d bytes that it wrote", spent, written)
 	}
 }
 
@@ -145,12 +171,15 @@ func TestSuggestionsWithoutASharedFormAreAToolErrorAndTheRunEnds(t *testing.T) {
 		AssertStatus(schema.MessageStatusCompleted)
 }
 
-// runningConversation is the ID of user's conversation once its answer runs. It reads the row, since a request waits
-// for the app's background work, which holds the run.
-func runningConversation(t *testing.T, client *laraveltest.Client, user *models.User) string {
+// runningConversation is the ID of user's conversation once its answer's step reached provider. It reads the row,
+// since a request waits for the app's background work, which holds the run.
+func runningConversation(t *testing.T, client *laraveltest.Client, user *models.User, provider *halogentest.AssistantFake) string {
 	t.Helper()
 	ctx := db.Concurrent(client.Context())
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if len(provider.Sent()) == 0 {
+			continue
+		}
 		running, err := db.Table("halogen_conversations").WhereEq("user_id", user.ID).WhereNotNull("running_message_id").Pluck[string](ctx, "id")
 		if err != nil {
 			t.Fatal(err)
@@ -159,7 +188,7 @@ func runningConversation(t *testing.T, client *laraveltest.Client, user *models.
 			return running[0]
 		}
 	}
-	t.Fatal("the run never started")
+	t.Fatal("the run never reached its provider")
 
 	return ""
 }
@@ -172,7 +201,7 @@ func TestAStopEndsARunThatWaitsForItsProvider(t *testing.T) {
 	t.Cleanup(provider.Release)
 	answered := make(chan *halogentest.AssistantAnswer, 1)
 	go func() { answered <- halogentest.NewAssistant(t, client, forgeAssistant, editor).Send("Think it over") }()
-	conversation := runningConversation(t, client, editor)
+	conversation := runningConversation(t, client, editor, provider)
 	halogentest.NewAssistant(t, client, forgeAssistant, editor).InConversation(conversation).Stop().AssertNoContent()
 
 	select {
@@ -223,7 +252,7 @@ func TestAProvidersRepeatedIDsNameNoCallOfThePanel(t *testing.T) {
 		halogentest.CallReply("delete-record", map[string]any{"resource": "comments", "key": comment}),
 		halogentest.CallReply("drop-tables", map[string]any{}),
 		halogentest.CallReply("list-records", "comments"),
-		halogentest.TextReply("Done."),
+		halogentest.TextReply("Done"),
 	)
 	staff := halogentest.NewAssistant(t, client, forgeAssistant, editor)
 	asked := staff.Send("Clear out that comment").AssertStatus(schema.MessageStatusAwaitingApproval)
@@ -232,7 +261,7 @@ func TestAProvidersRepeatedIDsNameNoCallOfThePanel(t *testing.T) {
 		AssertStatus(schema.MessageStatusCompleted).
 		AssertToolCalled("delete-record").
 		AssertToolError("list-records", "must be a JSON object").
-		AssertText("Done.")
+		AssertText("Done")
 
 	var named []string
 	for _, part := range done.Message.Parts {
@@ -293,4 +322,22 @@ func TestAnApprovalKeepsTheStepsThatTheAnswerTook(t *testing.T) {
 	if sent := provider.Sent(); len(sent) != 10 {
 		t.Errorf("the approved answer called the model %d times, past its ten steps", len(sent))
 	}
+}
+
+func TestAReadThatPanicsFailsItsCallAlone(t *testing.T) {
+	client := tests.Granting(t, func(_ *models.User, ability halogen.PolicyAbility) *bool {
+		if ability.Name == "PostPolicy::view" {
+			panic("no byline")
+		}
+		return nil
+	})
+	editor := tests.Hire(t, client.Context(), models.RoleEditor, "lan.pham@theforge.example")
+	halogentest.FakeAssistant(t, client).Script(
+		halogentest.CallReply("get-record", map[string]any{"resource": "posts", "key": "1"}),
+		halogentest.TextReply("The post didn't open."),
+	)
+
+	halogentest.NewAssistant(t, client, forgeAssistant, editor).Send("Open the first post.").
+		AssertToolError("get-record", "The tool failed.").
+		AssertText("The post didn't open.")
 }

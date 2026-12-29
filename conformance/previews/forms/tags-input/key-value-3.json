@@ -1,0 +1,33 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "KeyValue",
+                "name": "specifications",
+                "label": "Specifications",
+                "required": false,
+                "default": {},
+                "withoutAdding": true,
+                "withoutDeleting": true,
+                "withoutEditingKeys": true
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 1,
+        "specifications": {
+            "Battery": "40 hours",
+            "Bluetooth": "5.3",
+            "Weight": "250 g"
+        }
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

@@ -4,7 +4,7 @@ import { derive, derivedFrom } from './derive';
 import { isTranslatable } from './form-locales';
 import { readDigits } from './format';
 import type { Translator } from './i18n';
-import { isObject, sameJson } from './json';
+import { isObject, keyValuePairs, sameJson } from './json';
 import { isBlankText } from './whitespace';
 import type {
     ColorPicker,
@@ -15,6 +15,7 @@ import type {
     OneTimeCodeInput,
     Operation,
     OptionLabel,
+    PhoneInput,
     RecordActionState,
     SelectOption,
     TextInput,
@@ -42,21 +43,19 @@ export function isLocked(field: FieldBase, operation: Operation) {
     return isDisabled(field, operation) || field.readOnly === true;
 }
 
-// The fields whose value is the one they would derive, as a blank create form's are, follow the field they derive it
-// from. Any other, such as a slug edited before, starts edited.
+// The fields whose value is the one they would derive follow the fields they derive it from. So does an empty one whose
+// sources are empty too, as a blank create form's are, though its template has text of its own. Any other, such as a
+// slug edited before, starts edited.
 export function followers(fields: FormField[], values: FormValues): Set<string> {
-    return new Set(
-        fields
-            .filter(
-                (field) =>
-                    field.deriveFrom &&
-                    sameJson(
-                        initialValue(field, derive(field.deriveFrom.using, values[field.deriveFrom.field], values)),
-                        values[field.name],
-                    ),
-            )
-            .map(({ name }) => name),
-    );
+    return new Set(fields.filter((field) => follows(field, values)).map(({ name }) => name));
+}
+
+function follows(field: FormField, values: FormValues): boolean {
+    if (!field.deriveFrom) return false;
+    const empty = (name: string) => values[name] == null || values[name] === '';
+    if ([field.name, ...derivedFrom(field.deriveFrom)].every(empty)) return true;
+    const derived = derive(field.deriveFrom.using, values[field.deriveFrom.field], values);
+    return sameJson(initialValue(field, derived), values[field.name]);
 }
 
 // `values` already hold the changed value of the field `name`.
@@ -82,6 +81,7 @@ export function derivedValues(
 
 // Without a record, the fields start from their defaults, and a repeater from its `defaultItems`, or its `minItems`
 // when that is more.
+/** @internal */
 export function initialValues(fields: FormField[], record?: Record<string, unknown>): FormValues {
     return Object.fromEntries(
         fields.flatMap((component) => {
@@ -96,11 +96,16 @@ function startValue(component: FormField): FormDataConvertible | undefined {
         const count = Math.max(component.defaultItems ?? 0, component.minItems ?? 0);
         if (count > 0) return Array.from({ length: count }, () => initialValues(shownFields(component.children)));
     }
-    // A password never starts from a record's value, but it does from a default that the form's code gives it.
+    return givenValue(component, component.default);
+}
+
+// A field's value from what the application's code gives it, as its default or as a hook or an action sets it. A
+// password takes that, though it never starts from a record's value.
+export function givenValue(component: FormField, value: unknown): FormDataConvertible | undefined {
     if (isBuiltin(component) && component.component === 'TextInput' && component.type === 'password') {
-        return textValue(component, typeof component.default === 'string' ? component.default : '');
+        return textValue(component, typeof value === 'string' ? value : '');
     }
-    return initialValue(component, component.default);
+    return initialValue(component, value);
 }
 
 // What the browser does alone with a form action's `transform`: `set` writes, as the user would, the value that a
@@ -118,8 +123,7 @@ export function runTransform(
     switch (transform.type) {
         case 'set': {
             const field = form.fields.find((candidate) => candidate.name === transform.field);
-            const value =
-                field && initialValue(field, derive(transform.using, form.values[transform.from], form.values));
+            const value = field && givenValue(field, derive(transform.using, form.values[transform.from], form.values));
             if (value !== undefined && !form.isLocked(transform.field)) form.setValue(transform.field, value);
             return;
         }
@@ -188,8 +192,10 @@ export function initialValue(component: FormField, value: unknown): FormDataConv
             return value === true;
         case 'DateTimePicker':
         case 'TimePicker':
+        case 'IconPicker':
             return typeof value === 'string' && value !== '' ? value : null;
         case 'ColorPicker':
+        case 'PhoneInput':
         case 'OneTimeCodeInput':
             return textValue(component, value == null ? '' : String(value));
         case 'TagsInput':
@@ -199,6 +205,7 @@ export function initialValue(component: FormField, value: unknown): FormDataConv
             if (component.multiple) return Array.isArray(json) ? json : [];
             return typeof json === 'string' && json !== '' ? json : null;
         case 'KeyValue':
+            if (component.reorderable) return keyValuePairs(json);
             return isObject(json) ? json : {};
         case 'RichEditor':
             if (component.json) return isObject(json) ? json : null;
@@ -250,20 +257,27 @@ export function isAnotherRecord({ key }: RelatedRecord, a: unknown, b: unknown):
 }
 
 // An empty text of a nullable column stores no value.
-export function textValue(component: TextInput | Textarea | ColorPicker | OneTimeCodeInput, text: string) {
+/** @internal */
+export function textValue(component: TextInput | Textarea | ColorPicker | PhoneInput | OneTimeCodeInput, text: string) {
     return component.nullable && text === '' ? null : text;
 }
 
 // In a list's items (`inItems`), a select's label lists the options that every item chose, and the item's own is
-// the one that its `value` names.
+// the one that its `value` names. Two types of a polymorphic relation may share a key, so an option that names its
+// type as `parent` is the item's only while the item's type, `parent`, is that.
+/** @internal */
 export function chosenOptionLabel(
     label: OptionLabel | undefined,
     value: unknown,
     inItems: boolean,
+    parent?: unknown,
 ): OptionLabel | undefined {
     if (!inItems || !Array.isArray(label) || Array.isArray(value)) return label;
     const key = optionKey(value);
-    return label.find((option) => option.value === key)?.label;
+    const of = parent === undefined ? undefined : optionKey(parent);
+    return label.find(
+        (option) => option.value === key && (of === undefined || option.parent === undefined || option.parent === of),
+    )?.label;
 }
 
 // What a select-like field chose, with each value named by the field's own options, where the page's `optionLabel`
@@ -282,6 +296,7 @@ export function chosenOptions(
 
 // The options that the other items of a list chose, from each item's value, which may be a list: every one that isn't
 // blank, but those of `own`.
+/** @internal */
 export function siblingChoices(values: unknown[], own: unknown): string[] {
     const keys = (value: unknown) =>
         (Array.isArray(value) ? value : [value]).map(optionKey).filter((key) => !isBlankText(key));
@@ -291,4 +306,14 @@ export function siblingChoices(values: unknown[], own: unknown): string[] {
 
 function optionKey(value: unknown): string {
     return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : '';
+}
+
+// An empty filter is left out of the query string, so that its default holds.
+/** @internal */
+export function appliedFilters(values: FormValues): FormValues {
+    return Object.fromEntries(
+        Object.entries(values).filter(
+            ([, value]) => value !== null && value !== '' && !(Array.isArray(value) && value.length === 0),
+        ),
+    );
 }

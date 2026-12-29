@@ -1,13 +1,14 @@
-import { colorClass, errorsUnder, resourceCacheTag, type FormStore, type Importer } from '@halogenhq/core';
+import { errorsUnder, resourceCacheTag, type Action, type FormStore, type Importer } from '@halogenhq/core';
+import { recordHeading } from '@halogenhq/core/action-items';
 import { guessHeader, IMPORT_HEADER_BYTES, importHeaders, importMapping, isWorkbook } from '@halogenhq/core/import';
 import { router } from '@inertiajs/react';
-import { DownloadIcon, LoaderCircleIcon } from 'lucide-react';
+import { DownloadIcon } from 'lucide-react';
 import { useId, useState } from 'react';
 import { chunks } from '@/components/actions/action-chunks';
 import { Suspense } from '@/components/suspense';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
+import { DIALOG_BODY, ResponsiveDialog, ResponsiveDialogContent } from '@/components/patterns/responsive-dialog';
 import {
     Field,
     FieldDescription,
@@ -19,12 +20,10 @@ import {
 } from '@/components/ui/field';
 import { FileDropZone } from '@/components/fields/file-drop-zone';
 import { DescriptionList } from '@/components/patterns/description-list';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useFormattingLocale } from '@/lib/format';
 import { useTranslator } from '@/lib/i18n';
 import { lazyExport } from '@/lib/lazy';
-import { controlSurface, fieldSurface } from '@/components/fields/control-state';
-import { cn } from '@/lib/cn';
 
 const TransferOptions = lazyExport(chunks.transferOptions, 'TransferOptions');
 
@@ -32,6 +31,8 @@ const TransferOptions = lazyExport(chunks.transferOptions, 'TransferOptions');
 const ACCEPT = '.csv,.txt,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 type Props = {
+    // Its modal's words show in place of the dialog's own.
+    action: Action;
     importer: Importer;
     // The import's example file is under it too.
     url: string;
@@ -47,7 +48,7 @@ type Props = {
 
 // The dialog reads a CSV file's header row, and the server a workbook's, by the same rules. The server reads the file
 // again and checks it before any row is written, then writes the rows over a queue batch.
-export function ImportDialog({ importer, url, resourceUrl, slug, label, open, onOpenChange }: Props) {
+export function ImportDialog({ action, importer, url, resourceUrl, slug, label, open, onOpenChange }: Props) {
     const t = useTranslator();
     const locale = useFormattingLocale();
     const id = useId();
@@ -111,18 +112,15 @@ export function ImportDialog({ importer, url, resourceUrl, slug, label, open, on
         <ResponsiveDialog open={open} onOpenChange={(next) => !processing && onOpenChange(next)}>
             <ResponsiveDialogContent className="sm:max-w-lg!">
                 <DialogHeader>
-                    <DialogTitle>{t('imports.dialog.heading', { label })}</DialogTitle>
-                    <DialogDescription>
-                        {t('imports.dialog.description', {
-                            max: new Intl.NumberFormat(locale).format(importer.maxRows),
-                        })}
-                    </DialogDescription>
+                    <DialogTitle>{recordHeading(action, t) ?? t('imports.dialog.heading', { label })}</DialogTitle>
+                    {action.modalDescription && <DialogDescription>{action.modalDescription}</DialogDescription>}
                 </DialogHeader>
-                <FieldGroup>
+                <FieldGroup className={DIALOG_BODY}>
                     <Field data-invalid={fileErrors.length > 0 || undefined}>
                         <FieldLabel htmlFor={`${id}-file`}>{t('imports.dialog.file')}</FieldLabel>
                         <FileDropZone
                             id={`${id}-file`}
+                            label={t('imports.dialog.file')}
                             multiple={false}
                             accept={ACCEPT}
                             room={1}
@@ -134,7 +132,11 @@ export function ImportDialog({ importer, url, resourceUrl, slug, label, open, on
                             {file && <span className="min-w-0 truncate font-medium text-foreground">{file.name}</span>}
                         </FileDropZone>
                         <FieldDescription id={`${id}-file-hint`}>
-                            {workbook ? t('imports.dialog.workbook') : t('imports.dropzone.hint')}
+                            {workbook
+                                ? t('imports.dialog.workbook')
+                                : t('imports.dropzone.hint', {
+                                      max: new Intl.NumberFormat(locale).format(importer.maxRows),
+                                  })}
                         </FieldDescription>
                         <FieldError errors={fileErrors.map((message) => ({ message }))} />
                     </Field>
@@ -201,16 +203,18 @@ export function ImportDialog({ importer, url, resourceUrl, slug, label, open, on
                                                 <SelectTrigger
                                                     id={`${id}-${column.name}`}
                                                     aria-invalid={!!error || undefined}
-                                                    className={cn('w-full', fieldSurface)}
+                                                    className="w-full"
                                                 >
                                                     <SelectValue />
                                                 </SelectTrigger>
                                                 <SelectContent>
-                                                    {items.map((item) => (
-                                                        <SelectItem key={item.value} value={item.value}>
-                                                            {item.label}
-                                                        </SelectItem>
-                                                    ))}
+                                                    <SelectGroup>
+                                                        {items.map((item) => (
+                                                            <SelectItem key={item.value} value={item.value}>
+                                                                {item.label}
+                                                            </SelectItem>
+                                                        ))}
+                                                    </SelectGroup>
                                                 </SelectContent>
                                             </Select>
                                             <FieldError>{error}</FieldError>
@@ -237,22 +241,11 @@ export function ImportDialog({ importer, url, resourceUrl, slug, label, open, on
                         <DownloadIcon aria-hidden="true" />
                         {t('imports.dialog.example')}
                     </Button>
-                    <Button
-                        variant="outline"
-                        className={cn('h-control', controlSurface)}
-                        disabled={processing}
-                        onClick={() => onOpenChange(false)}
-                    >
+                    <Button variant="outline" disabled={processing} onClick={() => onOpenChange(false)}>
                         {t('actions.cancel')}
                     </Button>
-                    <Button
-                        className={cn('h-control', colorClass('primary', 'solid'))}
-                        disabled={!file || processing || (!!importer.options && !options)}
-                        aria-busy={processing || undefined}
-                        onClick={submit}
-                    >
-                        {processing && <LoaderCircleIcon className="animate-spin" />}
-                        {t('imports.dialog.submit')}
+                    <Button pending={processing} disabled={!file || (!!importer.options && !options)} onClick={submit}>
+                        {action.modalSubmitActionLabel ?? t('imports.dialog.submit')}
                     </Button>
                 </DialogFooter>
             </ResponsiveDialogContent>

@@ -28,24 +28,26 @@ pub use ai_access::{
     CreatedAccessToken, NewAccessTokenOptions,
 };
 pub use auth::{
-    AppAuthenticationSecret, AppAuthenticationState, AuthConfirmPasswordProps, AuthEmailVerificationPromptProps,
-    AuthLoginProps, AuthMultiFactorChallengeProps, AuthRegisterProps, AuthRequestPasswordResetProps,
-    AuthResetPasswordProps, AuthSetUpRequiredMultiFactorAuthenticationProps, EmailAuthenticationState,
-    MultiFactorAuthenticationProviderState, MultiFactorAuthenticationState, MultiFactorChallengeInput,
-    MultiFactorChallengeProvider, RegisteredPasskey, SocialLoginProvider,
+    AccountDeletionState, AppAuthenticationSecret, AppAuthenticationState, AuthConfirmPasswordProps,
+    AuthEmailVerificationPromptProps, AuthLoginProps, AuthMultiFactorChallengeProps, AuthRegisterProps,
+    AuthRequestPasswordResetProps, AuthResetPasswordProps, AuthSetUpRequiredMultiFactorAuthenticationProps, Device,
+    DeviceKind, DevicesState, EmailAuthenticationState, IdleStatus, MultiFactorAuthenticationProviderState,
+    MultiFactorAuthenticationState, MultiFactorChallengeInput, MultiFactorChallengeProvider, PasswordConfirmation,
+    PasswordConfirmationStatus, RegisteredPasskey, SocialLoginProvider,
 };
-pub use pages::{DashboardProps, ErrorProps, PageError, PagesShowProps};
+pub use pages::{DashboardProps, ErrorDenial, ErrorProps, HiddenResource, HomeGuide, PageError, PagesShowProps};
 pub use resources::{
-    ActivityIndexProps, BulkActionNames, BulkActionRun, BulkSelection, ColumnSummaries, FileUrls, FilterValue,
+    ActivityIndexProps, BoardColumnRecords, BulkActionNames, BulkActionRun, BulkSelection, CalendarView,
+    ColumnSummaries, FileDetails, FileDetailsByPath, FileUrls, FileViewer, FilterValue, ListLayout, NamedImage,
     OptionLabel, OptionLabels, RecordAbilities, RecordAbility, RecordActionStates, RecordGroup, RecordKeyedProps,
-    RecordModal, RecordUrls, RecordVersions, RecordView, RelationManagerTab, RelationManagerTable,
-    RelationManagerTables, ResourcesCreateProps, ResourcesEditProps, ResourcesIndexProps, ResourcesRelatedProps,
-    ResourcesViewProps, SavedView, SavedViewWrite, SavedViews, SortLevel, TableLayout, TableQuery, TableState,
-    TableSummaries,
+    RecordModal, RecordNavigation, RecordParents, RecordPeek, RecordUrls, RecordVersions, RecordView,
+    RelationManagerTab, RelationManagerTable, RelationManagerTables, ResourcesCreateProps, ResourcesEditProps,
+    ResourcesIndexProps, ResourcesRelatedProps, ResourcesViewProps, SavedView, SavedViewLink, SavedViewWrite,
+    SavedViews, SortLevel, TableLayout, TableQuery, TableState, TableSummaries,
 };
 pub use screens::{ScreensIndexProps, ScreensShowProps};
 
-use crate::{DatabaseNotification, IconNodes, NavigationBadge, Panel, PanelUser};
+use crate::{DatabaseNotification, IconNodes, NavigationBadge, Notification, Panel, PanelUser};
 
 /// The props that every page of the panel shares.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -87,17 +89,22 @@ pub struct SharedProps {
         with = "serde_with::rust::double_option"
     )]
     pub database_notifications: Option<Option<DatabaseNotificationPage>>,
-    /// The props of the render hooks' components that each visit computes for the user on the page,
-    /// with its resource and its record, by their `propsKey`, once a page that shows one of them asks
-    /// for them. A component scoped to resources has props on those resources' pages alone.
+    /// The props of the render hooks' components above the page's content that each visit computes for
+    /// the user on the page, with its resource and its record, by their `propsKey`. A component scoped
+    /// to resources or pages has props on those alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_hook_props: Option<BTreeMap<String, Value>>,
+    /// The props of the other render hooks' components that each visit computes for the user on the
+    /// page, by their `propsKey`, once a page that shows one of them asks for them. A component scoped
+    /// to resources has props on those resources' pages alone.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "serde_with::rust::double_option"
     )]
     pub render_hook_props: Option<Option<BTreeMap<String, Value>>>,
-    /// The user's runs of queued actions that go on, with their progress, and those that finished
-    /// since the last visit, once: only a user who ran one has them.
+    /// The queued actions, imports and exports that the user started in this panel and tenant and that
+    /// go on, and those that ended within the last minute.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -129,29 +136,28 @@ pub struct TenantItem {
     pub url: String,
 }
 
-/// A run of a queued action or an import that the user started, as the pages show its progress.
+/// A queued action, an import or an export that the user started, as every page follows it until it ends.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueuedRun {
-    /// The run's batch, or the import's ID.
+    /// The run's ID, the same from its start to its end.
     pub id: String,
-    /// The action's label, such as "Unsubscribe", or the import's, such as "Import Subscribers".
+    /// The action's label, such as "Unsubscribe", or the transfer's, such as "Import Subscribers".
     pub label: String,
     /// How many records or rows it runs on: 0 for an action on no record, whose title is its label
     /// alone.
     pub records: u64,
-    /// How much of it has run, from 0 to 100.
-    pub progress: u8,
-    /// Whether every job of the run has run.
-    pub is_finished: bool,
-    /// Whether the user cancelled it, or an import's run failed.
+    /// How much of it has run, from 0 to 100. Absent where it has no parts to count, such as an action
+    /// on no record.
+    pub progress: Option<u8>,
+    /// Whether the user cancelled it. The job that runs still finishes before the run ends.
     pub is_cancelled: bool,
-    /// The URL that cancels it, with a `DELETE`.
-    pub cancel_url: String,
-    /// The URL that resumes an import whose run failed, with a `POST`, while its files are kept.
-    /// Absent for any other run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_url: Option<String>,
+    /// The URL that cancels it, with a `DELETE`. Absent once it ended or was cancelled, and for an
+    /// export.
+    pub cancel_url: Option<String>,
+    /// How it went, as the user's database notification says it. Absent while the run goes on.
+    pub notification: Option<Notification>,
 }
 
 /// How the browser of a panel that broadcasts connects to its Reverb server, which speaks the Pusher
@@ -211,7 +217,7 @@ pub struct Auth {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Impersonation {
-    /// Where "Stop impersonating" sends its `DELETE`.
+    /// Where "Return to your account" sends its `DELETE`.
     pub stop_url: String,
 }
 

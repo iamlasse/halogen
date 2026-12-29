@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"go.laravel.com/db"
 
+	"halogenhq.dev/halogen/internal/callsite"
 	"halogenhq.dev/halogen/internal/dialect"
 	"halogenhq.dev/halogen/internal/fulltext"
 	"halogenhq.dev/halogen/internal/rows"
@@ -21,6 +23,8 @@ import (
 
 // Filter is a table's filter, which ?filter[name]= sets.
 type Filter struct {
+	// Site is where the host declares it.
+	Site callsite.Site
 	// WithoutColumns narrows a query builder and its schema together for this request.
 	WithoutColumns func(filter *Filter, withheld []string) error
 	Constraints    jsontext.Value
@@ -44,10 +48,10 @@ type Filter struct {
 	// Indicators, when set, returns the chips above the list that say what
 	// value keeps, which the filter's own function gives.
 	Indicators func(ctx context.Context, value schema.FilterValue) ([]schema.FilterIndicator, error)
-	// Query is the type of the function that narrows the list's query when
-	// the filter applies, which the resource checks against its model and
-	// user when it boots, or nil for a filter of a column.
-	Query *Callback
+	// Callbacks are the types of the functions that narrow the list's query
+	// when the filter applies, which the resource checks against its model
+	// and user when it boots. A filter of a column has none.
+	Callbacks []Callback
 	// WithoutQuery is true for a filter that applies a query of its own
 	// but was given none, which the resource refuses when it boots.
 	WithoutQuery bool
@@ -56,6 +60,9 @@ type Filter struct {
 	// panel's pages to send them.
 	Input  reflect.Type
 	Inputs []Input
+	// FormValues, when set, returns what the fields of a query filter's form hold for value, as JSON by
+	// column, or nil for a value that the form's rules refuse.
+	FormValues func(ctx context.Context, value schema.FilterValue) (map[string]jsontext.Value, error)
 	// Related is the model whose records a relationship's filter chooses, or
 	// nil.
 	Related reflect.Type
@@ -82,31 +89,16 @@ type Filter struct {
 // Tab is a table's tab, which ?tab= chooses, and which keeps the list to
 // its constraints.
 type Tab struct {
+	// Site is where the host declares it.
+	Site        callsite.Site
 	Name        string
 	Constraints []Constraint
 	// BadgeCount is whether the list counts the records that the tab keeps,
 	// which its badge shows.
 	BadgeCount bool
-	// Query is the type of the function that narrows the tab's records, as
-	// [Filter.Query] is.
-	Query *Callback
-}
-
-// Callback is the type of a builder's function over the list's query: the
-// model whose query it narrows, and the user it reads.
-type Callback struct {
-	Model, User reflect.Type
-}
-
-// Check returns the problem of a callback of owner, such as "the mine
-// filter", over another model or user than the resource's.
-func (c Callback) Check(owner string, model, user reflect.Type) error {
-	if c.Model != model || c.User != user {
-		return fmt.Errorf("%s's function narrows a *model.Builder[%s] for the user type *%s, but the resource lists %s for *%s: write it over *model.Builder[%s] and *%s",
-			owner, c.Model.Name(), c.User.Name(), model.Name(), user.Name(), model.Name(), user.Name())
-	}
-
-	return nil
+	// Callbacks are the types of the functions that narrow the tab's
+	// records, as [Filter.Callbacks] are.
+	Callbacks []Callback
 }
 
 // Constraint keeps a list to the records whose column passes it.
@@ -119,6 +111,9 @@ type Constraint struct {
 	// Scope, for ConstraintScope, narrows the list's query for the request
 	// on ctx.
 	Scope func(ctx context.Context, query rows.Rows) rows.Rows
+	// Related, for ConstraintHas and ConstraintDoesntHave, is the relationship
+	// with the related records that count, nil for every one that it relates.
+	Related *RelatedColumn
 	// Groups, for ConstraintAny, are the groups of constraints of which a
 	// record passes every one of any.
 	Groups [][]Constraint
@@ -170,12 +165,52 @@ const (
 	ConstraintAny
 	// The column equals one of the values that Sub selects.
 	ConstraintInSub
+	// No record passes, as for an integer that equals a fraction.
+	ConstraintNever
+	// Every record whose column holds a value passes, the inverse of Never.
+	ConstraintHeld
 )
+
+// Whole is an integer that a [Constraint] compares an integer column of any
+// width with.
+type Whole int64
+
+// UnsignedWhole is a whole number past a [Whole]'s, which only an unsigned
+// column of an engine that has them holds.
+type UnsignedWhole uint64
+
+var wholeOperators = map[ConstraintOp]string{
+	ConstraintEq: "=", ConstraintNe: "!=", ConstraintGt: ">", ConstraintGe: ">=", ConstraintLt: "<", ConstraintLe: "<=",
+}
+
+func pastEveryValue(op ConstraintOp) ConstraintOp {
+	if op == ConstraintLe || op == ConstraintLt || op == ConstraintNe {
+		return ConstraintHeld
+	}
+
+	return ConstraintNever
+}
 
 // Constrain keeps q's records to those that pass every one of constraints,
 // for the request on ctx.
 func Constrain(ctx context.Context, q rows.Rows, constraints []Constraint) rows.Rows {
 	for _, constraint := range constraints {
+		if len(constraint.Values) == 1 {
+			// A join may have a column of the name.
+			column, engine := TableOf(q.Model())+"."+constraint.Column, db.From(ctx).Dialect()
+			switch whole := constraint.Values[0].(type) {
+			case Whole:
+				q = q.WhereRaw(dialect.Whole(engine, column, wholeOperators[constraint.Op]), int64(whole))
+				continue
+			case UnsignedWhole:
+				if condition, ok := dialect.UnsignedWhole(engine, column, wholeOperators[constraint.Op]); ok {
+					q = q.WhereRaw(condition, strconv.FormatUint(uint64(whole), 10))
+					continue
+				}
+				// The bound is past every value that the column can hold.
+				constraint.Values, constraint.Op = nil, pastEveryValue(constraint.Op)
+			}
+		}
 		switch constraint.Op {
 		case ConstraintEq:
 			q = q.Where(constraint.Column, "=", constraint.Values[0])
@@ -185,7 +220,9 @@ func Constrain(ctx context.Context, q rows.Rows, constraints []Constraint) rows.
 			q = q.WhereIn(constraint.Column, constraint.Sub(ctx))
 		case ConstraintNull:
 			q = q.WhereNull(constraint.Column)
-		case ConstraintNotNull:
+		case ConstraintNever:
+			q = q.WhereRaw("1 = 0")
+		case ConstraintNotNull, ConstraintHeld:
 			q = q.WhereNotNull(constraint.Column)
 		case ConstraintGt:
 			q = q.Where(constraint.Column, ">", constraint.Values[0])
@@ -208,9 +245,17 @@ func Constrain(ctx context.Context, q rows.Rows, constraints []Constraint) rows.
 				return g.Where(constraint.Column, "<", constraint.Values[0]).OrWhere(constraint.Column, ">", constraint.Values[1])
 			})
 		case ConstraintHas:
-			q = q.Has(constraint.Column)
+			if constraint.Related != nil {
+				q = q.WhereExists(constraint.Related.related(db.From(ctx).Dialect()))
+			} else {
+				q = q.Has(constraint.Column)
+			}
 		case ConstraintDoesntHave:
-			q = q.DoesntHave(constraint.Column)
+			if constraint.Related != nil {
+				q = q.WhereNotExists(constraint.Related.related(db.From(ctx).Dialect()))
+			} else {
+				q = q.DoesntHave(constraint.Column)
+			}
 		case ConstraintAny:
 			q = q.WhereGroup(func(either rows.Rows) rows.Rows {
 				for _, group := range constraint.Groups {
@@ -257,6 +302,14 @@ type RelatedColumn struct {
 	// Exact is whether a search matches the column's exact text, telling
 	// case and accents apart, rather than folding them.
 	Exact bool
+	// Model is the related records' type, which may embed their model beside
+	// a join row.
+	Model reflect.Type
+	// Scope names the related model's query scope that Rows keep, if any.
+	Scope string
+	// Rows are the rows of the related table that the list shows, nil for all
+	// of them.
+	Rows *db.Query
 }
 
 // JoinTable is the table between a list's records and their related records,
@@ -277,17 +330,15 @@ type TypeColumn struct {
 // morph-to relationship relates records of several models, which no column
 // names, and fails.
 func (p *Probe) RelatedColumnOf(relation Relation, column string) (RelatedColumn, error) {
-	related := RelatedColumn{Relation: relation.Name, Kind: relation.Kind, Table: TableOf(relation.Related), Owner: p.Table(), Column: column}
+	related := RelatedColumn{Relation: relation.Name, Kind: relation.Kind, Table: TableOf(RecordOf(relation.Related)), Owner: p.Table(), Column: column, Model: relation.Related}
 	switch relation.Kind {
 	case "belongs_to":
 		related.Key, related.ForeignKey = relation.OwnerKey, relation.ForeignKey
 	case "has_one", "has_many", "morph_one", "morph_many":
 		related.Key, related.ForeignKey = relation.ForeignKey, relation.LocalKey
-		if relation.Morph != "" {
-			related.RelatedMorph = TypeColumn{Column: relation.Morph + "_type", Name: morphName(p.Type())}
-		}
+		related.RelatedMorph = relation.MorphType(p.Type())
 	case "belongs_to_many", "morph_to_many", "morphed_by_many":
-		key, err := KeyColumn(relation.Related)
+		key, err := KeyColumn(RecordOf(relation.Related))
 		if err != nil {
 			return RelatedColumn{}, err
 		}
@@ -297,16 +348,9 @@ func (p *Probe) RelatedColumnOf(relation Relation, column string) (RelatedColumn
 		}
 		related.Key, related.ForeignKey = key, own
 		related.Join = JoinTable{Table: relation.JoinTable, Parent: relation.ParentColumn, Related: relation.RelatedColumn}
-		switch relation.Kind {
-		case "morph_to_many":
-			related.JoinMorph = TypeColumn{Column: relation.Morph + "_type", Name: morphName(p.Type())}
-		case "morphed_by_many":
-			related.JoinMorph = TypeColumn{Column: relation.Morph + "_type", Name: morphName(relation.Related)}
-		}
+		related.JoinMorph = relation.MorphType(p.Type())
 	case "has_one_through", "has_many_through":
 		return p.throughColumn(relation, related)
-	case "morph_to":
-		return RelatedColumn{}, fmt.Errorf("the %s relationship is a morph_to, which relates records of several models: search a relationship to one", relation.Name)
 	default:
 		return RelatedColumn{}, fmt.Errorf("the %s relationship is a %s, which a list's search can't look through", relation.Name, relation.Kind)
 	}
@@ -315,16 +359,16 @@ func (p *Probe) RelatedColumnOf(relation Relation, column string) (RelatedColumn
 }
 
 // A through relationship's records are those of the intermediate model's relationship, joined to the intermediate
-// table, which holds the list's record's key, as Laravel for Go reads them.
+// table, which holds the list's record's key, as Laravel Go reads them.
 func (p *Probe) throughColumn(relation Relation, related RelatedColumn) (RelatedColumn, error) {
 	if len(relation.Through) != 2 {
 		return RelatedColumn{}, fmt.Errorf("the %s relationship names no two hops: tag it through=first.second", relation.Name)
 	}
-	first, err := relationNamed(p.Type(), relation.Through[0])
+	first, err := RelationNamed(p.Type(), relation.Through[0])
 	if err != nil {
 		return RelatedColumn{}, err
 	}
-	second, err := relationNamed(first.Related, relation.Through[1])
+	second, err := RelationNamed(first.Related, relation.Through[1])
 	if err != nil {
 		return RelatedColumn{}, err
 	}
@@ -336,12 +380,7 @@ func (p *Probe) throughColumn(relation Relation, related RelatedColumn) (Related
 	intermediate := TableOf(first.Related)
 	related.Key, related.ForeignKey = second.ForeignKey, first.LocalKey
 	related.Join = JoinTable{Table: intermediate, Parent: first.ForeignKey, Related: second.LocalKey}
-	if first.Morph != "" {
-		related.JoinMorph = TypeColumn{Column: first.Morph + "_type", Name: morphName(p.Type())}
-	}
-	if second.Morph != "" {
-		related.RelatedMorph = TypeColumn{Column: second.Morph + "_type", Name: morphName(first.Related)}
-	}
+	related.JoinMorph, related.RelatedMorph = first.MorphType(p.Type()), second.MorphType(first.Related)
 
 	return related, nil
 }
@@ -354,27 +393,49 @@ func (c RelatedColumn) Name() string {
 // A relationship to the list's own model reads its own rows through the alias.
 const relatedAlias = "halogen_related"
 
-// The related rows of a list's record, as the from and the where of a subquery, with the morph names that it binds.
-func (c RelatedColumn) relating(d db.Dialect) (string, []any) {
-	from := d.Quote(c.Table + " as " + relatedAlias)
-	owner := d.Quote(c.Owner + "." + c.ForeignKey)
-	relating := from + " where " + d.Quote(relatedAlias+"."+c.Key) + " = " + owner
-	if c.Join != (JoinTable{}) {
-		relating = from + " inner join " + d.Quote(c.Join.Table) + " on " + d.Quote(c.Join.Table+"."+c.Join.Related) + " = " +
-			d.Quote(relatedAlias+"."+c.Key) + " where " + d.Quote(c.Join.Table+"."+c.Join.Parent) + " = " + owner
+// The related rows that hold word in the column, as a query of the related table, with its column that holds the values
+// of the list's c.ForeignKey, which reached returns: the related rows' keys through a belongs-to, the column that holds the list's record's key
+// through a has-one, a has-many or their polymorphic forms, and the join table's or the intermediate table's through a
+// many-to-many or a through relationship.
+func (c RelatedColumn) holding(d db.Dialect, word string) (*db.Query, string) {
+	clause, value := dialect.Contains(d, relatedAlias+"."+c.Column, word, !c.Exact)
+
+	return c.reached(d, c.shown().WhereRaw(clause, value))
+}
+
+func (c RelatedColumn) shown() *db.Query {
+	if c.Rows != nil {
+		return db.TableSub(c.Rows, relatedAlias)
 	}
-	var names []any
+
+	return db.Table(c.Table + " as " + relatedAlias)
+}
+
+// The related rows that the list shows of the record of the query that it is a subquery of.
+func (c RelatedColumn) related(d db.Dialect) *db.Query {
+	q, owner := c.reached(d, c.shown())
+
+	return q.WhereColumn(owner, "=", c.Owner+"."+c.ForeignKey).SelectRaw("1")
+}
+
+// The rows of related, under relatedAlias, that the relationship relates to a record of the list, with the column that
+// holds the value of the list's c.ForeignKey.
+func (c RelatedColumn) reached(d db.Dialect, related *db.Query) (*db.Query, string) {
+	owner := relatedAlias + "." + c.Key
+	if c.Join != (JoinTable{}) {
+		related = related.Join(c.Join.Table, c.Join.Table+"."+c.Join.Related, "=", relatedAlias+"."+c.Key)
+		owner = c.Join.Table + "." + c.Join.Parent
+	}
 	for _, typed := range []struct {
 		table string
 		morph TypeColumn
 	}{{relatedAlias, c.RelatedMorph}, {c.Join.Table, c.JoinMorph}} {
 		if typed.morph != (TypeColumn{}) {
-			relating += " and " + d.Quote(typed.table+"."+typed.morph.Column) + " = ?"
-			names = append(names, typed.morph.Name)
+			related = related.WhereRaw(d.Quote(typed.table+"."+typed.morph.Column)+" = ?", typed.morph.Name)
 		}
 	}
 
-	return relating, names
+	return related, owner
 }
 
 // Searched are the columns that a search looks in, and how it matches them.
@@ -393,6 +454,8 @@ type Searched struct {
 	Translatable []string
 	// Mode is how the search matches Columns, as Contains does when empty.
 	Mode schema.SearchMode
+	// Trigrams are those of Columns that a trigram index holds, whatever Mode.
+	Trigrams []string
 	// Language is PostgreSQL's text search configuration of a full-text
 	// search, or "" for english.
 	Language string
@@ -407,6 +470,22 @@ type Searched struct {
 	// Table and Key are the model's table and its key's column, by which a
 	// full-text search on SQLite and an engine's search keep the records.
 	Table, Key string
+}
+
+// through returns s with the columns that a trigram index holds.
+func (s Searched) through(trigrams []string) Searched {
+	s.Trigrams = trigrams
+
+	return s
+}
+
+func (s Searched) holds(d db.Dialect, column, word string, place dialect.Place) (string, any) {
+	folded := !slices.Contains(s.Exact, column)
+	if s.Mode == schema.SearchModeTrigram || slices.Contains(s.Trigrams, column) {
+		return dialect.Trigram(d, column, word, folded, place)
+	}
+
+	return dialect.Matches(d, column, word, folded, place)
 }
 
 // What one search asks of the database at most, as Rust's MAX_SEARCH_LENGTH and MAX_SEARCH_TERMS.
@@ -427,12 +506,7 @@ func SearchPhrase(search string) string {
 // contained in one of the columns, ignoring case and accents but in its
 // exact columns, and the user's text matches literally.
 func Search(ctx context.Context, q rows.Rows, searched Searched, search string) (rows.Rows, bool, error) {
-	var words []string
-	if !searched.Whole {
-		words = searchTerms(search)
-	} else if phrase := SearchPhrase(search); phrase != "" {
-		words = []string{phrase}
-	}
+	words := searched.words(search)
 	if len(words) == 0 {
 		return q, false, nil
 	}
@@ -451,15 +525,22 @@ func Search(ctx context.Context, q rows.Rows, searched Searched, search string) 
 	return found, false, err
 }
 
+func (s Searched) words(search string) []string {
+	if !s.Whole {
+		return searchTerms(search)
+	}
+	if phrase := SearchPhrase(search); phrase != "" {
+		return []string{phrase}
+	}
+
+	return nil
+}
+
 func containsSearch(ctx context.Context, q rows.Rows, searched Searched, words []string) (rows.Rows, error) {
 	if len(searched.Columns)+len(searched.Related) == 0 {
 		return q, nil
 	}
 	d := db.From(ctx).Dialect()
-	contains := dialect.Contains
-	if searched.Mode == schema.SearchModeTrigram {
-		contains = dialect.Trigram
-	}
 	locales := SearchedLocales(ctx)
 	for _, word := range words {
 		related, err := relatedMatches(ctx, searched, word)
@@ -472,13 +553,12 @@ func containsSearch(ctx context.Context, q rows.Rows, searched Searched, words [
 		}
 		q = q.WhereGroup(func(group rows.Rows) rows.Rows {
 			for _, column := range searched.Columns {
-				folded := !slices.Contains(searched.Exact, column)
 				if !slices.Contains(searched.Translatable, column) {
-					group = group.OrWhereRaw(contains(d, column, word, folded))
+					group = group.OrWhereRaw(searched.holds(d, column, word, dialect.Within))
 					continue
 				}
 				for _, locale := range locales {
-					group = group.OrWhereRaw(dialect.ContainsText(d, dialect.JSONText(d, column, locale), word, folded))
+					group = group.OrWhereRaw(dialect.ContainsText(d, dialect.JSONText(d, column, locale), word, !slices.Contains(searched.Exact, column)))
 				}
 			}
 			for _, m := range related {
@@ -504,27 +584,26 @@ func fullTextSearch(ctx context.Context, q rows.Rows, searched Searched, words [
 }
 
 // match is a condition of a search, which a query of any model takes: a full-text search, a clause with its
-// arguments, or a column with the values, or the query of the values, that it holds one of.
+// arguments, a column with the values, or the query of the values, that it holds one of, or either of several groups
+// of matches.
 type match struct {
 	fullText *db.FullText
 	clause   string
 	args     []any
 	column   string
 	values   any
+	either   [][]match
 }
 
 // The records that the index finds, and those that match each word in the columns and the relationships that it
 // doesn't cover.
 func fullTextMatches(ctx context.Context, listed reflect.Type, searched Searched, words []string) ([]match, error) {
 	d := db.From(ctx).Dialect()
-	var branches [][]match
 	var indexed []match
 	if found, ok := indexMatch(d, searched, words); ok {
 		indexed = append(indexed, found)
 	}
-	if indexed = append(indexed, unindexedMatches(d, searched, words)...); len(indexed) > 0 {
-		branches = append(branches, indexed)
-	}
+	indexed = append(indexed, unindexedMatches(d, searched, words)...)
 	elsewhere := make([][]match, len(words))
 	for i, word := range words {
 		var err error
@@ -538,99 +617,160 @@ func fullTextMatches(ctx context.Context, listed reflect.Type, searched Searched
 		read = keysOnce(ctx)
 	}
 
-	return searched.found(branches, elsewhere, read)
+	return searched.found(indexed, elsewhere, read)
 }
 
 // A word that matches nothing outside the index leaves the index alone.
-func (s Searched) found(branches [][]match, elsewhere [][]match, read keysOf) ([]match, error) {
+func (s Searched) found(index []match, elsewhere [][]match, read keysOf) ([]match, error) {
+	var others [][]match
 	switch {
 	case slices.ContainsFunc(elsewhere, func(word []match) bool { return len(word) == 0 }):
 	case len(elsewhere) == 1:
 		for _, m := range elsewhere[0] {
-			branches = append(branches, []match{m})
+			others = append(others, []match{m})
 		}
 	default:
-		every := make([]match, len(elsewhere))
-		for i, word := range elsewhere {
+		var every []match
+		for _, word := range elsewhere {
 			ways := make([][]match, len(word))
 			for j, m := range word {
 				ways[j] = []match{m}
 			}
-			found, err := s.anyByKey(ways, read)
+			found, err := s.anyByKey(nil, ways, read)
 			if err != nil {
 				return nil, err
 			}
-			every[i] = found[0]
+			every = append(every, found...)
 		}
-		branches = append(branches, every)
+		others = append(others, every)
 	}
-	if len(branches) == 0 {
+	if len(index) == 0 && len(others) == 0 {
 		return []match{{clause: "1 = 0"}}, nil
 	}
 
-	return s.anyByKey(branches, read)
+	return s.anyByKey(index, others, read)
 }
 
-// No engine reads a full-text index and another one for the two sides of an or, where each branch alone reads its own.
-// The union is a table of the subquery rather than the subquery itself, since MySQL joins the keys of a single select
-// alone. read, when there is one, reads the union's keys before the list does.
-func (s Searched) anyByKey(branches [][]match, read keysOf) ([]match, error) {
+// No engine reads a full-text index and another one for the two sides of an or, where each branch alone reads its own:
+// the records are those of a union of the branches, the index's first. The union is a table of the subquery rather than
+// the subquery itself, since MySQL joins the keys of a single select alone. read, when there is one, reads what the
+// branches find before the list does.
+func (s Searched) anyByKey(index []match, others [][]match, read keysOf) ([]match, error) {
+	branches := others
+	if len(index) > 0 {
+		branches = append([][]match{index}, others...)
+	}
 	if len(branches) == 1 {
 		return branches[0], nil
 	}
 	key := s.Table + "." + s.Key
-	var union *db.Query
-	for _, branch := range branches {
-		keys := db.Table(s.Table).Select(key + " as halogen_found_key")
+	if read != nil {
+		return read(s.Table, key, branches, len(index) > 0)
+	}
+
+	return []match{inUnion(key, union(s.Table, key, branches, false))}, nil
+}
+
+// The keys of the records that each branch finds. Tagged, the union keeps a key once for each branch that finds it,
+// beside the branch's place.
+func union(table, key string, branches [][]match, tagged bool) *db.Query {
+	var all *db.Query
+	for i, branch := range branches {
+		keys := db.Table(table).Select(key + " as halogen_found_key")
+		if tagged {
+			keys = keys.SelectRaw(strconv.Itoa(i) + " as halogen_found_branch")
+		}
 		for _, m := range branch {
 			keys = m.where(keys)
 		}
-		if union == nil {
-			union = keys
-		} else {
-			union = union.Union(keys)
+		switch {
+		case all == nil:
+			all = keys
+		case tagged:
+			all = all.UnionAll(keys)
+		default:
+			all = all.Union(keys)
 		}
 	}
-	if read != nil {
-		return read(key, union)
-	}
 
-	return []match{inUnion(key, union)}, nil
+	return all
 }
 
 func inUnion(key string, union *db.Query) match {
 	return match{column: key, values: db.TableSub(union, "halogen_found").Select("halogen_found.halogen_found_key")}
 }
 
-// keysOf reads the keys that a search's union finds, as the condition that the list keeps them by.
-type keysOf func(key string, union *db.Query) ([]match, error)
+// keysOf reads what a search's branches find, the index's first when index is set, as the condition that the list
+// keeps the records by.
+type keysOf func(table, key string, branches [][]match, index bool) ([]match, error)
+
+// The most keys of the records found outside a full-text index that a search on PostgreSQL matches beside the index:
+// each row of a page that the index's bitmap lost is compared with each of them.
+const maxOtherKeys = 1000
+
+const (
+	foundKey    = "halogen_found.halogen_found_key"
+	foundBranch = "halogen_found.halogen_found_branch"
+)
 
 // PostgreSQL may run a union again for each row that it joins it to, as statistics that count no row lead it to, so
-// one query reads the keys, which the list matches as one array.
+// one query reads the keys that each branch finds. The list matches them as one array, which PostgreSQL plans for as
+// ten keys once a statement settles on the plan for any values, so a search reads its records by the keys alone when it
+// has to: a search whose keys all come from one branch matches that branch, as a search of one branch does, and a
+// search whose index finds records beside at most maxOtherKeys others matches the index or those keys, which
+// PostgreSQL reads from the index and the key's.
 func keysOnce(ctx context.Context) keysOf {
-	return func(key string, union *db.Query) ([]match, error) {
-		found, err := db.TableSub(union, "halogen_found").
-			SelectRaw("cast(array_agg(halogen_found.halogen_found_key) as text) as keys, " +
-				"min(cast(pg_typeof(halogen_found.halogen_found_key) as text)) as kind").
+	return func(table, key string, branches [][]match, index bool) ([]match, error) {
+		others, besides := "null", ""
+		if index {
+			beside := "min(" + foundBranch + ") = 0 and count(distinct " + foundKey + ") filter (where " + foundBranch + " > 0) <= " +
+				strconv.Itoa(maxOtherKeys)
+			others = "case when " + beside + " then cast(array_agg(distinct " + foundKey + ") filter (where " + foundBranch +
+				" > 0) as text) end"
+			besides = " or (" + beside + ")"
+		}
+		found, err := db.TableSub(union(table, key, branches, true), "halogen_found").
+			SelectRaw("min(" + foundBranch + ") as first, max(" + foundBranch + ") as last, " +
+				"min(cast(pg_typeof(" + foundKey + ") as text)) as kind, " +
+				"case when min(" + foundBranch + ") = max(" + foundBranch + ")" + besides + " then null " +
+				"else cast(array_agg(distinct " + foundKey + ") as text) end as keys, " +
+				others + " as others").
 			First[foundKeys](ctx)
 		if err != nil {
 			return nil, err
 		}
-		if found.Keys == nil || found.Kind == nil {
+		switch {
+		case found.First == nil || found.Last == nil || found.Kind == nil:
 			return []match{{clause: "1 = 0"}}, nil
+		case *found.First == *found.Last:
+			return branches[*found.First], nil
 		}
 		array, ok := keyArrays[*found.Kind]
 		if !ok {
-			return []match{inUnion(key, union)}, nil
+			return []match{inUnion(key, union(table, key, branches, false))}, nil
+		}
+		// The array is a subquery's, which PostgreSQL reads once, where a cast alone parses the bound text again for
+		// each row that a filter, rather than an index, compares with it.
+		anyOf := func(keys string) match {
+			return match{clause: key + " = any(cast((select cast(? as " + array + ")) as " + array + "))", args: []any{keys}}
+		}
+		if found.Others != nil {
+			return []match{{either: [][]match{branches[0], {anyOf(*found.Others)}}}}, nil
+		}
+		if found.Keys == nil {
+			return []match{{clause: "1 = 0"}}, nil
 		}
 
-		return []match{{clause: key + " = any(cast(? as " + array + "))", args: []any{*found.Keys}}}, nil
+		return []match{anyOf(*found.Keys)}, nil
 	}
 }
 
 type foundKeys struct {
-	Keys *string `db:"keys"`
-	Kind *string `db:"kind"`
+	First  *int    `db:"first"`
+	Last   *int    `db:"last"`
+	Kind   *string `db:"kind"`
+	Keys   *string `db:"keys"`
+	Others *string `db:"others"`
 }
 
 // The arrays that a key of each type matches in, by the type's name as pg_typeof gives it.
@@ -646,6 +786,18 @@ var keyArrays = map[string]string{
 
 func (m match) where(q *db.Query) *db.Query {
 	switch {
+	case m.either != nil:
+		return q.WhereGroup(func(group *db.Query) *db.Query {
+			for _, branch := range m.either {
+				group = group.OrWhereGroup(func(all *db.Query) *db.Query {
+					for _, m := range branch {
+						all = m.where(all)
+					}
+					return all
+				})
+			}
+			return group
+		})
 	case m.fullText != nil:
 		return q.WhereFullText(*m.fullText)
 	case m.clause != "":
@@ -657,6 +809,18 @@ func (m match) where(q *db.Query) *db.Query {
 
 func (m match) narrow(q rows.Rows) rows.Rows {
 	switch {
+	case m.either != nil:
+		return q.WhereGroup(func(group rows.Rows) rows.Rows {
+			for _, branch := range m.either {
+				group = group.OrWhereGroup(func(all rows.Rows) rows.Rows {
+					for _, m := range branch {
+						all = m.narrow(all)
+					}
+					return all
+				})
+			}
+			return group
+		})
 	case m.fullText != nil:
 		return q.WhereFullText(*m.fullText)
 	case m.clause != "":
@@ -668,30 +832,26 @@ func (m match) narrow(q rows.Rows) rows.Rows {
 
 const maxRelatedMatches = 1000
 
-// The records whose related record holds word in its column, none when no related record holds it. Through a
-// belongs-to, a short list of the related records' keys comes first, which the foreign key's index finds. Past that
-// many keys, and through any other relationship, a subquery finds them. The relationship's own scope applies to its
-// options, not to the text that the list shows, so the related table is read as the column reads it.
+// The records whose related record holds word in its column, none when no related record holds it. A short list of the
+// values that the list's records hold comes first, which an index of the list's column finds: the related records' keys
+// for a belongs-to's foreign key, and the list's own keys for any other relationship. Past that many related rows, a
+// subquery that relates no row of the list finds them, which every engine reads once, where one that relates each row
+// would be run again for each. The relationship's own scope applies to its options, not to the text that the list
+// shows, so the related table is read as the column reads it.
 func relatedMatches(ctx context.Context, searched Searched, word string) ([]match, error) {
 	d := db.From(ctx).Dialect()
 	var matches []match
 	for _, column := range searched.Related {
-		if column.Kind != "belongs_to" {
-			clause, value := dialect.Contains(d, relatedAlias+"."+column.Column, word, !column.Exact)
-			relating, names := column.relating(d)
-			matches = append(matches, match{clause: "exists (select 1 from " + relating + " and " + clause + ")", args: append(names, value)})
-			continue
-		}
-		related := db.Table(column.Table).WhereRaw(dialect.Contains(d, column.Column, word, !column.Exact))
-		keys, err := related.Limit(maxRelatedMatches + 1).Pluck[any](ctx, column.Key)
+		related, owner := column.holding(d, word)
+		values, err := related.Limit(maxRelatedMatches + 1).Pluck[any](ctx, owner)
 		if err != nil {
 			return nil, err
 		}
-		switch {
-		case len(keys) > maxRelatedMatches:
-			matches = append(matches, match{column: searched.Table + "." + column.ForeignKey, values: related.Select(column.Key)})
-		case len(keys) > 0:
-			matches = append(matches, match{column: searched.Table + "." + column.ForeignKey, values: keys})
+		switch listed := column.Owner + "." + column.ForeignKey; {
+		case len(values) > maxRelatedMatches:
+			matches = append(matches, match{column: listed, values: related.Select(owner)})
+		case len(values) > 0:
+			matches = append(matches, match{column: listed, values: values})
 		}
 	}
 
@@ -792,6 +952,44 @@ const (
 	rankedScore = "halogen_ranked_score"
 )
 
+// The records with a column that is the whole search first, and then those with one that starts with it. The related
+// columns are those of belongs-to relationships, which alone the palette looks through.
+func (s Searched) closest(ctx context.Context, search string) []orderTerm {
+	d := db.From(ctx).Dialect()
+	term := SearchPhrase(strings.ReplaceAll(search, `"`, ""))
+	if term == "" || len(s.Columns)+len(s.Related) == 0 {
+		return nil
+	}
+	var args []any
+	joins := make([]*orderJoin, len(s.Related))
+	for i, column := range s.Related {
+		joins[i] = column.join()
+	}
+	either := func(place dialect.Place) string {
+		var clauses []string
+		add := func(clause string, value any) {
+			clauses, args = append(clauses, clause), append(args, value)
+		}
+		for _, name := range s.Columns {
+			if !slices.Contains(s.Translatable, name) {
+				add(s.holds(d, s.Table+"."+name, term, place))
+				continue
+			}
+			for _, locale := range SearchedLocales(ctx) {
+				add(dialect.MatchesText(d, dialect.JSONText(d, s.Table+"."+name, locale), term, !slices.Contains(s.Exact, name), place))
+			}
+		}
+		for i, column := range s.Related {
+			add(dialect.Matches(d, joins[i].alias+"."+relatedValue, term, !column.Exact, place))
+		}
+
+		return strings.Join(clauses, " or ")
+	}
+	sql := "case when " + either(dialect.Entirely) + " then 0 when " + either(dialect.AtStart) + " then 1 else 2 end"
+
+	return []orderTerm{{sql: sql, args: args, joins: joins}}
+}
+
 // The most relevant to a full-text search first, and the records that its index doesn't find after them. The scores of
 // the rows that the index matches join the records by their keys, so that the database ranks those rows alone, not the
 // records found through an author's name.
@@ -819,6 +1017,12 @@ func (s Searched) relevance(d db.Dialect, search string) []orderTerm {
 		scores.sub = found.where(matched).SelectRaw(fulltext.VectorScore(d, s.Table)+" as "+rankedScore, found.args...)
 	default:
 		scores.sub = found.where(matched).SelectRaw(fulltext.Score(d, found.fullText.Columns, s.Language)+" as "+rankedScore, found.fullText.Terms)
+	}
+	// An order keeps PostgreSQL from pulling the scores up into the page's join, where a nested loop, the plan of
+	// statistics that count no row, would scan the table again for each record. It sorts them once instead and reads the
+	// sort again, a whole one, since no index holds a score.
+	if d == db.Postgres {
+		scores.sub = scores.sub.OrderByDesc(rankedScore)
 	}
 
 	return scores.read(sqlTerms(d, d.Quote(rankedAlias+"."+rankedScore), ordering{nullable: true}, d != db.SQLite))
@@ -874,6 +1078,9 @@ type OptionsQuery struct {
 	// the options keep to: the scope of its resource in the panel. Without
 	// it, they are all its records.
 	Base rows.Rows
+	// Trigrams are the columns that the table of that resource searches
+	// through trigram indexes, which this search reads too.
+	Trigrams []string
 	// Limit is how many options to find at most, in place of the select's
 	// own limit, such as one more than a filter's page shows, which tells
 	// whether more follow.

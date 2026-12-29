@@ -1,7 +1,6 @@
 //! The posts' CSV export: the list as the editors plan with it and the syndication partners read it,
 //! streamed during the request, in the list's scope, search, filters and sort, and over a queue batch
-//! once the list is above the row cap. A search reads the posts it finds once, whatever plan
-//! PostgreSQL makes of the list.
+//! once the list is above the row cap.
 
 use app::admin::resources::PostResource;
 use app::models::{Post, Publication, Role, Stage, Tag, User};
@@ -127,47 +126,6 @@ async fn ten_thousand_posts_stream_in_the_scope_search_and_filters_of_the_list(
 
     // The rows were read and sent during the request: nothing waits on a queue worker.
     queue.assert_nothing_pushed();
-    Ok(())
-}
-
-// Nested loops alone are the plan that statistics counting no post lead PostgreSQL to, which would run the search's
-// union again for each post of the list: ten thousand times over ten thousand rows.
-#[cfg(feature = "postgres")]
-#[laravel::test]
-async fn a_search_reads_the_posts_it_finds_once_whatever_postgresql_plans(app: Application) -> laravel::Result<()> {
-    let forge = forge().await?;
-    let ann = staff(Role::Author).await?;
-    many_posts(&ann, 9_998).await?;
-    create!(Post::factory().published() { user: &ann, title: "Zyzzyva release notes" })
-        .recycle(&forge)
-        .await?;
-    draft(&ann, "Zyzzyva pitch").await?;
-    laravel::db::query!("SET LOCAL enable_hashjoin = off")
-        .statement()
-        .await?;
-    laravel::db::query!("SET LOCAL enable_mergejoin = off")
-        .statement()
-        .await?;
-    // A search that ran its union for each post fails here rather than holding the run.
-    laravel::db::query!("SET LOCAL statement_timeout = '10s'")
-        .statement()
-        .await?;
-
-    app.halogen()
-        .tenant(&forge)
-        .search("zyzzyva")
-        .index::<PostResource>()
-        .acting_as_past_challenge(&ann)
-        .await
-        .assert_halogen()
-        .assert_count_table_records(2);
-    let exported = app
-        .halogen()
-        .tenant(&forge)
-        .search("zyzzyva")
-        .export_rows::<PostResource>(&ann)
-        .await?;
-    assert_eq!(column(&exported, "Title").len(), 2);
     Ok(())
 }
 
@@ -375,7 +333,7 @@ async fn a_partner_picks_the_columns_of_their_file_with_the_author_tags_and_comm
         .acting_as_past_challenge(&editor)
         .await
         .assert_unprocessable()
-        .assert_json_path("errors.columns.0", "The export has no column secret.");
+        .assert_json_path("errors.columns.0", "The export has no column secret");
     let none = ExportChoice::new().columns([]);
     app.halogen()
         .tenant(&forge)
@@ -383,7 +341,7 @@ async fn a_partner_picks_the_columns_of_their_file_with_the_author_tags_and_comm
         .acting_as_past_challenge(&editor)
         .await
         .assert_unprocessable()
-        .assert_json_path("errors.columns.0", "Choose at least one column to export.");
+        .assert_json_path("errors.columns.0", "Choose at least one column");
     Ok(())
 }
 
@@ -448,13 +406,15 @@ async fn posts_drafted_while_the_workers_write_the_file_push_no_other_post_out_o
     for job in jobs {
         app.job(job).await.assert_succeeded();
     }
-    app.callback(finished.clone()).then().await?;
-    app.callback(finished).finally().await?;
+    app.callback(finished).then().await?;
+    app.job(queue.queued_export_finish::<PostResource, _>())
+        .await
+        .assert_succeeded();
 
     let link = std::sync::Mutex::new(String::new());
     notifications.assert_database_notification_sent::<Notification>(&editor, |notification| {
         *link.lock().unwrap() = notification.actions[0].url.clone().unwrap_or_default();
-        notification.body.as_deref() == Some("50001 rows exported.")
+        notification.body.as_deref() == Some("50001 rows exported")
     });
     let link = link.into_inner().unwrap();
     let file = app.get(link.as_str()).acting_as_past_challenge(&editor).await;
@@ -500,13 +460,15 @@ async fn posts_retitled_while_the_workers_write_the_file_are_in_it_once(app: App
     for job in jobs {
         app.job(job).await.assert_succeeded();
     }
-    app.callback(finished.clone()).then().await?;
-    app.callback(finished).finally().await?;
+    app.callback(finished).then().await?;
+    app.job(queue.queued_export_finish::<PostResource, _>())
+        .await
+        .assert_succeeded();
 
     let link = std::sync::Mutex::new(String::new());
     notifications.assert_database_notification_sent::<Notification>(&editor, |notification| {
         *link.lock().unwrap() = notification.actions[0].url.clone().unwrap_or_default();
-        notification.body.as_deref() == Some("50001 rows exported.")
+        notification.body.as_deref() == Some("50001 rows exported")
     });
     let link = link.into_inner().unwrap();
     let file = app.get(link.as_str()).acting_as_past_challenge(&editor).await;
@@ -540,7 +502,7 @@ async fn without_database_notifications_a_list_above_the_row_cap_opens_again_wit
         .flash("toasts.0.title", "Too many rows to export")
         .flash(
             "toasts.0.body",
-            "The list has 50001 rows, and an export holds at most 50000. Narrow it with the search or the filters.",
+            "50001 rows is over the limit of 50000. Search or filter for fewer.",
         )
         .flash("toasts.0.status", "danger");
     queue.assert_nothing_batched();

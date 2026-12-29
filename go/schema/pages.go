@@ -21,14 +21,34 @@ type AccessTokenItem struct {
 	Name string `json:"name"`
 }
 
-// ActivityChange is a field that an entry changed, as the viewer may see it now, or what an action
-// reported that it changed beyond the record's columns.
+// AccountDeletionState is the profile's section that deletes the user's account, which a recent
+// confirmation of the user's password or second factor comes before.
+type AccountDeletionState struct {
+	// Denial is why the user may not delete their account, which the section shows in place of its
+	// button: the policy's reason, or that the user acts as another. Absent when they may.
+	Denial *string `json:"denial,omitzero"`
+	// URL is the profile's own URL, where a `DELETE` deletes the account, then logs the user out and
+	// leads to the login page.
+	URL string `json:"url"`
+}
+
+// ActivityChange is a field that an entry changed, as the viewer may see it now, what a relation
+// manager attached and detached, or what an action reported that it changed beyond the record's
+// columns.
 type ActivityChange struct {
 	// Component is the form's field, which formats both values as the record's View page would.
 	Component *Component `json:"component,omitzero"`
-	// Field is the field's name, or the name of what an action reported.
+	// Field is the field's name, the relation manager's prop, as `relationManager:tags`, whose values
+	// are the keys that it attached in `new` and those that it detached in `old`, or the name of what
+	// an action reported.
 	Field string `json:"field"`
-	// Label is the field's label, or the one that the action gave what it reported.
+	// ItemKeys is what the items of a list of related records hold their record's key under, by the
+	// list's path, as `slots.cues`. Two items with one key are the same item before and after the
+	// write. A related record that the write left as it was may hold its key alone. A list that a
+	// column holds has no entry here.
+	ItemKeys map[string]string `json:"itemKeys,omitzero"`
+	// Label is the field's label, the relation manager's title, or the label that the action gave
+	// what it reported.
 	Label string `json:"label"`
 	// Masked is whether the value is secret: the activity log shows that it changed alone, and a
 	// proposal the value that it writes, with `old` null.
@@ -37,6 +57,14 @@ type ActivityChange struct {
 	New jsontext.Value `json:"new"`
 	// Old is the value before the write, `null` for a create.
 	Old jsontext.Value `json:"old"`
+	// OptionLabels is the titles of the records that either value names, by the field or by the path
+	// of a select in a list's items. A record whose title the viewer may not see has none, so its key
+	// shows.
+	OptionLabels OptionLabels `json:"optionLabels,omitzero"`
+	// Restorable is whether Restore puts the field's old value back for the viewer: the resource is
+	// Restorable, the viewer may write the field, and the log kept its old value, which it keeps of no
+	// secret, relationship or file.
+	Restorable *bool `json:"restorable,omitzero"`
 }
 
 // ActivityEntry is an entry of the activity log, as a viewer sees it.
@@ -50,8 +78,8 @@ type ActivityEntry struct {
 	Changes []ActivityChange `json:"changes"`
 	// CreatedAt is when it happened, in RFC 3339.
 	CreatedAt string `json:"createdAt"`
-	// Event is the event: `created`, `updated` or `deleted`, an action's wire name, `page_saved`, or a
-	// security event's, such as `logged_in`.
+	// Event is the event: `created`, `updated` or `deleted`, `values_restored` for a restore, an
+	// action's wire name, `page_saved`, or a security event's, such as `logged_in`.
 	Event string `json:"event"`
 	// ID is the entry's ID, a ULID.
 	ID string `json:"id"`
@@ -69,14 +97,18 @@ type ActivityEntry struct {
 	// Resource is the slug of the resource or of the page that the entry happened on, when it has
 	// one: a record's resource, a saved page, or the resource or page whose action ran on no record.
 	Resource *string `json:"resource,omitzero"`
-	// ResourceLabel is what one record of the resource is called, such as "post", or the title of the
-	// page.
-	ResourceLabel *string `json:"resourceLabel,omitzero"`
+	// RestoreURL is where Restore previews the entry's restorable changes, `GET` with `field` for one
+	// of them, and puts their old values back, `POST` with an ActivityRestoreWrite: present when the
+	// viewer may restore one of them.
+	RestoreURL *string `json:"restoreUrl,omitzero"`
+	// RestoredFrom is the entry whose old values this one put back, while the log keeps it.
+	RestoredFrom *ActivityRestoredFrom `json:"restoredFrom,omitzero"`
 }
 
 // ActivityIndexProps is the props of the panel's activity log, `Halogen/Activity/Index`: its entries
-// in a table, newest first, which filters them by actor, resource, event and date, searches them by
-// record key, and expands each to its changes.
+// in a table, newest first, which filters them by actor, resource, event and
+// date, leaves out the logins until a filter asks for them, searches them by the
+// record's title or key, and expands each to its changes.
 type ActivityIndexProps struct {
 	SharedProps
 
@@ -84,6 +116,8 @@ type ActivityIndexProps struct {
 	Can RecordAbilities `json:"can"`
 	// Query is the table's search, sort, filters and page.
 	Query TableQuery `json:"query"`
+	// RecordIconNodes is the drawings of the icons that the fields of the entries' changes name.
+	RecordIconNodes IconNodes `json:"recordIconNodes,omitzero"`
 	// RecordURLs is where each entry's row leads: its record's View page, or nowhere.
 	RecordURLs RecordURLs `json:"recordUrls"`
 	// Records is the page of entries that the query asks for, each an `ActivityEntry` under `entry`
@@ -143,6 +177,41 @@ const (
 type ActivityPage struct {
 	// Data is the page's entries, newest first.
 	Data []ActivityEntry `json:"data"`
+	// IconNodes is the drawings of the icons that the changes' fields name. Absent without one.
+	IconNodes IconNodes `json:"iconNodes,omitzero"`
+}
+
+// ActivityRestorePreview is what Restore would write on the record as it stands, which `GET
+// {restoreUrl}` answers as a write's preview tells it: each field whose value it changes, with its
+// value now as `old` and the value it puts back as `new`, and the record's version, which the
+// restore sends back.
+type ActivityRestorePreview struct {
+	// Changes is the fields that the restore changes, in the form's order: none when the record holds
+	// their old values already.
+	Changes []ActivityChange `json:"changes"`
+	// IconNodes is the drawings of the icons that the changes' fields name. Absent without one.
+	IconNodes IconNodes `json:"iconNodes,omitzero"`
+	// Version is the record's version as the preview read it: none for a resource that checks no
+	// versions.
+	Version *RecordVersion `json:"version,omitzero"`
+}
+
+// ActivityRestoreWrite is the JSON body of a restore, `POST {restoreUrl}`: the fields whose old
+// values it puts back, and the version that its preview read.
+type ActivityRestoreWrite struct {
+	// Fields is the fields, as the entry's changes name them, such as `title` or a locale's
+	// `summary.vi`.
+	Fields []string `json:"fields"`
+	// Version is the version that the preview gave, which a save since refuses.
+	Version *RecordVersion `json:"version,omitzero"`
+}
+
+// ActivityRestoredFrom is the entry whose old values a restore put back.
+type ActivityRestoredFrom struct {
+	// CreatedAt is when it happened, in RFC 3339.
+	CreatedAt string `json:"createdAt"`
+	// ID is the entry's ID, a ULID.
+	ID string `json:"id"`
 }
 
 // AIAccessState is a user's AI access as one page shows it: their tokens and connected clients,
@@ -252,30 +321,7 @@ type AppAuthenticationState struct {
 // their second factor when they turned one on.
 type AuthConfirmPasswordProps struct {
 	SharedProps
-
-	// CancelURL is the page that the user returns to without confirming: the one the action ran from.
-	CancelURL string `json:"cancelUrl"`
-	// HasPassword is whether the user has a password, which the page asks for without a second
-	// factor. With neither, the page offers to log in again, since a recent login then confirms it's
-	// them.
-	HasPassword bool `json:"hasPassword"`
-	// HasRecovery is whether the user may answer with one of their recovery codes instead.
-	HasRecovery bool `json:"hasRecovery"`
-	// PasskeyOptions is the options of the passkey ceremony, which the browser passes to
-	// `navigator.credentials.get`, when the provider is a passkey.
-	PasskeyOptions jsontext.Value `json:"passkeyOptions,omitzero"`
-	// Provider is the second factor that the page asks for, by its ID, when the user has one.
-	Provider Nullable[string] `json:"provider,omitzero"`
-	// Providers is the second factors that the user turned on, in the panel's order, which the page
-	// asks for instead of the password, and offers a choice between when there are several. None asks
-	// for the password.
-	Providers []MultiFactorChallengeProvider `json:"providers"`
-	// ResendURL is where "Send a new code" posts, when the provider sends its codes, as email
-	// authentication does.
-	ResendURL Nullable[string] `json:"resendUrl,omitzero"`
-	// URL is where the answer posts, as `{ password }`, or `{ provider, code }` or `{ recovery_code }`
-	// for a second factor.
-	URL string `json:"url"`
+	PasswordConfirmation
 }
 
 // AuthLoginProps is the props of the login page, `Halogen/Auth/Login`.
@@ -283,8 +329,16 @@ type AuthLoginProps struct {
 	SharedProps
 
 	// Form is the login form: the panel's login page's, its login, password and "Remember me" unless
-	// the page sets others.
-	Form Form `json:"form"`
+	// the page sets others. Absent with URL on a panel without a password login, which shows its other
+	// buttons alone.
+	Form *Form `json:"form,omitzero"`
+	// IdleTimeout is the panel's limit in seconds, which logged the user out because they weren't
+	// active for as long. Only until the next login.
+	IdleTimeout *int64 `json:"idleTimeout,omitzero"`
+	// PasskeyLoginURL is where a passkey signs the user in, when the panel offers it: a `GET` answers
+	// the WebAuthn request options as JSON, `{"publicKey": ..}`, and a `POST` takes the assertion as
+	// `credential` with `remember`.
+	PasskeyLoginURL Nullable[string] `json:"passkeyLoginUrl,omitzero"`
 	// RegistrationURL is the sign-up page, when the panel has a registration.
 	RegistrationURL Nullable[string] `json:"registrationUrl,omitzero"`
 	// RequestPasswordResetURL is the page that asks for a link to reset a forgotten password, when the
@@ -293,8 +347,8 @@ type AuthLoginProps struct {
 	// SocialProviders is the buttons of the providers that the social login offers and the application
 	// configured, in order.
 	SocialProviders []SocialLoginProvider `json:"socialProviders,omitzero"`
-	// URL is where the form posts.
-	URL string `json:"url"`
+	// URL is where the form posts. Absent without Form.
+	URL *string `json:"url,omitzero"`
 }
 
 // AuthMultiFactorChallengeProps is the props of the second step of a login,
@@ -369,8 +423,8 @@ type CreatedAccessToken struct {
 	Token AccessTokenItem `json:"token"`
 }
 
-// DashboardProps is the props of a dashboard's page, `Halogen/Dashboard`: the panel's home page
-// without a dashboard sends the shared ones alone.
+// DashboardProps is the props of a dashboard's page, `Halogen/Dashboard`. The panel's home page
+// without a dashboard sends no `dashboard`, and `guide` or `hiddenResources` where they apply.
 type DashboardProps struct {
 	SharedProps
 
@@ -387,6 +441,14 @@ type DashboardProps struct {
 	FilterErrors Nullable[map[string]string] `json:"filterErrors,omitzero"`
 	// Filters is the values of the dashboard's filters that the query string sets, by field.
 	Filters Nullable[map[string]jsontext.Value] `json:"filters,omitzero"`
+	// Guide is the first steps in a panel that registers no resource and no page, beside the profile
+	// and a tenant's own. Absent once it registers one, whoever reads the page, and on the page of a
+	// dashboard.
+	Guide *HomeGuide `json:"guide,omitzero"`
+	// HiddenResources is the resources that the menu leaves out because the user may not list their
+	// records, only while the application runs in its framework's debug mode. Absent when it leaves out
+	// none, when the host builds the menu itself, and on the page of a dashboard.
+	HiddenResources []HiddenResource `json:"hiddenResources,omitzero"`
 	// OptionLabels is the labels of the records that the filters' relationship selects hold, by field.
 	OptionLabels Nullable[OptionLabels] `json:"optionLabels,omitzero"`
 	// Breadcrumbs is a dashboard's breadcrumbs in a cluster: the cluster and the dashboard.
@@ -399,6 +461,46 @@ type DashboardProps struct {
 	SubNavigationBadges map[string]NavigationBadge `json:"subNavigationBadges,omitzero"`
 	// Keyed holds the props whose keys follow a pattern: `^widget:.+$`.
 	Keyed map[string]jsontext.Value `json:",embed"`
+}
+
+// Device is a session that the user is logged in with.
+type Device struct {
+	// Browser is the browser's name, such as `Firefox`, by the rules of
+	// `conformance/vectors/user-agents.json`. Absent when they name none.
+	Browser string `json:"browser,omitzero"`
+	// IPAddress is the address of the session's last request.
+	IPAddress string `json:"ipAddress,omitzero"`
+	// IsCurrent is whether the session is the one that asks.
+	IsCurrent bool `json:"isCurrent"`
+	// Kind is what the device is. Absent when its user agent doesn't say.
+	Kind DeviceKind `json:"kind,omitzero"`
+	// LastActiveAt is when the user last opened a page or saved something with it, as an RFC 3339
+	// instant. What a page loads by itself doesn't count.
+	LastActiveAt string `json:"lastActiveAt"`
+	// System is the operating system's name, such as `Windows`, by the same rules. Absent when they
+	// name none.
+	System string `json:"system,omitzero"`
+}
+
+// DeviceKind is a computer, or a phone or a tablet.
+type DeviceKind string
+
+// The values of DeviceKind.
+const (
+	DeviceKindDesktop DeviceKind = "desktop"
+	DeviceKindMobile  DeviceKind = "mobile"
+)
+
+// DevicesState is the profile's section of the devices that the user is logged in on.
+type DevicesState struct {
+	// Items is the devices, this one first and then the last active. At most 50. Absent when the panel
+	// can't tell them, such as when the sessions aren't in the database.
+	Items []Device `json:"items,omitzero"`
+	// LogoutURL is where a `DELETE` with the user's `password` logs out every device but this one.
+	// Absent for a user without a password.
+	LogoutURL string `json:"logoutUrl,omitzero"`
+	// More is how many devices `items` leaves out.
+	More int64 `json:"more,omitzero"`
 }
 
 // Discussion is what a record's View and edit pages, and a page with a discussion, tell its
@@ -420,19 +522,62 @@ type Discussion struct {
 	URL string `json:"url"`
 }
 
+// DiscussionAnswer is what makes a message an answer of the assistant's, whose author is the user
+// who asked. The page renders its Markdown from the message's body by the assistant's rules, where an
+// image is text and only an address of the panel is a link.
+type DiscussionAnswer struct {
+	// Read is what it was made of, once it completed.
+	Read   *DiscussionAnswerRead  `json:"read,omitzero"`
+	Status DiscussionAnswerStatus `json:"status"`
+}
+
+// DiscussionAnswerRead is what the model read for an answer in a discussion, as it was then: a field
+// that is renamed or named later changes no earlier answer.
+type DiscussionAnswerRead struct {
+	// Fields is the labels of the record's fields, in the language of the user who asked.
+	Fields []string `json:"fields"`
+	// Messages is how many messages of the discussion, the question included.
+	Messages int64 `json:"messages"`
+}
+
+// DiscussionAnswerStatus is where an answer in a discussion is: every reader sees that one is
+// running, and only the user who asked sees that theirs failed.
+type DiscussionAnswerStatus string
+
+// The statuses of an answer in a discussion.
+const (
+	DiscussionAnswerStatusRunning   DiscussionAnswerStatus = "running"
+	DiscussionAnswerStatusCompleted DiscussionAnswerStatus = "completed"
+	DiscussionAnswerStatusFailed    DiscussionAnswerStatus = "failed"
+)
+
+// DiscussionAssistant is the assistant in a discussion, for a reader who may ask it.
+type DiscussionAssistant struct {
+	// IsAnswering is whether it answers in the discussion at the moment. It takes the next question
+	// once it is done.
+	IsAnswering *bool `json:"isAnswering,omitzero"`
+	// Reads is the labels of the record's fields that it reads beside the messages, which every
+	// reader of the discussion sees.
+	Reads []string `json:"reads"`
+}
+
 // DiscussionMessage is a message of a discussion, as a reader sees it.
 type DiscussionMessage struct {
-	// Author is who wrote it: none once their account is gone.
+	// Answer is on an answer of the assistant's alone.
+	Answer *DiscussionAnswer `json:"answer,omitzero"`
+	// Author is who wrote it, or who asked for an answer of the assistant's: none once their account
+	// is gone.
 	Author *DiscussionUser `json:"author,omitzero"`
 	// Body is the Markdown as written, which only a reader who may edit the message receives, for its
-	// editor.
+	// editor. Every reader receives that of an answer.
 	Body *string `json:"body,omitzero"`
 	// BodyHTML is the Markdown rendered on the server and sanitized with the rich editor's
-	// allow-list, without raw HTML: empty once the message is deleted.
+	// allow-list, without raw HTML: empty once the message is deleted, and for an answer.
 	BodyHTML string `json:"bodyHtml"`
-	// CanDelete is whether the reader may delete it: its author, or a moderator.
+	// CanDelete is whether the reader may delete it: its author, or a moderator. For a running
+	// answer, that stops it.
 	CanDelete *bool `json:"canDelete,omitzero"`
-	// CanEdit is whether the reader may edit it: its author.
+	// CanEdit is whether the reader may edit it: its author. Nobody edits an answer.
 	CanEdit *bool `json:"canEdit,omitzero"`
 	// CreatedAt is when it was posted, in RFC 3339.
 	CreatedAt string `json:"createdAt"`
@@ -442,7 +587,7 @@ type DiscussionMessage struct {
 	EditedAt *string `json:"editedAt,omitzero"`
 	// ID is the message's ID, a ULID.
 	ID string `json:"id"`
-	// IsOwn is whether the reader wrote it.
+	// IsOwn is whether the reader wrote it, or asked for the answer.
 	IsOwn *bool `json:"isOwn,omitzero"`
 	// ParentID is the message that this one replies to, which is never a reply itself.
 	ParentID *string `json:"parentId,omitzero"`
@@ -452,6 +597,9 @@ type DiscussionMessage struct {
 // `PATCH {record}/discussion/{message}`, which keeps the message's place in its thread and sends no
 // ParentID.
 type DiscussionMessageWrite struct {
+	// AsksAssistant is whether the message asks the assistant, which answers in its thread. A new
+	// message alone asks.
+	AsksAssistant *bool `json:"asksAssistant,omitzero"`
 	// Body is the message, as Markdown.
 	Body string `json:"body"`
 	// Mentions is the keys of the users whom the message mentions.
@@ -463,6 +611,9 @@ type DiscussionMessageWrite struct {
 // DiscussionThread is a page of a discussion, which `GET {context}/discussion` answers: its
 // messages, oldest first, up to the newest, or up to the message before which the request asked.
 type DiscussionThread struct {
+	// Assistant is what the assistant would read: none for a reader who may not ask it, and where the
+	// resource names no fields for it.
+	Assistant *DiscussionAssistant `json:"assistant,omitzero"`
 	// Before is the cursor of the page of older messages, the ID of the oldest of this one: none when
 	// there are no older messages.
 	Before *string `json:"before,omitzero"`
@@ -470,8 +621,8 @@ type DiscussionThread struct {
 	CanPost *bool `json:"canPost,omitzero"`
 	// Messages is the page's messages, oldest first.
 	Messages []DiscussionMessage `json:"messages"`
-	// Unread is how many messages of the others came after the one that the request said the reader
-	// saw last.
+	// Unread is how many messages of the others, the assistant's answers among them, came after the
+	// one that the request said the reader saw last.
 	Unread int64 `json:"unread"`
 }
 
@@ -494,12 +645,64 @@ type EmailAuthenticationState struct {
 	IsEnabled bool `json:"isEnabled"`
 }
 
+// ErrorDenial is what a refused page of a resource asked of the policy.
+type ErrorDenial struct {
+	// Label is what the user may not open, such as `Products`. Absent unless the page is the resource's list, and
+	// so all of it.
+	Label *string `json:"label,omitzero"`
+	// PolicyMethod is the policy's method to check, as the language writes it, such as `ProductPolicy::view_any`.
+	// A rule of the panel may have refused before it. Absent when the policy has no such method, which lets nobody
+	// in.
+	PolicyMethod *string `json:"policyMethod,omitzero"`
+}
+
 // ErrorProps is the props of the page of a visit that failed, `Halogen/Error`.
 type ErrorProps struct {
 	SharedProps
 
+	// Denial is what a refused page of a resource asked, for the developer: only on a `403`, and only while the
+	// application runs in its framework's debug mode. Absent everywhere else.
+	Denial *ErrorDenial `json:"denial,omitzero"`
+	// Description is what the page says in place of its status's words, which the panel writes for the user. Absent
+	// where those say enough.
+	Description *string `json:"description,omitzero"`
 	// Error is the failure.
 	Error PageError `json:"error"`
+	// RequestID is the ID of the request, which each line that it wrote to the server's log has and its
+	// `X-Request-Id` header holds. Only where the server failed, with a status from `500` on.
+	RequestID *string `json:"requestId,omitzero"`
+}
+
+// HiddenResource is a resource whose records the user may not list.
+type HiddenResource struct {
+	// Label is its label in the menu, such as `Products`.
+	Label string `json:"label"`
+	// PolicyMethod is the policy's method to check, as the language writes it, such as `ProductPolicy::view_any`.
+	// A rule of the panel may have refused before it. Absent when the policy has no such method, which lets nobody
+	// in.
+	PolicyMethod *string `json:"policyMethod,omitzero"`
+}
+
+// IdleStatus is how long the user stays logged in without doing anything, from `GET {path}/idle` on
+// a panel with an `idleTimeout`. Asking isn't an activity.
+type IdleStatus struct {
+	// SecondsLeft is the whole seconds until the limit.
+	SecondsLeft int64 `json:"secondsLeft"`
+}
+
+// HomeGuide is the first steps in an empty panel, in the words of the backend's language.
+type HomeGuide struct {
+	// AccessFile is the file that holds the rule of who may use the panel, from the application's
+	// root.
+	AccessFile string `json:"accessFile"`
+	// DashboardCommand is the command that writes a home dashboard.
+	DashboardCommand string `json:"dashboardCommand"`
+	// DocsURL is the page of the docs that starts from an empty panel.
+	DocsURL string `json:"docsUrl"`
+	// IsLocal is whether the application runs in its local environment. Absent anywhere else.
+	IsLocal *bool `json:"isLocal,omitzero"`
+	// ResourceCommand is the command that writes a resource.
+	ResourceCommand string `json:"resourceCommand"`
 }
 
 // HostPageProps is the props of a host's custom page, which keeps the component name it registers:
@@ -515,7 +718,7 @@ type HostPageProps struct {
 	MaxContentWidth Nullable[Width] `json:"maxContentWidth,omitzero"`
 	// Props is the page's own props, as its `Props` serializes them.
 	Props jsontext.Value `json:"props"`
-	// HeaderActions is the actions in the page's header that the user may see.
+	// HeaderActions is the actions in the page's header that the user sees.
 	HeaderActions []ActionItem `json:"headerActions"`
 	// ActionBadges is the badges of the header's actions whose `countBadge` is set, by name, which
 	// the page loads after it shows: an action with nothing to show has none. Absent when no action
@@ -672,7 +875,7 @@ type OAuthServer struct {
 
 // PageError is why a visit failed, as the error page tells it.
 type PageError struct {
-	// Message is the error's message, which a `403` and a `410` show, since the policy or the panel
+	// Message is the error's message, which a `402`, a `403` and a `410` show, since the policy or the panel
 	// writes it for the user.
 	Message string `json:"message"`
 	// Status is the response's status, such as `404`.
@@ -683,6 +886,8 @@ type PageError struct {
 type PagesShowProps struct {
 	SharedProps
 
+	// AccountDeletion is the profile's section that deletes the user's account, when the panel has it.
+	AccountDeletion Nullable[AccountDeletionState] `json:"accountDeletion,omitzero"`
 	// ActionBadges is the badges of the header's actions whose `countBadge` is set, by name, which
 	// the page loads after it shows: an action with nothing to show has none. Absent when no action
 	// that the user sees has such a badge.
@@ -696,6 +901,9 @@ type PagesShowProps struct {
 	// Breadcrumbs is a record page's breadcrumbs, its resource's list, its record and the page itself,
 	// or a cluster's page's, the cluster and the page.
 	Breadcrumbs []Breadcrumb `json:"breadcrumbs,omitzero"`
+	// Devices is the profile's section of the devices that the user is logged in on. Absent on another
+	// page, for a user who acts as another, and when the panel leaves it out.
+	Devices Nullable[DevicesState] `json:"devices,omitzero"`
 	// Discussion is the page's discussion, when it has one.
 	Discussion Nullable[Discussion] `json:"discussion,omitzero"`
 	// DownloadURLs is the signed URLs that download the files of the mounted data's `downloadable` fields,
@@ -703,6 +911,9 @@ type PagesShowProps struct {
 	DownloadURLs FileURLs `json:"downloadUrls"`
 	// EntryURLs is the URLs that the entries link to, by name.
 	EntryURLs map[string]string `json:"entryUrls"`
+	// FileDetails is the files of the form's `openable` file fields, which open over the page.
+	// Absent when none is `openable`.
+	FileDetails FileDetailsByPath `json:"fileDetails,omitzero"`
 	// FileURLs is the URLs of the files that the mounted data's file fields hold.
 	FileURLs FileURLs `json:"fileUrls"`
 	// FooterWidgets is the widgets below the page's content that the user may see.
@@ -734,8 +945,54 @@ type PagesShowProps struct {
 	// Table is the page's table, under its form, whose state lives under `table` in the query string:
 	// none when the page has no table.
 	Table Nullable[TableWidgetData] `json:"table,omitzero"`
+	// WithoutPasswordLogin is whether the panel takes no password at its login, so the profile leaves out
+	// the form that changes the user's.
+	WithoutPasswordLogin bool `json:"withoutPasswordLogin,omitzero"`
 	// Keyed holds the props whose keys follow a pattern: `^widget:.+$`.
 	Keyed map[string]jsontext.Value `json:",embed"`
+}
+
+// PasswordConfirmation is how a user confirms it's them: with their password,
+// or with their second factor when they turned one on. The confirm page has it
+// among its props, and answers it alone to a request that expects JSON and
+// isn't an Inertia visit, which the dialog over an action that asks for a
+// confirmation makes.
+type PasswordConfirmation struct {
+	// CancelURL is the page that the user returns to without confirming: the one the action ran from.
+	CancelURL string `json:"cancelUrl"`
+	// HasPassword is whether the user has a password, which the page asks for without a second
+	// factor. False for every user of a panel without a password login. With neither, the page offers
+	// to log in again, since a recent login then confirms it's them.
+	HasPassword bool `json:"hasPassword"`
+	// HasRecovery is whether the user may answer with one of their recovery codes instead.
+	HasRecovery bool `json:"hasRecovery"`
+	// PasskeyOptions is the options of the passkey ceremony, which the browser passes to
+	// `navigator.credentials.get`, when the provider is a passkey.
+	PasskeyOptions jsontext.Value `json:"passkeyOptions,omitzero"`
+	// Provider is the second factor that the page asks for, by its ID, when the user has one.
+	Provider Nullable[string] `json:"provider,omitzero"`
+	// Providers is the second factors that the user turned on, in the panel's order, which the page
+	// asks for instead of the password, and offers a choice between when there are several. None asks
+	// for the password.
+	Providers []MultiFactorChallengeProvider `json:"providers"`
+	// ResendURL is where "Send a new code" posts, when the provider sends its
+	// codes, as email authentication does. It answers as `url` does, with a
+	// `202`.
+	ResendURL Nullable[string] `json:"resendUrl,omitzero"`
+	// URL is where the answer posts, as `{ password }`, or `{ provider, code }`
+	// or `{ recovery_code }` for a second factor. A wrong one's error names the
+	// field that it sent. A right one gets a `201` without a body when the
+	// request expects JSON and isn't an Inertia visit, and a redirect
+	// otherwise.
+	URL string `json:"url"`
+}
+
+// PasswordConfirmationStatus is whether the user confirmed it's them within the panel's timeout,
+// from `GET {passwordConfirmationUrl}/status`. The renderer asks before it runs an action that
+// requires it.
+type PasswordConfirmationStatus struct {
+	// Confirmed is whether an action that requires a confirmation runs without another.
+	Confirmed bool `json:"confirmed"`
 }
 
 // RegisteredPasskey is a passkey that the user registered.
@@ -772,6 +1029,14 @@ type RelationManagerTable struct {
 	BulkActions BulkActionNames `json:"bulkActions"`
 	// Can is what the user may do to each record of the page.
 	Can RecordAbilities `json:"can"`
+	// FilterForms is the values of the filters with a form that the query sets, by filter name, with
+	// the labels of the records that they choose. A value that the form's rules refuse has none.
+	// Absent for a table without such a filter.
+	FilterForms map[string]FilterForm `json:"filterForms,omitzero"`
+	// FilterIndicators is what the custom filters that the query sets keep, by filter name, as their
+	// `indicators` say: none for a filter without them, whose chip shows its label. Absent when no
+	// filter has any.
+	FilterIndicators map[string][]FilterIndicator `json:"filterIndicators,omitzero"`
 	// Groups is the groups of the page's records, in order, when the query groups them.
 	Groups []RecordGroup `json:"groups,omitzero"`
 	// OptionLabels is the labels of the records that the create modal's relationship selects start
@@ -784,6 +1049,10 @@ type RelationManagerTable struct {
 	// RecordIconNodes is the drawings of the icons that the records' cells and record actions name, from
 	// the closures of the columns and the actions.
 	RecordIconNodes IconNodes `json:"recordIconNodes,omitzero"`
+	// RecordURLs is where the table's `record_url` leads the rows. Absent for a table without one,
+	// whose rows open the Edit action that they allow, else their View action, over the page, and lead
+	// nowhere without either.
+	RecordURLs RecordURLs `json:"recordUrls,omitzero"`
 	// RecordVersions is the version of each record that a toolbar action requiring versions may
 	// select.
 	RecordVersions *RecordVersions `json:"recordVersions,omitzero"`
@@ -795,6 +1064,19 @@ type RelationManagerTable struct {
 	Summaries *TableSummaries `json:"summaries,omitzero"`
 }
 
+// RecordPeek is what a cell or an entry of a relationship shows of its related record in a card,
+// `GET {resource}/{key}/peek`, under the policy's `view`: the infolist of the record's View page
+// with the entries that `entries[]` names, in their order, or else with every entry outside a lazy
+// section.
+type RecordPeek struct {
+	// IconNodes is the drawings of the icons that the infolist names. Absent without one.
+	IconNodes IconNodes `json:"iconNodes,omitzero"`
+	// Infolist is the entries, as the user may see them on the record, without an action.
+	Infolist Infolist `json:"infolist"`
+	// States is what the entries show.
+	States EntryStates `json:"states"`
+}
+
 // RecordView is what a record's View page shows of it in a modal, `GET
 // {resource}/{key}/record-view`, under the policy's `view`: the record's infolist with every
 // lazy section's entries, or else its form read-only with the labels and URLs that the form shows.
@@ -804,6 +1086,9 @@ type RecordView struct {
 	DownloadURLs FileURLs `json:"downloadUrls,omitzero"`
 	// EntryURLs is the URLs that the record's entries link to, by name.
 	EntryURLs map[string]string `json:"entryUrls"`
+	// FileDetails is the files of the form's `openable` file fields, which open over the page.
+	// Absent when none is `openable`.
+	FileDetails FileDetailsByPath `json:"fileDetails,omitzero"`
 	// FileURLs is the URLs of the files that the form's file fields hold, which only the form needs.
 	FileURLs FileURLs `json:"fileUrls,omitzero"`
 	// LazyEntries is the states of the entries of the infolist's lazy sections, by section key.
@@ -830,7 +1115,7 @@ type ResourcesCreateProps struct {
 	ActionStates map[string]RecordActionState `json:"actionStates"`
 	// FormActions is what each of the form's actions that run on the server is for the user, by name.
 	FormActions map[string]RecordActionState `json:"formActions"`
-	// HeaderActions is the header's actions, which run on no record.
+	// HeaderActions is the header's actions that the user sees, which run on no record.
 	HeaderActions []ActionItem `json:"headerActions"`
 	// Heading is what the page shows above its content in place of its title, heading, subheading and
 	// last breadcrumb, as the resource sets them.
@@ -867,13 +1152,17 @@ type ResourcesEditProps struct {
 	DownloadURLs FileURLs `json:"downloadUrls"`
 	// EntryURLs is the URLs that the record's entries link to, by name.
 	EntryURLs map[string]string `json:"entryUrls"`
+	// FileDetails is the files of the form's `openable` file fields, which open over the page.
+	// Absent when none is `openable`.
+	FileDetails FileDetailsByPath `json:"fileDetails,omitzero"`
 	// FileURLs is the URLs of the files that the record's file fields hold.
 	FileURLs FileURLs `json:"fileUrls"`
 	// FooterWidgets is the widgets below the form that the user may see.
 	FooterWidgets []Widget `json:"footerWidgets"`
 	// FormActions is what each of the form's actions that run on the server is on the record, by name.
 	FormActions map[string]RecordActionState `json:"formActions"`
-	// HeaderActions is the header's actions, by default the built-in View and Delete.
+	// HeaderActions is the header's actions that the user sees on the record, by default the
+	// built-in View and Delete.
 	HeaderActions []ActionItem `json:"headerActions"`
 	// HeaderWidgets is the widgets above the form that the user may see, which read the record's key.
 	HeaderWidgets []Widget `json:"headerWidgets"`
@@ -887,6 +1176,10 @@ type ResourcesEditProps struct {
 	Presence Nullable[string] `json:"presence,omitzero"`
 	// Record is the record, without the fields that the user may not see.
 	Record ResourceRecord `json:"record"`
+	// RecordNavigation is the record's neighbours in the list that the page's `list` query holds, which
+	// the page asks for after it shows. Null for a list that the user can't open. A page without a `list`
+	// query has none, as has a resource WithoutRecordNavigation.
+	RecordNavigation Nullable[RecordNavigation] `json:"recordNavigation,omitzero"`
 	// RelationManagerBadges is the badges of the managers' tabs, by relation, which the page loads
 	// after it shows.
 	RelationManagerBadges Nullable[map[string]NavigationBadge] `json:"relationManagerBadges,omitzero"`
@@ -923,12 +1216,19 @@ type ResourcesIndexProps struct {
 	// AllSummaries is the summaries of all the records that the list's search, filters and tab match,
 	// which load after the page: none for a table without any.
 	AllSummaries Nullable[ColumnSummaries] `json:"allSummaries,omitzero"`
+	// BoardColumns is the columns of the table's board, in order, when the query lays the list out as
+	// one, whose Records hold the first ones of each column.
+	BoardColumns Nullable[[]BoardColumnRecords] `json:"boardColumns,omitzero"`
 	// BulkActions is the bulk actions that each record of the page allows.
 	BulkActions Nullable[BulkActionNames] `json:"bulkActions,omitzero"`
 	// Can is what the user may do to each record of the page, absent where Records is.
 	Can RecordAbilities `json:"can,omitzero"`
 	// CanCreate is whether the user may create a record.
 	CanCreate bool `json:"canCreate"`
+	// FilterForms is the values of the filters with a form that the query sets, by filter name, with
+	// the labels of the records that they choose. A value that the form's rules refuse has none.
+	// Absent for a table without such a filter.
+	FilterForms map[string]FilterForm `json:"filterForms,omitzero"`
 	// FilterIndicators is what the custom filters that the query sets keep, by filter name, as their
 	// `indicators` say: none for a filter without them, whose chip shows its label.
 	FilterIndicators map[string][]FilterIndicator `json:"filterIndicators,omitzero"`
@@ -939,7 +1239,8 @@ type ResourcesIndexProps struct {
 	FooterWidgets []Widget `json:"footerWidgets"`
 	// Groups is the groups of the page's records, in order, when the query groups them.
 	Groups Nullable[[]RecordGroup] `json:"groups,omitzero"`
-	// HeaderActions is the header's actions, such as the import, which run on no record.
+	// HeaderActions is the header's actions that the user sees, such as the import, which run on
+	// no record.
 	HeaderActions []ActionItem `json:"headerActions"`
 	// HeaderWidgets is the widgets above the table that the user may see, which read its query.
 	HeaderWidgets []Widget `json:"headerWidgets"`
@@ -965,6 +1266,10 @@ type ResourcesIndexProps struct {
 	// RecordModal is what the modal that creates a record of a simple resource, or edits the record
 	// that the query string's `edit` names, starts from, which the page asks for as the modal opens.
 	RecordModal Nullable[RecordModal] `json:"recordModal,omitzero"`
+	// RecordParents is which record each record of the page is under, when the table has a Tree and the
+	// query shows it as one. Null when the records stand in flat rows: a search, a filter, a tab,
+	// another sort or more records than the page holds.
+	RecordParents Nullable[RecordParents] `json:"recordParents,omitzero"`
 	// RecordURLs is where the rows that the table's `record_url` gives a URL lead.
 	RecordURLs Nullable[RecordURLs] `json:"recordUrls,omitzero"`
 	// RecordVersions is the version of each record that a bulk action requiring versions may select.
@@ -993,7 +1298,7 @@ type ResourcesIndexProps struct {
 	// record, and the cluster's those of its members. None when no item has a badge.
 	SubNavigationBadges map[string]NavigationBadge `json:"subNavigationBadges,omitzero"`
 	// TabCounts is how many records each tab with a badge keeps, by name, which load after the page:
-	// none when no tab counts.
+	// none when no tab counts, or when the counting fails.
 	TabCounts Nullable[map[string]int64] `json:"tabCounts,omitzero"`
 	// Keyed holds the props whose keys follow a pattern: `^widget:.+$`.
 	Keyed map[string]jsontext.Value `json:",embed"`
@@ -1057,6 +1362,9 @@ type ResourcesViewProps struct {
 	DownloadURLs Nullable[FileURLs] `json:"downloadUrls,omitzero"`
 	// EntryURLs is the URLs that the record's entries link to, by name.
 	EntryURLs map[string]string `json:"entryUrls"`
+	// FileDetails is the files of the form's `openable` file fields, which open over the page.
+	// Absent when none is `openable`.
+	FileDetails FileDetailsByPath `json:"fileDetails,omitzero"`
 	// FileURLs is the URLs of the files that the form's file fields hold, which only the form needs.
 	FileURLs Nullable[FileURLs] `json:"fileUrls,omitzero"`
 	// FooterWidgets is the widgets below the record that the user may see.
@@ -1064,7 +1372,8 @@ type ResourcesViewProps struct {
 	// HasActivity is whether the page shows the record's timeline of the panel's activity log, which
 	// the user may see: the resource's policy's `view_activity`, or else its `view`, allows them.
 	HasActivity *bool `json:"hasActivity,omitzero"`
-	// HeaderActions is the header's actions, by default the built-in Edit.
+	// HeaderActions is the header's actions that the user sees on the record, by default the
+	// built-in Edit.
 	HeaderActions []ActionItem `json:"headerActions"`
 	// HeaderWidgets is the widgets above the record that the user may see, which read its key.
 	HeaderWidgets []Widget `json:"headerWidgets"`
@@ -1079,6 +1388,10 @@ type ResourcesViewProps struct {
 	OptionLabels Nullable[OptionLabels] `json:"optionLabels,omitzero"`
 	// Record is the record, with the states of the entries that the page shows outside lazy sections.
 	Record ResourceRecord `json:"record"`
+	// RecordNavigation is the record's neighbours in the list that the page's `list` query holds, which
+	// the page asks for after it shows. Null for a list that the user can't open. A page without a `list`
+	// query has none, as has a resource WithoutRecordNavigation.
+	RecordNavigation Nullable[RecordNavigation] `json:"recordNavigation,omitzero"`
 	// RelationManagerBadges is the badges of the managers' tabs, by relation, which the page loads
 	// after it shows.
 	RelationManagerBadges Nullable[map[string]NavigationBadge] `json:"relationManagerBadges,omitzero"`

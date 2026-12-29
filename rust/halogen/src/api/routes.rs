@@ -13,7 +13,7 @@ use crate::panel::AnyPanel;
 use crate::{Panel, PanelId, PanelUser};
 
 // The limits per user narrow it once the credential is read (D49).
-const PER_ADDRESS: u32 = 600;
+const PER_NETWORK: u32 = 600;
 
 const MAX_BODY: usize = 4 << 20;
 
@@ -27,14 +27,14 @@ pub(crate) fn routes<U: PanelUser, I: PanelId>(route: &mut Router, panel: &Panel
     let tenancy = &panel.tenancy;
     // A panel with tenants serves its API under each tenant, through the tenant's path or its host.
     let (domain, path) = match (tenancy.is_enabled(), tenancy.domain.as_deref()) {
-        (true, Some(domain)) => (Some(domain.to_owned()), format!("{}/api", panel.path)),
-        (true, None) => (None, format!("{}{}/api", panel.path, tenancy.route_path())),
-        (false, _) => (None, format!("{}/api", panel.path)),
+        (true, Some(domain)) => (Some(domain.to_owned()), format!("{}/api", panel.url_prefix())),
+        (true, None) => (None, format!("{}{}/api", panel.url_prefix(), tenancy.route_path())),
+        (false, _) => (None, format!("{}/api", panel.url_prefix())),
     };
     let (has_search, has_actions) = (api.has_search, !api.actions.is_empty());
     let served = served(panel);
     let stack = MiddlewareGroup::new()
-        .with(Throttle::per_minute(PER_ADDRESS).bucket("halogen.api"))
+        .with(Throttle::per_minute(PER_NETWORK).bucket("halogen.api"))
         .with(LimitBody::bytes(MAX_BODY))
         .with(ReportMaintenance)
         .with(AuthenticateApi(panel.clone()));

@@ -13,14 +13,13 @@ import (
 	"halogenhq.dev/halogen/form"
 	"halogenhq.dev/halogen/schema"
 
-	"demo/admin/newsroom"
 	"demo/models"
 )
 
-// The zones that a user picks from, sorted: those of the zone.tab table that
-// the IANA time zone database keeps for this, as the system's database
-// installs it beside the zones that time.LoadLocation reads, since Go's
-// standard library lists none, and UTC.
+// The zones that the staff list's filter finds, sorted: those of the zone.tab
+// table that the IANA time zone database keeps for this, as the system's
+// database installs it beside the zones that time.LoadLocation reads, since
+// Go's standard library lists none, and UTC.
 var timeZones = sync.OnceValue(func() []string {
 	zones := []string{"UTC"}
 	table, err := os.ReadFile("/usr/share/zoneinfo/zone.tab")
@@ -40,15 +39,11 @@ var timeZones = sync.OnceValue(func() []string {
 	return zones
 })
 
-// timeZoneSelect picks a staff member's zone among every zone as the user
-// types, none for the newsroom's own.
+// timeZoneSelect picks a staff member's zone, none for the newsroom's own.
 func timeZoneSelect(zone **string) *form.Select {
-	return form.NewSelect(zone).
-		Label(newsroom.Words.Label("staff.time_zone")).
-		SearchResultsFunc(timeZonesMatching).
-		OptionLabelsFunc(timeZoneLabels).
-		Placeholder(newsroom.Words.Label("staff.hanoi")).
-		HelperText(newsroom.Words.Label("staff.time_zone_help"))
+	return form.NewTimeZoneSelect(zone).
+		Label("Time zone").
+		Placeholder("Hanoi, the newsroom's")
 }
 
 // timeZonesMatching returns the first 50 zones whose name holds search, as
@@ -93,14 +88,14 @@ const newsroomZone = "Asia/Ho_Chi_Minh"
 
 // inTimeZones keeps the staff who read the panel in one of zones: those who
 // set it, and for the newsroom's own, those who set none.
-func inTimeZones(_ context.Context, query *model.Builder[models.User], _ *models.User, zones []string) *model.Builder[models.User] {
+func inTimeZones(_ context.Context, query *model.Builder[models.User], _ *models.User, zones []string) (*model.Builder[models.User], error) {
 	if !slices.Contains(zones, newsroomZone) {
-		return query.WhereIn("timezone", zones)
+		return query.WhereIn("timezone", zones), nil
 	}
 
 	return query.WhereGroup(func(q *model.Builder[models.User]) *model.Builder[models.User] {
 		return q.WhereIn("timezone", zones).OrWhereGroup(func(q *model.Builder[models.User]) *model.Builder[models.User] {
 			return q.WhereNull("timezone")
 		})
-	})
+	}), nil
 }

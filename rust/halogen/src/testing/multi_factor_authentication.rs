@@ -6,9 +6,10 @@ use laravel::testing::TestRequest;
 use serde::Serialize;
 use serde_json::Map;
 
-use crate::auth::multi_factor_authentication::PASSED;
-use crate::auth::{
+use crate::accounts::multi_factor_authentication::PASSED;
+use crate::accounts::{
     AppAuthentication, Challenge, ChallengeInput, HasAppAuthentication, MultiFactorAuthenticationProvider, Prepared,
+    marks,
 };
 use crate::mail::EmailAuthenticationCode;
 use crate::resource::BoxFuture;
@@ -45,7 +46,7 @@ pub fn app_authentication_code<U: HasAppAuthentication>(user: &U) -> String {
 /// the user in with `acting_as` and seeds the session with the framework's `with_session`, so that
 /// the request reaches the page. [`TestFormAction`](super::TestFormAction) and
 /// [`TestFormState`](super::TestFormState) have the same method.
-pub trait PassesMultiFactorChallenges: Sized {
+pub trait PassesMultiFactorChallenges: super::sealed::Sealed + Sized {
     /// Sends the request as `user`, past their challenge.
     fn acting_as_past_challenge<U: Authenticatable>(self, user: &U) -> Self;
 }
@@ -53,15 +54,15 @@ pub trait PassesMultiFactorChallenges: Sized {
 impl PassesMultiFactorChallenges for TestRequest {
     #[track_caller]
     fn acting_as_past_challenge<U: Authenticatable>(self, user: &U) -> Self {
-        let id = serde_json::to_value(user.auth_id()).expect("the user's ID serializes");
+        let passed = marks::typed(user).expect("the user's ID serializes");
         self.acting_as(user)
-            .with_session(Map::from_iter([(PASSED.to_owned(), id)]))
+            .with_session(Map::from_iter([(PASSED.to_owned(), passed)]))
     }
 }
 
 /// Reads the codes of a panel's email authentication from `mail::fake()`, which records the
 /// [`EmailAuthenticationCode`]s that the challenge and the profile queue.
-pub trait ReadsEmailAuthenticationCodes {
+pub trait ReadsEmailAuthenticationCodes: super::sealed::Sealed {
     /// The last code queued to `user`, which replaced any before it, as the challenge's code field
     /// takes it.
     ///
@@ -355,6 +356,6 @@ mod tests {
             .acting_as_past_challenge(&User(7))
             .await
             .assert_ok()
-            .assert_session_has(PASSED, 7);
+            .assert_session_has(PASSED, marks::typed(&User(7)).unwrap());
     }
 }

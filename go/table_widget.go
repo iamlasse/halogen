@@ -1,6 +1,8 @@
 package halogen
 
 import (
+	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
@@ -8,13 +10,13 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/icons"
-	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -25,6 +27,64 @@ func (p *panel) tableData(r *web.Request, model reflect.Type, defaults bind.Tabl
 	}
 
 	return p.tableOf(r, resource, defaults)
+}
+
+// widgetTable is a table widget's data, with the list that shows the same records.
+func (p *panel) widgetTable(r *web.Request, model reflect.Type, defaults bind.TableDefaults) (schema.TableWidgetData, error) {
+	data, err := p.tableData(r, model, defaults)
+	resource, _ := p.resourceOf(model)
+	if err != nil || defaults.Scope != nil || resource.isNested() || !resource.hasPages() {
+		return data, err
+	}
+	list, err := pageURL(r, resource, "index", "")
+	data.ListURL = &list
+
+	return data, err
+}
+
+// canLists reports, for each of listed, whether the user on ctx may open its list, asking the policy once for each. The
+// host may build a resource afresh each time that it names it.
+func (p *panel) canLists(ctx context.Context, listed []any) ([]bool, error) {
+	can, asked := make([]bool, len(listed)), map[*resource]bool{}
+	for i, named := range listed {
+		resource, err := p.listOf(named)
+		if err != nil {
+			return nil, err
+		}
+		if resource == nil {
+			continue
+		}
+		if _, ok := asked[resource]; !ok {
+			if asked[resource], err = isAllowed(resource.authorizeViewAny(ctx)); err != nil {
+				return nil, err
+			}
+		}
+		can[i] = asked[resource]
+	}
+
+	return can, nil
+}
+
+// listOf returns the panel's own resource that the host names, nil when the panel has no such list, such as one under a parent.
+func (p *panel) listOf(named any) (*resource, error) {
+	declaration, ok := named.(interface{ declared() any })
+	if !ok {
+		return nil, nil
+	}
+	own, ok := declaration.declared().(*resource)
+	if !ok {
+		return nil, nil
+	}
+	if err := own.boot(); err != nil {
+		return nil, err
+	}
+	for _, resource := range p.resources {
+		if !resource.isNested() && resource.hasPages() && resource.labels.Slug == own.labels.Slug && resource.modelType() == own.modelType() {
+			return resource, nil
+		}
+	}
+
+	return nil, nil
 }
 
 // tableOf is a page of resource's records, as a table widget shows them, which the query string of r asks for, from
@@ -45,20 +105,38 @@ func (p *panel) tableOf(r *web.Request, resource *resource, defaults bind.TableD
 	if defaults.Columns != nil {
 		declared.Table.Columns = keepColumns(declared.Table.Columns, defaults.Columns)
 	}
+	if defaults.WithoutSearch {
+		declared.Table, r = unsearched(declared.Table), withoutSearch(r)
+	}
 	asked, _ := url.ParseQuery(r.URL.RawQuery)
-	query := resource.tableQuery(r)
+	if defaults.Calendar {
+		if declared.Table.Calendar == nil {
+			return schema.TableWidgetData{}, fmt.Errorf("halogen: a CalendarWidget shows the calendar of the %s table, which has none, or none that the user sees: give it one with the table's Calendar", resource.Labels().Slug)
+		}
+		r = withQuery(r, "layout", string(schema.ListLayoutCalendar))
+		if defaults.View != "" && !asked.Has("calendar") {
+			r = withQuery(r, "calendar", string(defaults.View))
+		}
+	}
+	opened := r
 	if defaults.Tab != "" && !asked.Has("tab") {
-		query = resource.tableQuery(withTab(r, defaults.Tab))
+		opened = withQuery(r, "tab", defaults.Tab)
+	}
+	query, err := resource.tableQuery(opened)
+	if err != nil {
+		return schema.TableWidgetData{}, err
 	}
 	if defaults.Sort != nil && asked.Get("sort") == "" {
 		query.Sort = []schema.SortLevel{*defaults.Sort}
 	}
 	if defaults.PerPage > 0 {
-		if err := checkPerPage(defaults.PerPage, declared.Table.PaginationPageOptions, resource.Labels().Slug); err != nil {
-			return schema.TableWidgetData{}, err
+		if most := declared.Table.MaxSelectableRecords; int64(defaults.PerPage) > most {
+			return schema.TableWidgetData{}, fmt.Errorf("halogen: TableWidget.PerPage(%d) can't page the %s table, whose pages hold up to %d records, its MaxSelectableRecords", defaults.PerPage, resource.Labels().Slug, most)
 		}
-		if asked.Get("per_page") == "" {
-			query.PerPage = new(int64(defaults.PerPage))
+		size := int64(defaults.PerPage)
+		declared.Table.PaginationPageOptions = bind.JoinSize(declared.Table.PaginationPageOptions, size)
+		if text := asked.Get("per_page"); text == "" || text == strconv.FormatInt(size, 10) {
+			query.PerPage = &size
 		}
 	}
 	maps.Copy(query.Filters, unaskedFilters(defaults.Filters, r.URL.RawQuery))
@@ -66,10 +144,17 @@ func (p *panel) tableOf(r *web.Request, resource *resource, defaults bind.TableD
 	if defaults.WithoutPagination {
 		limit = defaults.Limit
 		if limit == 0 {
-			limit = int(*query.PerPage)
+			limit = resource.resolved.list.PageSize(query)
 		}
 	}
-	listing, err := resource.indexNarrowed(r, query, defaults.Narrow, limit)
+
+	return p.drawnTable(r, resource, declared, query, limit, defaults)
+}
+
+// drawnTable reads the records that query asks for, limit of them on one page or a page of the list's own size for 0,
+// as declared, the resource that r's user sees, draws them.
+func (p *panel) drawnTable(r *web.Request, resource *resource, declared schema.Resource, query schema.TableQuery, limit int, defaults bind.TableDefaults) (schema.TableWidgetData, error) {
+	listing, summaries, err := resource.records.widgetRecords(r, resource, defaults.Scope, query, limit)
 	if err != nil {
 		return schema.TableWidgetData{}, err
 	}
@@ -83,6 +168,12 @@ func (p *panel) tableOf(r *web.Request, resource *resource, defaults bind.TableD
 		Query:         query,
 		Paginated:     !defaults.WithoutPagination,
 	}
+	if summarizes(declared.Table) {
+		if data.Summaries, err = summaries(); err != nil {
+			return schema.TableWidgetData{}, err
+		}
+	}
+	links := schema.RecordURLs{}
 	for _, row := range listing.Rows {
 		key, err := resource.routeKeyOf(row)
 		if err != nil {
@@ -91,12 +182,18 @@ func (p *panel) tableOf(r *web.Request, resource *resource, defaults bind.TableD
 		if data.Can[key], err = pg.abilities(r, row); err != nil {
 			return schema.TableWidgetData{}, err
 		}
+		if err := pg.addWidgetRecordURL(r, row, data.Can[key], links); err != nil {
+			return schema.TableWidgetData{}, err
+		}
 		if !defaults.RecordActions {
 			continue
 		}
 		if data.RecordActions[key], err = pg.actionStates(r, pg.placed(placeRecord), row); err != nil {
 			return schema.TableWidgetData{}, err
 		}
+	}
+	if len(links) > 0 {
+		data.RecordURLs = links
 	}
 	if err := pg.completeRows(r, listing); err != nil {
 		return schema.TableWidgetData{}, err
@@ -107,15 +204,8 @@ func (p *panel) tableOf(r *web.Request, resource *resource, defaults bind.TableD
 	return data, nil
 }
 
-// The table would replace a size that it doesn't offer with its default, unnoticed.
-func checkPerPage(perPage int, options []int64, slug string) error {
-	if slices.Contains(options, int64(perPage)) {
-		return nil
-	}
-
-	return fmt.Errorf("halogen: TableWidget.PerPage(%d) isn't a page size of the %s table, which offers %v: offer it with the table's Paginated, or choose one of those", perPage, slug, options)
-}
-
+// keepColumns returns those of columns that names asks for, in its order. One that the list hides until its user shows it
+// is shown, as it is asked for by name.
 func keepColumns(columns []schema.Column, names []string) []schema.Column {
 	kept := []schema.Column{}
 	for _, name := range names {
@@ -124,16 +214,46 @@ func keepColumns(columns []schema.Column, names []string) []schema.Column {
 			return json.Unmarshal(column.Props["name"], &named) == nil && named == name
 		})
 		if index >= 0 {
-			kept = append(kept, columns[index])
+			column := columns[index]
+			column.Props = maps.Clone(column.Props)
+			delete(column.Props, "toggledHiddenByDefault")
+			kept = append(kept, column)
 		}
 	}
 
 	return kept
 }
 
-func withTab(r *web.Request, name string) *web.Request {
+// unsearched returns table without its search and those of its columns.
+func unsearched(table schema.Table) schema.Table {
+	table.Searchable, table.SearchLabels = nil, nil
+	table.Columns = slices.Clone(table.Columns)
+	for i, column := range table.Columns {
+		props := maps.Clone(column.Props)
+		props["searchable"] = jsontext.Value("false")
+		delete(props, "searchableIndividually")
+		table.Columns[i].Props = props
+	}
+
+	return table
+}
+
+func withoutSearch(r *web.Request) *web.Request {
 	inner := r.Clone(r.Context())
-	inner.URL.RawQuery = strings.TrimPrefix(inner.URL.RawQuery+"&tab="+url.QueryEscape(name), "&")
+	kept := slices.DeleteFunc(strings.Split(inner.URL.RawQuery, "&"), func(pair string) bool {
+		escaped, _, _ := strings.Cut(pair, "=")
+		key, err := url.QueryUnescape(escaped)
+
+		return err == nil && (key == "search" || strings.HasPrefix(key, "search_columns["))
+	})
+	inner.URL.RawQuery = strings.Join(kept, "&")
+
+	return r.WithHTTP(inner)
+}
+
+func withQuery(r *web.Request, key, value string) *web.Request {
+	inner := r.Clone(r.Context())
+	inner.URL.RawQuery = strings.TrimPrefix(inner.URL.RawQuery+"&"+key+"="+url.QueryEscape(value), "&")
 
 	return r.WithHTTP(inner)
 }
@@ -147,13 +267,4 @@ func unaskedFilters(filters map[string]schema.FilterValue, rawQuery string) map[
 	}
 
 	return filters
-}
-
-func (r *resource) indexNarrowed(req *web.Request, query schema.TableQuery, narrow func(query rows.Rows) rows.Rows, limit int) (recordList, error) {
-	scoped := r.scoped(req)
-	if narrow != nil {
-		scoped = narrow(scoped)
-	}
-
-	return r.index(req, scoped, query, limit)
 }

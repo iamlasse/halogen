@@ -1,11 +1,12 @@
 // One file, since each part reads the same options.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use laravel::time::ZonedDateTimeArithmetic;
+use laravel::time::ExactDuration;
 use laravel::time::{Timestamp, civil};
 use laravel::validation::{InvalidInput, Rule};
 use serde::Serialize;
@@ -13,17 +14,18 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::Icon;
+use crate::codes::CodeOptions;
 use crate::form::with_attribute;
 use crate::form::word;
 use crate::form::{
-    Field, FieldAccess, FormSpec, FormValue, ItemKeys, List, MAX_ITEMS_FOR_PROCESSING, MorphOptions, Operation,
-    RuleKind, SchemaError, field, item_fields, located,
+    DefaultWith, Field, FieldRef, FormSpec, FormValue, ItemKeys, List, MAX_ITEMS_FOR_PROCESSING, MorphOptions,
+    Operation, RuleKind, SchemaError, field, fields_of_page, item_fields, item_fields_of_page, shown_item_fields,
 };
-use crate::i18n::{CatalogLabels, Label};
-use crate::model_column::{Boolean, Marker, ModelColumn};
+use crate::i18n::{KeyLabels, Label};
+use crate::model_column::{Boolean, Marker, ModelColumn, StandardCode};
 use crate::options::{EnumColumn, enum_options};
 use crate::resource::BoxFuture;
-use crate::schema::{self, OptionGroup, SelectOption, SelectPosition};
+use crate::schema::{self, CodeKind, OptionGroup, SelectOption, SelectPosition};
 use crate::table::option_text;
 
 /// A choice among options, bound to a column of type `V` that a form can write (see [`FormValue`])
@@ -50,8 +52,9 @@ pub(super) struct SelectSpec {
     pub(super) field: Field,
     options: Vec<SelectOption>,
     option_groups: Vec<OptionGroup>,
-    group_labels: CatalogLabels<usize>,
-    option_labels: CatalogLabels<String>,
+    group_labels: KeyLabels<usize>,
+    option_labels: KeyLabels<String>,
+    codes: Option<CodeOptions>,
     // Whether `options`, `enum_options` or `option_groups` gave the options, which a query may leave empty.
     fixed: bool,
     descriptions: BTreeMap<String, Label>,
@@ -85,11 +88,7 @@ type DisabledFn = dyn Fn(&str) -> bool + Send + Sync;
 
 #[derive(Debug, Clone, Default)]
 struct Words {
-    loading_message: Option<Label>,
-    searching_message: Option<Label>,
-    no_search_results_message: Option<Label>,
-    no_options_message: Option<Label>,
-    search_prompt: Option<Label>,
+    empty_message: Option<Label>,
     prefix: Option<Label>,
     suffix: Option<Label>,
 }
@@ -97,11 +96,7 @@ struct Words {
 impl Words {
     fn apply(&self, select: &mut schema::Select) {
         let text = |label: &Option<Label>| label.as_ref().map(Label::text);
-        select.loading_message = text(&self.loading_message);
-        select.searching_message = text(&self.searching_message);
-        select.no_search_results_message = text(&self.no_search_results_message);
-        select.no_options_message = text(&self.no_options_message);
-        select.search_prompt = text(&self.search_prompt);
+        select.empty_message = text(&self.empty_message);
         select.prefix = text(&self.prefix);
         select.suffix = text(&self.suffix);
     }
@@ -121,7 +116,7 @@ impl<M, V: FormValue> Select<M, V> {
     /// and allows only their values. A value serializes to a string or a number of the column's
     /// type, or of its items' type on a list column, as in `[(Status::Draft, "Draft")]` or
     /// `[(1, "Low"), (2, "High")]`.
-    /// A label is words or a catalog's key, which reads in the request's locale.
+    /// A label reads in the request's locale.
     ///
     /// # Panics
     ///
@@ -154,8 +149,7 @@ impl<M, V: FormValue> Select<M, V> {
 
     /// Adds groups of options under headings, as `(heading, options)` pairs, each group's options as
     /// [`options`](Self::options) takes them, after the groups the select has, and shown after any
-    /// options without a group. A heading is words or a catalog's key, which reads in the request's
-    /// locale, as an option's label does. A value is one option across the groups.
+    /// options without a group. A heading reads as an option's label does. A value is one option across the groups.
     ///
     /// # Panics
     ///
@@ -235,6 +229,9 @@ impl<M, V: FormValue> Select<M, V> {
     ///     .options_with((Booking::venue_id, Booking::floor), |(venue, floor): (i64, i32)| async move { .. })
     /// ```
     ///
+    /// The select of a repeater's or a builder's item takes a field of the form around it with
+    /// [`outer_field`](crate::form::outer_field), such as `outer_field(Trip::departure_id)`.
+    ///
     /// The page loads the options from the panel's field-options endpoint, and again a moment after
     /// a parent's value changes, which drops a choice that the new options don't include. While a
     /// parent has no value, such as `null` or empty text, there are no options, and `options` isn't
@@ -264,9 +261,9 @@ impl<M, V: FormValue> Select<M, V> {
             self.spec.disabled.is_none(),
             "the `{name}` select disables options, which `options_from` can't load"
         );
-        let names = parents.names();
+        let names: Vec<Cow<'static, str>> = parents.names();
         assert!(
-            !names.contains(&name),
+            names.iter().all(|parent| parent != name),
             "the options of the `{name}` select can't depend on the select itself"
         );
         let load = move |parents: Vec<Value>| -> BoxFuture<'static, Vec<SelectOption>> {
@@ -449,6 +446,85 @@ impl<M, V: FormValue> Select<M, V> {
     }
 }
 
+/// What a [`Select`] chooses among when its options are the codes of a standard, as
+/// [`country`](Select::country)'s are.
+#[derive(Debug)]
+pub struct Codes;
+
+impl<M, V: FormValue> Select<M, V> {
+    /// A select of a time zone of the IANA database, such as `Asia/Ho_Chi_Minh`, with its offset from
+    /// UTC. It writes the zone's name, and also takes a name that the database keeps for another,
+    /// such as the `Asia/Saigon` that a browser may report.
+    pub fn time_zone<C>(column: C) -> Select<M, V, Codes>
+    where
+        C: ModelColumn<M, Value = V>,
+        V: StandardCode,
+    {
+        Self::of_codes(&column, CodeKind::TimeZone)
+    }
+
+    /// A select of a country, which writes its two-letter code of ISO 3166-1, such as `VN`, and shows
+    /// its name in the viewer's language.
+    ///
+    /// ```ignore
+    /// Select::country(Venue::country_code).preferred(["VN", "SG"]).required()
+    /// ```
+    pub fn country<C>(column: C) -> Select<M, V, Codes>
+    where
+        C: ModelColumn<M, Value = V>,
+        V: StandardCode,
+    {
+        Self::of_codes(&column, CodeKind::Country)
+    }
+
+    /// A select of a currency, which writes its three-letter code of ISO 4217, such as `VND`, and
+    /// shows its name in the viewer's language. It leaves out the codes of funds, metals and tests.
+    pub fn currency<C>(column: C) -> Select<M, V, Codes>
+    where
+        C: ModelColumn<M, Value = V>,
+        V: StandardCode,
+    {
+        Self::of_codes(&column, CodeKind::Currency)
+    }
+
+    /// A select of a language, which writes its BCP 47 tag and shows its name in the viewer's
+    /// language. It offers the languages of two letters, such as `vi`, and [`only`](Select::only)
+    /// any tag, such as `pt-BR`.
+    pub fn language<C>(column: C) -> Select<M, V, Codes>
+    where
+        C: ModelColumn<M, Value = V>,
+        V: StandardCode,
+    {
+        Self::of_codes(&column, CodeKind::Language)
+    }
+
+    fn of_codes<C: ModelColumn<M, Value = V>>(column: &C, kind: CodeKind) -> Select<M, V, Codes> {
+        let mut select = Self::with_field(Field::of(column, V::NULLABLE));
+        select.spec.codes = Some(CodeOptions::new(kind));
+        select.spec.allow_codes();
+        select.retype()
+    }
+}
+
+impl<M, V: FormValue> Select<M, V, Codes> {
+    /// Offers these codes alone, as in `only(["VN", "SG", "TH"])`, which a write must be among. The
+    /// list is then short enough to need no search, which [`searchable`](Self::searchable) adds
+    /// back. The panel fails to boot when the standard has no such code, or when one is named twice.
+    pub fn only<O: Into<String>>(mut self, codes: impl IntoIterator<Item = O>) -> Self {
+        let only = codes.into_iter().map(Into::into).collect();
+        self.spec.change_codes(|codes| codes.set_only(only));
+        self
+    }
+
+    /// Shows these codes first, in this order, before the others in the order of their names. The
+    /// panel fails to boot when the select doesn't offer one, or when one is named twice.
+    pub fn preferred<O: Into<String>>(mut self, codes: impl IntoIterator<Item = O>) -> Self {
+        let preferred = codes.into_iter().map(Into::into).collect();
+        self.spec.change_codes(|codes| codes.set_preferred(preferred));
+        self
+    }
+}
+
 /// What a [`Select`] chooses among when [`search_results_with`](Select::search_results_with) finds
 /// its options as the user types.
 #[derive(Debug)]
@@ -502,15 +578,18 @@ impl<M, V: FormValue, R> Select<M, V, R> {
         field.set_json_schema(V::json_schema);
         if V::LIST {
             field.set_default(Value::Array(Vec::new()));
-            field.set_max_items_for_processing(Some(MAX_ITEMS_FOR_PROCESSING));
+            field.set_max_items_for_processing(MAX_ITEMS_FOR_PROCESSING);
+        } else if !V::NULLABLE {
+            field.set_needs_choice();
         }
         let mut spec = SelectSpec {
             field,
             options: Vec::new(),
             option_groups: Vec::new(),
+            codes: None,
             fixed: false,
-            group_labels: CatalogLabels::default(),
-            option_labels: CatalogLabels::default(),
+            group_labels: KeyLabels::default(),
+            option_labels: KeyLabels::default(),
             descriptions: BTreeMap::new(),
             icons: BTreeMap::new(),
             disabled: None,
@@ -547,12 +626,17 @@ impl<M, V: FormValue, R> Select<M, V, R> {
     }
 
     /// Sets the option the create page starts with for the user who opens it, which `default`
-    /// gives, as in `default_with(|user: &User| user.id)` for the author of a new post. A create also
-    /// writes it when the input leaves the field out, as with [`default`](Self::default). A
-    /// relationship select starts labelled by the chosen record's title.
+    /// gives, as in `default_with(async |user: &User| Ok(user.id))` for the author of a new post. A
+    /// create also writes it when the input leaves the field out, as with
+    /// [`default`](Self::default). A relationship select starts labelled by the chosen record's
+    /// title.
     ///
-    /// A value that isn't one the column takes is a server error when the page opens.
-    pub fn default_with<U, O>(mut self, default: impl Fn(&U) -> O + Send + Sync + 'static) -> Self
+    /// A value that isn't one the column takes is a server error when the page opens. An error of
+    /// `default` answers the page.
+    pub fn default_with<U, O>(
+        mut self,
+        default: impl for<'a> DefaultWith<'a, U, Value = O> + Send + Sync + 'static,
+    ) -> Self
     where
         U: Send + Sync + 'static,
         O: Serialize,
@@ -611,16 +695,7 @@ impl<M, V: FormValue, R> Select<M, V, R> {
     where
         V: List,
     {
-        self.spec.field.set_max_items_for_processing(Some(items));
-        self
-    }
-
-    /// Processes every option that a multiple select's input holds, however many there are.
-    pub fn without_max_items_for_processing(mut self) -> Self
-    where
-        V: List,
-    {
-        self.spec.field.set_max_items_for_processing(None);
+        self.spec.field.set_max_items_for_processing(items);
         self
     }
 }
@@ -641,40 +716,16 @@ impl<M, V, R> Select<M, V, R> {
 
     /// Waits until the user's typing pauses for `debounce` before a search goes to the server,
     /// rather than the renderer's own pause, as in `search_debounce(Duration::from_millis(500))`.
-    pub fn search_debounce(mut self, debounce: impl Into<ZonedDateTimeArithmetic>) -> Self {
-        let debounce = crate::time::exact(debounce);
+    pub fn search_debounce(mut self, debounce: impl Into<ExactDuration>) -> Self {
+        let debounce = debounce.into();
         self.spec.presentation.search_debounce = Some(u32::try_from(debounce.as_millis()).unwrap_or(u32::MAX));
         self
     }
 
-    /// Shows `message` while the first options load, in place of the panel's.
-    pub fn loading_message(mut self, message: impl Into<Label>) -> Self {
-        self.spec.words.loading_message = Some(message.into());
-        self
-    }
-
-    /// Shows `message` while a search runs, in place of the panel's.
-    pub fn searching_message(mut self, message: impl Into<Label>) -> Self {
-        self.spec.words.searching_message = Some(message.into());
-        self
-    }
-
-    /// Shows `message` when a search finds no option, in place of the panel's.
-    pub fn no_search_results_message(mut self, message: impl Into<Label>) -> Self {
-        self.spec.words.no_search_results_message = Some(message.into());
-        self
-    }
-
-    /// Shows `message` when there is no option at all, in place of the panel's.
-    pub fn no_options_message(mut self, message: impl Into<Label>) -> Self {
-        self.spec.words.no_options_message = Some(message.into());
-        self
-    }
-
-    /// Shows `message` while the search is empty, inviting the user to type, in place of the
+    /// Shows `message` when there is no option to choose, or a search finds none, in place of the
     /// panel's.
-    pub fn search_prompt(mut self, message: impl Into<Label>) -> Self {
-        self.spec.words.search_prompt = Some(message.into());
+    pub fn empty_message(mut self, message: impl Into<Label>) -> Self {
+        self.spec.words.empty_message = Some(message.into());
         self
     }
 
@@ -689,12 +740,6 @@ impl<M, V, R> Select<M, V, R> {
     /// no room below.
     pub fn position(mut self, position: SelectPosition) -> Self {
         self.spec.presentation.position = Some(position);
-        self
-    }
-
-    /// Cuts an option's label that is wider than the list short, rather than wrapping it.
-    pub fn without_option_label_wrapping(mut self) -> Self {
-        self.spec.presentation.without_option_label_wrapping = true;
         self
     }
 
@@ -740,13 +785,51 @@ impl SelectSpec {
             ("an icon", self.icons.keys().collect()),
         ];
         let given = self.fixed || self.loads_options();
-        let problem = options_problem(&self.field, given, SELECT_SOURCES, &values, details);
+        let problem = self
+            .code_problem()
+            .or_else(|| options_problem(&self.field, given, SELECT_SOURCES, &values, details));
         self.field.set_option_problem(problem);
     }
 
-    // Whether the options come from elsewhere than the fixed ones: `boolean`'s two, or those that the server loads.
+    fn code_problem(&self) -> Option<SchemaError> {
+        let codes = self.codes.as_ref()?;
+        if let Some(code) = codes.unknown() {
+            return Some(SchemaError::UnknownCode {
+                field: [self.field.name()],
+                code: code.clone(),
+                standard: codes.standard(),
+            });
+        }
+        if let Some((setter, code)) = codes.repeated() {
+            return Some(SchemaError::RepeatedCode {
+                field: [self.field.name()],
+                code: code.clone(),
+                setter,
+            });
+        }
+        let preferred = codes.preferred().iter().collect();
+        unmatched_option(&self.field, codes.offered(), [("a place at the top", preferred)])
+    }
+
+    fn change_codes(&mut self, change: impl FnOnce(&mut CodeOptions)) {
+        if let Some(codes) = &mut self.codes {
+            change(codes);
+            self.allow_codes();
+        }
+    }
+
+    fn allow_codes(&mut self) {
+        if let Some(codes) = &self.codes {
+            self.field.rules_mut().one_of_codes(codes.clone(), self.multiple);
+            self.settle_details();
+        }
+    }
+
+    // Whether the options come from elsewhere than the fixed ones: `boolean`'s two, a standard's codes, or those that
+    // the server loads.
     fn loads_options(&self) -> bool {
         self.boolean
+            || self.codes.is_some()
             || self.field.options_from().is_some()
             || self.field.relationship().is_some()
             || self.field.search_options().is_some()
@@ -845,7 +928,7 @@ impl SelectSpec {
                 .collect(),
             disabled_options: self.disabled_values(),
             boolean: self.boolean,
-            searchable: self.searchable,
+            searchable: self.searchable || self.codes.as_ref().is_some_and(|codes| codes.only().is_none()),
             multiple: self.multiple,
             min_items: self.min_items,
             max_items: self.max_items,
@@ -856,12 +939,13 @@ impl SelectSpec {
             }),
             options_from: match (self.field.options_from(), self.field.morph()) {
                 (Some(options), _) => Some(match options.parents.as_slice() {
-                    [parent] => schema::OptionsFrom::Field((*parent).into()),
-                    parents => schema::OptionsFrom::Fields(parents.iter().map(|&parent| parent.into()).collect()),
+                    [parent] => schema::OptionsFrom::Field(parent.to_string()),
+                    parents => schema::OptionsFrom::Fields(parents.iter().map(ToString::to_string).collect()),
                 }),
                 (None, Some(morph)) => Some(schema::OptionsFrom::Field(morph.kind.into())),
                 (None, None) => None,
             },
+            options_source: self.codes.as_ref().map(CodeOptions::to_schema),
             ..presentation
         }
     }
@@ -927,10 +1011,45 @@ fn parent_value<T: ParentValue>(value: Value) -> Option<T::Value> {
     T::filled(input?)
 }
 
-/// The fields of a `Form<M>` that a select's options depend on (see [`Select::options_with`]): one
-/// column whose type is a [`ParentValue`], such as `Post::category_id`, or a tuple of 2 to 4 of
-/// them, such as `(Booking::venue_id, Booking::floor)`. `K` only tells one column from a tuple, as
-/// `()` or the tuple's own type, and is always inferred.
+/// A field that a select's options depend on: a column of the `Form<M>` whose type is a [`ParentValue`],
+/// or a field of the form around the item, from [`outer_field`](crate::form::outer_field). `K` only
+/// tells the two apart and is always inferred.
+#[diagnostic::on_unimplemented(
+    message = "a select's options can't depend on `{Self}`",
+    label = "this isn't a column that the options can depend on",
+    note = "`Select::options_with` takes a column of text, a number, a boolean, a date or a timestamp, or an `Option` of one"
+)]
+pub trait Parent<M, K> {
+    /// The field's column type.
+    type Column: ParentValue;
+
+    /// The name that the options read the field with.
+    fn name(&self) -> Cow<'static, str>;
+}
+
+impl<M, C> Parent<M, ()> for C
+where
+    C: ModelColumn<M>,
+    C::Value: ParentValue,
+{
+    type Column = C::Value;
+
+    fn name(&self) -> Cow<'static, str> {
+        ModelColumn::name(self).into()
+    }
+}
+
+impl<M, T: ParentValue> Parent<M, FieldRef<M, T>> for FieldRef<M, T> {
+    type Column = T;
+
+    fn name(&self) -> Cow<'static, str> {
+        FieldRef::name(self).to_owned().into()
+    }
+}
+
+/// The fields that a select's options depend on (see [`Select::options_with`]): one [`Parent`], such as
+/// `Post::category_id`, or a tuple of 2 to 4 of them, such as `(Booking::venue_id, Booking::floor)`.
+/// `K` only tells one field from a tuple and is always inferred.
 #[diagnostic::on_unimplemented(
     message = "a select's options can't depend on `{Self}`",
     label = "this isn't a column, or a tuple of 2 to 4 columns, that the options can depend on",
@@ -941,64 +1060,66 @@ pub trait Parents<M, K> {
     type Value;
 
     /// The parents' names, in order.
-    fn names(&self) -> Vec<&'static str>;
+    fn names(&self) -> Vec<Cow<'static, str>>;
 
     /// The parents' values, one input per parent, or `None` when the inputs aren't one per parent
     /// or one of them has no value.
     fn values(inputs: Vec<Value>) -> Option<Self::Value>;
 }
 
-impl<M, C> Parents<M, ()> for C
-where
-    C: ModelColumn<M>,
-    C::Value: ParentValue,
-{
-    type Value = <C::Value as ParentValue>::Value;
+impl<M, K, P: Parent<M, K>> Parents<M, (K,)> for P {
+    type Value = <P::Column as ParentValue>::Value;
 
-    fn names(&self) -> Vec<&'static str> {
+    fn names(&self) -> Vec<Cow<'static, str>> {
         vec![self.name()]
     }
 
     fn values(inputs: Vec<Value>) -> Option<Self::Value> {
         let [input] = <[Value; 1]>::try_from(inputs).ok()?;
-        parent_value::<C::Value>(input)
+        parent_value::<P::Column>(input)
     }
 }
 
 macro_rules! parents {
-    ($($column:ident $index:tt $input:ident),+) => {
-        impl<M, $($column),+> Parents<M, ($($column,)+)> for ($($column,)+)
+    ($($parent:ident $kind:ident $index:tt $input:ident),+) => {
+        impl<M, $($parent, $kind),+> Parents<M, ($(($parent, $kind),)+)> for ($($parent,)+)
         where
-            $($column: ModelColumn<M>, $column::Value: ParentValue,)+
+            $($parent: Parent<M, $kind>,)+
         {
-            type Value = ($(<$column::Value as ParentValue>::Value,)+);
+            type Value = ($(<$parent::Column as ParentValue>::Value,)+);
 
-            fn names(&self) -> Vec<&'static str> {
+            fn names(&self) -> Vec<Cow<'static, str>> {
                 vec![$(self.$index.name()),+]
             }
 
             fn values(inputs: Vec<Value>) -> Option<Self::Value> {
                 let [$($input),+] = inputs.try_into().ok()?;
-                Some(($(parent_value::<$column::Value>($input)?,)+))
+                Some(($(parent_value::<$parent::Column>($input)?,)+))
             }
         }
     };
 }
 
-parents!(A 0 a, B 1 b);
-parents!(A 0 a, B 1 b, C 2 c);
-parents!(A 0 a, B 1 b, C 2 c, D 3 d);
+parents!(A KA 0 a, B KB 1 b);
+parents!(A KA 0 a, B KB 1 b, C KC 2 c);
+parents!(A KA 0 a, B KB 1 b, C KC 2 c, D KD 3 d);
 
 type LoadFn = dyn Fn(Vec<Value>) -> BoxFuture<'static, Vec<SelectOption>> + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct OptionsFrom {
-    parents: Vec<&'static str>,
+    parents: Vec<Cow<'static, str>>,
     load: Arc<LoadFn>,
 }
 
 impl OptionsFrom {
-    async fn options(&self, parent: Value) -> laravel::Result<Vec<SelectOption>> {
+    pub(crate) fn parents(&self) -> impl Iterator<Item = &str> {
+        self.parents.iter().map(Cow::as_ref)
+    }
+
+    /// The options for `parent`: the value of the field that they depend on, or a list of the values of several, in
+    /// order.
+    pub(crate) async fn options(&self, parent: Value) -> laravel::Result<Vec<SelectOption>> {
         let inputs = match (self.parents.len(), parent) {
             (1, parent) => vec![parent],
             (_, Value::Array(parents)) => parents,
@@ -1037,7 +1158,7 @@ impl SearchOptions {
         self.labels.is_some()
     }
 
-    async fn labelled(&self, values: Vec<String>) -> laravel::Result<Vec<SelectOption>> {
+    pub(super) async fn labelled(&self, values: Vec<String>) -> laravel::Result<Vec<SelectOption>> {
         match &self.labels {
             Some(labels) if !values.is_empty() => labels(values).await,
             _ => Ok(Vec::new()),
@@ -1054,7 +1175,8 @@ impl fmt::Debug for SearchOptions {
 }
 
 pub(crate) async fn search_result_labels(field: &Field, value: &Value) -> laravel::Result<Option<Value>> {
-    let Some(options) = field.search_options() else {
+    // A tag is its own label.
+    let Some(options) = field.search_options().filter(|_| field.suggested_tags().is_none()) else {
         return Ok(None);
     };
     let labelled = options.labelled(texts(value)).await?;
@@ -1068,9 +1190,10 @@ pub(crate) async fn search_result_labels(field: &Field, value: &Value) -> larave
 pub(crate) async fn item_search_result_labels<'a>(
     fields: impl IntoIterator<Item = &'a Field>,
     values: &'a Map<String, Value>,
+    operation: Operation,
 ) -> laravel::Result<Vec<(String, Value)>> {
     let mut chosen: BTreeMap<String, (&Field, Vec<Value>)> = BTreeMap::new();
-    for item in item_fields(fields, values) {
+    for item in shown_item_fields(fields, values, operation) {
         let (Some(_), Some(value)) = (item.field.search_options(), item.values.get(item.field.name())) else {
             continue;
         };
@@ -1124,7 +1247,8 @@ impl FormSpec {
     ) -> laravel::Result<()> {
         let mut errors = InvalidInput::new();
         // A related value checks its own value, whose new items no search finds yet.
-        for field in self.fields().filter(|field| field.related_value().is_none()) {
+        let fields = fields_of_page(self.fields(), operation).into_iter();
+        for field in fields.filter(|field| field.related_value().is_none()) {
             let (Some(options), Some(value)) = (field.search_options(), input.get(field.name())) else {
                 continue;
             };
@@ -1149,7 +1273,7 @@ impl FormSpec {
             (Operation::Edit | Operation::View, Some(record)) => item_fields(self.fields(), record),
             _ => Vec::new(),
         };
-        for item in item_fields(self.fields(), input) {
+        for item in item_fields_of_page(self.fields(), input, operation) {
             let field = item.field;
             let (Some(options), Some(value)) = (field.search_options(), item.values.get(field.name())) else {
                 continue;
@@ -1179,20 +1303,6 @@ impl FormSpec {
         if errors.is_empty() { Ok(()) } else { Err(errors.into()) }
     }
 
-    /// The options of the select at `field` for `parent`, the value of the field they depend on, or
-    /// a list of the values of the fields they depend on, in order (see [`Select::options_with`]),
-    /// which the field-options endpoint serves. A select in a list's items is at its path, as
-    /// `speakers.track`, and depends on the fields of its own item. `None` when `field` isn't such a
-    /// select.
-    pub async fn dependent_options(&self, field: &str, parent: Value) -> laravel::Result<Option<Vec<SelectOption>>> {
-        let access = FieldAccess::default();
-        let options = located(self.fields(), &access, field).and_then(|(field, _)| field.options_from());
-        match options {
-            Some(options) => Ok(Some(options.options(parent).await?)),
-            None => Ok(None),
-        }
-    }
-
     // The choice that the record holds is checked too when the input changes a parent, so that a category can't change
     // under a subcategory of another.
     pub(crate) async fn check_dependent_options(
@@ -1206,7 +1316,7 @@ impl FormSpec {
         let stored = |name: &str| record.and_then(|record| record.get(name));
         let kept = |name: &str, value: &Value| stored(name).is_some_and(|stored| texts(stored) == texts(value));
         let mut errors = InvalidInput::new();
-        for field in self.fields() {
+        for field in fields_of_page(self.fields(), operation) {
             let Some(options) = field.options_from() else {
                 continue;
             };
@@ -1218,23 +1328,16 @@ impl FormSpec {
                 continue;
             }
             let parents: Vec<Value> = options
-                .parents
-                .iter()
+                .parents()
                 .map(|parent| {
                     input
-                        .get(*parent)
+                        .get(parent)
                         .or_else(|| stored(parent))
                         .cloned()
-                        .unwrap_or(Value::Null)
+                        .unwrap_or_default()
                 })
                 .collect();
-            if kept(field.name(), value)
-                && options
-                    .parents
-                    .iter()
-                    .zip(&parents)
-                    .all(|(name, parent)| kept(name, parent))
-            {
+            if kept(field.name(), value) && options.parents().zip(&parents).all(|(name, parent)| kept(name, parent)) {
                 continue;
             }
             let offered = (options.load)(parents).await?;
@@ -1249,7 +1352,18 @@ impl FormSpec {
         let held = record
             .map(|record| item_fields(self.fields(), record))
             .unwrap_or_default();
-        for item in item_fields(self.fields(), input) {
+        // Changing a field of the form checks the items that read it, sent or not.
+        let left_out: Map<String, Value> = self
+            .fields()
+            .filter(|field| !input.contains_key(field.name()))
+            .filter(|field| field.items().is_some_and(|items| !items.names_read_around().is_empty()))
+            .filter_map(|field| Some((field.name().to_owned(), stored(field.name())?.clone())))
+            .collect();
+        let sent = item_fields_of_page(self.fields(), input, operation);
+        for item in sent
+            .into_iter()
+            .chain(item_fields_of_page(self.fields(), &left_out, operation))
+        {
             let field = item.field;
             let (Some(options), Some(value)) = (field.options_from(), item.values.get(field.name())) else {
                 continue;
@@ -1259,30 +1373,25 @@ impl FormSpec {
                 continue;
             }
             // A related record keeps a parent that its item leaves out, as of a field that the user may not change.
-            let related = record.and_then(|record| keys.stored(self, &item.item, record));
+            let related = |item: &str| record.and_then(|record| keys.stored(self, item, record));
             let parents: Vec<Value> = options
-                .parents
-                .iter()
+                .parents()
                 .map(|name| {
-                    item.values
-                        .get(*name)
-                        .or_else(|| related?.get(*name))
-                        .cloned()
-                        .unwrap_or(Value::Null)
+                    let form = |name: &str| input.get(name).or_else(|| stored(name));
+                    item.read(name, form, related).cloned().unwrap_or_default()
                 })
                 .collect();
             // An item that one of the record's items matches, choice and parents, keeps its choice.
-            let kept =
-                held.iter().any(|stored| {
-                    stored.path == item.path
-                        && stored
-                            .values
-                            .get(field.name())
-                            .is_some_and(|stored| texts(stored) == chosen)
-                        && options.parents.iter().zip(&parents).all(|(name, value)| {
-                            stored.values.get(*name).map(texts).unwrap_or_default() == texts(value)
-                        })
-                });
+            let kept = held.iter().any(|held| {
+                held.path == item.path
+                    && held
+                        .values
+                        .get(field.name())
+                        .is_some_and(|stored| texts(stored) == chosen)
+                    && options.parents().zip(&parents).all(|(name, value)| {
+                        held.read(name, stored, |_| None).map(texts).unwrap_or_default() == texts(value)
+                    })
+            });
             if kept {
                 continue;
             }
@@ -1371,7 +1480,7 @@ pub(super) fn unmatched_option<'a>(
 pub(super) fn labelled<'a>(
     values: impl IntoIterator<Item = String>,
     options: impl IntoIterator<Item = &'a SelectOption>,
-    catalog: &CatalogLabels<String>,
+    catalog: &KeyLabels<String>,
 ) -> Vec<(String, Label)> {
     let words: BTreeMap<&str, &str> = options
         .into_iter()
@@ -1388,8 +1497,6 @@ pub(super) fn labelled<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use laravel::db::Json;
@@ -1399,11 +1506,13 @@ mod tests {
 
     use super::*;
     use crate::form::{
-        CheckboxList, Form, FormComponent, FormComponentSpec, FormInput, Operation, Radio, Repeater, TextInput,
+        CheckboxList, FieldAccess, Form, FormComponent, FormComponentSpec, FormInput, Operation, Radio, Repeater,
+        TextInput, Wording, located, outer_field,
     };
-    use crate::i18n::TestCatalog;
+    use crate::i18n::tests::localized as application;
     use crate::model_column::fixtures::{Comment, Post};
     use crate::options::fixtures::Status as Stage;
+    use crate::ready::ready;
     use crate::resource::{Write, WriteKind};
     use crate::{HasLabel, HasOptions};
 
@@ -1458,7 +1567,7 @@ mod tests {
             .searchable()
     }
 
-    fn schema<V: 'static>(select: Select<Post, V>) -> Value {
+    fn schema<V: 'static, R>(select: Select<Post, V, R>) -> Value {
         serde_json::to_value(select.spec.to_schema()).unwrap()
     }
 
@@ -1598,15 +1707,7 @@ mod tests {
         let _ = tags().default("rust");
     }
 
-    fn ready<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("the future waited"),
-        }
-    }
-
-    fn errors<V: 'static>(select: Select<Post, V>, value: Value) -> Vec<String> {
+    fn errors<V: 'static, R: 'static>(select: Select<Post, V, R>, value: Value) -> Vec<String> {
         let form = Form::<Post>::new().components((select,));
         let mut input = Map::new();
         input.insert(form.fields().next().unwrap().name().into(), value);
@@ -1727,6 +1828,203 @@ mod tests {
     }
 
     #[test]
+    fn a_select_of_codes_offers_the_standards_and_searches_them() {
+        let zones = schema(Select::time_zone(Post::TITLE).preferred(["Asia/Ho_Chi_Minh"]));
+        assert_eq!(
+            (&zones["searchable"], &zones["optionsSource"]["preferred"]),
+            (&json!(true), &json!(["Asia/Ho_Chi_Minh"]))
+        );
+        let offered = zones["optionsSource"]["codes"].as_array().unwrap();
+        assert!(offered.contains(&json!("UTC")) && !offered.contains(&json!("Asia/Saigon")));
+
+        let countries = schema(Select::country(Post::TITLE).only(["VN", "SG"]));
+        assert_eq!(
+            countries["optionsSource"],
+            json!({ "kind": "country", "codes": ["VN", "SG"] })
+        );
+        assert!(countries.get("searchable").is_none() && countries.get("options").is_none());
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CodeCase {
+        name: String,
+        kind: CodeKind,
+        only: Option<Vec<String>>,
+        #[serde(default)]
+        preferred: Vec<String>,
+        default: Option<String>,
+        default_func: Option<String>,
+        boots: Option<bool>,
+        #[serde(default)]
+        takes: Vec<String>,
+        #[serde(default)]
+        refuses: Vec<String>,
+    }
+
+    impl CodeCase {
+        fn form(&self) -> Form<Post> {
+            let mut select = match self.kind {
+                CodeKind::TimeZone => Select::time_zone(Post::TITLE),
+                CodeKind::Country => Select::country(Post::TITLE),
+                CodeKind::Currency => Select::currency(Post::TITLE),
+                CodeKind::Language => Select::language(Post::TITLE),
+            };
+            if let Some(only) = self.only.clone() {
+                select = select.only(only);
+            }
+            if !self.preferred.is_empty() {
+                select = select.preferred(self.preferred.clone());
+            }
+            if let Some(default) = self.default.clone() {
+                select = select.default(default);
+            }
+            if let Some(default) = self.default_func.clone() {
+                select = select.default_with(move |(): &()| std::future::ready(Ok(default.clone())));
+            }
+            Form::new().components((select,))
+        }
+    }
+
+    // Every language's select of codes boots and takes what the shared cases say.
+    #[test]
+    fn a_select_of_codes_answers_the_shared_cases() {
+        #[derive(Deserialize)]
+        struct Vectors {
+            cases: Vec<CodeCase>,
+        }
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../../../../../conformance/vectors/code-cases.json")).unwrap();
+        for case in vectors.cases {
+            let form = case.form();
+            let boots = form.spec.check(&[]);
+            assert_eq!(
+                boots.is_ok(),
+                case.boots != Some(false),
+                "{} boots: {boots:?}",
+                case.name
+            );
+            if boots.is_err() {
+                continue;
+            }
+            let access = ready(form.spec.access(&())).unwrap();
+            let write = |operation, code: Option<&String>| {
+                let input = code.map(|code| ("title".to_owned(), json!(code))).into_iter().collect();
+                let wording = Wording::english();
+                let (states, mut input) = form.spec.resolve(operation, input, None, &access, &[], &wording)?;
+                let no_unique = |_| -> Rule { unreachable!("no field is unique") };
+                ready(
+                    form.spec
+                        .validate_resolved(operation, &states, &mut input, &access, Rules::new(), no_unique),
+                )
+                .map(|()| input.remove("title"))
+            };
+            for operation in [Operation::Create, Operation::Edit] {
+                for code in &case.takes {
+                    assert_eq!(
+                        write(operation, Some(code)).unwrap(),
+                        Some(json!(code)),
+                        "{}: {code}",
+                        case.name
+                    );
+                }
+                for code in &case.refuses {
+                    let written = write(operation, Some(code));
+                    // The column decodes no null, which an empty text is read as.
+                    assert!(
+                        !matches!(&written, Ok(Some(value)) if !value.is_null()),
+                        "{} takes {code:?}: {written:?}",
+                        case.name
+                    );
+                }
+            }
+            if let Some(code) = case.default.as_ref().or(case.default_func.as_ref()) {
+                let written = write(Operation::Create, None);
+                if case.refuses.contains(code) {
+                    assert!(written.is_err(), "{} writes {written:?}", case.name);
+                } else {
+                    assert_eq!(written.unwrap(), Some(json!(code)), "{} is left out", case.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_select_of_several_codes_checks_each() {
+        let languages = || Select::language(Post::TAGS).only(["vi", "pt-BR"]);
+        assert!(errors(languages(), json!(["pt-BR", "vi"])).is_empty());
+        assert_eq!(
+            errors(languages(), json!(["vi", "en"])),
+            ["The selected tags is invalid."]
+        );
+    }
+
+    #[test]
+    fn a_write_takes_no_codes_as_null_where_its_column_does() {
+        fn takes<V: FormValue>(select: Select<Post, V, Codes>) -> [bool; 3] {
+            let schema = select.only(["vi", "en"]).spec.field.json_schema().to_value();
+            [json!(null), json!([]), json!(["vi"])].map(|value| jsonschema::is_valid(&schema, &value))
+        }
+        let nullable = Column::<Option<Json<Vec<String>>>>("spoken", PhantomData);
+        assert_eq!(takes(Select::language(Post::TAGS)), [false, true, true]);
+        assert_eq!(takes(Select::language(nullable)), [true, true, true]);
+    }
+
+    #[test]
+    fn a_select_names_codes_that_its_standard_has_and_that_it_offers() {
+        let problem = |select: Select<Post, String, Codes>| {
+            let form = Form::<Post>::new().components((select,));
+            form.spec.check(&[]).unwrap_err().to_string()
+        };
+        assert_eq!(
+            problem(Select::country(Post::TITLE).only(["vn"])),
+            "`title` offers `vn`, which isn't an ISO 3166-1 country code"
+        );
+        assert_eq!(
+            problem(Select::country(Post::TITLE).only(["VN"]).preferred(["SG"])),
+            "`title` gives a place at the top to `SG`, which none of its options holds: add the option, or drop the value"
+        );
+        assert_eq!(
+            problem(Select::country(Post::TITLE).only(["VN", "SG", "VN"])),
+            "`title` names `VN` twice in `only`: keep one"
+        );
+        assert_eq!(
+            problem(Select::country(Post::TITLE).preferred(["VN", "VN"])),
+            "`title` names `VN` twice in `preferred`: keep one"
+        );
+    }
+
+    #[test]
+    fn a_choice_starts_with_one_of_its_options() {
+        let problem = |component: Form<Post>| component.spec.check(&[]).map_err(|error| error.to_string());
+        let refused = |field: &str, value: &str| {
+            Err(format!(
+                "`{field}` starts with `{value}`, which is none of the options that it can choose: add the option, or \
+                 start with another"
+            ))
+        };
+        let form = Form::<Post>::new;
+        assert_eq!(
+            problem(form().components((Select::country(Post::TITLE).only(["VN"]).default("DE"),))),
+            refused("title", "DE")
+        );
+        let priority = || Select::new(PRIORITY).options([(1, "Low"), (2, "High")]);
+        assert_eq!(problem(form().components((priority().default(2),))), Ok(()));
+        assert_eq!(
+            problem(form().components((priority().default(3),))),
+            refused("priority", "3")
+        );
+        let tags = || Select::new(Post::TAGS).options([("rust", "Rust"), ("go", "Go")]);
+        assert_eq!(problem(form().components((tags().default(["go"]),))), Ok(()));
+        assert_eq!(
+            problem(form().components((tags().default(["go", "php"]),))),
+            refused("tags", "php")
+        );
+        let radio = Radio::new(Post::TITLE).options([("a", "A")]).default("b");
+        assert_eq!(problem(form().components((radio,))), refused("title", "b"));
+    }
+
+    #[test]
     fn a_boolean_select_chooses_true_or_false() {
         let open = || Select::new(Post::PUBLISHED).boolean();
         let schema = schema(open().default(true));
@@ -1737,7 +2035,7 @@ mod tests {
         assert_eq!(errors(open(), json!("maybe")).len(), 1);
     }
 
-    /// A plan of the shelf, whose calendar a catalog labels.
+    /// A plan of the shelf.
     #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum Plan {
@@ -1748,7 +2046,7 @@ mod tests {
     impl HasLabel for Plan {
         fn label(&self) -> Label {
             match self {
-                Self::Calendar => TestCatalog::Calendar.into(),
+                Self::Calendar => "Calendar".into(),
                 Self::Draft => "Draft".into(),
             }
         }
@@ -1758,17 +2056,11 @@ mod tests {
         const VALUES: &'static [Self] = &[Self::Calendar, Self::Draft];
     }
 
-    fn application() -> laravel::Application {
-        laravel::Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .create()
-    }
-
     #[laravel::test(app = application)]
-    fn a_catalogs_option_labels_and_headings_read_in_the_requests_locale(_app: laravel::Application) {
+    fn option_labels_and_headings_read_in_the_requests_locale(_app: laravel::Application) {
         let plan = Column::<Plan>("plan", PhantomData);
         let select = Select::<Post, _>::new(plan).enum_options();
-        let grouped = Select::<Post, _>::new(plan).option_groups([(TestCatalog::Calendar, Plan::options())]);
+        let grouped = Select::<Post, _>::new(plan).option_groups([("Calendar", Plan::options())]);
         let group = |select: &Select<Post, Plan>| {
             serde_json::to_value(select.spec.to_schema()).unwrap()["optionGroups"][0]["label"].clone()
         };
@@ -1793,7 +2085,7 @@ mod tests {
         assert_eq!(
             options(&select),
             json!([{ "value": "calendar", "label": "Lịch" }, { "value": "draft", "label": "Draft" }]),
-            "the catalog's label reads in each request's locale, the words as they are"
+            "the translated label reads in each request's locale, the other as written"
         );
         assert_eq!(
             group(&grouped),
@@ -1845,7 +2137,9 @@ mod tests {
     }
 
     fn options(form: &Form<Post>, field: &str, parent: Value) -> Option<Vec<(String, String)>> {
-        let options = ready(form.spec.dependent_options(field, parent)).unwrap()?;
+        let access = FieldAccess::default();
+        let (select, _) = located(form.fields(), &access, field, Operation::Create, &Field::loads_options)?;
+        let options = ready(select.options_from()?.options(parent)).unwrap();
         Some(options.into_iter().map(|option| (option.value, option.label)).collect())
     }
 
@@ -2002,6 +2296,88 @@ mod tests {
             "a forged parent"
         );
         assert_eq!(save(json!({ "pin": "b" })), refused, "an item of no record");
+    }
+
+    #[test]
+    fn the_options_of_an_item_are_those_of_the_form_around_it() {
+        let form = Form::<Post>::new().components((
+            TextInput::new(Post::VIEWS),
+            Repeater::has_many(Post::comments).schema(|item| {
+                item.components((
+                    TextInput::new(Comment::VOTES),
+                    Select::new(Comment::PIN).options_with(
+                        (outer_field(Post::VIEWS), Comment::VOTES),
+                        |(views, votes): (i32, i32)| async move { Ok([(format!("{views}-{votes}"), "Pin")]) },
+                    ),
+                ))
+            }),
+        ));
+        assert_eq!(form.spec.check(&[]), Ok(()));
+        let schema = serde_json::to_value(form.spec.components[1].to_schema()).unwrap();
+        assert_eq!(schema["children"][1]["optionsFrom"], json!(["../views", "votes"]));
+        let single = Select::<Comment, _>::new(Comment::PIN)
+            .options_with(outer_field(Post::VIEWS), |_: i32| async { Ok([("a", "A")]) });
+        assert_eq!(
+            serde_json::to_value(single.spec.to_schema()).unwrap()["optionsFrom"],
+            json!("../views")
+        );
+
+        let object = |value: Value| match value {
+            Value::Object(values) => values,
+            _ => unreachable!(),
+        };
+        let stored = object(json!({ "views": 1, "comments": [
+            { "id": 7, "votes": 2, "pin": "1-2" },
+            { "id": 8, "votes": 3, "pin": "gone" },
+        ] }));
+        let save = |input: Value, record: Option<&Map<String, Value>>| {
+            let operation = if record.is_some() {
+                Operation::Edit
+            } else {
+                Operation::Create
+            };
+            let keys = ItemKeys::default();
+            let input = object(input);
+            match ready(form.spec.check_dependent_options(operation, &input, &keys, record)) {
+                Ok(()) => Vec::new(),
+                Err(error) => {
+                    let invalid = error.downcast_ref::<InvalidInput>().expect("an error bag");
+                    invalid.errors().keys().cloned().collect::<Vec<_>>()
+                }
+            }
+        };
+        let none = Vec::<String>::new();
+        let items = |pin: &str| json!([{ "votes": 2, "pin": pin }]);
+        assert_eq!(save(json!({ "views": 5, "comments": items("5-2") }), None), none);
+        assert_eq!(
+            save(json!({ "views": 6, "comments": items("5-2") }), None),
+            ["comments.0.pin"]
+        );
+        assert_eq!(save(json!({ "comments": items("5-2") }), None), ["comments.0.pin"]);
+        assert_eq!(
+            save(json!({ "comments": items("1-2") }), Some(&stored)),
+            none,
+            "the record's"
+        );
+        assert_eq!(
+            save(json!({ "comments": [{ "votes": 3, "pin": "gone" }] }), Some(&stored)),
+            none,
+            "a kept choice"
+        );
+        assert_eq!(
+            save(
+                json!({ "views": 4, "comments": [{ "votes": 3, "pin": "gone" }] }),
+                Some(&stored)
+            ),
+            ["comments.0.pin"],
+            "a kept choice under a changed field of the form"
+        );
+        assert_eq!(
+            save(json!({ "views": 4 }), Some(&stored)),
+            ["comments.0.pin", "comments.1.pin"],
+            "the items that the write leaves out"
+        );
+        assert_eq!(save(json!({ "title": "Hello" }), Some(&stored)), none);
     }
 
     #[test]
@@ -2163,27 +2539,17 @@ mod tests {
     fn the_presentation_props_reach_the_schema() {
         let select = tags()
             .search_debounce(Duration::from_millis(750))
-            .loading_message("Loading tags…")
-            .searching_message("Looking…")
-            .no_search_results_message("No such tag.")
-            .no_options_message("No tags yet.")
-            .search_prompt("Type a tag")
+            .empty_message("No tags yet.")
             .without_selectable_placeholder()
             .position(SelectPosition::Top)
-            .without_option_label_wrapping()
             .prefix("#")
             .suffix_icon(Icon::Tag)
             .reorderable();
         let schema = schema(select);
         assert_eq!(schema["searchDebounce"], 750);
-        assert_eq!(schema["loadingMessage"], "Loading tags…");
-        assert_eq!(schema["searchingMessage"], "Looking…");
-        assert_eq!(schema["noSearchResultsMessage"], "No such tag.");
-        assert_eq!(schema["noOptionsMessage"], "No tags yet.");
-        assert_eq!(schema["searchPrompt"], "Type a tag");
+        assert_eq!(schema["emptyMessage"], "No tags yet.");
         assert_eq!(schema["withoutSelectablePlaceholder"], true);
         assert_eq!(schema["position"], "top");
-        assert_eq!(schema["withoutOptionLabelWrapping"], true);
         assert_eq!(schema["prefix"], "#");
         assert_eq!(schema["suffixIcon"], "tag");
         assert_eq!(schema["reorderable"], true);

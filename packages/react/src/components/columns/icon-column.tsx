@@ -1,23 +1,21 @@
-import { cellState, type CellState, colorClass, type IconColumn, type IconSize } from '@halogenhq/core';
+import {
+    cellState,
+    type CellState,
+    colorClass,
+    type Icon as IconName,
+    type IconColumn,
+    iconLabel,
+} from '@halogenhq/core';
+import { forValue, isBlank } from '@halogenhq/core/table';
+import { type IconFormat, ICON_SIZES } from '@halogenhq/core/value-look';
 import { CircleCheckIcon, CircleXIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { ColumnCellProps } from '@/components/columns/column-cell';
-import { forValue } from '@/components/columns/color';
-import { isBlank, Placeholder } from '@/components/columns/placeholder';
+import { Placeholder } from '@/components/columns/placeholder';
 import { Icon } from '@/components/icon';
 import { Tip } from '@/components/patterns/tip';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
-
-// The contract's scale: 12, 16, 18, 20, 24 and 32 pixels.
-const SIZES: Record<IconSize, string> = {
-    xs: 'size-3',
-    sm: 'size-4',
-    md: 'size-4.5',
-    lg: 'size-5',
-    xl: 'size-6',
-    '2xl': 'size-8',
-};
 
 // What the record's row carries for the cell (`cellState`) gives a single value an icon, a color or a tooltip of its
 // own. Inside the row's link (`linked`), the icon itself shows the tooltip.
@@ -47,21 +45,6 @@ export function IconColumnCell({ column, value, record, linked }: ColumnCellProp
     );
 }
 
-// An entry's `labelBooleans` names a boolean's yes or no as a label would.
-export type IconFormat = Pick<
-    IconColumn,
-    | 'boolean'
-    | 'trueIcon'
-    | 'falseIcon'
-    | 'trueColor'
-    | 'falseColor'
-    | 'icons'
-    | 'colors'
-    | 'labels'
-    | 'iconOnly'
-    | 'size'
-> & { labelBooleans?: boolean };
-
 // The icon is named by its value's label, or else by yes or no for a boolean and by the value itself.
 export function IconValue({
     format,
@@ -75,7 +58,7 @@ export function IconValue({
     placeholder?: string | null;
 }) {
     const t = useTranslator();
-    const size = SIZES[format.size ?? 'lg'];
+    const size = ICON_SIZES[format.size ?? 'lg'];
     const named = forValue(format.labels, value)?.label;
     if (format.boolean) {
         if (typeof value !== 'boolean') return <Placeholder text={placeholder} />;
@@ -93,12 +76,19 @@ export function IconValue({
         return labelled(icon, format.labelBooleans ? label : named, format.iconOnly);
     }
 
-    const name = own?.icon ?? forValue(format.icons, value)?.icon;
+    // Without `icons`, the value names its icon, as an icon picker stores it.
+    const self = !format.icons && typeof value === 'string' && value !== '' ? (value as IconName) : undefined;
+    const name = own?.icon ?? forValue(format.icons, value)?.icon ?? self;
     if (isBlank(value) || !name) return <Placeholder text={placeholder} />;
     const tone = own?.color ?? forValue(format.colors, value)?.color;
-    const label = named ?? (typeof value === 'object' ? JSON.stringify(value) : String(value));
+    const label = named ?? (self ? iconLabel(self) : typeof value === 'object' ? JSON.stringify(value) : String(value));
     const icon = (hidden: boolean) => (
-        <Icon name={name} className={cn(size, tone && colorClass(tone, 'text'))} {...iconName(label, hidden)} />
+        <Icon
+            name={name}
+            missing={<Placeholder text={placeholder} />}
+            className={cn(size, tone && colorClass(tone, 'text'))}
+            {...iconName(label, hidden)}
+        />
     );
     return labelled(icon, named, format.iconOnly);
 }

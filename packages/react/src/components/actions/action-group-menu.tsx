@@ -1,5 +1,12 @@
-import type { Action, ActionGroup, ActionItem, DropdownPlacement, RecordActionState, Width } from '@halogenhq/core';
-import { actionsOf } from '@halogenhq/core/action-run';
+import {
+    builtinName,
+    type Action,
+    type ActionGroup,
+    type ActionItem,
+    type DropdownPlacement,
+    type RecordActionState,
+} from '@halogenhq/core';
+import { actionsOf, sectionKey } from '@halogenhq/core/action-run';
 import { createMenuController, type MenuController } from '@ui-sdk/react/menu';
 import { MoreHorizontalIcon } from 'lucide-react';
 import {
@@ -14,7 +21,6 @@ import {
     type RefObject,
 } from 'react';
 import { ActionMenuItem, ActionTrigger, PopupContainer, TriggerContent } from '@/components/actions/action-trigger';
-import { builtinName } from '@/components/actions/builtin-actions';
 import { Icon } from '@/components/icon';
 import { ActionButton } from '@/components/patterns/action-button';
 import { Tip } from '@/components/patterns/tip';
@@ -27,7 +33,6 @@ import {
     DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 
 type Props = {
@@ -40,8 +45,9 @@ type Props = {
     joined?: boolean;
     // A place that is a line of text, as a record's card, keeps the triggers that high.
     inline?: boolean;
-    // The key of the row that the group is on, which a menu that the rows share shows.
+    // The key of the row that the group is on, which a menu that the rows share shows, and the title of its record.
     row?: string;
+    title?: string;
 };
 
 // The groups that each open a menu: the sections of a joined group, or the group itself.
@@ -87,20 +93,6 @@ export function SharedMenus({ groups, items, children }: SharedMenusProps) {
     );
 }
 
-const WIDTHS: Record<Width, string> = {
-    sm: 'w-sm!',
-    md: 'w-md!',
-    lg: 'w-lg!',
-    xl: 'w-xl!',
-    '2xl': 'w-2xl!',
-    '3xl': 'w-3xl!',
-    '4xl': 'w-4xl!',
-    '5xl': 'w-5xl!',
-    '6xl': 'w-6xl!',
-    '7xl': 'w-7xl!',
-    full: 'w-(--available-width)!',
-};
-
 function position(placement: DropdownPlacement | null | undefined) {
     const [side, align = 'center'] = (placement ?? 'bottom-end').split('-') as [
         'top' | 'bottom' | 'left' | 'right',
@@ -116,7 +108,7 @@ export function ActionGroupMenu(props: Props) {
 
 // Each section is a menu of its own at the row's end. The tooltips and menus render beside the row, so that its corners
 // stay its first and last buttons'.
-function ActionButtonGroup({ group, states, running, onRun, bulk, inline, row }: Props) {
+function ActionButtonGroup({ group, states, running, onRun, bulk, inline, row, title }: Props) {
     const [container, setContainer] = useState<HTMLElement | null>(null);
     return (
         <>
@@ -134,6 +126,7 @@ function ActionButtonGroup({ group, states, running, onRun, bulk, inline, row }:
                                 joined
                                 inline={inline}
                                 row={row}
+                                title={title}
                             />
                         ) : (
                             states[item.name] && (
@@ -158,20 +151,14 @@ function ActionButtonGroup({ group, states, running, onRun, bulk, inline, row }:
     );
 }
 
-// From the actions it holds, which keep their names wherever the section moves.
-function sectionKey(section: ActionGroup) {
-    return actionsOf(section.group)
-        .map((action) => action.name)
-        .join(' ');
-}
-
-function Menu({ group, states, running, onRun, bulk, joined, inline, row }: Props) {
+function Menu({ group, states, running, onRun, bulk, joined, inline, row, title }: Props) {
     const t = useTranslator();
     const shared = use(SharedMenusContext)?.get(group);
     const container = use(PopupContainer) ?? undefined;
     const trigger = useRef<HTMLButtonElement>(null);
     const view = group.view ?? (bulk ? 'button' : 'iconButton');
-    const label = group.label ?? t(bulk ? 'table.actions.open_bulk' : 'table.actions.open');
+    const ownLabel = title ? t('table.actions.open_for', { title }) : t('table.actions.open');
+    const label = group.label ?? (bulk ? t('table.actions.open_bulk') : ownLabel);
     const icon = group.icon ? <Icon name={group.icon} /> : view === 'iconButton' && <MoreHorizontalIcon />;
     const button = (
         <ActionButton
@@ -213,9 +200,9 @@ function MenuContent({ group, ...props }: ComponentProps<typeof DropdownMenuCont
     return (
         <DropdownMenuContent
             {...position(group.dropdownPlacement)}
-            // As wide as its longest label, rather than as its trigger, unless the group sets its width, and aligned at
-            // the start, whatever the place it opens from aligns, so its sections' labels line up with their items.
-            className={cn('text-start', group.dropdownWidth ? WIDTHS[group.dropdownWidth] : 'w-max!')}
+            // As wide as its longest label, rather than as its trigger, and aligned at the start, whatever the place it
+            // opens from aligns, so its sections' labels line up with their items.
+            className="w-max! max-w-(--available-width) text-start"
             style={group.maxHeight ? { maxHeight: `min(${group.maxHeight}px, var(--available-height))` } : undefined}
             {...props}
         />

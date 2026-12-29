@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { breadcrumbItems, cellState, listUrl, recordTitle, rowTarget } from './record';
+import { breadcrumbItems, cellState, inCurrency, listUrl, ownCurrency, recordTitle, rowTarget } from './record';
 import type { Resource } from './contract.gen';
 
 describe('breadcrumbItems', () => {
@@ -55,6 +55,16 @@ describe('cellState', () => {
     });
 });
 
+describe('inCurrency', () => {
+    it("shows an amount in the record's own currency, which wins over the declared one", () => {
+        const values = { fee: 500, $currencies: { fee: 'JPY' } };
+        const fee = { name: 'fee', numeric: { currency: 'EUR', divideBy: 100 } };
+        expect(inCurrency(fee, ownCurrency(values, 'fee')).numeric).toEqual({ currency: 'JPY', divideBy: 100 });
+        expect(inCurrency(fee, ownCurrency(values, 'deposit'))).toBe(fee);
+        expect(inCurrency(fee, ownCurrency(undefined, 'fee'))).toBe(fee);
+    });
+});
+
 describe('rowTarget', () => {
     const resource = { slug: 'posts', recordRouteKeyName: 'id', table: {} } as Resource;
     const record = { id: 7, title: 'Hello' };
@@ -76,6 +86,17 @@ describe('rowTarget', () => {
         expect(target({ recordUrls: { '7': null }, can: { '7': ['update'] } })).toBeNull();
     });
 
+    it('carries the list to a page of the record', () => {
+        const can = { '7': ['view' as const, 'update' as const] };
+        expect(target({ can, list: 'tab=ready' })).toEqual({
+            url: '/admin/posts/7/edit?list=tab%3Dready',
+            cacheTags: ['halogen:posts', 'halogen:posts:7'],
+        });
+        expect(target({ can: { '7': ['view'] }, list: '' })?.url).toBe('/admin/posts/7?list=');
+        expect(target({ recordUrls: { '7': '/admin/posts/7' }, list: '' })?.url).toBe('/admin/posts/7?list=');
+        expect(target({ recordUrls: { '7': '/blog/hello' }, list: 'tab=ready' })?.url).toBe('/blog/hello');
+    });
+
     it("opens a simple resource's modal through a partial reload", () => {
         const editInModal = { url: () => '/admin/posts?edit=7', only: ['recordModal'] };
         expect(target({ can: { '7': ['update'] }, editInModal })).toEqual({
@@ -85,9 +106,16 @@ describe('rowTarget', () => {
         });
     });
 
-    it("leads nowhere from an embedded table's rows or a table whose rows do something else", () => {
-        expect(target({ can: { '7': ['update'] }, embedded: true })).toBeNull();
+    it('leads nowhere from a table whose rows do something else, but in a widget of it', () => {
+        const can = { '7': ['update' as const] };
         const selecting = { ...resource, table: { recordClick: 'select' } } as Resource;
-        expect(target({ resource: selecting, can: { '7': ['update'] } })).toBeNull();
+        expect(target({ resource: selecting, can })).toBeNull();
+        expect(target({ resource: selecting, can, embedded: 'page' })?.url).toBe('/admin/posts/7/edit');
+    });
+
+    it("leads from a relation manager's rows where the table's record URL says alone", () => {
+        const can = { '7': ['update' as const] };
+        expect(target({ can, embedded: 'action' })).toBeNull();
+        expect(target({ can, embedded: 'action', recordUrls: { '7': '/blog/hello' } })?.url).toBe('/blog/hello');
     });
 });

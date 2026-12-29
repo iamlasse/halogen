@@ -1,6 +1,6 @@
 [package]
 name = "halogen-react"
-description = "React renderer for Halogen, open-source admin panels for Laravel Rust and Laravel Go."
+description = "React renderer for Halogen, open-source admin panels for Laravel."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -10,11 +10,15 @@ homepage.workspace = true
 repository.workspace = true
 keywords = ["admin-panel", "laravel", "react", "inertia", "renderer"]
 categories.workspace = true
-include = ["/src", "/dist", "/stubs", "/README.md", "/LICENSE.md"]
+include = ["/src", "/dist", "/mcp", "/ssr", "/stubs", "/README.md", "/LICENSE.md"]
 
-[lints]
-workspace = true
+[features]
+# The 2.4 MB module that `halogen:ssr` writes for Node, for a panel with `ssr()`.
+ssr = []
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
-halogen = { path = "../halogen", version = "=0.5.0-dev.0", default-features = false }
+halogen = { path = "../halogen", version = "=0.10.0-dev.0", default-features = false }
 laravel-rust.workspace = true

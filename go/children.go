@@ -20,17 +20,6 @@ import (
 	"halogenhq.dev/halogen/schema"
 )
 
-func hasChildren(inputs []bind.Input) bool {
-	return slices.ContainsFunc(inputs, func(input bind.Input) bool { return input.Children != nil })
-}
-
-func writesChildren[V any](inputs []bind.Input, values map[string]V) bool {
-	return slices.ContainsFunc(inputs, func(input bind.Input) bool {
-		_, writes := values[input.Field.Column]
-		return writes && input.Children != nil
-	})
-}
-
 func childResource(ctx context.Context, children *bind.Children) (*resource, error) {
 	if panel, ok := ctx.Value(panelKey{}).(*panel); ok {
 		if related, ok := panel.resourceOf(children.Relation.Related); ok {
@@ -55,8 +44,8 @@ func loadChildren(ctx context.Context, inputs []bind.Input, record any, lock boo
 		}
 		query := inOrder(children, related.childrenOf(children, record))
 		// One record too many is the 413 of a list that holds too many items.
-		if most := input.Items.MaxItemsForProcessing; most > 0 {
-			query = query.Limit(most + 1)
+		if most := input.Items.MaxItemsForProcessing; most != nil {
+			query = query.Limit(*most + 1)
 		} else if children.One() {
 			query = query.Limit(1)
 		}
@@ -137,7 +126,19 @@ func (r *resource) childRows(children *bind.Children) rows.Rows {
 }
 
 func (r *resource) childrenOf(children *bind.Children, record any) rows.Rows {
-	query := r.childRows(children)
+	return r.heldBy(children, record, r.childRows(children))
+}
+
+func (r *resource) hasChildInTrash(ctx context.Context, children *bind.Children, record any) (bool, error) {
+	if !r.hasSoftDeletes() {
+		return false, nil
+	}
+	inTrash := r.model.Scoped(r.model.Query(), children.Relation.Scope).WhereNotNull(r.trash.column)
+
+	return r.heldBy(children, record, inTrash).Exists(ctx)
+}
+
+func (r *resource) heldBy(children *bind.Children, record any, query rows.Rows) rows.Rows {
 	key := reflect.ValueOf(record).Elem().FieldByIndex(children.Local.Index)
 	if key.Kind() == reflect.Pointer && key.IsNil() {
 		return query.WhereRaw("1 = 0")
@@ -196,31 +197,10 @@ func storedItems(children *bind.Children, record any) (jsontext.Value, error) {
 type childList struct {
 	input bind.Input
 	items []any
-	// What a belongs-to's record was, and whether writePreceding changed it.
-	old   jsontext.Value
-	wrote bool
-}
-
-// writeChildren writes the items of the has-many repeaters, and the record of each has-one's layout, as the related
-// records of record, once it is written itself, and returns a change for each field whose records changed, those that
-// writePreceding wrote among them.
-func (r *resource) writeChildren(ctx context.Context, record any, written written, created bool) ([]FieldChange, error) {
-	var changes []FieldChange
-	for _, list := range written.children {
-		var before any
-		if !created {
-			before = record
-		}
-		change, err := relatedValueOf(list.input).write(ctx, r, relatedWrite{record: record, before: before, sent: list, written: written})
-		if err != nil {
-			return nil, err
-		}
-		if change != nil {
-			changes = append(changes, *change)
-		}
-	}
-
-	return changes, nil
+	// What a belongs-to's record was, and whether its write before the record changed it.
+	old       jsontext.Value
+	passwords relatedPasswords
+	wrote     bool
 }
 
 // The items pair with the related records that parent holds, which a version check read and locked, so one that
@@ -366,8 +346,8 @@ func (r *resource) createChild(ctx context.Context, children *bind.Children, par
 			return nil, fmt.Errorf("halogen: the %s relationship's foreign key: %w", children.Relation.Name, err)
 		}
 	}
-	if tenant, ok := tenantOf(ctx); ok && r.ownerField != nil {
-		if err := setField(fields.FieldByIndex(r.ownerField.Index), tenant.Key); err != nil {
+	if tenant, ok := tenantOf(ctx); ok && r.resolved.ownerField != nil {
+		if err := setField(fields.FieldByIndex(r.resolved.ownerField.Index), tenant.Key); err != nil {
 			return nil, err
 		}
 	}
@@ -459,7 +439,7 @@ func (r *resource) deleteChild(ctx context.Context, path string, children *bind.
 		}
 	}
 	deleted := r.model.Copy(record)
-	if err := r.deleteModel(ctx, record); err != nil {
+	if err := inUse(ctx, r.deleteModel(ctx, record)); err != nil {
 		return err
 	}
 	if children.AfterDelete == nil {

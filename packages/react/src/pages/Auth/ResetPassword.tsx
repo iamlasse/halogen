@@ -1,13 +1,13 @@
-import { colorClass, translator, type AuthResetPasswordProps, type SharedProps } from '@halogenhq/core';
+import { translator, withoutRequiredMarks, type AuthResetPasswordProps, type SharedProps } from '@halogenhq/core';
 import { Link } from '@inertiajs/react';
+import { useMemo } from 'react';
 import { FormRenderer } from '@/components/form/form-renderer';
 import { RenderHook } from '@/components/render-hook';
 import { SubmitButton } from '@/components/submit-button';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/patterns/button';
 import { FieldGroup } from '@/components/ui/field';
 import { useFormSelector, useFormStore } from '@/hooks/use-form-store';
 import AuthLayout from '@/layouts/auth-layout';
-import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import type { PageLayout } from '@/types';
 
@@ -21,7 +21,7 @@ export default function ResetPassword(props: Props) {
 function Expired({ url }: { url: string }) {
     const t = useTranslator();
     return (
-        <Button className={cn('h-control w-full', colorClass('primary', 'solid'))} render={<Link href={url} />}>
+        <Button className="w-full" render={<Link href={url} />}>
             {t('auth.password_reset.expired.action')}
         </Button>
     );
@@ -29,8 +29,9 @@ function Expired({ url }: { url: string }) {
 
 function NewPassword({ form, url, token, email }: Props) {
     const t = useTranslator();
+    const components = useMemo(() => withoutRequiredMarks(form.components), [form.components]);
     const store = useFormStore({
-        components: form.components,
+        components,
         operation: 'create',
         record: { email },
     });
@@ -67,6 +68,6 @@ ResetPassword.layout = (props: Props & SharedProps): PageLayout => {
                   title: t('auth.password_reset.expired.title'),
                   description: t('auth.password_reset.expired.description'),
               }
-            : { title: t('auth.password_reset.reset.title'), description: t('auth.password_reset.reset.description') },
+            : { title: t('auth.password_reset.reset.title') },
     ];
 };

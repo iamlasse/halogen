@@ -1,0 +1,27 @@
+{
+  "title": "Resources",
+  "index": "Introduction",
+  "pages": [
+    "index",
+    "listing-records",
+    "creating-records",
+    "editing-records",
+    "drafts-and-publishing",
+    "viewing-records",
+    "deleting-records",
+    "managing-relationships",
+    "nested-resources",
+    "file-library",
+    "record-pages",
+    "labels-and-urls",
+    "models",
+    "enums",
+    "global-search",
+    "lifecycle-hooks",
+    "importing",
+    "exporting",
+    "lenses",
+    "activity-log",
+    "custom-data-sources"
+  ]
+}

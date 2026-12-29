@@ -1,4 +1,5 @@
-use halogen::action::{BulkActions, DeleteBulkAction};
+use halogen::action::{Actions, BulkActions, DeleteAction, DeleteBulkAction, EditAction, ViewAction};
+use halogen::ai::AiAccess;
 use halogen::api::ApiAccess;
 use halogen::export::ExportAction;
 use halogen::form::{Form, TextInput, TimePicker, Toggle};
@@ -7,7 +8,6 @@ use halogen::table::{SortDirection, Table, TextColumn, ToggleColumn};
 use halogen::widgets::{WidgetPage, Widgets};
 use halogen::{Badge, Color, Icon};
 
-use crate::admin::newsroom::Newsroom;
 use crate::admin::resources::MeetupResource;
 use crate::admin::widgets::AgendaOverview;
 use crate::models::{AgendaItem, AgendaItemPolicy, Meetup, User};
@@ -22,9 +22,9 @@ use crate::models::{AgendaItem, AgendaItemPolicy, Meetup, User};
     without_tenant_scope,
     parent = MeetupResource,
     parent_relationship = AgendaItem::meetup,
-    model_label = Newsroom::AgendaModel,
-    plural_model_label = Newsroom::AgendaPlural,
-    navigation_label = Newsroom::MeetupsAgenda,
+    model_label = "agenda item",
+    plural_model_label = "agenda items",
+    navigation_label = "Agenda",
     navigation_icon = Icon::ListOrdered,
     record_title_attribute = AgendaItem::title,
     globally_searchable_attributes = [AgendaItem::title]
@@ -44,15 +44,21 @@ impl halogen::ResourceHooks for AgendaItemResource {
     /// One programme's "Opening talk" is another's too, so a slot that the global search finds names
     /// its meetup, which the search loads with it.
     fn global_search_result_details(item: &AgendaItem) -> Vec<(Label, String)> {
-        vec![(Newsroom::Meetup.into(), item.meetup.title.clone())]
+        vec![("Meetup".into(), item.meetup.title.clone())]
     }
 
     fn form(form: Form<AgendaItem>) -> Form<AgendaItem> {
-        form.components((
+        form.columns(2).components((
             TextInput::new(AgendaItem::title).required().max_length(255),
-            TimePicker::new(AgendaItem::starts_at).required().minutes_step(5),
-            TextInput::new(AgendaItem::minutes).min_value(5).max_value(240),
-            Toggle::new(AgendaItem::confirmed).helper_text(Newsroom::AgendaConfirmedHelp),
+            TimePicker::new(AgendaItem::starts_at)
+                .required()
+                .minutes_step(5)
+                .column_span(1),
+            TextInput::new(AgendaItem::minutes)
+                .min_value(5)
+                .max_value(240)
+                .column_span(1),
+            Toggle::new(AgendaItem::confirmed).helper_text("Agreed with its speaker: it can move, but not go"),
         ))
     }
 
@@ -69,6 +75,11 @@ impl halogen::ResourceHooks for AgendaItemResource {
             .default_sort(AgendaItem::position, SortDirection::Asc)
     }
 
+    /// A slot opens to read from the meetup's View page too, where its programme lists the same rows.
+    fn record_actions(actions: Actions<Self>) -> Actions<Self> {
+        actions.add::<ViewAction>().add::<EditAction>().add::<DeleteAction>()
+    }
+
     /// The programme as the venue prints it for the evening, in the order the list shows.
     fn export(action: ExportAction<AgendaItem>) -> ExportAction<AgendaItem> {
         action
@@ -76,7 +87,9 @@ impl halogen::ResourceHooks for AgendaItemResource {
 
     /// The editors clear the slots that fell through in one go; the policy keeps each confirmed one.
     fn toolbar_actions(actions: BulkActions<Self>) -> BulkActions<Self> {
-        actions.add_export().add::<DeleteBulkAction>()
+        actions
+            .add_export_with(|export| export.label("Export the programme").icon(Icon::Printer))
+            .add::<DeleteBulkAction>()
     }
 
     fn header_widgets(widgets: Widgets<User>) -> Widgets<User> {
@@ -87,5 +100,9 @@ impl halogen::ResourceHooks for AgendaItemResource {
     /// meetup with a staff member's token.
     fn api() -> ApiAccess<Self> {
         ApiAccess::read()
+    }
+
+    fn ai() -> AiAccess<Self> {
+        AiAccess::read()
     }
 }

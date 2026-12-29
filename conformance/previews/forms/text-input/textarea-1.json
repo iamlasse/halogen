@@ -1,0 +1,26 @@
+{
+    "form": {
+        "columns": {
+            "default": 1,
+            "md": 2
+        },
+        "components": [
+            {
+                "component": "Textarea",
+                "name": "notes",
+                "label": "Notes",
+                "required": false,
+                "nullable": true
+            }
+        ]
+    },
+    "operation": "edit",
+    "record": {
+        "id": 263,
+        "notes": "Leave the parcel at the front desk.\nAsk for the concierge."
+    },
+    "props": {
+        "optionLabels": {}
+    },
+    "options": {}
+}

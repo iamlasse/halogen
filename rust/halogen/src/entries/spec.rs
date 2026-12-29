@@ -3,7 +3,8 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use super::{EntryRelationSpec, InfolistAccess, InfolistComponentSpec};
+use super::relation::RelatedColumn;
+use super::{EntryRelationSpec, InfolistAccess, InfolistComponentSpec, PeekSpec};
 use crate::action::{ActionName, UrlAction, UrlActionSpec};
 use crate::form::field::FieldAbility;
 use crate::form::{Field, FormComponentSpec, OPERATIONS, hide_within, translatable};
@@ -12,6 +13,7 @@ use crate::model_column::RelationValue;
 use crate::panel::AbilityList;
 use crate::resource::{BoxFuture, ErasedRecord, RecordFn};
 use crate::schema::{self, Alignment, ColumnSpan, Operation, Responsive, Visibility};
+use crate::sparkline::RelatedTrend;
 use crate::url::is_safe_url;
 
 /// What the engine reads of an entry: a component that shows a value of the record. The page
@@ -31,6 +33,34 @@ pub trait EntrySpec: Send + Sync + 'static {
     /// processes.
     fn state(&self, record: &ErasedRecord<'_>, attributes: &Map<String, Value>) -> laravel::Result<Value> {
         Ok(self.base().value(record, attributes))
+    }
+
+    /// The value that fills the entry's bar on `record`, for an entry whose maximum is the record's own,
+    /// unless `is_withheld` keeps the column that holds it from the user.
+    fn max_value(&self, record: &ErasedRecord<'_>, is_withheld: &dyn Fn(&str) -> bool) -> Option<Value> {
+        let _ = (record, is_withheld);
+        None
+    }
+
+    /// The currency of `record`'s own amount, for a text entry with `money_with`.
+    fn currency_of(&self, record: &ErasedRecord<'_>) -> Option<String> {
+        let _ = record;
+        None
+    }
+
+    /// Whether the entry opens files over the page, which only the View page's infolist has.
+    fn opens_files(&self) -> bool {
+        false
+    }
+
+    /// Whether the entry's value names the icon that it shows, as an icon picker stores it.
+    fn names_icon(&self) -> bool {
+        false
+    }
+
+    /// The column that fills the entry's bar, if any.
+    fn max_column(&self) -> Option<&'static str> {
+        None
     }
 
     /// The components of each item of a repeatable entry, which holds more than one value.
@@ -64,10 +94,16 @@ pub trait EntrySpec: Send + Sync + 'static {
     }
 
     /// Turns `state`, what [`state`](Self::state) gave, into what the View page's infolist shows,
-    /// as the URLs of an image entry's files in place of their paths.
-    fn resolve<'a>(&'a self, state: &'a mut Value) -> BoxFuture<'a, ()> {
-        let _ = state;
+    /// as the URLs of an image entry's files in place of their paths, and its private ones as
+    /// `private_files` says.
+    fn resolve<'a>(&'a self, state: &'a mut Value, private_files: PrivateFiles) -> BoxFuture<'a, ()> {
+        let _ = (state, private_files);
         Box::pin(async { Ok(()) })
+    }
+
+    /// Whether the entry shows files by signed URLs.
+    fn has_private_files(&self) -> bool {
+        false
     }
 
     /// Whether the entry shows, under `name`, a state that a closure computes from the record rather
@@ -99,11 +135,58 @@ pub trait EntrySpec: Send + Sync + 'static {
     fn aggregate(&self) -> Option<(TypeId, RelationValue)> {
         None
     }
+
+    /// The trend of related records that a sparkline entry draws, which the View page reads beside the
+    /// record; none for any other entry.
+    fn trend(&self) -> Option<&RelatedTrend> {
+        None
+    }
+
+    /// What a relationship entry peeks at; none for any other entry.
+    fn peek(&self) -> Option<&EntryPeek> {
+        None
+    }
+}
+
+/// The peek of a relationship entry, with the related record that the page loaded.
+#[derive(Debug)]
+pub struct EntryPeek {
+    pub(crate) spec: PeekSpec,
+    pub(crate) relates_one: bool,
+    related: Option<RecordFn<Value>>,
+}
+
+impl EntryPeek {
+    pub(super) fn new(spec: PeekSpec) -> Self {
+        Self {
+            spec,
+            relates_one: true,
+            related: None,
+        }
+    }
+
+    pub(super) fn bind(&mut self, shown: &RelatedColumn) {
+        self.relates_one = shown.relates_one;
+        self.related = Some(shown.related.clone());
+    }
+
+    /// The value that the related record of `record` holds under `name`, or `null` without one.
+    pub(crate) fn related_value(&self, record: &ErasedRecord<'_>, name: &str) -> Value {
+        match self.related.as_ref().map(|related| related.call(record)) {
+            Some(Value::Object(mut related)) => related.remove(name).unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
 }
 
 impl<E: EntrySpec> FormComponentSpec for E {
     fn to_schema(&self) -> schema::Component {
         self.base().assert_in_form();
+        assert!(
+            self.peek().is_none(),
+            "the `{}` entry's `peek` applies on the View page: put it in the resource's `infolist()`, or drop it",
+            self.base().name()
+        );
         self.to_builtin()
     }
 
@@ -138,6 +221,7 @@ pub(crate) fn entry_states<'a>(
     access: &InfolistAccess,
 ) -> laravel::Result<schema::EntryStates> {
     let mut states = schema::EntryStates::default();
+    let (mut max_values, mut currencies, mut peeks) = (Map::new(), Map::new(), Map::new());
     for entry in entries {
         let (base, name) = (entry.base(), entry.base().name());
         if base.is_hidden_on(operation) || access.is_hidden(name) {
@@ -146,8 +230,30 @@ pub(crate) fn entry_states<'a>(
         if let Some(url) = base.url(record) {
             states.urls.insert(name.to_owned(), url);
         }
+        if let Some(max) = entry.max_value(record, &|column| access.is_hidden(column)) {
+            max_values.insert(name.to_owned(), max);
+        }
+        if let Some(currency) = entry.currency_of(record) {
+            currencies.insert(name.to_owned(), currency.into());
+        }
+        if let Some(url) = record.peek(name) {
+            peeks.insert(name.to_owned(), url.into());
+        }
         let state = entry.state_for(record, attributes, access.items(name))?;
         states.values.insert(name.to_owned(), state);
+    }
+    if !max_values.is_empty() {
+        states
+            .values
+            .insert(schema::MAX_VALUES.to_owned(), Value::Object(max_values));
+    }
+    if !currencies.is_empty() {
+        states
+            .values
+            .insert(schema::CURRENCIES.to_owned(), Value::Object(currencies));
+    }
+    if !peeks.is_empty() {
+        states.values.insert(schema::PEEKS.to_owned(), Value::Object(peeks));
     }
     Ok(states)
 }
@@ -172,13 +278,45 @@ pub(crate) async fn translate_states<'a>(
     }
 }
 
+tokio::task_local! {
+    static READS_PATHS: ();
+}
+
+/// How the entries show the files of a private disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateFiles {
+    Links,
+    /// The path that the column holds, as a program reads it.
+    Paths,
+    /// Nothing, to a user who may not view the record.
+    Hidden,
+}
+
+impl PrivateFiles {
+    pub(crate) fn of(record: &ErasedRecord<'_>) -> Self {
+        if !record.shows_private_files() {
+            Self::Hidden
+        } else if READS_PATHS.try_with(|()| ()).is_ok() {
+            Self::Paths
+        } else {
+            Self::Links
+        }
+    }
+}
+
+/// Runs `read`, whose entries show the path of a private file in place of a link.
+pub(crate) async fn reading_paths<T>(read: impl Future<Output = T>) -> T {
+    READS_PATHS.scope((), read).await
+}
+
 pub(crate) async fn resolve_states<'a>(
     entries: impl IntoIterator<Item = &'a dyn EntrySpec>,
     states: &mut schema::EntryStates,
+    private_files: PrivateFiles,
 ) -> laravel::Result<()> {
     for entry in entries {
         if let Some(state) = states.values.get_mut(entry.base().name()) {
-            entry.resolve(state).await?;
+            entry.resolve(state, private_files).await?;
         }
     }
     Ok(())
@@ -220,13 +358,11 @@ impl ShownAction {
             Self::Url(action) => (action, action.on_record(record)),
         };
         Box::pin(async move {
-            let Some(mut shown) = shown else {
+            let Some(shown) = shown else {
                 return Ok(None);
             };
-            if !action.is_visible_for(user).await? {
-                shown.state = None;
-            }
-            Ok(Some(SuffixAction::Shown(Box::new(shown))))
+            let is_visible = action.is_visible_for(user).await?;
+            Ok(is_visible.then(|| SuffixAction::Shown(Box::new(shown))))
         })
     }
 }
@@ -253,6 +389,8 @@ pub struct EntryBase {
     state: Option<RecordFn<Value>>,
     suffix: Option<ShownAction>,
     translatable: bool,
+    // Whether an expression over a form's values shows or hides a layout that holds it.
+    conditional: bool,
 }
 
 impl fmt::Debug for EntryBase {
@@ -288,6 +426,7 @@ impl EntryBase {
             state: None,
             suffix: None,
             translatable: false,
+            conditional: false,
         }
     }
 
@@ -316,6 +455,12 @@ impl EntryBase {
 
     pub(crate) fn name(&self) -> &'static str {
         self.name
+    }
+
+    pub(crate) fn label(&self) -> String {
+        self.label
+            .as_ref()
+            .map_or_else(|| Label::attribute(self.name).text(), Label::text)
     }
 
     pub(crate) fn set_label(&mut self, label: Label) {
@@ -370,6 +515,14 @@ impl EntryBase {
         self.url = Some(url);
     }
 
+    /// What keeps an entry that opens files from linking its value too, as one press can't do both.
+    pub(crate) fn link_problem(&self) -> Option<String> {
+        let name = self.name();
+        self.url
+            .is_some()
+            .then(|| format!("the `{name}` entry opens its files and links to a URL: remove its `url_with`"))
+    }
+
     pub(crate) fn open_url_in_new_tab(&mut self) {
         self.open_url_in_new_tab = true;
     }
@@ -408,6 +561,12 @@ impl EntryBase {
 
     pub(crate) fn hide_with(&mut self, layout: &Visibility) {
         hide_within(&mut self.hidden_on, &mut None, &mut None, layout);
+        self.conditional |= layout.visible_when.is_some() || layout.hidden_when.is_some();
+    }
+
+    /// Whether a rule of its own, or in a form of its layouts, keeps it from some users or on some records.
+    pub(crate) fn is_conditional(&self) -> bool {
+        self.conditional || self.visible_for.is_some() || self.visible.is_some()
     }
 
     pub(crate) async fn is_visible_for(&self, user: Option<&(dyn Any + Send + Sync)>) -> laravel::Result<bool> {
@@ -472,10 +631,7 @@ impl EntryBase {
     pub(crate) fn to_schema(&self) -> schema::EntryBase {
         schema::EntryBase {
             name: self.name.into(),
-            label: self
-                .label
-                .as_ref()
-                .map_or_else(|| Label::attribute(self.name).text(), Label::text),
+            label: self.label(),
             hidden_label: self.hidden_label,
             inline_label: self.inline_label,
             hidden_on: OPERATIONS

@@ -1,80 +1,45 @@
 <script setup lang="ts">
-import { afterVisits } from '@halogenhq/core';
-import type { AccountDeletionState } from '@/components/account-deletion';
-import { router, usePage } from '@inertiajs/vue3';
+import type { AccountDeletionState } from '@halogenhq/core';
+import { confirmFirst } from '@halogenhq/core/password-confirmation';
+import { router } from '@inertiajs/vue3';
 import { InfoIcon } from '@lucide/vue';
-import { ref, watch } from 'vue';
-import { sectionId } from '@/components/fields/section.vue';
+import { ref } from 'vue';
 import ConfirmDialog from '@/components/confirm-dialog.vue';
-import Section from '@/components/patterns/section.vue';
-import Button from '@/components/patterns/button.vue';
-import Alert from '@/components/ui/alert/alert.vue';
-import AlertDescription from '@/components/ui/alert/alert-description.vue';
+import { sectionId } from '@/components/fields/section.vue';
+import { Button } from '@/components/patterns/button';
+import { Section } from '@/components/patterns/section';
 import { useTranslator } from '@/lib/i18n';
+import { useResumed } from '@/lib/use-resumed';
 
-// The confirm page returns to the profile with it, which opens the dialog again.
-const RESUME = 'delete_account';
-
-// A user who hasn't confirmed it's them recently goes to the confirm page first. A denied user sees the reason in
-// place of the button.
+// The confirm page returns to the profile with `delete_account`, which opens the dialog again. A denied user sees the reason in place of the button.
 const { state } = defineProps<{ state: AccountDeletionState }>();
-
-const page = usePage<{ url: string }>();
 const t = useTranslator();
 const confirming = ref(false);
-
-// Back from the confirm page, the dialog opens again, and the URL drops the query in place, so that a reload or a
-// step through the history doesn't open it once more. The URL changes once the visit that brought the page ends.
-watch(
-    () => [page.props.url, state.denial] as const,
-    ([url, denial]) => {
-        const current = new URL(url, window.location.origin);
-        if (denial || !current.searchParams.has(RESUME)) return;
-        confirming.value = true;
-        current.searchParams.delete(RESUME);
-        let left = false;
-        void afterVisits().then(() => {
-            if (left) return;
-            router.replace({
-                url: current.pathname + current.search + current.hash,
-                preserveScroll: true,
-                preserveState: true,
-            });
-        });
-        return () => {
-            left = true;
-        };
-    },
-    { immediate: true },
+useResumed(
+    'delete_account',
+    () => !state.denial,
+    () => (confirming.value = true),
 );
-
-const remove = () => router.delete(state.url, { preserveScroll: true });
+const destroy = () =>
+    confirmFirst({ requiresPasswordConfirmation: true }, () => router.delete(state.url, { preserveScroll: true }));
 </script>
 
 <template>
-    <Section
-        :id="sectionId(t('auth.account_deletion.title'))"
-        aside
-        :title="t('auth.account_deletion.title')"
-        :description="t('auth.account_deletion.description')"
-    >
-        <Alert v-if="state.denial" role="note">
-            <InfoIcon aria-hidden="true" />
-            <AlertDescription>{{ state.denial }}</AlertDescription>
-        </Alert>
+    <Section :id="sectionId(t('auth.account_deletion.title'))" aside :title="t('auth.account_deletion.title')">
+        <p v-if="state.denial" role="note" class="flex items-start gap-2 text-muted-foreground">
+            <InfoIcon aria-hidden="true" class="mt-0.5 size-4 shrink-0" />
+            {{ state.denial }}
+        </p>
         <div v-else class="flex gap-2">
-            <Button variant="danger" tinted @click="confirming = true">
-                {{ t('auth.account_deletion.action') }}
-            </Button>
+            <Button variant="destructive" @click="confirming = true">{{ t('auth.account_deletion.action') }}</Button>
         </div>
         <ConfirmDialog
-            :open="confirming"
+            v-model:open="confirming"
             :title="t('auth.account_deletion.confirm.title')"
             :description="t('auth.account_deletion.confirm.description')"
             :submit="t('auth.account_deletion.action')"
             danger
-            @close="confirming = false"
-            @confirm="remove"
+            @confirm="destroy"
         />
     </Section>
 </template>

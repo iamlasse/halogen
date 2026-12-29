@@ -1,10 +1,11 @@
 // How the renderer visits the Posts list: the sidebar draws its icons with no request, a search keystroke reloads only
 // the table's props, and a save invalidates the list that a sidebar link prefetched. The browser keeps each user's last
 // search of a list, which their logout forgets, and none of the Subscribers list, searched by readers' email addresses.
+// Back returns to the row that led to a record, however slow the record's page is.
 // It creates a draft named for the run.
 import type { Page, Request } from '@playwright/test';
 
-import { expect, logInThroughForm, navigation, openDashboard, signIn, test, toast } from './support';
+import { expect, hold, logInThroughForm, navigation, openDashboard, records, signIn, test, toast } from './support';
 
 /** The sidebar's link to `name`, in the navigation that `label` names in the user's language. */
 const sidebarLink = (page: Page, name: string, label?: string) =>
@@ -40,18 +41,18 @@ test('the posts list reloads only what changes, and a save invalidates its prefe
     // filters' indicators, whether the search stopped at its cap, the sum of the page's fees, the query, and the header
     // widget, which all follow the list's search. The sum of every match's fees follows in a request of its own.
     await page.goto('/admin/forge/posts');
-    await page.getByLabel('Search').waitFor();
+    await page.getByRole('textbox', { name: 'Search', exact: true }).waitFor();
     const searched = page.waitForRequest((request) => isInertia(request) && request.url().includes('search='));
     const summed = page.waitForRequest(
         (request) =>
             request.url().includes('search=') && request.headers()['x-inertia-partial-data'] === 'allSummaries',
     );
-    await page.getByLabel('Search').fill('a');
+    await page.getByRole('textbox', { name: 'Search', exact: true }).fill('a');
     const request = await searched;
     const headers = request.headers();
     expect(headers['x-inertia-partial-component'], 'the search reloads the list').toBe('Halogen/Resources/Index');
     expect(headers['x-inertia-partial-data'], 'the search asks for the table and the widget alone').toBe(
-        'records,groups,can,recordUrls,recordActions,bulkActions,recordVersions,recordIconNodes,filterIndicators,searchCapped,pageSummaries,query,widget:posts-per-week',
+        'records,groups,can,recordParents,recordUrls,recordActions,bulkActions,recordVersions,recordIconNodes,filterForms,filterIndicators,searchCapped,pageSummaries,query,widget:posts-per-week',
     );
     const { props } = await (await request.response())!.json();
     expect(Object.keys(props), 'the search response holds the records and the query').toEqual(
@@ -79,7 +80,7 @@ test('the posts list reloads only what changes, and a save invalidates its prefe
     await page.getByRole('button', { name: 'Create', exact: true }).click();
     await toast(page, 'Post created').waitFor();
     // A create lands on the new post's edit page.
-    await page.waitForURL(/\/admin\/forge\/posts\/\d+\/edit$/);
+    await page.waitForURL(/\/admin\/forge\/posts\/\d+\/edit(\?|$)/);
 
     await sidebarLink(page, 'Dashboard').click();
     await page.waitForURL('/admin/forge');
@@ -91,10 +92,44 @@ test('the posts list reloads only what changes, and a save invalidates its prefe
     ).toBeVisible();
 });
 
-test("a list returns to the user's last search, which a logout forgets for the next user", async ({ page }) => {
+for (const isSlow of [false, true]) {
+    const record = isSlow ? 'a record page that is slow to come' : 'its record';
+    test(`Back returns to the row of a long page that led to ${record}`, async ({ page }) => {
+        await signIn(page, 'admin');
+        await page.goto('/admin/forge/posts?per_page=50');
+        const rows = records(page.getByRole('table', { name: 'Posts', exact: true }));
+        await expect(rows).toHaveCount(50);
+        const link = rows.nth(45).getByRole('link').first();
+        await link.scrollIntoViewIfNeeded();
+        const top = () => link.evaluate((element) => Math.round(element.getBoundingClientRect().top));
+        const before = await top();
+        const scroll = () => page.evaluate(() => window.scrollY);
+        const scrolled = await scroll();
+        const release = isSlow ? await hold(page, /\/admin\/forge\/posts\/\d+/) : undefined;
+        await link.click();
+        if (release) {
+            const skeleton = page.getByRole('status').filter({ hasText: /^\s*Loading\s*$/ });
+            await expect(skeleton, 'the skeleton shows where the user is').toBeInViewport();
+            await expect(link, 'in the place of the list').toBeHidden();
+            expect(Math.abs((await scroll()) - scrolled), 'which stays scrolled').toBeLessThan(5);
+            release();
+        }
+        await page.waitForURL(/\/admin\/forge\/posts\/\d+/);
+        await page.goBack();
+        await page.waitForURL(/per_page=50/);
+        await expect.poll(async () => Math.abs((await top()) - before), 'the row is where it was').toBeLessThan(5);
+    });
+}
+
+test("a list returns to the user's last search, which a logout forgets for the next user", async ({
+    page,
+    errors,
+}) => {
+    // What a page still loads as the user logs out, such as its channels, is refused.
+    errors.allow(/status of 401/);
     await logInThroughForm(page, 'admin');
     await page.goto('/admin/forge/posts?search=rust');
-    await page.getByText(/^1 to \d+ of \d+$/).waitFor();
+    await page.getByText(/^(1 to \d+ of \d+|\d+ posts?)$/).waitFor();
     await sidebarLink(page, 'Dashboard').click();
     await page.waitForURL('/admin/forge');
     const asked = new Set<string>();
@@ -105,7 +140,7 @@ test("a list returns to the user's last search, which a logout forgets for the n
     });
     await sidebarLink(page, 'Posts').click();
     await page.waitForURL(/search=rust/);
-    await expect(page.getByLabel('Search'), 'the sidebar returns to the last search').toHaveValue('rust');
+    await expect(page.getByRole('textbox', { name: 'Search', exact: true }), 'the sidebar returns to the last search').toHaveValue('rust');
     // The link's prefetch may go out beside the click's visit.
     expect([...asked], "the sidebar's link asks for the last search alone, never for the bare list").toEqual([
         '?search=rust',
@@ -113,12 +148,12 @@ test("a list returns to the user's last search, which a logout forgets for the n
 
     // Subscribers are searched by their email addresses, which the browser never keeps.
     await page.goto('/admin/forge/subscribers?search=example.net');
-    await page.getByLabel('Search', { exact: true }).waitFor();
+    await page.getByRole('textbox', { name: 'Search', exact: true }).waitFor();
     await sidebarLink(page, 'Dashboard').click();
     await page.waitForURL('/admin/forge');
     await sidebarLink(page, 'Subscribers').click();
     await page.waitForURL('/admin/forge/subscribers');
-    await expect(page.getByLabel('Search', { exact: true }), 'the subscribers list forgets its search').toHaveValue(
+    await expect(page.getByRole('textbox', { name: 'Search', exact: true }), 'the subscribers list forgets its search').toHaveValue(
         '',
     );
 

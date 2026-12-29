@@ -16,6 +16,7 @@ import (
 	"halogenhq.dev/halogen/i18n"
 	"halogenhq.dev/halogen/internal/bind"
 	"halogenhq.dev/halogen/internal/grid"
+	"halogenhq.dev/halogen/internal/messages"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -46,7 +47,7 @@ type RepeatableEntry struct {
 //	entries.NewRepeatableEntry(&p.Credits).Schema(func(c *models.Credit) []form.Component { … })
 func NewRepeatableEntry[V any](field *V) *RepeatableEntry {
 	e := newRepeatableEntry()
-	e.of(e, e, field)
+	e.of(e, e.bindEntry, field)
 
 	return e
 }
@@ -59,7 +60,7 @@ func NewRepeatableEntry[V any](field *V) *RepeatableEntry {
 //	entries.NewRelationshipRepeatableEntry(&m.Agenda).Schema(func(t *models.Talk) []form.Component { … })
 func NewRelationshipRepeatableEntry[R any](relation *[]R) *RepeatableEntry {
 	e := newRepeatableEntry()
-	e.ofRelationship(e, e, relation, "")
+	e.ofRelationship(e, e.bindEntry, relation)
 	e.itemType = reflect.TypeFor[R]()
 
 	return e
@@ -95,17 +96,31 @@ func (e *RepeatableEntry) children(what string) (bind.Infolist, error) {
 		}
 	}
 	item := reflect.New(e.itemType).Interface()
-	var components []form.Component
-	for _, declared := range e.schemas {
-		components = append(components, declared.build(item)...)
-	}
+	probe := bind.ProbeOfNew(item)
 
-	return form.BindInfolist(bind.ProbeOf(item), what, e.columns, components)
+	return bind.Declared(func() (bind.Infolist, error) {
+		var components []form.Component
+		for _, declared := range e.schemas {
+			components = append(components, declared.build(item)...)
+		}
+
+		items, err := form.New(components...).BindInfolistLayout(probe, what, e.columns)
+
+		return items, errors.Join(err, items.ConditionProblem(what))
+	})
 }
 
 // Columns lays each item's entries out in columns.
 func (e *RepeatableEntry) Columns(columns int) *RepeatableEntry {
 	e.columns = grid.Columns(columns)
+
+	return e
+}
+
+// ResponsiveColumns lays each item's entries out in columns that follow the
+// item's size.
+func (e *RepeatableEntry) ResponsiveColumns(columns schema.Responsive[int]) *RepeatableEntry {
+	e.columns = grid.Counts(columns)
 
 	return e
 }
@@ -141,16 +156,7 @@ func (e *RepeatableEntry) MaxItemsForProcessing(items int) *RepeatableEntry {
 	return e
 }
 
-// WithoutMaxItemsForProcessing shows every item, however many the record
-// has.
-func (e *RepeatableEntry) WithoutMaxItemsForProcessing() *RepeatableEntry {
-	e.maxItems = 0
-
-	return e
-}
-
-// BindEntry binds the entry over probe in place.
-func (e *RepeatableEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
+func (e *RepeatableEntry) bindEntry(probe *bind.Probe, place bind.EntryPlace) (schema.Component, func(ctx context.Context) (map[string]any, error), error) {
 	b, err := e.bindItems(probe, place)
 	if err != nil && b.entry.Name == "" {
 		return schema.Component{}, nil, err
@@ -186,9 +192,13 @@ func (e *RepeatableEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (s
 			break
 		}
 	}
+	b.entry.OpensFiles = slices.ContainsFunc(items.Entries, func(child bind.Entry) bool { return child.OpensFiles })
 	// An item's relationships would load past their related resources'
 	// scopes, so the items show their own columns alone.
 	for _, child := range items.Entries {
+		if child.Trend != nil {
+			problems = append(problems, fmt.Errorf("%s's items show their own columns alone, but its %s entry draws their related records: load the numbers with NewLoadedSparklineEntry", what, child.Name))
+		}
 		if len(child.Relations) > 0 {
 			problems = append(problems, fmt.Errorf("%s's items show their own columns alone, but its %s entry reads their %s relationship: show a column of the item", what, child.Name, child.Relations[0].Name))
 		}
@@ -230,16 +240,17 @@ func (e *RepeatableEntry) BindEntry(probe *bind.Probe, place bind.EntryPlace) (s
 		if err != nil {
 			return nil, err
 		}
-		if maxItems > 0 && len(list) > maxItems {
+		if len(list) > maxItems {
 			return nil, web.Errorf(http.StatusRequestEntityTooLarge, "The %s entry processes at most %d items.", name, maxItems)
 		}
 		denied, err := deniedEntries(ctx, items.Entries)
 		if err != nil {
 			return nil, err
 		}
+		shown := bind.WithoutMaximums(items.Entries, func(column string) bool { return denied[column] })
 		states := make([]schema.EntryStates, 0, len(list))
 		for _, item := range list {
-			itemStates, err := statesOf(ctx, items.Entries, denied, item)
+			itemStates, err := statesOf(ctx, shown, denied, item)
 			if err != nil {
 				return nil, err
 			}
@@ -338,10 +349,12 @@ func statesOf(ctx context.Context, entries []bind.Entry, denied map[string]bool,
 		return states, err
 	}
 	var problems []error
+	var shown []bind.Entry
 	for _, entry := range entries {
 		if denied[entry.Name] || entry.IsHiddenOn(schema.OperationView) || entry.VisibleOn != nil && !entry.VisibleOn(item) {
 			continue
 		}
+		shown = append(shown, entry)
 		value, err := entry.State(ctx, item, attributes)
 		if err != nil {
 			problems = append(problems, err)
@@ -354,11 +367,16 @@ func statesOf(ctx context.Context, entries []bind.Entry, denied map[string]bool,
 		}
 		states.Values[entry.Name] = encoded
 		if entry.URL != nil {
-			if location := entry.URL(item); location != "" {
+			location, err := entry.URL(ctx, item)
+			if err != nil {
+				problems = append(problems, err)
+			} else if location != "" {
 				states.URLs[entry.Name] = location
 			}
 		}
 	}
+
+	problems = append(problems, bind.WriteEntryMaxValues(states.Values, shown, item, attributes), bind.WriteEntryCurrencies(states.Values, shown, item))
 
 	return states, errors.Join(problems...)
 }
@@ -370,14 +388,11 @@ type TableColumn struct {
 	labelKey *i18n.Label
 }
 
-// NewTableColumn returns a column headed by label, words or a catalog's key,
-// which reads in the request's locale.
+// NewTableColumn returns a column headed by label.
 func NewTableColumn[T i18n.Words](label T) *TableColumn {
-	if key, ok := any(label).(i18n.Label); ok {
-		return &TableColumn{column: schema.RepeatableEntryColumn{Label: key.Message(context.Background())}, labelKey: &key}
-	}
+	words, key := messages.WordsOf(label)
 
-	return &TableColumn{column: schema.RepeatableEntryColumn{Label: any(label).(string)}}
+	return &TableColumn{column: schema.RepeatableEntryColumn{Label: words}, labelKey: key}
 }
 
 func (c *TableColumn) schema(ctx context.Context) schema.RepeatableEntryColumn {

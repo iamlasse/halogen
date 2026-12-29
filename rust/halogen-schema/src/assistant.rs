@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{ActivityChange, Component, KeyBinding, Notification, ScreenView};
+use crate::{ActivityChange, Component, IconNodes, KeyBinding, Notification, ScreenView};
 
 /// The panel's assistant, as every page of a user who may open it shares it.
 #[serde_with::skip_serializing_none]
@@ -229,6 +229,9 @@ pub struct Proposal {
     /// Whether it destroys or unlinks what it writes, as a delete does.
     #[serde(default, skip_serializing_if = "crate::components::is_false")]
     pub destructive: bool,
+    /// The drawings of the icons that the fields of `changes` and `input` name.
+    #[serde(default, skip_serializing_if = "IconNodes::is_empty")]
+    pub icon_nodes: IconNodes,
     /// The values that an action runs with, in its modal's order, under its fields' labels. Empty for
     /// another write, and for an action without a modal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -294,6 +297,33 @@ pub struct ToolSummary {
     /// The records that it read or wrote, up to ten.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<ProposalRecord>,
+    /// Which of the toast's actions undoes the run, and until when. A stored message has neither once
+    /// the run was undone or the time passed.
+    pub undo: Option<ToolUndo>,
+    /// What the user's undo of the run did, in a stored message. A stream leaves it out.
+    pub undone: Option<UndoneRun>,
+}
+
+/// The undo that a run offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolUndo {
+    /// The name of the action among the toast's.
+    pub action: String,
+    /// When the undo ends, in RFC 3339. A client stops offering it then.
+    pub expires_at: String,
+}
+
+/// What an undo did with the records of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoneRun {
+    /// The records that it put back.
+    pub restored: u64,
+    /// The records that changed since the run, which keep their values.
+    pub kept: u64,
+    /// The records that are gone, or that the user may no longer change.
+    pub refused: u64,
 }
 
 /// The screen that the assistant composed.

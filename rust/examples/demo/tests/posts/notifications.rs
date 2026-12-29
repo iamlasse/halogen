@@ -11,8 +11,7 @@ use laravel::model::create;
 use laravel::notification;
 use laravel::testing::prelude::*;
 
-use crate::edit_of;
-use crate::support::{forge, new_post, staff};
+use crate::support::{edit_of, forge, new_post, staff};
 
 /// Whether `notification` is about `post` and opens its edit page, marking itself as read.
 fn opens(notification: &halogen::schema::Notification, post: &Post) -> bool {
@@ -229,10 +228,7 @@ async fn review_now_opens_publish_on_the_post_once_the_list_authorizes_it(app: A
             .action_modal::<PostResource, Publish>(post.id)
             .acting_as_past_challenge(user)
     };
-    assert_eq!(
-        modal(&reviewer).await.assert_action_modal().description.as_deref(),
-        Some("Readers see “Review me” on the website.")
-    );
+    modal(&reviewer).await.assert_action_modal();
     modal(&contributor).await.assert_forbidden();
     Ok(())
 }

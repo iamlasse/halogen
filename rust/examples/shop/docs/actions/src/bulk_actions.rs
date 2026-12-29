@@ -1,11 +1,10 @@
-//! The samples of docs/rust/actions/bulk-actions.md.
+//! The samples of docs/actions/bulk-actions.md.
 
 pub mod write_bulk_action {
     //#region actions/bulk-actions/1
     use halogen::{Action, ActionDefinition, BulkAction, Icon};
     use laravel::auth::Access;
 
-    use crate::admin::resources::OrderResource;
     use crate::models::{Order, OrderPolicy, OrderStatus, User};
 
     /// Hands every selected order that is still open to the carrier, and skips the
@@ -13,7 +12,9 @@ pub mod write_bulk_action {
     #[derive(Action)]
     pub struct MarkSelectedAsShipped;
 
-    impl BulkAction<OrderResource> for MarkSelectedAsShipped {
+    impl BulkAction for MarkSelectedAsShipped {
+        type Model = Order;
+        type User = User;
         type Input = ();
 
         fn definition(definition: ActionDefinition<Order>) -> ActionDefinition<Order> {
@@ -49,7 +50,7 @@ pub mod write_bulk_action_2 {
     use crate::admin::actions::MarkSelectedAsShipped;
     use crate::admin::resources::OrderResource;
 
-    fn toolbar_actions(
+    pub fn toolbar_actions(
         actions: BulkActions<OrderResource>,
     ) -> BulkActions<OrderResource> {
         actions
@@ -67,7 +68,6 @@ pub mod run_all_none {
     use laravel::numeric::Decimal;
     use serde::{Deserialize, Serialize};
 
-    use crate::admin::resources::ProductResource;
     use crate::models::{Product, ProductPolicy, ProductStatus, User};
 
     #[derive(Action)]
@@ -78,7 +78,9 @@ pub mod run_all_none {
         pub percent: i32,
     }
 
-    impl BulkAction<ProductResource> for PutOnSale {
+    impl BulkAction for PutOnSale {
+        type Model = Product;
+        type User = User;
         type Input = PutOnSaleInput;
 
         fn definition(
@@ -86,12 +88,12 @@ pub mod run_all_none {
         ) -> ActionDefinition<Product, PutOnSaleInput> {
             definition
                 .icon(Icon::Percent)
-                .schema((TextInput::new(PutOnSaleInput::percent)
+                .schema([TextInput::new(PutOnSaleInput::percent)
                     .label("Discount")
                     .required()
                     .min_value(5)
                     .max_value(70)
-                    .suffix("%"),))
+                    .suffix("%")])
                 .atomic()
                 .failure_notification_title("The sale didn't start")
         }
@@ -110,10 +112,61 @@ pub mod run_all_none {
             }
             let factor = Decimal::from(100 - input.percent) / Decimal::from(100);
             let price = (product.price.clone() * factor).round(2);
-            product.update().price(price).await
+            product.update().sale_price(Some(price)).await
         }
     }
     //#endregion actions/bulk-actions/3
+}
+
+pub mod select_records {
+    //#region actions/bulk-actions/selectable
+    use halogen::table::{Table, TextColumn};
+
+    use crate::models::Order;
+
+    fn table(table: Table<Order>) -> Table<Order> {
+        table
+            .columns([TextColumn::new(Order::number)])
+            .selectable()
+            .paginated([10, 25, 50])
+            .max_selectable_records(50)
+    }
+    //#endregion actions/bulk-actions/selectable
+}
+
+pub mod skip_or_fail {
+    //#region actions/bulk-actions/skip
+    use halogen::{Fail, Skip};
+    use laravel::numeric::Decimal;
+
+    use crate::models::{Order, OrderStatus, User};
+
+    async fn handle(order: &mut Order, _user: &User, _input: &()) -> laravel::Result<()> {
+        if order.status == OrderStatus::Pending {
+            return Err(Skip("waiting for payment".into()).into());
+        }
+        if order.total == Decimal::from(0) {
+            return Err(Fail("nothing to refund".into()).into());
+        }
+        order.update().status(OrderStatus::Cancelled).await
+    }
+    //#endregion actions/bulk-actions/skip
+}
+
+pub mod titles {
+    //#region actions/bulk-actions/titles
+    use halogen::ActionDefinition;
+
+    use crate::models::Order;
+
+    fn definition(
+        definition: ActionDefinition<Order, ()>,
+    ) -> ActionDefinition<Order, ()> {
+        definition
+            .success_notification_title("The carrier has every order")
+            .failure_notification_title("Some orders stayed behind")
+    }
+    //#endregion actions/bulk-actions/titles
 }
 
 pub mod handle_selection_one_call {
@@ -126,7 +179,6 @@ pub mod handle_selection_one_call {
     use laravel::mail::{self, Message};
     use serde::{Deserialize, Serialize};
 
-    use crate::admin::resources::CustomerResource;
     use crate::models::{Customer, CustomerPolicy, User};
 
     #[derive(Action)]
@@ -138,7 +190,9 @@ pub mod handle_selection_one_call {
         pub message: String,
     }
 
-    impl BulkCollectionAction<CustomerResource> for EmailCustomers {
+    impl BulkCollectionAction for EmailCustomers {
+        type Model = Customer;
+        type User = User;
         type Input = EmailCustomersInput;
 
         fn definition(
@@ -187,7 +241,6 @@ pub mod read_selection_record_action {
     use laravel::auth::Access;
     use serde::{Deserialize, Serialize};
 
-    use crate::admin::resources::ProductResource;
     use crate::models::{Product, ProductPolicy, User};
 
     #[derive(Action)]
@@ -199,7 +252,9 @@ pub mod read_selection_record_action {
         pub products: Vec<String>,
     }
 
-    impl Action<ProductResource> for CopyCategoryToSelected {
+    impl Action for CopyCategoryToSelected {
+        type Model = Product;
+        type User = User;
         type Input = CopyCategoryInput;
 
         fn definition(

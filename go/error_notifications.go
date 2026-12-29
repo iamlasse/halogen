@@ -10,6 +10,7 @@ import (
 	"go.laravel.com/web"
 
 	"halogenhq.dev/halogen/i18n"
+	"halogenhq.dev/halogen/internal/accountsession"
 	"halogenhq.dev/halogen/schema"
 )
 
@@ -24,7 +25,7 @@ type wording struct {
 
 // ErrorNotification words the toast of a request that fails with status,
 // in place of Halogen's own, as Filament's registerErrorNotification does,
-// with words or with a catalog's labels:
+// in the request's language:
 //
 //	panel.ErrorNotification(http.StatusRequestEntityTooLarge, "Too large to save", "Attach files under 16 MB.")
 //
@@ -70,10 +71,13 @@ func (n errorNotifications) worded(ctx context.Context) map[string]schema.ErrorN
 
 // A server's error is reported, and its toast tells its message only under APP_DEBUG.
 func (p *panel) failure(r *web.Request, err error) *web.Response {
-	if p.errorNotifications.disabled {
+	status := web.StatusOf(err)
+	// The account scope sends a refusal with a destination to the confirm page.
+	scope := accountsession.From(r)
+	confirms := status == http.StatusLocked && scope != nil && scope.Destination != ""
+	if p.errorNotifications.disabled || confirms {
 		return web.Fail(err)
 	}
-	status := web.StatusOf(err)
 	if status == http.StatusForbidden {
 		noteDenial(r)
 	}
@@ -89,6 +93,7 @@ func (p *panel) failure(r *web.Request, err error) *web.Response {
 		if config.From(r).App.Debug {
 			toast.Body(err.Error())
 		}
+		toast.toast.RequestID = new(r.ID())
 	default:
 		toast = NewNotification(web.PublicMessage(r, err))
 	}

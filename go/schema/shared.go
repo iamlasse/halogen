@@ -109,6 +109,15 @@ const (
 	DensityCompact Density = "compact"
 )
 
+// EnvironmentIndicator is the mark of the environment that the application runs in, which tells its
+// pages from another's.
+type EnvironmentIndicator struct {
+	// Color is the color of the badge and of the line along the top of the window.
+	Color Color `json:"color"`
+	// Label is the environment's name, such as `Staging`.
+	Label string `json:"label"`
+}
+
 // ErrorNotification is the wording of the toast of a failed request.
 type ErrorNotification struct {
 	// Body is the text under the heading.
@@ -130,7 +139,7 @@ type GlobalSearch struct {
 // Impersonation is another user's acting as the logged-in user, which every page's banner shows
 // with a way to stop.
 type Impersonation struct {
-	// StopURL is where "Stop impersonating" sends its `DELETE`.
+	// StopURL is where "Return to your account" sends its `DELETE`.
 	StopURL string `json:"stopUrl"`
 }
 
@@ -184,6 +193,9 @@ type NavigationItem struct {
 	Children []NavigationItem `json:"children,omitzero"`
 	// Icon is the icon before the link's text.
 	Icon Icon `json:"icon,omitzero"`
+	// IsCluster is whether the link is a cluster's, which opens the first of its members that the user
+	// may open.
+	IsCluster *bool `json:"isCluster,omitzero"`
 	// Label is the link's text.
 	Label string `json:"label"`
 	// Live refreshes the badge as records change.
@@ -252,11 +264,12 @@ type Panel struct {
 	// header shows the prop `unreadDatabaseNotificationsCount` and opens the drawer, which asks for
 	// the optional infinite scroll prop `databaseNotifications`.
 	DatabaseNotifications *DatabaseNotifications `json:"databaseNotifications,omitzero"`
-	// DefaultThemeMode is the theme of a user who hasn't chosen one, the system's unless set.
-	DefaultThemeMode ThemeMode `json:"defaultThemeMode,omitzero"`
 	// Density is how much room the controls, rows and sections take: `comfortable` unless the panel
 	// sets `compact`.
 	Density Density `json:"density"`
+	// Environment is the environment that the application runs in, when the panel marks it: the
+	// renderer draws its label as a badge and its color along the top of the window, on every page.
+	Environment *EnvironmentIndicator `json:"environment,omitzero"`
 	// ErrorNotifications is the panel's own wording of the toast of a request that failed outside a
 	// page, by status, such as a save that the server refused with a `413` before the panel saw it.
 	// The renderer words the statuses this leaves out.
@@ -271,6 +284,13 @@ type Panel struct {
 	// HasNavigationBadges is whether an item has a badge, which the page then asks for as the optional
 	// prop `navigationBadges`.
 	HasNavigationBadges *bool `json:"hasNavigationBadges,omitzero"`
+	// HasSavedViews is whether the panel keeps views of its lists, which the command palette then asks
+	// `GET {panel}/saved-views` for as it opens. Absent for a guest.
+	HasSavedViews *bool `json:"hasSavedViews,omitzero"`
+	// HomeLabel is what the sidebar, the command palette and a link back to the home dashboard call
+	// it, when it has a `title` or a `navigation_label` of its own. Absent for a guest, and for a
+	// dashboard named by the catalog's `pages.dashboard.title`.
+	HomeLabel *string `json:"homeLabel,omitzero"`
 	// HomeURL is where the logo leads, and the panel's own path then sends the user, when it isn't the
 	// panel's path: a panel without a home dashboard has no Dashboard item then. `null`, in a panel
 	// that sets one, when the user has none.
@@ -279,6 +299,9 @@ type Panel struct {
 	IconNodes IconNodes `json:"iconNodes,omitzero"`
 	// Icons is the icons that replace the panel's own, by the place they show in.
 	Icons map[IconAlias]Icon `json:"icons,omitzero"`
+	// IdleTimeout is after how many seconds without an activity the panel logs a member out. The
+	// renderer warns them a minute before. Absent on a panel without a limit.
+	IdleTimeout *int64 `json:"idleTimeout,omitzero"`
 	// Locale is the BCP 47 tag of the locale whose messages the page shows, such as `en` or `pt-BR`.
 	Locale string `json:"locale"`
 	// Locales is the BCP 47 tags of the locales that the user menu's language switcher offers, in the
@@ -297,6 +320,10 @@ type Panel struct {
 	Navigation []NavigationGroup `json:"navigation,omitzero"`
 	// NotificationsPosition is where the toasts show, the bottom end of the page unless set.
 	NotificationsPosition NotificationsPosition `json:"notificationsPosition,omitzero"`
+	// PasswordConfirmationURL is where a member confirms it's them, which the dialog over an action
+	// that requires it asks. The panel's own URL, since Path may be the current tenant's. Left out on
+	// a page of a host that doesn't answer it, whose runs lead to the confirm page.
+	PasswordConfirmationURL *string `json:"passwordConfirmationUrl,omitzero"`
 	// Path is the URL path that the page's panel routes answer under, which the renderer builds the
 	// URLs of the resources, the uploads and the user's menu on: the panel's, such as `/admin`, or in
 	// a panel with tenants, the current tenant's, such as `/admin/forge`.
@@ -304,6 +331,10 @@ type Panel struct {
 	// RenderHooks is the components of the asset modules that render in the layout's [RenderHook]s, in
 	// order.
 	RenderHooks []RenderHookComponent `json:"renderHooks,omitzero"`
+	// ReportsActivity is whether the renderer tells the server that the member is active, with
+	// `POST {path}/idle` at most once a minute: a panel of the application has an `idleTimeout`, this
+	// one or another that the same login opens.
+	ReportsActivity *bool `json:"reportsActivity,omitzero"`
 	// Sidebar is how the sidebar collapses, and whether it is collapsed.
 	Sidebar Sidebar `json:"sidebar"`
 	// SimplePageMaxContentWidth is how wide the login pages' content is at most, or the renderer's
@@ -322,8 +353,6 @@ type Panel struct {
 	// TopNavigation is whether the navigation shows in the topbar, each group as a menu of its items,
 	// rather than in the sidebar, which then opens over the page only below its breakpoint.
 	TopNavigation *bool `json:"topNavigation,omitzero"`
-	// UnsavedChangesAlerts is whether leaving a form with unsaved changes asks first.
-	UnsavedChangesAlerts *bool `json:"unsavedChangesAlerts,omitzero"`
 	// UserMenu is the user menu of a logged-in member, or none when the panel has none.
 	UserMenu *UserMenu `json:"userMenu,omitzero"`
 	// WithoutBreadcrumbs is whether the pages leave out their breadcrumbs.
@@ -343,6 +372,8 @@ type Panel struct {
 	// WithoutTopbar is whether the pages leave out the topbar, whose breadcrumbs then head the page's
 	// content.
 	WithoutTopbar *bool `json:"withoutTopbar,omitzero"`
+	// WithoutUnsavedChangesAlerts is whether leaving a form with unsaved changes asks nothing first.
+	WithoutUnsavedChangesAlerts *bool `json:"withoutUnsavedChangesAlerts,omitzero"`
 }
 
 // PanelTenant is the current tenant of a panel with tenants, such as the publication whose posts
@@ -373,27 +404,29 @@ type PanelUser struct {
 	Name string `json:"name"`
 }
 
-// QueuedRun is a run of a queued action or an import that the user started, as the pages show its
-// progress.
+// QueuedRun is a queued action, an import or an export that the user started, as every page follows
+// it until it ends.
 type QueuedRun struct {
-	// CancelURL is the URL that cancels it, with a `DELETE`.
-	CancelURL string `json:"cancelUrl"`
-	// ID is the run's batch, or the import's ID.
+	// CancelURL is the URL that cancels it, with a `DELETE`. Absent once it ended or was cancelled, and
+	// for an export.
+	CancelURL *string `json:"cancelUrl,omitzero"`
+	// ID is the run's ID, the same from its start to its end.
 	ID string `json:"id"`
-	// IsCancelled is whether the user cancelled it, or an import's run failed.
+	// IsCancelled is whether the user cancelled it. The job that runs still finishes before the run
+	// ends.
 	IsCancelled bool `json:"isCancelled"`
-	// IsFinished is whether every job of the run has run.
-	IsFinished bool `json:"isFinished"`
-	// Label is the action's label, such as "Unsubscribe", or the import's, such as "Import Subscribers".
+	// Label is the action's label, such as "Unsubscribe", or the transfer's, such as "Import
+	// Subscribers".
 	Label string `json:"label"`
-	// Progress is how much of it has run, from 0 to 100.
-	Progress int `json:"progress"`
+	// Notification is how it went, as the user's database notification says it. Absent while the run
+	// goes on.
+	Notification *Notification `json:"notification,omitzero"`
+	// Progress is how much of it has run, from 0 to 100. Absent where it has no parts to count, such as
+	// an action on no record.
+	Progress *int `json:"progress,omitzero"`
 	// Records is how many records or rows it runs on: 0 for an action on no
 	// record, whose title is its label alone.
 	Records int64 `json:"records"`
-	// RetryURL is the URL that resumes an import whose run failed, with a `POST`, while its files are
-	// kept. Absent for any other run.
-	RetryURL *string `json:"retryUrl,omitzero"`
 }
 
 // RenderHook is a place in the panel's layout where a component of an asset module renders, as
@@ -510,6 +543,18 @@ const (
 	RenderHookTenantMenuItemsAfter RenderHook = "tenantMenuItemsAfter"
 )
 
+// IsAboveContent reports whether every page that has the place shows it above
+// its content, so that the props which each visit computes for it come with
+// the page.
+func (h RenderHook) IsAboveContent() bool {
+	switch h {
+	case RenderHookContentBefore, RenderHookPageHeaderHeadingBefore, RenderHookPageHeaderHeadingAfter, RenderHookFormStart:
+		return true
+	}
+
+	return false
+}
+
 // RenderHookComponent is a component that a [RenderHook] renders, by the name its asset module
 // registers it under, and the pages it renders on.
 type RenderHookComponent struct {
@@ -522,9 +567,11 @@ type RenderHookComponent struct {
 	// Props is what the component receives as `props`: `null` for a component whose props each visit
 	// computes, which `propsKey` names.
 	Props jsontext.Value `json:"props"`
-	// PropsKey is the key of the component's props in the optional shared prop `renderHookProps`,
-	// which the page asks for once the component shows, when each visit computes them for the user
-	// on the page.
+	// PropsKey is the key of the component's props when each visit computes them for the user on the
+	// page: in the shared prop `pageHookProps` for a hook above the page's content, which are
+	// `contentBefore`, `pageHeaderHeadingBefore`, `pageHeaderHeadingAfter` and `formStart`, and in
+	// the optional shared prop `renderHookProps` for any other, which the page asks for once the
+	// component shows.
 	PropsKey *string `json:"propsKey,omitzero"`
 	// Resources is the slugs of the resources on whose pages it renders, or every page's when empty.
 	Resources []string `json:"resources,omitzero"`
@@ -560,15 +607,18 @@ type SharedProps struct {
 	// NavigationBadges is the badges of the sidebar's items, by URL, once they load after the page:
 	// only a panel with badges has them.
 	NavigationBadges Nullable[map[string]NavigationBadge] `json:"navigationBadges,omitzero"`
+	// PageHookProps is the props of the render hooks' components above the page's content that each
+	// visit computes for the user on the page, with its resource and its record, by their `propsKey`.
+	// A component scoped to resources or pages has props on those alone.
+	PageHookProps map[string]jsontext.Value `json:"pageHookProps,omitzero"`
 	// Panel is the panel, with the sidebar and the user menu of a member.
 	Panel Panel `json:"panel"`
-	// QueuedRuns is the user's runs of queued actions that go on, with their progress, and those that
-	// finished since the last visit, once: only a user who ran one has them.
+	// QueuedRuns is the queued actions, imports and exports that the user started in this panel and
+	// tenant and that go on, and those that ended within the last minute.
 	QueuedRuns Nullable[[]QueuedRun] `json:"queuedRuns,omitzero"`
-	// RenderHookProps is the props of the render hooks' components that each visit computes for the
-	// user on the page, with its resource and its record, by their `propsKey`, once a page that shows
-	// one of them asks for them. A component scoped to resources has props on those resources' pages
-	// alone.
+	// RenderHookProps is the props of the other render hooks' components that each visit computes for
+	// the user on the page, by their `propsKey`, once a page that shows one of them asks for them. A
+	// component scoped to resources has props on those resources' pages alone.
 	RenderHookProps Nullable[map[string]jsontext.Value] `json:"renderHookProps,omitzero"`
 	// Tenants is the user's other tenants, once the tenant menu asks for them as it opens, so that a
 	// visit never reads the user's memberships: only a panel with a tenant switcher has them.

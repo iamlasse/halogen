@@ -1,9 +1,8 @@
 use serde_json::Value;
 
-use super::filters::custom::FilterInput;
 use super::sort::DefaultLevel;
 use super::tab::TabSpec;
-use super::{DEFAULT_FILTERS_COLUMNS, TableSpec};
+use super::{DEFAULT_FILTERS_COLUMNS, PaginationMode, TableSpec};
 use crate::i18n::Label;
 use crate::resource::PageHeaders;
 use crate::schema;
@@ -50,11 +49,9 @@ impl TableSpec {
                 }),
                 selectable: self.selectable,
                 without_query_persistence: self.without_query_persistence,
-                lazy_loaded: self.lazy_loaded,
+                lazy_loaded: self.lazy_loaded && self.pagination_mode() != PaginationMode::Infinite,
                 without_saved_views: self.without_saved_views,
                 density: self.density,
-                column_manager_layout: self.column_manager_layout,
-                column_manager_columns: self.column_manager_columns,
                 record_actions_position: self.record_actions_position,
                 tabs: self.tabs.iter().map(TabSpec::to_schema).collect(),
                 filters_layout: layout,
@@ -70,7 +67,7 @@ impl TableSpec {
                     },
                 )),
                 filters_form_max_height: self.filters_form.max_height.clone(),
-                filters_form_schema: self.filters_form.parts.clone(),
+                filters_form_schema: self.filters_form.parts.iter().map(|part| part.to_schema()).collect(),
                 empty_state_heading: self.empty_state.heading.as_ref().map(Label::text),
                 empty_state_description: self.empty_state.description.as_ref().map(Label::text),
                 empty_state_icon: self.empty_state.icon,
@@ -88,23 +85,17 @@ impl TableSpec {
                 column_groups: self
                     .column_groups
                     .iter()
-                    .map(|group| schema::ColumnGroup {
-                        columns: group
-                            .columns
-                            .iter()
-                            .filter(|name| self.is_shown(name))
-                            .cloned()
-                            .collect(),
-                        ..group.clone()
-                    })
+                    .map(|group| group.to_schema(&|name| self.is_shown(name)))
                     .filter(|group| !group.columns.is_empty())
                     .collect(),
                 read_only: self.is_read_only(),
+                board: self.board_schema(),
+                calendar: self.calendar_schema(),
                 reorderable: self.is_reorderable() && !self.is_read_only(),
+                tree: self.tree_schema(),
                 empty_state_actions: self.empty_state.actions.iter().map(|&name| name.to_owned()).collect(),
                 empty_state_component: self.empty_state.component.clone(),
                 record_click: self.record_click,
-                open_record_url_in_new_tab: self.open_record_url_in_new_tab,
                 expansion: self.expansion.as_ref().map(|infolist| match &self.expansion_access {
                     Some(access) => infolist.to_schema_for(access),
                     None => infolist.to_schema(),
@@ -125,10 +116,10 @@ impl TableSpec {
 
     /// What the table asks of its list that it can't have, which `owner`'s boot check refuses: pages
     /// that it can't have, as a page larger than a selection, two tabs of one name, a filter or a
-    /// named sort without its `query_with`, a count limit on a table that doesn't count, a search
-    /// mode that the table's `search_with` or paging leaves unused, a polling toggle on a table that
-    /// doesn't poll, an order kept across pages or groups, a filter's form that its check refuses,
-    /// and an entry of the row expansion that can't show.
+    /// named sort without its `order_with`, a search mode that the table's `search_with` or paging
+    /// leaves unused, an order kept across pages or groups, a tree beside pages, tabs, groups, cards or an
+    /// expansion, a filter's form that its check refuses,
+    /// and an entry of the row expansion that can't show there.
     pub fn list_problems(&self, owner: &str) -> Vec<String> {
         let mut problems = self.pagination_problems(owner);
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -136,11 +127,19 @@ impl TableSpec {
                 problems.push(format!("{owner}'s table has two tabs named `{}`: keep one", tab.name()));
             }
         }
+        for (index, column) in self.columns.iter().enumerate() {
+            let name = column.column().name();
+            if self.columns[..index].iter().any(|other| other.column().name() == name) {
+                problems.push(format!("{owner}'s table has two columns named `{name}`: keep one"));
+            }
+        }
         problems.extend(self.closure_problems(owner));
         problems.extend(self.filters.iter().flat_map(|filter| filter.problems(owner)));
-        problems.extend(self.count_problems(owner));
         problems.extend(self.search_problems(owner));
         problems.extend(self.reorder_problems(owner));
+        problems.extend(self.tree_problems(owner));
+        problems.extend(self.board_problems(owner));
+        problems.extend(self.calendar_problems(owner));
         for column in self.columns.iter().map(|column| column.column()) {
             if column.searches_locale_map() {
                 problems.push(format!(
@@ -150,18 +149,27 @@ impl TableSpec {
                 ));
             }
         }
-        if self.poll_toggle && self.poll.is_none() {
-            problems.push(format!(
-                "{owner}'s `polling_toggle()` toggles nothing: add `poll(..)` to the table"
-            ));
+        for column in self.columns.iter().map(|column| column.column()) {
+            if column.opens_images() && column.storage().is_none() {
+                problems.push(format!(
+                    "{owner}'s `{}` column opens its images' files, which it reads from no disk: add `disk(..)`",
+                    column.name()
+                ));
+            }
         }
         for filter in &self.filters {
-            if let Some(error) = filter.input().and_then(FilterInput::form_problem) {
-                problems.push(format!("{owner}'s `{}` filter: {error}", filter.filter().name()));
+            if let Some(input) = filter.input() {
+                problems.extend(input.form_problems(&format!("{owner}'s `{}` filter", filter.filter().name())));
             }
         }
         let expansion = self.expansion.iter().flat_map(|expansion| expansion.problems());
         problems.extend(expansion.map(|problem| format!("{owner}'s row expansion: {problem}")));
+        let place = format!("{owner}'s row expansion");
+        problems.extend(
+            self.expansion
+                .iter()
+                .flat_map(|expansion| expansion.page_problems(&place)),
+        );
         problems
     }
 

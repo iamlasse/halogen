@@ -1,9 +1,16 @@
+use laravel::view::Html;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::sanitize::{DEFAULT_RULES, attachment_ids, sanitize};
+use super::sanitize::{DEFAULT_RULES, attachment_ids, detach, sanitize, text_of};
 use super::*;
+use crate::action::Input;
+use crate::form::Form;
 use crate::form::FormComponentSpec;
+use crate::i18n::Label;
+use crate::i18n::tests::localized as application;
 use crate::model_column::fixtures::Post;
+use crate::rich_content::CustomBlock;
 use crate::rich_content::tests::Quote;
 
 fn schema<V: 'static>(field: RichEditor<Post, V>) -> Value {
@@ -208,6 +215,29 @@ fn a_json_document_is_reset_when_it_is_empty_too_deep_or_not_a_document() {
         sanitize(ContentFormat::Json, &DEFAULT_RULES, true, document),
         Value::Null,
         "the text is too deep"
+    );
+}
+
+#[test]
+fn a_detached_text_keeps_the_images_that_hold_no_file() {
+    let mut html =
+        json!(r#"<p>a<img src="https://cdn.test/a.png" data-id="posts/a.png"></p><img src="https://cdn.test/x.png">"#);
+    detach(ContentFormat::Html, &DEFAULT_RULES, &mut html);
+    assert_eq!(html, r#"<p>a</p><img src="https://cdn.test/x.png">"#);
+    let mut document = json!({ "type": "doc", "content": [
+        { "type": "paragraph", "content": [
+            { "type": "text", "text": "a" },
+            { "type": "image", "attrs": { "id": "posts/a.png" } },
+        ] },
+        { "type": "image", "attrs": { "src": "https://cdn.test/x.png" } },
+    ] });
+    detach(ContentFormat::Json, &DEFAULT_RULES, &mut document);
+    assert_eq!(
+        document["content"],
+        json!([
+            { "type": "paragraph", "content": [{ "type": "text", "text": "a" }] },
+            { "type": "image", "attrs": { "src": "https://cdn.test/x.png" } },
+        ])
     );
 }
 
@@ -528,4 +558,55 @@ fn an_editor_describes_its_blocks_mentions_and_merge_tags() {
         json!([{ "name": "first_name", "label": "First name" }])
     );
     assert!(schema(RichEditor::new(Post::BODY)).get("mentions").is_none());
+}
+
+#[derive(Serialize, Deserialize)]
+struct Agenda {
+    day: String,
+}
+
+impl Input for Agenda {}
+
+impl CustomBlock for Agenda {
+    const ID: &'static str = "agenda";
+
+    fn label() -> Label {
+        "Calendar".into()
+    }
+
+    async fn form(form: Form<Self>) -> laravel::Result<Form<Self>> {
+        Ok(form)
+    }
+
+    async fn render(&self) -> laravel::Result<Html> {
+        Ok(Html::raw(escape(&self.day)))
+    }
+}
+
+#[test]
+fn the_words_of_html_have_a_line_for_each_block_and_no_address() {
+    let html = concat!(
+        r#"<h2>Night train</h2><p>Ask <a href="https://desk.example.com/x">the desk</a> &amp; wait.<br>Then go.</p>"#,
+        r#"<ul><li><p>One</p></li></ul><img src="https://x.example.com/a.png">"#,
+    );
+    assert_eq!(text_of(html), "Night train\nAsk the desk & wait.\nThen go.\nOne");
+    assert_eq!(text_of("&lt;b&gt; is bold"), "<b> is bold");
+}
+
+#[laravel::test(app = application)]
+fn a_custom_blocks_label_reads_in_the_requests_locale(_app: laravel::Application) {
+    let editor = || {
+        RichEditor::new(Post::BODY)
+            .custom_block::<Agenda>()
+            .custom_block::<Quote>()
+    };
+    assert_eq!(
+        schema(editor())["customBlocks"],
+        json!([{ "id": "agenda", "label": "Calendar" }, { "id": "quote", "label": "Quote" }])
+    );
+    crate::i18n::set_locale("vi");
+    assert_eq!(
+        schema(editor())["customBlocks"],
+        json!([{ "id": "agenda", "label": "Lịch" }, { "id": "quote", "label": "Quote" }])
+    );
 }

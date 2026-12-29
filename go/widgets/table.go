@@ -10,7 +10,6 @@ import (
 	"go.laravel.com/model"
 
 	"halogenhq.dev/halogen/internal/bind"
-	"halogenhq.dev/halogen/internal/rows"
 	"halogenhq.dev/halogen/schema"
 	"halogenhq.dev/halogen/table"
 )
@@ -43,29 +42,25 @@ func NewTableWidget[M any]() *TableWidget[M] {
 }
 
 // Columns shows only the columns of the fields that columns returns,
-// pointers to fields of its probe, in that order. A column that the
-// resource's table doesn't show the user stays hidden.
+// pointers to fields of its probe, in that order. One that the list hides
+// until the user shows it is shown, and one that the user may not see isn't.
 func (t *TableWidget[M]) Columns(columns func(p *M) []any) *TableWidget[M] {
-	probe, m := bind.NewProbe[M]()
-	t.defaults.Columns = []string{}
-	for _, field := range columns(m) {
-		resolved, err := probe.Resolve(field)
-		if err != nil {
-			t.problems = append(t.problems, fmt.Errorf("its columns: %w", err))
-			continue
-		}
-		t.defaults.Columns = append(t.defaults.Columns, resolved.Column)
+	names, err := bind.ColumnsBy(columns)
+	if err != nil {
+		t.problems = append(t.problems, fmt.Errorf("its columns: %w", err))
 	}
+	t.defaults.Columns = append([]string{}, names...)
 
 	return t
 }
 
-// QueryFunc narrows the records to those that narrow keeps of the
-// resource's records for the user, such as the pending comments alone. The
-// table's search, filters and sort apply within them. The function reads
-// what it needs of the widget's Context through its closure.
-func (t *TableWidget[M]) QueryFunc(narrow func(query *model.Builder[M]) *model.Builder[M]) *TableWidget[M] {
-	t.defaults.Narrow = func(query rows.Rows) rows.Rows { return query.Scope(rows.Narrowed(narrow)) }
+// Scope keeps the widget to the records that scope keeps of the resource's
+// for the user, such as the pending comments alone. The table's search,
+// filters and sort apply within them. The function reads what it needs of
+// the widget's Context through its closure.
+func (t *TableWidget[M]) Scope(scope func(query *model.Builder[M]) *model.Builder[M]) *TableWidget[M] {
+	t.defaults.Scope = bind.ScopeOf(scope)
+	t.problems = append(t.problems, bind.Narrowed{Scope: t.defaults.Scope}.Problem("its"))
 
 	return t
 }
@@ -85,9 +80,8 @@ func (t *TableWidget[M]) DefaultSort[V any](field func(p *M) *V, direction table
 }
 
 // PerPage shows perPage records a page rather than the table's default
-// size. It must be one of the page sizes that the resource's table offers,
-// which its Paginated sets: a size that it doesn't offer fails the widget's
-// data, rather than show the default size unnoticed.
+// size. The size joins those that the table offers. One over the table's
+// MaxSelectableRecords fails the widget's data.
 func (t *TableWidget[M]) PerPage(perPage int) *TableWidget[M] {
 	t.defaults.PerPage = perPage
 
@@ -111,6 +105,14 @@ func (t *TableWidget[M]) Limit(limit int) *TableWidget[M] {
 	}
 	t.defaults.Limit = limit
 	t.defaults.WithoutPagination = true
+
+	return t
+}
+
+// WithoutSearch leaves out the table's search input and those of its
+// columns, and ignores a search in the query string.
+func (t *TableWidget[M]) WithoutSearch() *TableWidget[M] {
+	t.defaults.WithoutSearch = true
 
 	return t
 }

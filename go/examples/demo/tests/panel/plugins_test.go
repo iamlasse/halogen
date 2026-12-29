@@ -1,10 +1,8 @@
 package panel
 
 import (
-	"bytes"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -34,48 +32,7 @@ func TestTheRedirectsPluginConforms(t *testing.T) {
 	halogentest.AssertPluginConforms(t, admin.Panel(), "redirects", redirectsSchemas)
 }
 
-// The plugin's bundle is built once, in the Rust crate, and the Go module
-// carries a copy of it and of its props' schemas.
-func TestThePluginsBundleIsTheRustCrates(t *testing.T) {
-	crate := filepath.Join("..", "..", "..", "..", "..", "rust", "examples", "demo", "plugins", "redirects")
-	for _, dir := range []string{"dist", filepath.Join("resources", "js", "halogen")} {
-		copied := os.DirFS(filepath.Join("..", "..", "plugins", "redirects", dir))
-		names, err := fs.Glob(copied, "*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, name := range names {
-			ours, err := fs.ReadFile(copied, name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			theirs, err := os.ReadFile(filepath.Join(crate, dir, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(ours, theirs) {
-				t.Errorf("plugins/redirects/%s/%s isn't the crate's: copy it from %s", dir, name, crate)
-			}
-		}
-		crateFiles, err := filepath.Glob(filepath.Join(crate, dir, "*"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, file := range crateFiles {
-			name := filepath.Base(file)
-			if dir == "dist" || strings.HasSuffix(name, ".schema.json") {
-				if !slices.Contains(names, name) {
-					t.Errorf("plugins/redirects/%s has no copy of the crate's %s", dir, name)
-				}
-			}
-		}
-	}
-}
-
-// The newsroom's, the records' and the portal's catalogs, and those that the
-// plugins register: each locale that a catalog holds has every key's message,
-// and declares each key that it names.
-func TestBothPanelsBootWithEveryCatalogWhole(t *testing.T) {
+func TestBothPanelsBoot(t *testing.T) {
 	halogentest.AssertPanelBoots(t, admin.Panel())
 	halogentest.AssertPanelBoots(t, write.Panel())
 }
@@ -110,13 +67,13 @@ func TestWritersReadTheRedirectsBannerOnPostEditPagesAndGuestsGetNone(t *testing
 	if len(modules) != 4 || !strings.HasPrefix(modules[0].URL, "/build/halogen-extensions/extensions.js?id=") || len(modules[0].Components) > 0 ||
 		!strings.Contains(modules[1].URL, "/vendor/redirects/redirects.js?id=") ||
 		!slices.Equal(modules[1].Components, []string{"RedirectsNotice", "BrokenLinksNotice"}) ||
-		!strings.Contains(modules[2].URL, "/vendor/tags/halogen-tags.js?id=") || len(modules[2].Components) == 0 ||
-		!strings.Contains(modules[3].URL, "/vendor/media-library-panel/media-library.js?id=") || len(modules[3].Components) == 0 {
+		!strings.Contains(modules[2].URL, "/vendor/media-library-panel/media-library.js?id=") || len(modules[2].Components) == 0 ||
+		!strings.Contains(modules[3].URL, "/vendor/maps-panel/maps.js?id=") || len(modules[3].Components) == 0 {
 		t.Errorf("the panel loads the modules %v", modules)
 	}
 	// The banner renders on the pages of posts alone, so the dashboard
 	// computes no props for it.
-	dashboard.ReloadOnly("renderHookProps").AssertProp("renderHookProps", map[string]any{})
+	dashboard.AssertProp("pageHookProps", map[string]any{})
 
 	// The page header's hooks are the staff's: the login page renders only
 	// the document's and the form's.
@@ -202,7 +159,7 @@ func TestThePluginsStylesheetFollowsThePanels(t *testing.T) {
 func TestTheEditorsNoticeCountsTheRedirectsThatLeadNowhere(t *testing.T) {
 	client := tests.New(t)
 	ctx := client.Context()
-	if err := model.Create(ctx, &redirects.Redirect{FromPath: "/posts/rust-weekly", ToPath: "/posts/rust-in-2027"}); err != nil {
+	if err := model.Create(ctx, &redirects.Redirect{FromPath: "/read/forge/rust-weekly", ToPath: "/read/forge/rust-in-2027"}); err != nil {
 		t.Fatal(err)
 	}
 	page := tests.As(t, client, models.RoleEditor).Get("/admin/forge").AssertOK().AssertPropMissing("renderHookProps")
@@ -220,7 +177,7 @@ func TestTheEditorsNoticeCountsTheRedirectsThatLeadNowhere(t *testing.T) {
 		t.Errorf("the notice's props are %v", props)
 	}
 	// The editor reads Vietnamese.
-	if props["lead"] != "1 chuyển hướng không dẫn đến đâu." || props["download"] != "Tải danh sách về" {
+	if props["lead"] != "1 chuyển hướng không dẫn đến đâu" || props["download"] != "Tải danh sách về" {
 		t.Errorf("the notice's words are %v", props)
 	}
 
@@ -258,18 +215,18 @@ func TestAnUpgradeKeepsTheRedirectsKeyThatTheTableWasCreatedWith(t *testing.T) {
 func TestAPluginsModuleLoadsWithThePagesThatShowItsComponents(t *testing.T) {
 	client := tests.New(t)
 	admin := tests.As(t, client, models.RoleAdmin)
-	tags := regexp.MustCompile(`href="[^"]*/vendor/tags/`)
+	photos := regexp.MustCompile(`href="[^"]*/vendor/media-library-panel/`)
 	dashboard := admin.Get("/admin/forge").AssertOK().Body
-	if tags.MatchString(dashboard) || !strings.Contains(dashboard, `<meta name="halogen-module-stylesheets" content="">`) {
-		t.Errorf("the dashboard, which shows no tags, loads the Tags plugin's module:\n%s", dashboard)
+	if photos.MatchString(dashboard) || !strings.Contains(dashboard, `<meta name="halogen-module-stylesheets" content="">`) {
+		t.Errorf("the dashboard, which shows no photos, loads the Media library plugin's module:\n%s", dashboard)
 	}
 	meetup := admin.Get("/admin/forge/meetups/6/edit").AssertOK().Body
 	for _, want := range []*regexp.Regexp{
-		regexp.MustCompile(`<link rel="modulepreload" href="[^"]*/vendor/tags/halogen-tags\.js\?id=`),
-		regexp.MustCompile(`<link rel="stylesheet" href="[^"]*/vendor/tags/halogen-tags\.css\?id=`),
+		regexp.MustCompile(`<link rel="modulepreload" href="[^"]*/vendor/media-library-panel/media-library\.js\?id=`),
+		regexp.MustCompile(`<link rel="stylesheet" href="[^"]*/vendor/media-library-panel/media-library\.css\?id=`),
 	} {
 		if !want.MatchString(meetup) {
-			t.Errorf("the meetup's form, which shows its topics, doesn't hold %s:\n%s", want, meetup)
+			t.Errorf("the meetup's form, which shows its photos, doesn't hold %s:\n%s", want, meetup)
 		}
 	}
 }

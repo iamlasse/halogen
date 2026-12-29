@@ -5,7 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::resource::{BoxAbility, BoxFuture};
+use crate::Resource;
+use crate::resource::{BoxAbility, BoxFuture, bound_slug};
 use crate::schema;
 pub use crate::schema::RenderHook;
 
@@ -27,6 +28,12 @@ pub use crate::schema::RenderHook;
 ///
 /// panel.render_hook::<RedirectsNotice>(RenderHook::SidebarNavEnd, RedirectsNoticeProps { status: 301 })
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't the component of a render hook",
+    label = "no `impl halogen::HookComponent` for this type",
+    note = "implement `halogen::HookComponent` for `{Self}` with the `COMPONENT` that your asset module registers and \
+            its `Props`"
+)]
 pub trait HookComponent: 'static {
     /// The name that the asset module registers the component under.
     const COMPONENT: &'static str;
@@ -63,7 +70,8 @@ impl HookPage {
         }
     }
 
-    /// The slug of the resource whose page it is, such as `posts`.
+    /// The slug of the resource whose page it is, such as `posts`. A nested resource's is its own, such as
+    /// `agenda-items`.
     pub fn resource_slug(&self) -> Option<&str> {
         self.resource.as_deref()
     }
@@ -74,17 +82,51 @@ impl HookPage {
     }
 }
 
-const PAGE: &str = "halogen.render_hook_page";
+// A page whose handler names no component computes the props of the hooks of other pages too. The slug that the page's
+// schema has is a nested resource's path under its parent record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Place {
+    component: Option<String>,
+    slug: Option<String>,
+    page: HookPage,
+}
 
-pub(crate) fn enter(page: HookPage) {
+const PLACE: &str = "halogen.render_hook_place";
+
+/// Enters a page of no resource.
+pub(crate) fn enter(component: impl Into<String>) {
+    enter_place(Place {
+        component: Some(component.into()),
+        ..Place::default()
+    });
+}
+
+/// Enters a page of `resource`, and of its record whose key is `key`.
+pub(crate) fn enter_resource<U>(component: schema::PageComponent, resource: &dyn Resource<U>, key: Option<Value>) {
+    let slug = resource.identity().slug();
+    let own = match resource.identity().parent_model() {
+        Some(_) => slug.rsplit_once('/').map_or(slug, |(_, own)| own),
+        None => slug,
+    };
+    enter_place(Place {
+        component: Some(component.into()),
+        slug: Some(slug.to_owned()),
+        page: HookPage {
+            resource: Some(own.to_owned()),
+            record_key: key,
+        },
+    });
+}
+
+fn enter_place(place: Place) {
     if laravel::context::Context::current().is_some() {
-        laravel::context::add_hidden(PAGE, page);
+        laravel::context::add_hidden(PLACE, place);
     }
 }
 
-fn current_page() -> HookPage {
+fn current_place() -> Place {
     laravel::context::Context::current()
-        .and_then(|_| laravel::context::get_hidden(PAGE))
+        .and_then(|_| laravel::context::get_hidden(PLACE))
         .unwrap_or_default()
 }
 
@@ -164,9 +206,10 @@ impl<U: Send + Sync + 'static, C: HookComponent> HookRegistration<U, C> {
         self
     }
 
-    /// The props that the component receives for the logged-in user on the page it renders on, which
-    /// each visit computes once a page that shows the component asks for them, such as a count of the
-    /// user's records, or the redirects of the post whose edit page it heads:
+    /// The props that the component receives for the logged-in user on the page it renders on, such as
+    /// a count of the user's records, or the redirects of the post whose edit page it heads. In a hook
+    /// [above the page's content](RenderHook::is_above_content), they come with the page, which waits
+    /// for them. In any other, the page asks for them once the component shows:
     ///
     /// ```ignore
     /// .props_with(|_user: User, page: HookPage| async move {
@@ -242,43 +285,63 @@ pub(crate) async fn visible<U: Send + Sync + 'static>(
     Ok(shown)
 }
 
+/// `shown` as the page names its resource, once its handler bound a nested resource's parent record.
+pub(crate) fn on_page(mut shown: Vec<schema::RenderHookComponent>) -> Vec<schema::RenderHookComponent> {
+    for slug in shown.iter_mut().flat_map(|item| &mut item.resources) {
+        *slug = bound_slug(slug);
+    }
+    shown
+}
+
 pub(crate) async fn props<U: Clone + Send + Sync + 'static>(
     hooks: &[RegisteredHook<U>],
     slugs: &BTreeMap<TypeId, String>,
     user: &U,
+    above_content: bool,
 ) -> laravel::Result<BTreeMap<String, Value>> {
-    props_on(hooks, slugs, user, &current_page()).await
+    props_on(hooks, slugs, user, above_content, &current_place()).await
 }
 
 async fn props_on<U: Clone + Send + Sync + 'static>(
     hooks: &[RegisteredHook<U>],
     slugs: &BTreeMap<TypeId, String>,
     user: &U,
-    page: &HookPage,
+    above_content: bool,
+    Place { component, slug, page }: &Place,
 ) -> laravel::Result<BTreeMap<String, Value>> {
     let mut props = BTreeMap::new();
     for hook in hooks {
         let (Some(key), Some(compute)) = (&hook.item.props_key, &hook.props_with) else {
             continue;
         };
-        if renders_on(hook, slugs, page) && is_shown(hook, Some(user)).await? {
+        if hook.item.hook.is_above_content() == above_content
+            && component.as_ref().is_none_or(|component| has_page(hook, component))
+            && renders_on(hook, slugs, slug.as_deref())
+            && is_shown(hook, Some(user)).await?
+        {
             props.insert(key.clone(), compute(user.clone(), page.clone()).await?);
         }
     }
     Ok(props)
 }
 
-fn renders_on<U>(hook: &RegisteredHook<U>, slugs: &BTreeMap<TypeId, String>, page: &HookPage) -> bool {
+fn has_page<U>(hook: &RegisteredHook<U>, component: &str) -> bool {
+    let pages = &hook.item.pages;
+    pages.is_empty() || pages.iter().any(|page| String::from(*page) == component)
+}
+
+fn renders_on<U>(hook: &RegisteredHook<U>, slugs: &BTreeMap<TypeId, String>, slug: Option<&str>) -> bool {
     hook.resources.is_empty()
-        || page.resource_slug().is_some_and(|slug| {
-            hook.resources
-                .iter()
-                .any(|resource| slugs.get(resource).is_some_and(|scoped| scoped == slug))
+        || slug.is_some_and(|slug| {
+            let mut scoped = hook.resources.iter().filter_map(|resource| slugs.get(resource));
+            scoped.any(|scoped| bound_slug(scoped) == slug)
         })
 }
 
-pub(crate) fn has_lazy_props<U>(hooks: &[RegisteredHook<U>]) -> bool {
-    hooks.iter().any(|hook| hook.props_with.is_some())
+pub(crate) fn computes_props<U>(hooks: &[RegisteredHook<U>], above_content: bool) -> bool {
+    hooks
+        .iter()
+        .any(|hook| hook.props_with.is_some() && hook.item.hook.is_above_content() == above_content)
 }
 
 async fn is_shown<U: Send + Sync + 'static>(hook: &RegisteredHook<U>, member: Option<&U>) -> laravel::Result<bool> {
@@ -341,9 +404,12 @@ fn hook_name(hook: RenderHook) -> String {
 
 #[cfg(test)]
 mod tests {
+    use laravel::testing::prelude::*;
     use serde_json::json;
 
     use super::*;
+
+    use crate::ready::ready;
 
     fn hook(hook: RenderHook) -> RegisteredHook<()> {
         RegisteredHook {
@@ -361,14 +427,6 @@ mod tests {
         }
     }
 
-    fn block_on<T>(future: impl Future<Output = T>) -> T {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match std::pin::pin!(future).poll(&mut context) {
-            std::task::Poll::Ready(output) => output,
-            std::task::Poll::Pending => panic!("the future isn't ready"),
-        }
-    }
-
     #[test]
     fn guests_get_only_the_hooks_of_the_document_and_the_guest_pages() {
         let hooks = [
@@ -380,7 +438,7 @@ mod tests {
         ];
         let slugs = BTreeMap::new();
         let hooks_of = |member: Option<&()>| {
-            block_on(visible(&hooks, &slugs, member))
+            ready(visible(&hooks, &slugs, member))
                 .unwrap()
                 .into_iter()
                 .map(|item| item.hook)
@@ -404,7 +462,7 @@ mod tests {
         let mut scoped = hook(RenderHook::PageHeaderHeadingAfter);
         scoped.resources = vec![TypeId::of::<Posts>(), TypeId::of::<Tags>()];
         let slugs = BTreeMap::from([(TypeId::of::<Posts>(), "posts".to_owned())]);
-        let shown = block_on(visible(std::slice::from_ref(&scoped), &slugs, Some(&()))).unwrap();
+        let shown = ready(visible(std::slice::from_ref(&scoped), &slugs, Some(&()))).unwrap();
         assert_eq!(shown[0].resources, ["posts"]);
     }
 
@@ -414,13 +472,34 @@ mod tests {
         lazy.item.props_key = Some("0".into());
         lazy.props_with = Some(Arc::new(|(), _| Box::pin(async { Ok(json!({ "count": 3 })) })));
         let hooks = [lazy, hook(RenderHook::BodyEnd)];
-        assert!(has_lazy_props(&hooks));
+        assert!(computes_props(&hooks, false));
+        assert!(!computes_props(&hooks, true));
         let slugs = BTreeMap::new();
-        assert_eq!(
-            block_on(props_on(&hooks, &slugs, &(), &HookPage::default())).unwrap(),
-            BTreeMap::from([("0".to_owned(), json!({ "count": 3 }))])
-        );
-        assert_eq!(block_on(visible(&hooks, &slugs, None)).unwrap().len(), 1);
+        let props = |above_content| ready(props_on(&hooks, &slugs, &(), above_content, &Place::default())).unwrap();
+        assert_eq!(props(false), BTreeMap::from([("0".to_owned(), json!({ "count": 3 }))]));
+        assert_eq!(props(true), BTreeMap::new());
+        assert_eq!(ready(visible(&hooks, &slugs, None)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_hook_of_other_pages_computes_no_props() {
+        let mut banner = hook(RenderHook::ContentBefore);
+        banner.item.props_key = Some("0".into());
+        banner.item.pages = vec![schema::PageComponent::ResourcesEdit];
+        banner.props_with = Some(Arc::new(|(), _| Box::pin(async { Ok(json!({})) })));
+        let hooks = [banner];
+        let computed = |component: Option<schema::PageComponent>| {
+            let place = Place {
+                component: component.map(String::from),
+                ..Place::default()
+            };
+            ready(props_on(&hooks, &BTreeMap::new(), &(), true, &place))
+                .unwrap()
+                .len()
+        };
+        assert_eq!(computed(Some(schema::PageComponent::ResourcesEdit)), 1);
+        assert_eq!(computed(Some(schema::PageComponent::ResourcesIndex)), 0);
+        assert_eq!(computed(None), 1);
     }
 
     #[test]
@@ -434,13 +513,54 @@ mod tests {
         }));
         let hooks = [banner];
         let slugs = BTreeMap::from([(TypeId::of::<Posts>(), "posts".to_owned())]);
-        let props_on_page = |page: HookPage| block_on(props_on(&hooks, &slugs, &(), &page)).unwrap();
+        let props_on_page = |page: HookPage| {
+            let place = Place {
+                component: None,
+                slug: page.resource_slug().map(str::to_owned),
+                page,
+            };
+            ready(props_on(&hooks, &slugs, &(), true, &place)).unwrap()
+        };
         assert_eq!(
             props_on_page(HookPage::record("posts", json!(42))),
             BTreeMap::from([("0".to_owned(), json!({ "post": 42 }))])
         );
         assert_eq!(props_on_page(HookPage::record("tags", json!(42))), BTreeMap::new());
         assert_eq!(props_on_page(HookPage::default()), BTreeMap::new());
+    }
+
+    fn application() -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create()
+    }
+
+    #[laravel::test(app = application)]
+    async fn a_nested_resource_is_named_by_its_path_under_the_parent_record(_app: Application) {
+        struct AgendaItems;
+        let mut banner = hook(RenderHook::PageHeaderHeadingAfter);
+        banner.item.props_key = Some("0".into());
+        banner.resources = vec![TypeId::of::<AgendaItems>()];
+        banner.props_with = Some(Arc::new(|(), page: HookPage| {
+            Box::pin(async move { Ok(json!({ "of": page.resource_slug() })) })
+        }));
+        let hooks = [banner];
+        let slugs = BTreeMap::from([(TypeId::of::<AgendaItems>(), "agenda-items".to_owned())]);
+        crate::resource::bind_parent("agenda-items", "12", "meetups/12/agenda-items");
+        let place = Place {
+            component: None,
+            slug: Some("meetups/12/agenda-items".into()),
+            page: HookPage::resource("agenda-items"),
+        };
+
+        let shown = on_page(visible(&hooks, &slugs, Some(&())).await.expect("the visible hooks"));
+        assert_eq!(shown[0].resources, ["meetups/12/agenda-items"]);
+        assert_eq!(
+            props_on(&hooks, &slugs, &(), true, &place)
+                .await
+                .expect("the hook's props"),
+            BTreeMap::from([("0".to_owned(), json!({ "of": "agenda-items" }))])
+        );
     }
 
     #[test]

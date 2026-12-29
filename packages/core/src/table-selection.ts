@@ -149,6 +149,10 @@ export function createSelection(initial: SelectionOptions): Selection {
 }
 
 // How many records an action on the selection runs on. `total` is how many the list matches, when its count tells.
+export function isSelecting({ keys, allMatching }: Pick<SelectionSnapshot, 'keys' | 'allMatching'>): boolean {
+    return allMatching || keys.size > 0;
+}
+
 export function selectionCount({ keys, allMatching, except }: SelectionSnapshot, total: number | null): number {
     return allMatching && total !== null ? Math.max(total - except.length, 0) : keys.size;
 }
@@ -186,4 +190,10 @@ export function isOfferedOnPage(
     if (builtin !== 'restore' && builtin !== 'force-delete' && builtin !== 'delete') return true;
     const pages = Object.values(allowed);
     return pages.length === 0 || pages.some((names) => names.includes(name));
+}
+
+// Whether the user typed the count, with or without its separators, such as "1,204" or "1.204" for 1204.
+export function isTypedCount(typed: string, count: number, locale: string): boolean {
+    const digits = typed.replace(/[\s.,'’٬]/gu, '');
+    return digits === String(count) || digits === new Intl.NumberFormat(locale, { useGrouping: false }).format(count);
 }

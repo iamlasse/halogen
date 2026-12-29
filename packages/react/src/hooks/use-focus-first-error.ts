@@ -1,3 +1,4 @@
+import { focusError } from '@halogenhq/core/form-control';
 import { useEffect, useRef, type RefObject } from 'react';
 
 // Moves the focus to the first invalid control, in the order that the page shows them, once a request that checks the
@@ -12,12 +13,7 @@ export function useFocusFirstError(container: RefObject<HTMLElement | null>, pen
         }
         if (!submitting.current) return;
         submitting.current = false;
-        if (!failed) return;
-        // A field marks its control, or with a group such as a radio's, each of its controls, `aria-invalid`. A
-        // hidden or disabled one doesn't take the focus, so the next is tried.
-        for (const control of container.current?.querySelectorAll<HTMLElement>('[aria-invalid="true"]') ?? []) {
-            control.focus();
-            if (document.activeElement === control) return;
-        }
+        // A tab or a section opens with `flushSync`, which React refuses while it runs its effects.
+        if (failed) queueMicrotask(() => container.current && focusError(container.current));
     }, [container, pending, failed]);
 }

@@ -1,8 +1,8 @@
-use halogen::auth::{HasAppAuthentication, HasAppAuthenticationRecovery, HasEmailAuthentication, HasPasskeys};
+use halogen::accounts::{HasAppAuthentication, HasAppAuthenticationRecovery, HasEmailAuthentication, HasPasskeys};
 use halogen::{Action, ActionDefinition, ActionResult, Color, Icon};
 use laravel::auth::Access;
+use laravel::lang;
 
-use crate::admin::resources::StaffResource;
 use crate::models::{User, UserPolicy};
 
 /// Turns every second factor of a colleague off, for someone who lost their phone and their recovery
@@ -11,16 +11,19 @@ use crate::models::{User, UserPolicy};
 #[derive(Action)]
 pub struct ResetMultiFactorAuthentication;
 
-impl Action<StaffResource> for ResetMultiFactorAuthentication {
+impl Action for ResetMultiFactorAuthentication {
+    type Model = User;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<User, ()>) -> ActionDefinition<User, ()> {
         definition
-            .label("Reset multi-factor authentication")
+            .label("Reset two-factor authentication")
+            .past_label("Reset their two-factor authentication")
             .icon(Icon::ShieldOff)
             .color(Color::Danger)
             .requires_confirmation()
-            .modal_description("They set up a new second factor as they next log in.")
+            .modal_description("They set it up again at their next login")
             .visible_with(User::has_multi_factor_authentication)
     }
 
@@ -39,9 +42,9 @@ impl Action<StaffResource> for ResetMultiFactorAuthentication {
                 had
             })
             .await?;
-        Ok(ActionResult::success(format!(
-            "{}'s multi-factor authentication is off.",
-            member.name
+        Ok(ActionResult::success(lang::get!(
+            "Two-factor authentication reset for :name",
+            name = member.name
         )))
     }
 }
