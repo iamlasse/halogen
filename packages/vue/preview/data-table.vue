@@ -22,6 +22,26 @@ if (empty)
             props: { ...empty.scene.props, query: { search: 'nothing matches', searchColumns: {}, filters: {} } },
         },
     });
+
+// A client-side table narrows and sorts the browser's own records: text-column/1's rows, searched to the one whose
+// number matches — no visit asked. (A live search's query moves through `showQuery`, which the harness's `before`
+// refuses, so the walk holds the initial query's narrowing and sorting; the typing shows on a real panel.)
+const base = scenes.find((list) => list.name === 'text-column/1');
+if (base)
+    scenes.push({
+        name: 'text-column/1 as a client-side table, searched',
+        scene: {
+            ...base.scene,
+            resource: {
+                ...base.scene.resource,
+                table: { ...base.scene.resource.table, clientSide: true },
+            },
+            props: {
+                ...base.scene.props,
+                query: { search: '10263', searchColumns: {}, filters: {} },
+            },
+        },
+    });
 </script>
 
 <script setup lang="ts">

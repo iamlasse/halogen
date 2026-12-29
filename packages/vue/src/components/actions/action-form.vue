@@ -167,7 +167,7 @@ const footerControl = (footerAction: ModalProps['action']): VNode => {
             variant: 'outline',
             class: cn('h-control', controlSurface),
             disabled: busy.value || props.loaded.loading,
-            onClick: () => openFooter(footerAction, document.body),
+            onClick: (event: MouseEvent) => openFooter(footerAction, event.currentTarget as HTMLElement),
         },
         content,
     );
@@ -189,7 +189,8 @@ const items = computed<ToolbarItem[]>(() => [
             h(
                 DropdownMenuItem,
                 {
-                    onClick: () => openFooter(footerAction, document.body),
+                    disabled: busy.value || props.loaded.loading || disabledReason(footerAction) !== undefined,
+                    onClick: (event: MouseEvent) => openFooter(footerAction, event.currentTarget as HTMLElement),
                 },
                 () => [h(ActionIconAny, { action: footerAction }), actionLabel(footerAction, t)],
             ),

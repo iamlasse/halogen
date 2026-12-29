@@ -34,6 +34,8 @@ import ListFrame from '@/components/table/list-frame.vue';
 import ListToolbar from '@/components/table/list-toolbar.vue';
 import { SUMMARIES, TAB_COUNTS } from '@/components/table/late-props';
 import { useListTable } from '@/components/table/use-list-table';
+import type { ClientTable } from '@/lib/table-features';
+import { clientTable } from '@/lib/client-table-features';
 import { useRowExpansion } from '@/components/table/use-row-expansion';
 import { useRowTarget } from '@/components/table/use-row-target';
 import { useRowsContext } from '@/components/table/use-rows-context';
@@ -90,6 +92,9 @@ const {
     source,
     // Draws a row's expansion from the row's own data, as the Activity page does, rather than the table's infolist.
     renderExpansion,
+    // A client-side table's features and options: its wrapper hands them in, and a schema that is `clientSide`
+    // takes the browser's own here, as react's ClientDataTable does.
+    client: givenClient,
 } = defineProps<{
     resource: Resource;
     records: Records;
@@ -117,6 +122,7 @@ const {
     // In place of the page's visit, when what opened the table loads it.
     source?: TableSource;
     renderExpansion?: (record: ResourceRecord) => Drawn;
+    client?: ClientTable;
 }>();
 
 type RecordActionStates = Record<string, Record<string, RecordActionState>>;
@@ -139,6 +145,7 @@ const resource = useKept(() => schema);
 const base = computed(() => `${panel.value.path}/${resource.value.slug}`);
 const listBase = computed(() => listUrl(panel.value.path, resource.value));
 const narrow = useIsBelow('sm');
+const client = computed(() => givenClient ?? (resource.value.table.clientSide && !embedded ? clientTable : undefined));
 // A row of every column would scroll sideways on a phone, so there each record is a card, unless the table opts out,
 // and a table with a columns layout lays its records out as cards at every width.
 const cards = computed(
@@ -148,7 +155,7 @@ const cards = computed(
 );
 // A client-side table sorts and searches in the browser, and a list that scrolls infinitely joins its pages.
 const infinite = computed(() => !!resource.value.table.infiniteScroll && !embedded);
-// shortcut: a client-side table (react ClientDataTable, over its features' chunk) draws as a server one meanwhile.
+
 const expansion = useRowExpansion({
     resource: resource.value,
     base: listBase.value,
@@ -227,6 +234,7 @@ const list = useListTable({
     resource: resource.value,
     records: () => records,
     query: () => query,
+    client: client.value,
     groups: () => groups ?? null,
     infinite: infinite.value,
     rules,
