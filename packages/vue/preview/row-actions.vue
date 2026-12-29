@@ -18,6 +18,26 @@ import type { RunOptions } from '@halogenhq/core/action-run';
 import { computed, reactive, watch } from 'vue';
 import RowActionsList from './row-actions-list.vue';
 import { useActionRunner } from '@/lib/use-action-runner';
+import { registerHalogenComponent } from '@halogenhq/core/registry';
+import { defineComponent, h } from 'vue';
+
+// The component that the panel's render hooks name: the fixture's stand-in for a host's own, drawn beside every
+// actions cell of the page as the hooks ask.
+const RowActionsBadge = defineComponent({
+    props: { props: { type: Object, default: () => ({}) } },
+    setup(ownProps) {
+        return () =>
+            h(
+                'span',
+                {
+                    'data-halogen-row-hook': ownProps.props?.when ?? '',
+                    style: 'font-size: 0.75rem; color: var(--muted-foreground); border: 1px dashed var(--border); padding: 0 0.25rem;',
+                },
+                `hook:${ownProps.props?.when ?? ''}`,
+            );
+    },
+});
+registerHalogenComponent('fixture-row-actions-badge', async () => ({ default: RowActionsBadge }));
 
 // The harness's stylesheet holds only the classes the package's sources name, so the fixture's own layout rides in
 // inline styles, as the other fixtures' do.

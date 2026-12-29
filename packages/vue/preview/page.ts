@@ -12,6 +12,21 @@ export const panelPage: { url: string; props: Record<string, unknown>; scrollPro
             catalogUrl: '/admin/lang/en.js',
             formattingLocale: 'en',
             timezone: 'UTC',
+            // The row actions' render hooks, which the fixture's host component draws beside every actions cell.
+            renderHooks: [
+                {
+                    component: 'fixture-row-actions-badge',
+                    hook: 'tableRecordActionsBefore',
+                    pages: ['Preview'],
+                    props: { when: 'before' },
+                },
+                {
+                    component: 'fixture-row-actions-badge',
+                    hook: 'tableRecordActionsAfter',
+                    pages: ['Preview'],
+                    props: { when: 'after' },
+                },
+            ],
             brandName: 'The Forge',
             loginField: 'email',
             loginUrl: '/admin/login',

@@ -36,6 +36,7 @@ import { SUMMARIES, TAB_COUNTS } from '@/components/table/late-props';
 import { useListTable } from '@/components/table/use-list-table';
 import type { ClientTable } from '@/lib/table-features';
 import { clientTable } from '@/lib/client-table-features';
+import { renderHooksAt } from '@halogenhq/core';
 import { useRowExpansion } from '@/components/table/use-row-expansion';
 import { useRowTarget } from '@/components/table/use-row-target';
 import { useRowsContext } from '@/components/table/use-rows-context';
@@ -53,7 +54,7 @@ import { useIsBelow } from '@/lib/use-breakpoint';
 import { useSelection } from '@/lib/use-selection';
 import { useSnapshot } from '@/lib/use-snapshot';
 import { useTranslator } from '@/lib/i18n';
-import { usePanel } from '@/lib/panel-context';
+import { usePanel, usePlace } from '@/lib/panel-context';
 
 // A table on no page, such as a select's or a screen's, whose records a request of its own loads: `visit` asks for
 // what the user changed, in place of a visit that reloads the page's prop.
@@ -139,6 +140,7 @@ provide(
 );
 
 const panel = usePanel();
+const place = usePlace();
 const t = useTranslator();
 // An embedded table's reload brings its schema anew with its records.
 const resource = useKept(() => schema);
@@ -183,9 +185,12 @@ const { layout, setLayout, schemaColumns, shownColumns, linkColumns, title, colu
         narrow,
         expands: expansion.expands,
     });
-// shortcut: the render hooks of each row's actions (tableRecordActionsBefore and After) wait for the page's hooks, so
-// the actions' cell stays out when no row of the page has an action.
-const hasRowHooks = false;
+// The render hooks of each row's actions share the actions' cell, whose column stays out while no row of the page
+// has anything to put in it.
+const hasRowHooks = computed(() => {
+    const hooks = renderHooksAt(panel.value?.renderHooks, place.value);
+    return hooks.some((item) => item.hook === 'tableRecordActionsBefore' || item.hook === 'tableRecordActionsAfter');
+});
 const rowActions = computed(() => actionsOf(resource.value.table.recordActions));
 const showsActions = computed(
     () =>
@@ -276,7 +281,7 @@ const { rows: rowsContext, stateOf } = useRowsContext(() => ({
     infinite: infinite.value,
     rules,
     expansion,
-    hasRowHooks,
+    hasRowHooks: hasRowHooks.value,
     reordering: reordering.value,
     onPreview: (key: string) => (preview.value = { key, open: true }),
 }));
