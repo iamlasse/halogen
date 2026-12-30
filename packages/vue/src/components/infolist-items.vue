@@ -21,7 +21,7 @@ import HostComponent from '@/components/host-component.vue';
 import type { Context } from '@/components/infolist-renderer';
 import InfolistLayout from '@/components/infolist-layout.vue';
 import CustomLayoutView from '@/components/layouts/custom-layout.vue';
-import GridLayout from '@/components/fields/grid.vue';
+import { GridLayout } from '@/components/fields/grid';
 import UnknownComponent from '@/components/unknown-component.vue';
 import { cn } from '@/lib/cn';
 // The items draw themselves for a repeatable entry's children and a host layout's slots.

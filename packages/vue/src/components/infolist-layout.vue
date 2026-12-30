@@ -10,7 +10,7 @@ import FieldsetLayout from '@/components/layouts/fieldset.vue';
 import FlexLayout from '@/components/layouts/flex.vue';
 import TabsLayout from '@/components/layouts/tabs.vue';
 import SectionLayout from '@/components/fields/section.vue';
-import GridLayout from '@/components/fields/grid.vue';
+import { GridLayout } from '@/components/fields/grid';
 
 const { component, context } = defineProps<{
     component: LayoutComponent;

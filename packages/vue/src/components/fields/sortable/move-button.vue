@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Button, type ButtonSize } from '@/components/patterns/button';
 import { NameTip } from '@/components/patterns/tip';
-import { parts } from '@/components/fields/sortable';
+import { parts } from './parts';
 
 const { size = 'icon-sm' } = defineProps<{ value: string; by: number; name: string; size?: ButtonSize }>();
 </script>

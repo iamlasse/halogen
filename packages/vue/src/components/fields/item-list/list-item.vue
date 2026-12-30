@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import SortableItem from '@/components/fields/sortable-item.vue';
+import { SortableItem } from '@/components/fields/sortable';
 import { useChildren } from '@/lib/use-children';
 
 defineOptions({ inheritAttrs: false });

@@ -4,7 +4,7 @@ import { lazyPart } from '@/lib/lazy';
 // The rows that move, with the drag and drop, load once the user turns reordering on.
 const DataTableReorder = lazyPart(reorderChunk);
 const DataTableTreeReorder = lazyPart(treeReorderChunk);
-const SortableInstructions = lazyPart(() => import('@/components/fields/sortable-instructions.vue'));
+const SortableInstructions = lazyPart(() => import('@/components/fields/sortable').then((m) => ({ default: m.SortableInstructions })));
 </script>
 
 <script setup lang="ts">

@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue';
 import SortableButtons from '@/components/fields/sortable/sortable-buttons.vue';
-import SortableHandle from '@/components/fields/sortable-handle.vue';
-import SortableItem from '@/components/fields/sortable-item.vue';
+import { SortableHandle, SortableItem } from '@/components/fields/sortable';
 import ChipRemove from '@/components/patterns/chip-remove.vue';
 import { ComboboxChip } from '@/components/ui/combobox';
 import { cn } from '@/lib/cn';
@@ -27,7 +26,7 @@ const { class: className } = defineProps<{
         <template v-if="instructions" #render="{ props, children }">
             <SortableItem v-bind="props" :value="value"><component :is="children" /></SortableItem>
         </template>
-        <SortableHandle v-if="instructions" :value="value" :label="name" :instructions="instructions" size="icon-xs" />
+        <SortableHandle v-if="instructions" :value="value" :label="name" :instructions="instructions" size="xs" />
         <span class="min-w-0 truncate"
             ><bdi><slot /></bdi
         ></span>

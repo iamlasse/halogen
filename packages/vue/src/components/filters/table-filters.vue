@@ -34,7 +34,7 @@ import { colorClass, sameJson } from '@halogenhq/core';
 import { gridColumns } from '@halogenhq/core/grid';
 import { computed, ref, watch, type CSSProperties } from 'vue';
 import FilterControl from '@/components/filters/filter-control.vue';
-import GridLayout from '@/components/fields/grid.vue';
+import { GridLayout } from '@/components/fields/grid';
 import Button from '@/components/patterns/button.vue';
 import Skeleton from '@/components/ui/skeleton.vue';
 import { useTranslator } from '@/lib/i18n';

@@ -4,7 +4,7 @@ import { Trash2Icon } from '@lucide/vue';
 import ItemButton from '@/components/fields/item-button.vue';
 import { MovesMenu, SortableMoves } from '@/components/fields/moves-menu';
 import SortableButtons from '@/components/fields/sortable/sortable-buttons.vue';
-import SortableHandle from '@/components/fields/sortable-handle.vue';
+import { SortableHandle } from '@/components/fields/sortable';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/cn';

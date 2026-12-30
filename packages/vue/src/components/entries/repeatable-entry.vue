@@ -3,7 +3,7 @@ import { gridColumns, type PerSize } from '@halogenhq/core/grid';
 import { isObject, type Alignment, type Component, type EntryStates, type RepeatableEntry } from '@halogenhq/core';
 import { computed } from 'vue';
 import type { RenderSchema } from '@/components/entries/render-schema';
-import GridLayout from '@/components/fields/grid.vue';
+import { GridLayout } from '@/components/fields/grid';
 import Table from '@/components/ui/table/table.vue';
 import TableBody from '@/components/ui/table/table-body.vue';
 import TableCell from '@/components/ui/table/table-cell.vue';

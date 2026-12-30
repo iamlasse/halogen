@@ -9,7 +9,7 @@ import FormItems from '@/components/form/form-items.vue';
 import { fieldNames } from '@/components/form/form-renderer';
 import FieldsetLayout from '@/components/layouts/fieldset.vue';
 import FlexLayout from '@/components/layouts/flex.vue';
-import GridLayout from '@/components/fields/grid.vue';
+import { GridLayout } from '@/components/fields/grid';
 import { useSnapshot } from '@/lib/use-snapshot';
 
 type Laid = { component: Component; children: Component[]; columns?: ResponsiveCount };

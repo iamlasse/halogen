@@ -2,7 +2,7 @@
 import { errorId } from '@halogenhq/core';
 import { gridColumns } from '@halogenhq/core/grid';
 import { AddBetween, ListItem } from '@/components/fields/item-list';
-import SortableHandle from '@/components/fields/sortable-handle.vue';
+import { SortableHandle } from '@/components/fields/sortable';
 import GridItems from '@/components/form/form-items/grid-items.vue';
 import { FieldError } from '@/components/ui/field';
 import { useTranslator } from '@/lib/i18n';

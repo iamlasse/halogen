@@ -8,7 +8,7 @@ import { h, nextTick } from 'vue';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataTableReorder } from '@/components/table/data-table-reorder';
 import { ReorderToggle } from '@/components/table/reorder-controls';
-import SortableInstructions from '@/components/fields/sortable-instructions.vue';
+import { SortableInstructions } from '@/components/fields/sortable';
 import { Table, TableCell } from '@/components/ui/table';
 import type { RowStateOf } from '@/components/table/use-rows-context';
 import type { ListFeatures } from '@/lib/table-features';

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ArrowDownIcon, ArrowLeftIcon, ArrowRightIcon, ArrowUpIcon } from '@lucide/vue';
 import { useTranslator } from '@/lib/i18n';
-import { parts } from '@/components/fields/sortable';
 import MoveButton from './move-button.vue';
 
 // They move an item one place each, for who can't drag it. `inline` ones fit in a chip, whose list runs along a line.

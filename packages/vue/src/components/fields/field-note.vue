@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { colorClass, hintId, type FieldBase } from '@halogenhq/core';
-import FieldNoteActions from '@/components/fields/form-actions.vue';
+import { HintActions } from '@/components/fields/form-actions';
 import { HTML_TEXT_CLASS } from '@/components/fields/field-slot.vue';
 import Icon from '@/components/icon.vue';
 import Tip from '@/components/patterns/tip.vue';
@@ -39,6 +39,6 @@ const hintClass = computed(() =>
             <span v-if="component.hintHtml" v-html="component.hintHtml" :class="HTML_TEXT_CLASS" />
             <template v-else-if="component.hint">{{ component.hint }}</template>
         </span>
-        <FieldNoteActions v-if="component.hintActions?.length" :actions="component.hintActions" place="hint" />
+        <HintActions v-if="component.hintActions?.length" :actions="component.hintActions" />
     </span>
 </template>
