@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RowActions } from '@/components/actions/record-actions';
+import RowActions from '@/components/actions/record-actions/row-actions.vue';
 import { RenderHook } from '@/components/render-hook';
 import { inject } from 'vue';
 import { ROW_MOVES, useRow, useRows } from './context';

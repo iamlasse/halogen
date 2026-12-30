@@ -3,7 +3,7 @@ import type { FileUpload } from '@halogenhq/core';
 import type { FileItemValue } from '@halogenhq/core/files';
 import type { PendingUpload } from '@halogenhq/core/upload';
 import { computed } from 'vue';
-import { SortableList } from '@/components/fields/sortable';
+import SortableList from '@/components/fields/sortable-list.vue';
 import type { FileOpeners } from '@/components/files/use-file-viewer';
 import { cn } from '@/lib/cn';
 import ComingFiles from './coming-files.vue';

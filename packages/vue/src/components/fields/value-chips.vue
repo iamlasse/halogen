@@ -5,7 +5,8 @@ export const CHIPS_BOX = 'has-data-[slot=sortable-item]:px-1';
 
 <script setup lang="ts">
 import { useId, type HTMLAttributes } from 'vue';
-import { SortableInstructions, SortableList } from '@/components/fields/sortable';
+import SortableInstructions from '@/components/fields/sortable-instructions.vue';
+import SortableList from '@/components/fields/sortable-list.vue';
 import ValueChip from '@/components/fields/value-chip.vue';
 import { ComboboxValue } from '@/components/ui/combobox';
 

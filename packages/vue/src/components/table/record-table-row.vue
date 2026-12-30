@@ -2,7 +2,8 @@
 import type { ResourceRecord } from '@halogenhq/core';
 import type { Row } from '@tanstack/vue-table';
 import { computed, provide } from 'vue';
-import { ROW, type RowState, useRows } from '@/components/table/data-table-cells';
+import { ROW, useRows } from '@/components/table/data-table-cells';
+import { type RowState } from '@/components/table/data-table-cells';
 import { GRID, type CellLayout } from '@/components/table/data-table-grid';
 import RowCells from '@/components/table/row-cells.vue';
 import RecordRow from '@/components/table/record-row.vue';

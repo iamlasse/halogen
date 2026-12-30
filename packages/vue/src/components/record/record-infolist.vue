@@ -10,7 +10,7 @@ const InfolistLocaleSwitcher = lazyPart(chunks.infolistLocaleSwitcher);
 import { recordUrl, type ActionView, type EntryAction, type Infolist, type RecordView } from '@halogenhq/core';
 import { computed } from 'vue';
 import { useActionRunner } from '@/components/actions/action-runner';
-import { RecordActions } from '@/components/actions/record-actions';
+import RecordActions from '@/components/actions/record-actions/record-actions.vue';
 import InfolistRenderer from '@/components/infolist-renderer.vue';
 import PartSuspense from '@/components/suspense.vue';
 import { Skeleton } from '@/components/ui/skeleton';

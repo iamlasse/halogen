@@ -14,7 +14,7 @@ import {
     useListEdits,
     type ListFieldProps,
 } from '@/components/fields/item-list';
-import { SortableInstructions } from '@/components/fields/sortable';
+import SortableInstructions from '@/components/fields/sortable-instructions.vue';
 import { SharedTips } from '@/components/patterns/tip';
 import { FieldError, FieldSet } from '@/components/ui/field';
 import { useTranslator } from '@/lib/i18n';

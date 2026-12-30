@@ -17,7 +17,7 @@ import { gridColumns } from '@halogenhq/core/grid';
 import { computed } from 'vue';
 import { RequiredMark } from '@/components/fields/field-label';
 import { ListItem } from '@/components/fields/item-list';
-import { SortableHandle } from '@/components/fields/sortable';
+import SortableHandle from '@/components/fields/sortable-handle.vue';
 import GridItems from '@/components/form/form-items/grid-items.vue';
 import { FieldError } from '@/components/ui/field';
 import { TableCell, TableRow } from '@/components/ui/table';

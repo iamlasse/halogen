@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Column, ResourceRecord } from '@halogenhq/core';
-import { DataCell } from '@/components/table/data-table-cells';
+import DataCell from '@/components/table/data-table-cells/data-cell.vue';
 
 defineProps<{ column: Column; record: ResourceRecord; truncate?: boolean; withoutDescription?: boolean }>();
 </script>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Fragment, h, type FunctionalComponent } from 'vue';
-import { SortableList } from '@/components/fields/sortable';
+import SortableList from '@/components/fields/sortable-list.vue';
 
 defineOptions({ inheritAttrs: false });
 

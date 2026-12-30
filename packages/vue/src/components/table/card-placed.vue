@@ -2,7 +2,8 @@
 import type { Column, ResourceRecord } from '@halogenhq/core';
 import { computed, h } from 'vue';
 import DataCell from '@/components/table/data-cell.vue';
-import { recordLinkColumn, useRows } from '@/components/table/data-table-cells';
+import { useRows } from '@/components/table/data-table-cells';
+import { recordLinkColumn } from '@/components/table/data-table-cells';
 import { cn } from '@/lib/cn';
 
 // A card's columns without a place of their own in a columns layout: the one that titles it, a badge, a description

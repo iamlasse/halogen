@@ -16,7 +16,8 @@ import {
     type CSSProperties,
     type VNode,
 } from 'vue';
-import { SELECT, useRows } from '@/components/table/data-table-cells';
+import { useRows } from '@/components/table/data-table-cells';
+import { SELECT } from '@/components/table/data-table-cells';
 import {
     ariaSort,
     cellStyles,

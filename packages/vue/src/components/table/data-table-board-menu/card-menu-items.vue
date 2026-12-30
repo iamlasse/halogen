@@ -3,7 +3,7 @@ import { colorClass, type ActionGroup } from '@halogenhq/core';
 import type { BoardLane } from '@halogenhq/core/board';
 import { isSelecting, type RowState } from '@halogenhq/core/table';
 import { computed } from 'vue';
-import { RowMenuItems } from '@/components/actions/record-actions';
+import RowMenuItems from '@/components/actions/record-actions/row-menu-items.vue';
 import Icon from '@/components/icon.vue';
 import { useRows } from '@/components/table/data-table-cells';
 import {

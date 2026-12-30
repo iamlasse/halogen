@@ -2,7 +2,8 @@
 import type { ResourceRecord } from '@halogenhq/core';
 import { FlexRender, type Row } from '@tanstack/vue-table';
 import { computed, h, provide, type VNode } from 'vue';
-import { ROW, type RowState } from '@/components/table/data-table-cells';
+import { ROW } from '@/components/table/data-table-cells';
+import { type RowState } from '@/components/table/data-table-cells';
 import { cellStyles, GRID, type CellLayout } from '@/components/table/data-table-grid';
 import Fixed from '@/components/table/fixed.vue';
 import TableCell from '@/components/ui/table/table-cell.vue';

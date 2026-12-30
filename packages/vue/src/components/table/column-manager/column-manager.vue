@@ -13,7 +13,10 @@ import {
 } from '@halogenhq/core';
 import { PinIcon, SearchIcon } from '@lucide/vue';
 import { computed, nextTick, ref, useId } from 'vue';
-import { SortableHandle, SortableInstructions, SortableItem, SortableList } from '@/components/fields/sortable';
+import SortableHandle from '@/components/fields/sortable-handle.vue';
+import SortableInstructions from '@/components/fields/sortable-instructions.vue';
+import SortableItem from '@/components/fields/sortable-item.vue';
+import SortableList from '@/components/fields/sortable-list.vue';
 import { Button } from '@/components/patterns/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
@@ -139,7 +142,7 @@ async function pin({ name, isPinned }: { name: string; isPinned: boolean }, even
                                 :value="column.name"
                                 :label="column.label"
                                 :instructions="`${id}-instructions`"
-                                size="xs"
+                                size="icon-xs"
                                 class="relative hit-area text-muted-foreground"
                             />
                         </template>

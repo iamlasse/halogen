@@ -36,7 +36,7 @@ import { UserIcon } from '@lucide/vue';
 import type { ImageCrop } from '@ui-sdk/vue/image-cropper';
 import { computed, nextTick, shallowRef, useId, watch } from 'vue';
 import type { ControlProps } from '@/components/fields/props';
-import { SortableInstructions } from '@/components/fields/sortable';
+import SortableInstructions from '@/components/fields/sortable-instructions.vue';
 import { useFileViewer } from '@/components/files/use-file-viewer';
 import PartSuspense from '@/components/suspense.vue';
 import { cn } from '@/lib/cn';

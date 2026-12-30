@@ -3,7 +3,7 @@ import type { ListAbilities } from '@halogenhq/core/list-fields';
 import { CopyIcon } from '@lucide/vue';
 import ItemButton from '@/components/fields/item-button.vue';
 import { MovesMenu, SortableMoves } from '@/components/fields/moves-menu';
-import { SortableButtons } from '@/components/fields/sortable';
+import SortableButtons from '@/components/fields/sortable/sortable-buttons.vue';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import DeleteItemButton from './delete-item-button.vue';

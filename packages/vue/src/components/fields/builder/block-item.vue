@@ -6,7 +6,7 @@ import { computed } from 'vue';
 import ItemButton from '@/components/fields/item-button.vue';
 import { ItemActions, useItem } from '@/components/fields/item-list';
 import { RepeaterItem } from '@/components/fields/repeater';
-import { SortableHandle } from '@/components/fields/sortable';
+import SortableHandle from '@/components/fields/sortable-handle.vue';
 import type { FormContext } from '@/components/form/form-field';
 import GridItems from '@/components/form/form-items/grid-items.vue';
 import Icon from '@/components/icon.vue';
