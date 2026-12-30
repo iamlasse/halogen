@@ -31,8 +31,8 @@ import {
 } from '@/components/ui/command';
 import { Kbd, KbdGroup } from '@/components/ui/kbd';
 import { useGlobalSearch, type GlobalSearchState } from '@/lib/use-global-search';
-import { availableKeys, pageKeyBindings, useRegisteredKeyBindings } from '@/lib/use-key-bindings';
-import { recentRecordUrl, recentRecords } from '@/lib/use-recent-records';
+import { pageKeyBindings, useRegisteredKeyBindings } from '@/lib/use-key-bindings';
+import { availableKeys, recentRecordUrl, recentRecords } from '@halogenhq/core';
 import { useListAnnouncement } from '@/lib/use-list-announcement';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
@@ -86,7 +86,7 @@ const { isEnabled, groups, count, state, status, setQuery } = useGlobalSearch();
 const bindings = useRegisteredKeyBindings();
 const actions = computed(() => pageKeyBindings(bindings.value.filter((binding) => !binding.onRow)));
 // The records as they were when the palette opened.
-const recent = computed(() => (open ? recentRecords(storageOwnerKey({ auth: auth.value, panel: panel.value })) : []));
+const recent = computed(() => (open ? recentRecords({ auth: auth.value, panel: panel.value }) : []));
 // What to run once the palette has closed and returned the focus, such as an action whose modal takes it next.
 const pending = ref<(() => void) | null>(null);
 const select = (run: () => void) => {

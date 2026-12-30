@@ -6,7 +6,7 @@ import type { HttpClient } from '@inertiajs/core';
 import { http } from '@inertiajs/vue3';
 import { panelPage } from './page';
 import { onMounted, ref } from 'vue';
-import ActionProgress from '@/components/action-progress.vue';
+import { QueuedRuns } from '@/components/queued-runs';
 import CommandPalette from '@/components/command-palette.vue';
 import DatabaseNotificationsTrigger from '@/components/database-notifications-trigger.vue';
 import NetworkStatus from '@/components/network-status.vue';
@@ -65,7 +65,7 @@ const paletteOpen = ref(false);
          queued runs' progress. The page's props carry the counts and the runs; `search` answers the palette. -->
     <div data-halogen-p4 class="flex flex-col gap-4">
         <NetworkStatus />
-        <ActionProgress />
+        <QueuedRuns />
         <div class="flex items-center gap-3">
             <DatabaseNotificationsTrigger placement="topbar" />
             <Button variant="outline" size="sm" @click="paletteOpen = true"> Open the command palette </Button>
