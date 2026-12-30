@@ -25,7 +25,7 @@ import { isSelecting, type ListParams, type RowState } from '@halogenhq/core/tab
 import { computed, useId, useTemplateRef } from 'vue';
 import CardMenu from '@/components/table/data-table-board-menu/card-menu.vue';
 import { createCardMenu } from '@/components/table/data-table-board-menu/controller';
-import { useRows } from '@/components/table/data-table-cells/context';
+import { useRows } from '@/components/table/data-table-cells';
 import { cn } from '@/lib/cn';
 import { useTranslator } from '@/lib/i18n';
 import { useRecordWrite } from '@/lib/use-record-write';

@@ -2,7 +2,7 @@
 import { cellStyles, PINNED_CELL } from '@halogenhq/core/table';
 import { FlexRender } from '@tanstack/vue-table';
 import { computed } from 'vue';
-import FixedWidth from '@/components/table/data-table-cells/fixed-width.vue';
+import { FixedWidth } from '@/components/table/data-table-cells';
 import type { ListRow } from '@/components/table/use-rows-context';
 import { TableCell, TableHead } from '@/components/ui/table';
 import { cn } from '@/lib/cn';

@@ -8,10 +8,13 @@ import {
     type Resource,
     type ResourceRecord,
 } from '@halogenhq/core';
-import { actionLabel, hasShownAction, rowSlots, type SelectedRecords } from '@halogenhq/core/action-items';
-// The fork island's wrapper (it unwraps the runner and toasts denials);
-// core's recordActionRun takes the raw unwrapped options.
-import { recordActionRun } from '@/components/actions/record-actions';
+import {
+    actionLabel,
+    hasShownAction,
+    recordActionRun,
+    rowSlots,
+    type SelectedRecords,
+} from '@halogenhq/core/action-items';
 import { actionsOf, actionUrl } from '@halogenhq/core/action-run';
 import {
     isRowClick,
@@ -27,9 +30,7 @@ import { computed, shallowRef, type ComputedRef, type ShallowRef } from 'vue';
 import { menusOf } from '@/components/actions/action-group-menu';
 import type { ActionRunner } from '@/components/actions/action-runner';
 import type { RecordRunProps } from '@/components/actions/record-actions';
-// The fork's rows-context builds for the fork island: its contract lives in
-// the dir context, not upstream's flat module.
-import { forwardToRowLink, RowsContext, sameRow } from '@/components/table/data-table-cells/context';
+import { forwardToRowLink, sameRow, type RowsContext } from '@/components/table/data-table-cells';
 import type { DataTableSlots, ListProps } from '@/components/table/data-table-props';
 import type { useRowExpansion } from '@/components/table/use-row-expansion';
 import { useTranslator } from '@/lib/i18n';
@@ -206,7 +207,7 @@ export function useRowsContext(
     );
     useRowKeyBindings(keyed, list, (key) => {
         const row = shownRows.value.find(({ id }) => id === key);
-        return row ? recordActionRun(runOf(stateOf(row), chosen), t) : null;
+        return row ? recordActionRun(runOf(stateOf(row), chosen), t, toast) : null;
     });
 
     const selectableRows = () =>
@@ -214,7 +215,7 @@ export function useRowsContext(
     const columnAction: RowsContext['columnAction'] = (row, name) => {
         const action = tableActions.value.find((candidate) => candidate.name === name);
         if (!action) return null;
-        const { states, run } = recordActionRun(runOf(row, action.selectedRecordsField ? chosen : undefined), t);
+        const { states, run } = recordActionRun(runOf(row, action.selectedRecordsField ? chosen : undefined), t, toast);
         if (!states[name] || states[name].disabled) return null;
         return { label: actionLabel(action, t), run: (trigger) => run(action, trigger) };
     };

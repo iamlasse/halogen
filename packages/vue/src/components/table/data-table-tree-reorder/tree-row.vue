@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { RowState } from '@halogenhq/core/table';
 import { computed, provide } from 'vue';
-import { ROW } from '@/components/table/data-table-cells/context';
+import { ROW } from '@/components/table/data-table-cells';
 import type { CellLayout } from '@/components/table/data-table-grid/cell-layout';
 import RowCells from '@/components/table/data-table-grid/row-cells.vue';
 import type { ListRow } from '@/components/table/use-rows-context';

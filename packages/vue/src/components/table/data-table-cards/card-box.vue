@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { RowState } from '@halogenhq/core/table';
 import { provide, type HTMLAttributes } from 'vue';
-import { ROW, useRows } from '@/components/table/data-table-cells/context';
+import { ROW, useRows } from '@/components/table/data-table-cells';
 import { Item } from '@/components/ui/item';
 import { cn } from '@/lib/cn';
 import { useSnapshot } from '@/lib/use-snapshot';

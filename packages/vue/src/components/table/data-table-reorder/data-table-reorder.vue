@@ -9,8 +9,8 @@ import {
 } from '@halogenhq/core';
 import { router } from '@inertiajs/vue3';
 import { computed, provide } from 'vue';
-import SortableList from '@/components/fields/sortable-list.vue';
-import { ROW_MOVES } from '@/components/table/data-table-cells/context';
+import { SortableList } from '@/components/fields/sortable';
+import { ROW_MOVES } from '@/components/table/data-table-cells';
 import type { ListRow, RowStateOf } from '@/components/table/use-rows-context';
 import { TableBody } from '@/components/ui/table';
 import { useTranslator } from '@/lib/i18n';
