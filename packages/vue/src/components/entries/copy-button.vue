@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { isBlank } from '@halogenhq/core';
 import { CopyIcon } from '@lucide/vue';
 import { computed } from 'vue';
 import Button from '@/components/ui/button.vue';
-import { valueText } from '@/components/columns/text-format';
+import { isBlank, valueText } from '@halogenhq/core/table';
 import { copyText } from '@/lib/clipboard';
 import { useTranslator } from '@/lib/i18n';
 

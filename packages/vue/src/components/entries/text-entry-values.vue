@@ -1,14 +1,7 @@
 <script setup lang="ts">
 import type { TextEntry } from '@halogenhq/core';
-import TextItem from '@/components/columns/text-item.vue';
-import {
-    FONT_FAMILIES,
-    FONT_WEIGHTS,
-    LINE_CLAMP,
-    TEXT_SIZES,
-    lines,
-    type TextFormat,
-} from '@/components/columns/text-format';
+import { FONT_FAMILIES, LINE_CLAMP, TEXT_SIZES, TextItem, lines } from '@/components/columns/text-column';
+import { FONT_WEIGHTS, type TextFormat } from '@halogenhq/core/value-look';
 import { cn } from '@/lib/cn';
 
 // The values of a text entry, as a text column's cell lays them out: rich content, a bulleted list, or the items

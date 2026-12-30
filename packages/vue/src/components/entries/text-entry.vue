@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { colorClass, isBlank, splitList, type TextEntry } from '@halogenhq/core';
+import { colorClass, splitList, type TextEntry } from '@halogenhq/core';
+import { isBlank } from '@halogenhq/core/table';
 import { formatDate } from '@halogenhq/core/formatted-date';
 import { computed, ref } from 'vue';
 import Icon from '@/components/icon.vue';

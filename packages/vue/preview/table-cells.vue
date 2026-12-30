@@ -9,14 +9,11 @@ const scenes = import.meta.glob<Scene>('@corpus/previews/tables/*/*.json', { eag
 </script>
 
 <script setup lang="ts">
-import { isEditableColumn } from '@halogenhq/core/table';
-import { h, type VNode } from 'vue';
-import type { CellEdit } from '@/components/columns/cell-write';
-import type { RowLinkWrapper } from '@/components/columns/column-cell';
-import ColumnCell from '@/components/columns/column-cell.vue';
-import IconColumnCell from '@/components/columns/icon-column.vue';
-import ImageColumnCell from '@/components/columns/image-column.vue';
-import TextColumnCell from '@/components/columns/text-column.vue';
+import { isEditableColumn, type CellEdit } from '@halogenhq/core/table';
+import { ColumnCell } from '@/components/columns/column-cell';
+import { IconColumnCell } from '@/components/columns/icon-column';
+import { ImageColumnCell } from '@/components/columns/image-column';
+import { TextColumnCell } from '@/components/columns/text-column';
 import { expectWrite, followCellWrites, writtenAt } from './cell-writes';
 
 // The harness's stylesheet holds only the classes the package's sources name, so the fixture's own layout rides in
@@ -123,9 +120,6 @@ const searchRows = searchColumns.map((column, index) => ({
     column,
     row: rowsOf('fixture/select-search', [column], 'id', [searchRecords[index]])[0],
 }));
-
-// Stands where the table's row link goes, around a cell's value.
-const link: RowLinkWrapper = (content: VNode) => h('a', { href: '#', 'data-row-link': '' }, [content]);
 
 // What no scene of this corpus holds: an image column by each of its options (upstream's three scenes, drawn out),
 // and a cell that carries a state of its own, which the server gives a row (`$cells`) and no frozen scene has.
@@ -241,9 +235,10 @@ const stateRecords: ResourceRecord[] = [
                                         :column="cell.columns[0]"
                                         :value="valueIn(row, cell.columns[0])"
                                         :record="row.record"
-                                        :link="link"
                                         :edit="row.edits[cell.columns[0].name] ?? null"
-                                    />
+                                    >
+                                        <template #link="{ content }"><a href="#" data-row-link=""><component :is="content" /></a></template>
+                                    </ColumnCell>
                                 </td>
                             </tr>
                         </tbody>
@@ -271,9 +266,10 @@ const stateRecords: ResourceRecord[] = [
                                     :column
                                     :value="valueIn(row, column)"
                                     :record="row.record"
-                                    :link="link"
                                     :edit="row.edits[column.name]"
-                                />
+                                >
+                                    <template #link="{ content }"><a href="#" data-row-link=""><component :is="content" /></a></template>
+                                </ColumnCell>
                             </td>
                         </tr>
                     </tbody>

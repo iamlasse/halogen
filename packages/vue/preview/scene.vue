@@ -24,8 +24,8 @@ const noGrid = new URLSearchParams(location.search).has('nogrid');
 import type { RenderSchema } from '@/components/entries/render-schema';
 import FieldValue from '@/components/entries/field-value.vue';
 import Toaster from '@/components/toaster.vue';
-import TextItem from '@/components/columns/text-item.vue';
-import type { TextFormat } from '@/components/columns/text-format';
+import { TextItem } from '@/components/columns/text-column';
+import type { TextFormat } from '@halogenhq/core/value-look';
 
 // The fixture: the panel's messages, in their states on the wire. The list's toolbar pieces draw in the sections
 // below over the real ones — the data-table fixture holds the toolbar of `components/table/`; the hand-assembled
