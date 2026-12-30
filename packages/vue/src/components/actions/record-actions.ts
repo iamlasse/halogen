@@ -13,7 +13,7 @@ import { actionsOf, actionUrl, optimisticRows, type RunOptions } from '@halogenh
 import { builtinName } from '@/components/actions/builtin-actions';
 import { toValue, type MaybeRefOrGetter } from 'vue';
 import { toast } from '@/lib/toast';
-import type { ActionRun } from '@/lib/use-key-bindings';
+import type { ActionRun } from '@/lib/use-action-key-bindings';
 
 // Whether any record is selected, which the action's trigger shows, and the records' keys as the action runs.
 export type SelectedRecords = { isEmpty: boolean; keys: () => string[] };
@@ -36,6 +36,8 @@ export type RecordRunProps = {
         // The endpoint of the action that runs: a value, or a ref that follows a list's state.
         running: MaybeRefOrGetter<string | null>;
     };
+    // The query of the list that its pages lead through, which their links carry.
+    list?: string;
     // For an action that reads the table's selection.
     selected?: SelectedRecords;
     // The page prop of a table that another page embeds, whose row shows an optimistic action's outcome.
@@ -80,6 +82,8 @@ export function recordActionRun(
         runner,
         selected = NONE_SELECTED,
         tableProp,
+        list,
+        runner: { run: runAction, running: givenRunning },
     }: RecordRunProps,
     t: Translator,
 ): ActionRun {
@@ -93,6 +97,7 @@ export function recordActionRun(
             ...wording(action, resource, record, t),
             key: action.resourceAction && resourceUrl ? undefined : recordKey(resource, record),
             version: states[action.name]?.version,
+            list,
             optimistic: optimisticRow(
                 resource,
                 record,
@@ -100,9 +105,9 @@ export function recordActionRun(
                 tableProp,
             ),
         };
-        runner.run(action, url(action), trigger, field ? { ...options, input: { [field]: selected.keys() } } : options);
+        runAction(action, url(action), trigger, field ? { ...options, input: { [field]: selected.keys() } } : options);
     };
-    const runningNow = toValue(runner.running);
+    const runningNow = toValue(givenRunning);
     const running = actionsOf(items).find((action) => runningNow === url(action))?.name;
     return { states, run, running };
 }
