@@ -15,15 +15,18 @@ import {
     bulkSelection,
     recordsTotal,
     selectionCount,
-    type BulkActionNames,
     type Selection,
-    type SelectionSnapshot,
 } from '@halogenhq/core/table';
 
 // Core keeps these two internal (they never surface through '@halogenhq/core/table'),
-// so the bar carries its own copies of their exact branches.
-function isInSelection({ keys, allMatching, except }: SelectionSnapshot, key: string): boolean {
-    return allMatching ? !except.includes(key) : keys.includes(key);
+// so the bar carries its own copies of their exact branches, typed structurally.
+function isInSelection(
+    // `selectionCount`'s parameter: the snapshot's type, without importing
+    // the internal name. The snapshot's keys are a Set; `except` an array.
+    { keys, allMatching, except }: Parameters<typeof selectionCount>[0],
+    key: string,
+): boolean {
+    return allMatching ? !except.includes(key) : keys.has(key);
 }
 
 function isOfferedOnPage(builtin: string | undefined, name: string, allowed: BulkActionNames): boolean {
