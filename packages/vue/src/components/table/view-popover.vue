@@ -5,7 +5,7 @@ import { ref } from 'vue';
 import AliasedIcon from '@/components/aliased-icon.vue';
 import type { FiltersProps } from '@/components/filters/table-filters.vue';
 import { controlSurface } from '@/components/fields/control-state';
-import { lazyExport } from '@/lib/lazy';
+import { lazyPart } from '@/lib/lazy';
 import Skeleton from '@/components/ui/skeleton.vue';
 import Button from '@/components/ui/button.vue';
 import Popover from '@/components/ui/popover/popover.vue';
@@ -17,7 +17,7 @@ import { cn } from '@/lib/cn';
 
 // What the View button opens, the sort, the group, the column manager and the saved views, with the filters on a narrow
 // list, loads as it first opens.
-const DataTableView = lazyExport(() => import('@/components/table/data-table-view.vue'), 'default');
+const DataTableView = lazyPart(() => import('@/components/table/data-table-view.vue'));
 
 // A phone's window shows it as a bottom sheet.
 const {

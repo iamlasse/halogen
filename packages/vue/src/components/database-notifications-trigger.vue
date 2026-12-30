@@ -14,17 +14,14 @@ import SheetContent from '@/components/patterns/sheet.vue';
 import { Sheet, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
 import Button from '@/components/ui/button.vue';
-import { lazyExport } from '@/lib/lazy';
+import { lazyPart } from '@/lib/lazy';
 import { usePolling } from '@/lib/use-polling';
 import { usePanel } from '@/lib/panel-context';
 import { useTranslator } from '@/lib/i18n';
 
 // The drawer's code, which the bell starts as the pointer presses it or the focus reaches it, and the drawer waits for.
 const load = () => import('@/components/database-notifications.vue');
-const Drawer = lazyExport(
-    () => load().then((module) => ({ DatabaseNotifications: module.default })),
-    'DatabaseNotifications',
-);
+const Drawer = lazyPart(() => import('@/components/database-notifications.vue'));
 const starts = { onPointerdown: () => void load(), onFocus: () => void load() };
 
 // The header and the sidebar's footer both render it, and the one that the panel doesn't place it in renders nothing.
