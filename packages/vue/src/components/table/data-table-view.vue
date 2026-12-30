@@ -107,7 +107,7 @@ const filtersHeading = useId();
 
 <template>
     <div class="flex flex-col gap-4">
-        <PopoverTitle class="text-section-title">{{ t('table.view') }}</PopoverTitle>
+        <PopoverTitle class="text-section-title">{{ t('table.views.label') }}</PopoverTitle>
         <section v-if="filters" :aria-labelledby="filtersHeading" class="flex flex-col gap-3">
             <div class="flex min-h-8 items-center justify-between gap-2">
                 <h3 :id="filtersHeading" class="font-medium">{{ t('table.filters.label') }}</h3>
@@ -176,8 +176,6 @@ const filtersHeading = useId();
                 :columns="table.columns"
                 :layout="columnManager.layout"
                 :default-layout="defaultLayout(table.columns, table.density ?? undefined)"
-                :manager-layout="table.columnManagerLayout ?? undefined"
-                :manager-columns="table.columnManagerColumns ?? undefined"
                 :measure="columnManager.measure"
                 :title="columnManager.title"
                 @apply="columnManager.onApply"

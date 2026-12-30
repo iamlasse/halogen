@@ -13,12 +13,24 @@ import { actionsOf, linkedAction, optimisticRows, type RunOptions } from '@halog
 import {
     bulkActionUrl,
     bulkSelection,
-    isInSelection,
-    isOfferedOnPage,
     recordsTotal,
     selectionCount,
+    type BulkActionNames,
     type Selection,
+    type SelectionSnapshot,
 } from '@halogenhq/core/table';
+
+// Core keeps these two internal (they never surface through '@halogenhq/core/table'),
+// so the bar carries its own copies of their exact branches.
+function isInSelection({ keys, allMatching, except }: SelectionSnapshot, key: string): boolean {
+    return allMatching ? !except.includes(key) : keys.includes(key);
+}
+
+function isOfferedOnPage(builtin: string | undefined, name: string, allowed: BulkActionNames): boolean {
+    if (builtin !== 'restore' && builtin !== 'force-delete' && builtin !== 'delete') return true;
+    const pages = Object.values(allowed);
+    return pages.length === 0 || pages.some((names) => names.includes(name));
+}
 import { computed, h, toValue, watch, type VNode } from 'vue';
 import ActionGroupMenu from '@/components/actions/action-group-menu.vue';
 import ActionMenuItem from '@/components/actions/action-menu-item.vue';

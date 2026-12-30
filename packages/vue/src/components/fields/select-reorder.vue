@@ -31,7 +31,7 @@ const move = (from: number, to: number) => {
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                :aria-label="t('forms.fields.select.move_up', { label: labelOf(choice.options, key) })"
+                :aria-label="t('table.layout.move_up', { label: labelOf(choice.options, key) })"
                 :disabled="index === 0"
                 @click="move(index, index - 1)"
             >
@@ -41,7 +41,7 @@ const move = (from: number, to: number) => {
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                :aria-label="t('forms.fields.select.move_down', { label: labelOf(choice.options, key) })"
+                :aria-label="t('table.layout.move_down', { label: labelOf(choice.options, key) })"
                 :disabled="index === value.length - 1"
                 @click="move(index, index + 1)"
             >

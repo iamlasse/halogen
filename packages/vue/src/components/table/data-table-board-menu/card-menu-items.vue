@@ -5,7 +5,7 @@ import { isSelecting, type RowState } from '@halogenhq/core/table';
 import { computed } from 'vue';
 import RowMenuItems from '@/components/actions/record-actions/row-menu-items.vue';
 import Icon from '@/components/icon.vue';
-import { useRows } from '@/components/table/data-table-cells';
+import { useRows } from '@/components/table/data-table-cells/context';
 import {
     DropdownMenuGroup,
     DropdownMenuItem,

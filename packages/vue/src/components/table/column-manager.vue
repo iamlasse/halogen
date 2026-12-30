@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { colorClass, sameJson, type Column, type ColumnManagerLayout, type TableLayout } from '@halogenhq/core';
+import { colorClass, sameJson, type Column, type TableLayout } from '@halogenhq/core';
+
+// Fork-only: where the manager renders (upstream's Table contract carries no
+// such field — an upstream-PR candidate alongside the feature itself).
+type ColumnManagerLayout = 'modal';
 import { h, mergeProps, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { controlSurface } from '@/components/fields/control-state';
 import Button from '@/components/ui/button.vue';
@@ -106,7 +110,7 @@ const buttons = () =>
                     open.value = false;
                 },
             },
-            () => t('table.layout.apply'),
+            () => t('table.filters.apply'),
         ),
     ]);
 </script>

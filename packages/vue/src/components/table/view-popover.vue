@@ -77,7 +77,7 @@ const open = ref(false);
                 <!-- The registry's outline button on the control's surface, as react's View button. -->
                 <Button v-bind="props" variant="outline" :class="cn('h-control', controlSurface, className)">
                     <Settings2Icon aria-hidden="true" />
-                    {{ t('table.view') }}
+                    {{ t('table.views.label') }}
                     <!-- The count is the filters', which the funnel says, as the wide list's Filters button does. -->
                     <template v-if="activeFilters > 0">
                         <span

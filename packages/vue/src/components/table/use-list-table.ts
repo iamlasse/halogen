@@ -25,11 +25,11 @@ import {
 } from '@halogenhq/core/table';
 import { createColumnHelper, functionalUpdate, useTable, type SortingState } from '@tanstack/vue-table';
 import { computed, h, onBeforeUnmount, onMounted, ref, shallowRef, type ComputedRef, type ShallowRef } from 'vue';
-import ActionsCell from '@/components/table/data-table-cells/actions-cell.vue';
-import DataCell from '@/components/table/data-table-cells/data-cell.vue';
-import ExpandCell from '@/components/table/data-table-cells/expand-cell.vue';
-import SelectPageCheckbox from '@/components/table/data-table-cells/select-page-checkbox.vue';
-import SelectRowCheckbox from '@/components/table/data-table-cells/select-row-checkbox.vue';
+import ActionsCell from '@/components/table/actions-cell.vue';
+import DataCell from '@/components/table/data-cell.vue';
+import ExpandCell from '@/components/table/expand-cell.vue';
+import SelectPageCheckbox from '@/components/table/select-page-checkbox.vue';
+import SelectRowCheckbox from '@/components/table/select-row-checkbox.vue';
 import {  } from '@/components/table/data-table-cells';
 import type { ListProps } from '@/components/table/data-table-props';
 import type { LayoutUpdate } from '@/components/table/use-table-layout';

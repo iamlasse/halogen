@@ -10,8 +10,8 @@ import ExpandCell from '@/components/table/data-table-cells/expand-cell.vue';
 import RowExpansionPanel from '@/components/table/data-table-cells/row-expansion-panel.vue';
 import RowHooks from '@/components/table/data-table-cells/row-hooks.vue';
 import SelectRowCheckbox from '@/components/table/data-table-cells/select-row-checkbox.vue';
-import { useRows } from '@/components/table/data-table-cells';
-import {  } from '@/components/table/data-table-cells';
+import { useRows } from '@/components/table/data-table-cells/context';
+import {  } from '@/components/table/data-table-cells/context';
 import CardFact from './card-fact.vue';
 
 // The corner at the end of the facts' line, whose room the line keeps. A mouse finds the checkbox there and drags the

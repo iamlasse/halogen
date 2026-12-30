@@ -3,7 +3,7 @@ import { recordTitle, type RecordParents, type Records, type RecordVersions, typ
 import { recordMove, withRecordMove, type RowRules, type RowState, type RecordNesting } from '@halogenhq/core/table';
 import { drawnRows, treeRowsOf, treeSortableMessage, type TreeMoveDetails } from '@halogenhq/core/tree-sortable';
 import { computed, h, provide } from 'vue';
-import { ROW_MOVES } from '@/components/table/data-table-cells';
+import { ROW_MOVES } from '@/components/table/data-table-cells/context';
 import type { CellLayout } from '@/components/table/data-table-grid/cell-layout';
 import type { ListRow, RowStateOf } from '@/components/table/use-rows-context';
 import { TableBody } from '@/components/ui/table';

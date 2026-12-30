@@ -10,7 +10,7 @@ import {
 } from '@halogenhq/core/table';
 import { computed } from 'vue';
 import ActionsCell from '@/components/table/data-table-cells/actions-cell.vue';
-import { useRows } from '@/components/table/data-table-cells';
+import { useRows } from '@/components/table/data-table-cells/context';
 import { cn } from '@/lib/cn';
 import CardCell from './card-cell.vue';
 import DescriptionCell from './description-cell.vue';
