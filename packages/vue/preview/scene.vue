@@ -422,7 +422,7 @@ import RecordChangedBanner from '@/components/record-changed-banner.vue';
 import SubNavigation from '@/components/sub-navigation.vue';
 import LeavePrompt from '@/components/leave-prompt.vue';
 import DirtyForm from './dirty-form.vue';
-import ActivityTimeline from '@/components/activity-timeline.vue';
+import { ActivitySection } from '@/components/activity-timeline';
 import AuthLayout from '@/layouts/auth-layout.vue';
 import AccountDeletion from '@/components/account-deletion.vue';
 import PartBoundary from '@/components/part-boundary.vue';
@@ -524,7 +524,7 @@ import HeaderActions from './header-actions.vue';
         <LeavePrompt />
         <!-- The record's activity timeline, which the View page holds under its sections. -->
         <div data-halogen-activity="" class="mt-4 max-w-3xl">
-            <ActivityTimeline url="/admin/activity" />
+            <ActivitySection url="/admin/activity" />
         </div>
         <!-- The auth card, with the profile's deletion section in it, and the verification prompt's own actions. -->
         <div data-halogen-auth="" class="mt-4 max-w-xl">
