@@ -17,7 +17,7 @@ import { actionsOf } from '@halogenhq/core/action-run';
 import type { RunOptions } from '@halogenhq/core/action-run';
 import { computed, reactive, watch } from 'vue';
 import RowActionsList from './row-actions-list.vue';
-import { useActionRunner } from '@/lib/use-action-runner';
+import { useActionRunner } from '@/components/actions/action-runner';
 import { registerHalogenComponent } from '@halogenhq/core/registry';
 import { defineComponent, h } from 'vue';
 
@@ -169,7 +169,7 @@ joinedRunner.running = '/admin/posts/1/actions/duplicate';
 const runners = { corpus: runnerOf('corpus'), publish: runnerOf('publish'), joined: joinedRunner };
 
 // The form action's modal, which the real runner holds (the stub runners above record a run; they open nothing).
-const featureRunner = useActionRunner({ slug: 'posts', resourceUrl: '/admin/posts' });
+const featureRunner = useActionRunner(() => ({ slug: 'posts', resourceUrl: '/admin/posts' }));
 // The list's row follows the running endpoint as a plain string, as its prop asks.
 const featureListRunner = reactive({
     run: featureRunner.run,
@@ -241,7 +241,7 @@ const last = computed(() => runs.at(-1));
             :cell="CELL"
         />
         <!-- The real runner's one modal, which the page renders once. -->
-        <component :is="featureRunner.modal.value" />
+        <component :is="featureRunner.modal" />
         <!-- What the runner was last asked, since nothing runs it. -->
         <output
             v-if="last"

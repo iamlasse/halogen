@@ -22,7 +22,7 @@ import DropdownMenuTrigger from '@/components/ui/dropdown-menu/dropdown-menu-tri
 import SidebarMenu from '@/components/ui/sidebar/sidebar-menu.vue';
 import SidebarMenuButton from '@/components/ui/sidebar/sidebar-menu-button.vue';
 import SidebarMenuItem from '@/components/ui/sidebar/sidebar-menu-item.vue';
-import { useActionRunner } from '@/lib/use-action-runner';
+import { useActionRunner } from '@/components/actions/action-runner';
 import { useAppearance, type Appearance } from '@/lib/use-appearance';
 import { useShellSidebar } from '@/lib/use-shell-sidebar';
 import { body } from '@/lib/body';
@@ -45,7 +45,7 @@ const t = useTranslator();
 const trigger = ref<HTMLElement | null>(null);
 const setTrigger = (element: unknown) =>
     (trigger.value = (element as { $el?: HTMLElement } | null)?.$el ?? (element as HTMLElement | null) ?? null);
-const runner = useActionRunner({ slug: 'user-menu', resourceUrl: `${panel.value.path}/user-menu` });
+const runner = useActionRunner(() => ({ slug: 'user-menu', resourceUrl: `${panel.value.path}/user-menu` }));
 
 const user = computed(() => auth.value.user);
 const menu = computed(() => panel.value.userMenu);

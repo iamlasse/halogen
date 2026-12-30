@@ -1,5 +1,4 @@
 import {
-    isDisabled,
     type Component,
     type FieldComponent,
     type FieldSnapshot,
@@ -53,20 +52,8 @@ export type FormContext = {
 };
 
 // The View page shows the form read-only, and a read-only field is disabled too when its control `disablesReadOnly`.
-export function isControlDisabled(
-    component: FieldComponent,
-    state: FieldSnapshot['state'],
-    operation: Operation,
-    disablesReadOnly: boolean,
-): boolean {
-    return (
-        operation === 'view' ||
-        state.hidden ||
-        state.disabled ||
-        isDisabled(component, operation) ||
-        (!!component.readOnly && disablesReadOnly)
-    );
-}
+// Core's `isControlDisabled` is the source; this re-exports it for the form's components.
+export { isControlDisabled } from '@halogenhq/core/form-control';
 
 // `required` when `requiredOn` names the page or `requiredWhen` holds.
 export function onPage<C extends FormField>(component: C, operation: Operation, requiredWhen: boolean): C {

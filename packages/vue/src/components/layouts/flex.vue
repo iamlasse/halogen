@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { flexRow, type Flex } from '@halogenhq/core/flex';
+import { flexRow } from '@halogenhq/core/flex';
+import type { Flex } from '@halogenhq/core';
 import type { HTMLAttributes } from 'vue';
 import { cn } from '@/lib/cn';
 
@@ -14,7 +15,7 @@ const { component, class: className } = defineProps<{
 
 <template>
     <div data-slot="flex-container" class="@container">
-        <div data-slot="flex" :class="cn('flex flex-col gap-sections', flexRow(component.from), className)">
+        <div data-slot="flex" :class="cn('flex flex-col gap-sections', flexRow(component), className)">
             <slot />
         </div>
     </div>
