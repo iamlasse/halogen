@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { ListScene } from '@halogenhq/conformance/scene';
-import DataTable from '@/components/table/data-table.vue';
+import { DataTable } from '@/components/table/data-table';
 import type { FooterSummaries } from '@/components/table/data-table-summary';
 import { listProps } from './frame-scene';
 import { useListStandIn } from './list-stand-in';
@@ -14,7 +14,7 @@ const { resource } = scene;
 // What the scene adds to the page's props, some of which the scene's type doesn't name yet.
 const props = scene.props;
 const { can, recordActions, bulkActions, toolbarStates } = listProps(scene);
-const { query, records, groups, source } = useListStandIn({
+const { query, records, groups } = useListStandIn({
     resource,
     records: scene.records,
     props: scene.props as Record<string, unknown> | undefined,
@@ -40,6 +40,5 @@ const summaries = ((scene.props?.pageSummaries || scene.props?.allSummaries
         :filter-indicators="(props as Record<string, unknown> | undefined)?.filterIndicators as never"
         :search-capped="false"
         :url="`/admin/${resource.slug}`"
-        :source="source"
     />
 </template>

@@ -10,8 +10,8 @@ import Toaster, { toaster } from '@/components/toaster.vue';
 import FormRenderer from '@/components/form/form-renderer.vue';
 import FrameList from './frame-list.vue';
 import { registerCatalog } from '@halogenhq/core';
-import { shownAction } from './frame-scene';
 import { catalogUrl } from './frame-scene';
+import { ActionTrigger } from '@/components/actions/action-trigger';
 import { toast } from '@/lib/toast';
 import { useFormStore } from '@/lib/use-form-store';
 
@@ -91,9 +91,28 @@ onBeforeUnmount(() => toaster.dismiss());
         :infolist="scene.infolist"
         :record="scene.record"
         :entry-urls="scene.props?.entryUrls ?? {}"
-        :render-suffix-action="shownAction()"
-        :render-header-action="shownAction('button')"
-    />
+    >
+        <template #suffixAction="{ action, state }">
+            <ActionTrigger
+                v-if="state"
+                :action="action"
+                :state="state"
+                :view="action.icon ? 'iconButton' : 'link'"
+                :running="false"
+                :on-run="() => {}"
+            />
+        </template>
+        <template #headerAction="{ action, state }">
+            <ActionTrigger
+                v-if="state"
+                :action="action"
+                :state="state"
+                view="button"
+                :running="false"
+                :on-run="() => {}"
+            />
+        </template>
+    </InfolistRenderer>
     <FormRenderer
         v-else-if="form && isScene(scene, 'form')"
         :store="formStore"

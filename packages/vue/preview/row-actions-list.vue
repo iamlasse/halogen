@@ -2,11 +2,15 @@
 import type { Action, ActionItem, RecordActionState, Resource, ResourceRecord } from '@halogenhq/core';
 import type { RunOptions } from '@halogenhq/core/action-run';
 import { computed, type StyleValue } from 'vue';
-import { isShown, rowSlots, type RowSlots } from '@/components/actions/record-actions';
+import { rowSlots, type RowSlots } from '@halogenhq/core/action-items';
+import { actionsOf } from '@halogenhq/core/action-run';
 import RowActionsTable from './row-actions-table.vue';
-import RowMenuItems from '@/components/actions/row-menu-items.vue';
-import { menusOf } from '@/components/actions/shared-menus';
-import SharedMenus from '@/components/actions/shared-menus.vue';
+import { menusOf, SharedMenus } from '@/components/actions/action-group-menu';
+import { RowMenuItems } from '@/components/actions/record-actions';
+
+// Whether an action's state came on the wire, which is what puts it in a row.
+const isShown = (item: ActionItem, states: Record<string, RecordActionState>) =>
+    actionsOf([item]).some((action) => !!states[action.name]);
 
 // One list's rows, each with its actions, sharing one menu per group, as the table's rows do.
 const {

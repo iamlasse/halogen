@@ -28,9 +28,8 @@ import TextItem from '@/components/columns/text-item.vue';
 import type { TextFormat } from '@/components/columns/text-format';
 
 // The fixture: the panel's messages, in their states on the wire. The list's toolbar pieces draw in the sections
-// below over the real ones — the data-table fixture holds the toolbar of `components/table/`, and `view-popover`
-// the View button, the column manager and the saved views' menu; the hand-assembled row of the P1-era pieces
-// (`components/tables/`) is retired with them.
+// below over the real ones — the data-table fixture holds the toolbar of `components/table/`; the hand-assembled
+// row of the P1-era pieces (`components/tables/`) and the fork-era view-popover scene are retired with them.
 const catalogUrl = '/admin/lang/en.js';
 registerCatalog(catalogUrl, english);
 
@@ -442,7 +441,6 @@ import RowActions from './row-actions.vue';
 import TableGrid from './table-grid.vue';
 import DataTableFixture from './data-table.vue';
 import HeaderActions from './header-actions.vue';
-import ViewPopover from './view-popover.vue';
 </script>
 
 <template>
@@ -489,7 +487,7 @@ import ViewPopover from './view-popover.vue';
         <RecordViewModal
             :view="viewOpen ? fixtureView : undefined"
             :open="viewOpen"
-            :on-closed="() => undefined"
+            :final-focus="() => null"
             @update:open="(next) => (viewOpen = next)"
         />
         <!-- The record's neighbours in the list that led here, which end the header's actions. -->
@@ -574,10 +572,6 @@ import ViewPopover from './view-popover.vue';
         <!-- A page header's actions: a record page's, a resource page's, and a page's own. -->
         <section data-halogen-page="header-actions" class="mt-4">
             <HeaderActions />
-        </section>
-        <!-- The list's View button, the column manager and the saved views' menu. -->
-        <section data-halogen-page="view-popover" class="mt-4">
-            <ViewPopover />
         </section>
         <!-- The failure surfaces: a part whose code didn't load says so in its place, a slow part holds the
              boundary's fallback, and a page whose content threw says so in the empty state. -->

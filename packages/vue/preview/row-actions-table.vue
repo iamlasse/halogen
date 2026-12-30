@@ -2,8 +2,8 @@
 import type { Action, ActionItem, RecordActionState, Resource, ResourceRecord } from '@halogenhq/core';
 import type { RunOptions } from '@halogenhq/core/action-run';
 import type { StyleValue } from 'vue';
-import { type RowSlots, type SelectedRecords } from '@/components/actions/record-actions';
-import RowActions from '@/components/actions/row-actions.vue';
+import type { RowSlots, SelectedRecords } from '@halogenhq/core/action-items';
+import { RowActions } from '@/components/actions/record-actions';
 
 // A list's rows, each with its actions at its end.
 defineProps<{

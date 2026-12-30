@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import type { Action, ActionItem, RecordActionState, Resource, ResourceRecord } from '@halogenhq/core';
 import Button from '@/components/patterns/button.vue';
-import HeaderActions from '@/components/actions/header-actions.vue';
+import { HeaderActions, ResourceHeaderActions } from '@/components/actions/header-actions';
 import PageHeaderActions from '@/components/actions/page-header-actions.vue';
-import ResourceHeaderActions from '@/components/actions/resource-header-actions.vue';
 
 // A page header's actions, each as react's own test draws it: a record page's, a resource page's with its New button,
 // and a page's own. The harness has no server, so a run leaves its trigger spinning: that is the walk's evidence

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Resource, ResourceRecord } from '@halogenhq/core';
 import type { FooterSummaries } from '@/components/table/data-table-summary';
-import DataTable from '@/components/table/data-table.vue';
+import { DataTable } from '@/components/table/data-table';
 import { listProps } from './frame-scene';
 import { useListStandIn } from './list-stand-in';
 
@@ -25,7 +25,7 @@ const { can, recordActions, bulkActions, toolbarStates } = listProps({
     records: given,
     props: scene as never,
 });
-const { query, records, groups, asked, source } = useListStandIn({ resource, records: given, props: scene });
+const { query, records, groups, asked } = useListStandIn({ resource, records: given, props: scene });
 const summaries =
     scene?.pageSummaries || scene?.allSummaries
         ? ({ page: scene.pageSummaries, all: scene.allSummaries } as unknown as FooterSummaries)
@@ -51,7 +51,6 @@ const summaries =
             :search-capped="false"
             :can-create="true"
             :url="`/admin/${resource.slug}`"
-            :source="source"
         />
     </section>
 </template>

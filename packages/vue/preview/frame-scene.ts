@@ -18,7 +18,7 @@ import {
     type Scene,
 } from '@halogenhq/conformance/scene';
 import { h, type VNode } from 'vue';
-import ActionTrigger from '@/components/actions/action-trigger.vue';
+import { ActionTrigger } from '@/components/actions/action-trigger';
 
 export const catalogUrl = '/admin/lang/en.js';
 
