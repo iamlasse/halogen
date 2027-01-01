@@ -11,12 +11,12 @@ describe('flexItem', () => {
     });
 
     it('keeps a component whose `grow` is `false` at the aside width', () => {
-        expect(flexItem(flex(), { grow: false })).toBe('w-aside shrink-0');
+        expect(flexItem(flex(), { grow: false })).toBe('w-80 shrink-0');
     });
 
     it('scopes both to the row container size the layout names', () => {
         expect(flexItem(flex('lg'), { grow: true })).toBe('min-w-0 @lg:flex-1');
-        expect(flexItem(flex('lg'), { grow: false })).toBe('@lg:w-aside @lg:shrink-0');
+        expect(flexItem(flex('lg'), { grow: false })).toBe('@lg:w-80 @lg:shrink-0');
     });
 
     it('reads a null `grow` as growing', () => {
@@ -26,7 +26,7 @@ describe('flexItem', () => {
 
 describe('flexRow', () => {
     it('is a row at once without a `from`, and from the container size with one', () => {
-        expect(flexRow(undefined)).toBe('flex-row items-start');
-        expect(flexRow('md')).toBe('@md:flex-row @md:items-start');
+        expect(flexRow(flex())).toBe('flex-row items-start');
+        expect(flexRow(flex('md'))).toBe('@md:flex-row @md:items-start');
     });
 });

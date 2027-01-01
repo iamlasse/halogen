@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { isBlank, isBlankText, trim, trimEnd } from './whitespace';
+import { isBlank } from './cell-values';
+import { isBlankText, trim, trimEnd } from './whitespace';
 
 it('treats next line as whitespace and keeps a byte order mark', () => {
     expect(isBlankText('\u0085\u3000')).toBe(true);

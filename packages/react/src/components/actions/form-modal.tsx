@@ -9,7 +9,6 @@ import {
     type FormStore,
     type FormValues,
     type UploadTarget,
-    modalWidth,
     focusFirstEmpty,
     resetFailedParts,
     hasWizard,
