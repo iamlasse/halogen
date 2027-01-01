@@ -1,6 +1,7 @@
 import {
     colorClass,
     failed,
+    modalWidth,
     resourceCacheTag,
     shownFields,
     type Action,
@@ -8,7 +9,6 @@ import {
     type FormStore,
     type FormValues,
     type UploadTarget,
-    modalWidth,
     focusFirstEmpty,
     resetFailedParts,
     hasWizard,

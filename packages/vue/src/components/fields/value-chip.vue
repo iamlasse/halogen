@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue';
-import { SortableButtons, SortableHandle, SortableItem } from '@/components/fields/sortable';
+import SortableButtons from '@/components/fields/sortable/sortable-buttons.vue';
+import { SortableHandle, SortableItem } from '@/components/fields/sortable';
 import ChipRemove from '@/components/patterns/chip-remove.vue';
 import { ComboboxChip } from '@/components/ui/combobox';
 import { cn } from '@/lib/cn';

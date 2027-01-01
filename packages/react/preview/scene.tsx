@@ -1,4 +1,5 @@
 import {
+    managerProp,
     recordTitle,
     recordUrl,
     type ActionsEndpoint,

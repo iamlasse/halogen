@@ -12,7 +12,8 @@ import { chunks } from '@/components/actions/action-chunks';
 import { ActionGroupMenu } from '@/components/actions/action-group-menu';
 import { useActionRunner, type ActionRunner } from '@/components/actions/action-runner';
 import { ActionTrigger } from '@/components/actions/action-trigger';
-import { RecordActions, RowActions } from '@/components/actions/record-actions';
+import RecordActions from '@/components/actions/record-actions/record-actions.vue';
+import RowActions from '@/components/actions/record-actions/row-actions.vue';
 import { toast } from '@/lib/toast';
 
 vi.mock('@/lib/toast', async (original) => ({

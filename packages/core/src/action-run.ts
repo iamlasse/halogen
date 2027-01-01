@@ -13,6 +13,7 @@ import { confirmFirst, type ConfirmedAction } from './password-confirmation';
 import { afterVisits, failed, isVisiting } from './writes';
 
 export { type ActionModalOptions, type LoadedModal, createActionModal } from './action-modal';
+export { optimisticRows } from './optimistic-rows';
 
 // How a run goes beyond its action and endpoint.
 export type RunOptions = {

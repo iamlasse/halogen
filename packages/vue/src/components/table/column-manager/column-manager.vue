@@ -13,7 +13,12 @@ import {
 } from '@halogenhq/core';
 import { PinIcon, SearchIcon } from '@lucide/vue';
 import { computed, nextTick, ref, useId } from 'vue';
-import { SortableHandle, SortableInstructions, SortableItem, SortableList } from '@/components/fields/sortable';
+import {
+    SortableHandle,
+    SortableInstructions,
+    SortableItem,
+    SortableList,
+} from '@/components/fields/sortable';
 import { Button } from '@/components/patterns/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
@@ -166,7 +171,7 @@ async function pin({ name, isPinned }: { name: string; isPinned: boolean }, even
                                         v-bind="props"
                                         :aria-label="t('table.layout.pin', { label: column.label })"
                                         :variant="column.isPinned ? 'secondary' : 'ghost'"
-                                        size="icon-xs"
+                                        size="xs"
                                         :aria-pressed="column.isPinned"
                                         :disabled="column.isKept"
                                         focusable-when-disabled

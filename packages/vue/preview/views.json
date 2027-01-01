@@ -1,0 +1,29 @@
+{
+    "canShare": true,
+    "views": [
+        {
+            "id": "published",
+            "name": "Published",
+            "isOwn": true,
+            "isDefault": false,
+            "shared": false,
+            "state": { "query": "filter[status]=published", "layout": null }
+        },
+        {
+            "id": "scheduled",
+            "name": "Scheduled",
+            "isOwn": true,
+            "isDefault": true,
+            "shared": false,
+            "state": { "query": "sort=-publishes_at", "layout": null }
+        },
+        {
+            "id": "team",
+            "name": "Team picks",
+            "isOwn": false,
+            "isDefault": false,
+            "shared": true,
+            "state": { "query": "filter[featured]=1", "layout": null }
+        }
+    ]
+}
